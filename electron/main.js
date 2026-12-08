@@ -37,6 +37,13 @@ let isMiniMode = false;
 let normalBounds = null;
 let preMiniPin = false;
 let isQuitting = false;
+let exitOnClose = false;
+let closeToTrayTipShown = false;
+
+const THEME_BG_COLORS = {
+  dark: '#101010',
+  light: '#f6f5f0',
+};
 
 // Allow global media keys, tray controls, and DJ voice transitions without gesture blocks
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -88,6 +95,86 @@ function resolveDataDir() {
   const fallbackDir = path.join(app.getPath('userData'), 'data');
   fs.mkdirSync(fallbackDir, { recursive: true });
   return fallbackDir;
+}
+
+function readSavedSettings() {
+  try {
+    const settingsPath = path.join(resolveDataDir(), 'settings.json');
+    if (!fs.existsSync(settingsPath)) return {};
+    return JSON.parse(fs.readFileSync(settingsPath, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function syncDesktopPrefsFromDisk() {
+  const saved = readSavedSettings();
+  exitOnClose = Boolean(saved.exitOnClose);
+  closeToTrayTipShown = Boolean(saved.closeToTrayTipShown);
+  return saved;
+}
+
+function persistSettingsPatch(patch) {
+  const body = JSON.stringify(patch || {});
+  if (activePort) {
+    try {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: activePort,
+          path: '/api/settings',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+          },
+          timeout: 1500,
+        },
+        (res) => res.resume()
+      );
+      req.on('error', () => {});
+      req.write(body);
+      req.end();
+      return;
+    } catch {
+      // Fallback to disk write below
+    }
+  }
+  try {
+    const settingsPath = path.join(resolveDataDir(), 'settings.json');
+    const cur = readSavedSettings();
+    fs.writeFileSync(settingsPath, JSON.stringify({ ...cur, ...(patch || {}) }, null, 2), 'utf8');
+  } catch {
+    // Ignore persistence errors during shutdown
+  }
+}
+
+function hideToTrayWithTip() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.hide();
+  if (!closeToTrayTipShown) {
+    closeToTrayTipShown = true;
+    persistSettingsPatch({ closeToTrayTipShown: true });
+    if (tray && typeof tray.displayBalloon === 'function') {
+      try {
+        tray.displayBalloon({
+          iconType: 'info',
+          title: 'ChrisFM',
+          content: 'ChrisFM 仍在后台播放 · 右键托盘可退出',
+        });
+      } catch {
+        // Ignore platform balloon errors
+      }
+    }
+  }
+}
+
+function handleWindowCloseRequest() {
+  if (exitOnClose) {
+    quitApp();
+  } else {
+    hideToTrayWithTip();
+  }
 }
 
 function resolveEnvPaths() {
@@ -616,6 +703,9 @@ function registerMediaShortcuts() {
 
 function createMainWindow(port) {
   const localOrigin = `http://127.0.0.1:${port}`;
+  const savedSettings = syncDesktopPrefsFromDisk();
+  const initialTheme = savedSettings.theme === 'light' ? 'light' : 'dark';
+  const initialBg = THEME_BG_COLORS[initialTheme] || THEME_BG_COLORS.dark;
 
   mainWindow = new BrowserWindow({
     width: NORMAL_DEFAULT_WIDTH,
@@ -625,7 +715,7 @@ function createMainWindow(port) {
     frame: false,
     show: false,
     autoHideMenuBar: true,
-    backgroundColor: '#0c0d0f',
+    backgroundColor: initialBg,
     icon: ICON_PNG_PATH,
     title: 'ChrisFM',
     webPreferences: {
@@ -669,8 +759,12 @@ function createMainWindow(port) {
 
   mainWindow.on('close', (event) => {
     if (!isQuitting) {
+      if (exitOnClose) {
+        quitApp();
+        return;
+      }
       event.preventDefault();
-      mainWindow.hide();
+      hideToTrayWithTip();
     }
   });
 
@@ -692,14 +786,25 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('win:close', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.hide();
-    }
+    handleWindowCloseRequest();
   });
 
   ipcMain.handle('win:toggle-pin', () => toggleAlwaysOnTop());
 
   ipcMain.handle('win:set-mini', (_e, enabled) => setMiniMode(Boolean(enabled)));
+
+  ipcMain.handle('win:set-exit-on-close', (_e, enabled) => {
+    exitOnClose = Boolean(enabled);
+    return exitOnClose;
+  });
+
+  ipcMain.handle('win:set-theme', (_e, theme) => {
+    const bg = theme === 'light' ? THEME_BG_COLORS.light : THEME_BG_COLORS.dark;
+    if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.setBackgroundColor === 'function') {
+      mainWindow.setBackgroundColor(bg);
+    }
+    return bg;
+  });
 }
 
 // --- Application Lifecycle ---

@@ -1,6 +1,6 @@
 // =========================================================================
 // ChrisFM Frontend Controller
-// Hardware OLED Console + Weather FX + Mini Mode + Claudio-FM Live Mechanics
+// Hyperstudio ASCII Console + Weather FX + Mini Mode + Live Broadcast Mechanics
 // =========================================================================
 
 // Live Broadcast Timing Constants
@@ -9,7 +9,7 @@ const SEGUE_LEAD_S = 15;
 const REFILL_LOW_WATER_TRACKS = 2;
 const REFILL_LEAD_S = 120;
 
-// 5x7 dot-matrix glyphs for digits & brand wordmark
+// 5x7 block-matrix glyphs for main clock digits
 const DIGITS = {
   '0': ['01110', '10001', '10011', '10101', '11001', '10001', '01110'],
   '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
@@ -21,65 +21,6 @@ const DIGITS = {
   '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
   '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
   '9': ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
-};
-
-const ALPHA_GLYPHS = {
-  A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
-  B: ['11110', '10001', '10001', '11110', '10001', '10001', '11110'],
-  C: ['01111', '10000', '10000', '10000', '10000', '10000', '01111'],
-  D: ['11110', '10001', '10001', '10001', '10001', '10001', '11110'],
-  E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
-  F: ['11111', '10000', '10000', '11110', '10000', '10000', '10000'],
-  G: ['01111', '10000', '10000', '10111', '10001', '10001', '01111'],
-  H: ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
-  I: ['01110', '00100', '00100', '00100', '00100', '00100', '01110'],
-  J: ['00111', '00010', '00010', '00010', '10010', '10010', '01100'],
-  K: ['10001', '10010', '10100', '11000', '10100', '10010', '10001'],
-  L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
-  M: ['10001', '11011', '10101', '10101', '10001', '10001', '10001'],
-  N: ['10001', '11001', '10101', '10011', '10001', '10001', '10001'],
-  O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
-  P: ['11110', '10001', '10001', '11110', '10000', '10000', '10000'],
-  Q: ['01110', '10001', '10001', '10001', '10101', '10010', '01101'],
-  R: ['11110', '10001', '10001', '11110', '10100', '10010', '10001'],
-  S: ['01111', '10000', '10000', '01110', '00001', '00001', '11110'],
-  T: ['11111', '00100', '00100', '00100', '00100', '00100', '00100'],
-  U: ['10001', '10001', '10001', '10001', '10001', '10001', '01110'],
-  V: ['10001', '10001', '10001', '10001', '10001', '01010', '00100'],
-  W: ['10001', '10001', '10001', '10101', '10101', '11011', '10001'],
-  X: ['10001', '10001', '01010', '00100', '01010', '10001', '10001'],
-  Y: ['10001', '10001', '01010', '00100', '00100', '00100', '00100'],
-  Z: ['11111', '00001', '00010', '00100', '01000', '10000', '11111'],
-  a: ['00000', '00000', '01110', '00001', '01111', '10001', '01111'],
-  b: ['10000', '10000', '11110', '10001', '10001', '10001', '11110'],
-  c: ['00000', '00000', '01111', '10000', '10000', '10000', '01111'],
-  d: ['00001', '00001', '01111', '10001', '10001', '10001', '01111'],
-  e: ['00000', '00000', '01110', '10001', '11111', '10000', '01111'],
-  f: ['00110', '01001', '01000', '11100', '01000', '01000', '01000'],
-  g: ['00000', '01111', '10001', '10001', '01111', '00001', '01110'],
-  h: ['10000', '10000', '11110', '10001', '10001', '10001', '10001'],
-  i: ['00100', '00000', '01100', '00100', '00100', '00100', '01110'],
-  j: ['00010', '00000', '00110', '00010', '00010', '10010', '01100'],
-  k: ['10000', '10000', '10010', '10100', '11000', '10100', '10010'],
-  l: ['01100', '00100', '00100', '00100', '00100', '00100', '01110'],
-  m: ['00000', '00000', '11010', '10101', '10101', '10101', '10001'],
-  n: ['00000', '00000', '11110', '10001', '10001', '10001', '10001'],
-  o: ['00000', '00000', '01110', '10001', '10001', '10001', '01110'],
-  p: ['00000', '11110', '10001', '10001', '11110', '10000', '10000'],
-  q: ['00000', '01111', '10001', '10001', '01111', '00001', '00001'],
-  r: ['00000', '00000', '10110', '11001', '10000', '10000', '10000'],
-  s: ['00000', '00000', '01111', '10000', '01110', '00001', '11110'],
-  t: ['01000', '01000', '11100', '01000', '01000', '01001', '00110'],
-  u: ['00000', '00000', '10001', '10001', '10001', '10011', '01101'],
-  v: ['00000', '00000', '10001', '10001', '10001', '01010', '00100'],
-  w: ['00000', '00000', '10001', '10001', '10101', '10101', '01010'],
-  x: ['00000', '00000', '10001', '01010', '00100', '01010', '10001'],
-  y: ['00000', '10001', '10001', '01111', '00001', '00001', '01110'],
-  z: ['00000', '00000', '11111', '00010', '00100', '01000', '11111'],
-  '-': ['00000', '00000', '00000', '01110', '00000', '00000', '00000'],
-  '.': ['00000', '00000', '00000', '00000', '00000', '01100', '01100'],
-  ' ': ['000', '000', '000', '000', '000', '000', '000'],
-  ...DIGITS,
 };
 
 // Built-in fallback roster mirroring server/hosts.js (overridden by /api/state)
@@ -95,13 +36,13 @@ const FALLBACK_HOSTS = [
 ];
 
 const WEATHER_ICON_MAP = {
-  clear_day: '☀',
-  clear_night: '☽',
-  cloudy: '☁',
-  rain: '☂',
-  storm: '⚡',
-  snow: '❄',
-  fog: '〰',
+  clear_day: '☀\uFE0E',
+  clear_night: '☽\uFE0E',
+  cloudy: '☁\uFE0E',
+  rain: '☂\uFE0E',
+  storm: '⚡\uFE0E',
+  snow: '❄\uFE0E',
+  fog: '〰\uFE0E',
   wind: '༄',
 };
 
@@ -126,6 +67,29 @@ const DJ_AVATAR_URI =
       <path d="M23 52 A25 25 0 0 1 73 52" fill="none" stroke="#f3f4f6" stroke-width="4.5" stroke-linecap="round"/>
       <rect x="18" y="45" width="9" height="18" rx="4.5" fill="#e59a3c"/>
       <rect x="69" y="45" width="9" height="18" rx="4.5" fill="#e59a3c"/>
+    </svg>`
+  );
+
+const DJ_AVATAR_URI_LIGHT =
+  'data:image/svg+xml,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+      <defs>
+        <radialGradient id="gl" cx="35%" cy="30%" r="75%">
+          <stop offset="0%" stop-color="#f6f5f0"/>
+          <stop offset="100%" stop-color="#e3e0d6"/>
+        </radialGradient>
+      </defs>
+      <rect width="96" height="96" fill="url(#gl)"/>
+      <circle cx="48" cy="54" r="22" fill="#deb080"/>
+      <path d="M30 42 L35 28 L44 37 Z" fill="#deb080"/>
+      <path d="M66 42 L61 28 L52 37 Z" fill="#deb080"/>
+      <circle cx="41" cy="53" r="2.5" fill="#181818"/>
+      <circle cx="55" cy="53" r="2.5" fill="#181818"/>
+      <path d="M45 59 Q48 62 51 59" stroke="#181818" stroke-width="2" fill="none" stroke-linecap="round"/>
+      <path d="M23 52 A25 25 0 0 1 73 52" fill="none" stroke="#181818" stroke-width="4.5" stroke-linecap="round"/>
+      <rect x="18" y="45" width="9" height="18" rx="4.5" fill="#b8610f"/>
+      <rect x="69" y="45" width="9" height="18" rx="4.5" fill="#b8610f"/>
     </svg>`
   );
 
@@ -168,6 +132,7 @@ const appState = {
     customSpeaker: '',
     theme: 'dark',
     moodCoord: { x: 0, y: 0 },
+    exitOnClose: false,
   },
   hosts: [...FALLBACK_HOSTS],
   voicePresets: [...FALLBACK_HOSTS],
@@ -191,6 +156,7 @@ const appState = {
   started: false,
   startingStation: false,
   transitioning: false,
+  hotlinePending: false,
   refilling: false,
   lastRefillFailAt: 0,
   bridges: {},
@@ -202,8 +168,17 @@ const appState = {
   moodCommitTimer: null,
   lastCommittedMoodKey: '0,0',
   qrPollTimer: null,
-  waveRaf: null,
+  energyRaf: null,
   globeRaf: null,
+  lastVoiceMeterTs: 0,
+  lastEqFrameTs: 0,
+  eqFrameIdx: 0,
+  miniSubtitleResetTimer: null,
+  lastClockMinuteKey: '',
+  preMuteVolume: 80,
+  baseTickerText: '调频待机中 · 点击「▶ 开播」或给当班主播发一条热线',
+  stripFlashTimer: null,
+  stripUndoFn: null,
   activeBroadcast: null, // { parts, text, hostId, hostName, voiceLabel, segmentTitle, segmentType }
   speechSession: null,
   previewState: { target: null, loading: false, playing: false },
@@ -230,26 +205,87 @@ previewAudio.preload = 'auto';
 const callerAudio = new Audio();
 callerAudio.preload = 'auto';
 
+// --- Web Audio Graph (gain-node ducking + real music / voice energy) ---
+let audioGraph = null;
+try {
+  audioGraph =
+    typeof window !== 'undefined' && window.ChrisAudioGraph && typeof window.ChrisAudioGraph.init === 'function'
+      ? window.ChrisAudioGraph.init(musicAudio, ttsAudio)
+      : null;
+} catch {
+  audioGraph = null;
+}
+
+function resumeAudioGraph() {
+  try {
+    audioGraph?.resume?.();
+  } catch {}
+}
+
+const reducedMotionMQ =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
+
+function prefersReducedMotion() {
+  return Boolean(reducedMotionMQ && reducedMotionMQ.matches);
+}
+
 // --- Weather Particle Canvas Engine ---
 const weatherFx =
   typeof window !== 'undefined' && typeof window.WeatherFxEngine === 'function' && $('weatherFxCanvas')
     ? new window.WeatherFxEngine($('weatherFxCanvas'))
     : null;
 
-// --- Hardware Visual Modules (Dot-Matrix Cover, Waveform Scrubber, XY Mood Pad) ---
+// --- Hardware Visual Modules (ASCII Matrix Cover, Waveform Scrubber, XY Mood Pad) ---
 const coverMatrix =
   typeof window !== 'undefined' && window.ChrisHardware?.DotMatrixCoverEngine && $('coverMatrixCanvas')
     ? new window.ChrisHardware.DotMatrixCoverEngine($('coverMatrixCanvas'), $('miniCoverCanvas'))
     : null;
 
+// --- Unified ASCII Slow-Typewriter Instances (Live Strip, Mini Subtitle, Broadcast Card) ---
+function createAsciiTyper(containerEl, mode) {
+  if (!containerEl) return null;
+  if (typeof window !== 'undefined' && typeof window.ChrisAsciiType?.AsciiTypewriter === 'function') {
+    return new window.ChrisAsciiType.AsciiTypewriter(containerEl, {
+      mode,
+      glyphs: ['░', '▒'],
+      reducedMotion: prefersReducedMotion(),
+    });
+  }
+  return null;
+}
+
+function setTyperStatic(typer, containerEl, text) {
+  const clean = String(text || '');
+  if (typer) {
+    typer.setText(clean);
+    typer.revealAll();
+    typer.setCursorState('idle');
+  } else if (containerEl) {
+    containerEl.textContent = clean;
+  }
+}
+
+const stripTyper = createAsciiTyper($('liveStripTicker'), 'strip');
+const miniTyper = createAsciiTyper($('miniSubtitle'), 'mini');
+let cardTyper = null;
+
+setTyperStatic(stripTyper, $('liveStripTicker'), appState.baseTickerText);
+setTyperStatic(miniTyper, $('miniSubtitle'), '队列待续…');
+
 const waveformScrubber =
   typeof window !== 'undefined' && window.ChrisHardware?.WaveformScrubber && $('waveformCanvas')
     ? new window.ChrisHardware.WaveformScrubber($('waveformCanvas'), {
-        onSeek: (ratio) => {
-          if (musicAudio.duration && Number.isFinite(musicAudio.duration)) {
-            musicAudio.currentTime = Math.max(0, Math.min(musicAudio.duration, ratio * musicAudio.duration));
-            syncWaveformUI();
-          }
+        onScrubPreview: (sec) => {
+          if (Number.isFinite(sec) && $('curTime')) $('curTime').textContent = fmtTime(sec);
+        },
+        onSeek: (sec) => {
+          if (!musicAudio.duration || !Number.isFinite(musicAudio.duration) || !Number.isFinite(sec)) return;
+          musicAudio.currentTime = Math.max(0, Math.min(musicAudio.duration, sec));
+          updateMiniTimeReadout(musicAudio.currentTime, musicAudio.duration);
+          syncWaveformUI();
+          syncPrevBtnState();
         },
       })
     : null;
@@ -257,18 +293,10 @@ const waveformScrubber =
 const moodPad =
   typeof window !== 'undefined' && window.ChrisHardware?.MoodXYPad && $('moodPadCanvas')
     ? new window.ChrisHardware.MoodXYPad($('moodPadCanvas'), {
-        onChange: (mood) => handleMoodPreview(mood),
-        onCommit: (mood) => handleMoodCommit(mood),
+        onPreview: (mood) => handleMoodPreview(resolveMood(mood)),
+        onCommit: (payload) => handleMoodCommit(payload),
       })
     : null;
-
-$('coverMatrixFrame')?.addEventListener('click', () => {
-  if (appState.activeBroadcast) {
-    openBroadcastCard();
-  } else {
-    $('playPauseBtn')?.click();
-  }
-});
 
 function getCurrentBridgeStatus() {
   if (appState.settings.autoDj === false) {
@@ -296,9 +324,12 @@ function getCurrentBridgeStatus() {
   return { bridgeState: 'ready', hostName: bridge.hostName || '' };
 }
 
+const CUE_STATE_BY_BRIDGE = { ready: 'ready', pending: 'pending', silence: 'silent', off: 'silent' };
+
 function syncWaveformUI() {
   if (!waveformScrubber) return;
   const { bridgeState, hostName } = getCurrentBridgeStatus();
+  waveformScrubber.setCueState?.(CUE_STATE_BY_BRIDGE[bridgeState] || 'pending');
   const musicPlaying = !musicAudio.paused && !musicAudio.ended && Boolean(musicAudio.src);
   waveformScrubber.setState({
     currentTime: Number.isFinite(musicAudio.currentTime) ? musicAudio.currentTime : 0,
@@ -313,125 +344,395 @@ function syncWaveformUI() {
   });
 }
 
-function syncHardwareWidgets() {
-  const theme = appState.settings.theme || 'dark';
-  const musicPlaying = !musicAudio.paused && !musicAudio.ended && Boolean(musicAudio.src);
-  const speaking = isAnyVoicePlaying();
-  coverMatrix?.setState({ theme, playing: musicPlaying, speaking });
-  moodPad?.setTheme(theme);
-  syncWaveformUI();
+function isMusicPlaying() {
+  return !musicAudio.paused && !musicAudio.ended && Boolean(musicAudio.src);
 }
 
-function updateMoodAxisHighlights(mood) {
-  const stage = $('moodPadStage');
-  if (!stage || !mood) return;
-  const x = Number(mood.x) || 0;
-  const y = Number(mood.y) || 0;
-  stage.querySelector('[data-axis="top"]')?.classList.toggle('active', y > 0.22);
-  stage.querySelector('[data-axis="bottom"]')?.classList.toggle('active', y < -0.22);
-  stage.querySelector('[data-axis="left"]')?.classList.toggle('active', x < -0.22);
-  stage.querySelector('[data-axis="right"]')?.classList.toggle('active', x > 0.22);
+function syncHardwareWidgets() {
+  const theme = appState.settings.theme || 'dark';
+  const musicPlaying = isMusicPlaying();
+  const speaking = isAnyVoicePlaying();
+  coverMatrix?.setState({ theme, playing: musicPlaying, speaking });
+  coverMatrix?.setSpeaking?.(speaking);
+  moodPad?.setTheme(theme);
+  syncWaveformUI();
+  ensureEnergyLoop();
+}
+
+function isBroadcastCardOpen() {
+  const overlay = $('broadcastOverlay');
+  return Boolean(overlay && !overlay.classList.contains('hidden'));
+}
+
+// --- ASCII Voice Meter (15fps, [||||||....]) & 3-Char Track Equalizer (`▮▮▯`) ---
+function formatMeterHtml(res) {
+  const text = res?.text || '[··········]';
+  if (text === '[ VOICE ON ]') {
+    return '[<span class="meter-label"> VOICE ON </span>]';
+  }
+  const activeCount = Math.max(0, Math.min(10, Number(res?.activeCount) || 0));
+  if (activeCount <= 0) return escapeHtml(text);
+  const inner = text.slice(1, -1);
+  const activePart = inner.slice(0, activeCount);
+  const idlePart = inner.slice(activeCount);
+  return `[<span class="meter-bar">${escapeHtml(activePart)}</span>${escapeHtml(idlePart)}]`;
+}
+
+function renderVoiceMeters(energy01, speaking, { force = false } = {}) {
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (!force && now - appState.lastVoiceMeterTs < 66) return;
+  appState.lastVoiceMeterTs = now;
+
+  const rm = prefersReducedMotion();
+  const res =
+    typeof window !== 'undefined' && typeof window.ChrisAsciiType?.formatAsciiVoiceMeter === 'function'
+      ? window.ChrisAsciiType.formatAsciiVoiceMeter(energy01, speaking, rm)
+      : {
+          text: speaking ? (rm ? '[ VOICE ON ]' : '[||||......]') : '[··········]',
+          activeCount: speaking ? 4 : 0,
+        };
+  const html = formatMeterHtml(res);
+  if ($('liveVoiceMeter')) $('liveVoiceMeter').innerHTML = html;
+  if ($('bcVoiceMeter')) $('bcVoiceMeter').innerHTML = html;
+}
+
+const ASCII_EQ_FRAMES = ['▮▯▯', '▮▮▯', '▯▮▮', '▮▮▮', '▯▮▯', '▮▯▮'];
+
+function renderAsciiEq(energy01, playing, { force = false } = {}) {
+  const el = $('miniEq');
+  if (!el) return;
+  if (!playing) {
+    el.textContent = '▯▯▯';
+    return;
+  }
+  if (prefersReducedMotion()) {
+    el.textContent = '▮▮▯';
+    return;
+  }
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (!force && now - appState.lastEqFrameTs < 160) return;
+  appState.lastEqFrameTs = now;
+  appState.eqFrameIdx = (appState.eqFrameIdx + 1) % ASCII_EQ_FRAMES.length;
+  const e = clamp01(energy01);
+  if (e > 0.65) {
+    el.textContent = appState.eqFrameIdx % 2 === 0 ? '▮▮▮' : '▯▮▮';
+  } else if (e > 0.25) {
+    el.textContent = ASCII_EQ_FRAMES[appState.eqFrameIdx];
+  } else {
+    el.textContent = appState.eqFrameIdx % 2 === 0 ? '▮▯▯' : '▯▮▯';
+  }
+}
+
+function estimatePartDurationSec(text) {
+  if (typeof window !== 'undefined' && typeof window.ChrisAsciiType?.computeWeightedProgress === 'function') {
+    const metrics = window.ChrisAsciiType.computeWeightedProgress(text || '');
+    return Math.max(1.2, metrics.totalWeight / 5.2);
+  }
+  return Math.max(1.2, Array.from(String(text || '')).length * 0.22);
+}
+
+function getSessionTotalDuration(session) {
+  if (!session || !Array.isArray(session.partDurations)) return 0;
+  const speechSum = session.partDurations.reduce((acc, v) => acc + (Number.isFinite(v) ? v : 0), 0);
+  const gaps = Math.max(0, session.partDurations.length - 1) * (BREATHING_GAP_MS / 1000);
+  return speechSum + gaps;
+}
+
+function syncSpeechTypewritersTick() {
+  const session = appState.speechSession;
+  if (!session || session.paused || session.gapTimer) return;
+  if (ttsAudio.paused || !ttsAudio.src) return;
+
+  const dur = Number(ttsAudio.duration);
+  const t = Number(ttsAudio.currentTime) || 0;
+  if (!Number.isFinite(dur) || dur <= 0) return;
+
+  session.partDurations[session.partIndex] = dur;
+  const calibrated = clamp01(((t - 0.10) / Math.max(0.25, dur - 0.28)) * 1.03);
+  if (calibrated > session.maxPartProg) {
+    session.maxPartProg = calibrated;
+  }
+  const p = session.maxPartProg;
+
+  if (!appState.stripFlashTimer) {
+    stripTyper?.setProgress(p);
+  }
+  miniTyper?.setProgress(p);
+  if (isBroadcastCardOpen() && cardTyper && session.cardPartIndex === session.partIndex) {
+    cardTyper.setProgress(p);
+  }
+
+  if ($('bcVoiceTime')) {
+    const elapsed = session.elapsedBeforePart + t;
+    const totalEst = Math.max(elapsed, getSessionTotalDuration(session));
+    $('bcVoiceTime').textContent = `${fmtTimePad(elapsed)} / ${fmtTimePad(totalEst)}`;
+  }
+}
+
+function ensureEnergyLoop() {
+  const wantMusic = isMusicPlaying();
+  const wantVoice = isAnyVoicePlaying();
+  const shouldRun = !document.hidden && (wantMusic || wantVoice);
+
+  if (!shouldRun) {
+    if (appState.energyRaf) {
+      cancelAnimationFrame(appState.energyRaf);
+      appState.energyRaf = null;
+    }
+    coverMatrix?.setBeatEnergy?.(0);
+    renderAsciiEq(0, wantMusic, { force: true });
+    renderVoiceMeters(0, false, { force: true });
+    return;
+  }
+
+  if (appState.energyRaf) return;
+
+  const tick = () => {
+    appState.energyRaf = null;
+    const liveMusic = isMusicPlaying();
+    const liveVoice = isAnyVoicePlaying();
+    if (document.hidden || (!liveMusic && !liveVoice)) {
+      coverMatrix?.setBeatEnergy?.(0);
+      renderAsciiEq(0, liveMusic, { force: true });
+      renderVoiceMeters(0, false, { force: true });
+      return;
+    }
+
+    if (liveMusic) {
+      const energy = audioGraph ? audioGraph.getMusicEnergy() : 0;
+      coverMatrix?.setBeatEnergy?.(energy);
+      if (!appState.isMini) {
+        renderAsciiEq(energy, true);
+        if (
+          audioGraph &&
+          typeof audioGraph.isActive === 'function' &&
+          audioGraph.isActive() &&
+          Number.isFinite(musicAudio.duration) &&
+          musicAudio.duration > 0
+        ) {
+          const prog = clamp01(musicAudio.currentTime / musicAudio.duration);
+          waveformScrubber?.setMeasuredEnergy?.(prog, energy);
+        }
+      }
+    } else {
+      coverMatrix?.setBeatEnergy?.(0);
+      renderAsciiEq(0, false);
+    }
+
+    if (liveVoice) {
+      const ttsLive = isTtsPlaying();
+      const ve = ttsLive && audioGraph ? audioGraph.getVoiceEnergy() : 0;
+      renderVoiceMeters(ve, ttsLive || isCallerPlaying() || isPreviewPlaying());
+      if (ttsLive) {
+        syncSpeechTypewritersTick();
+      }
+    } else {
+      renderVoiceMeters(0, false);
+    }
+
+    appState.energyRaf = requestAnimationFrame(tick);
+  };
+
+  appState.energyRaf = requestAnimationFrame(tick);
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    ensureEnergyLoop();
+  });
+}
+
+// Quadrant titles mirror describeMoodCoordClient in hardware-widgets.js (TL/TR/BL/BR).
+const MOOD_QUADRANTS = {
+  surge: { title: '暗涌宣泄', shortHint: '呐喊 / 大酌 · 草东与失真' },
+  drive: { title: '律动夜驾', shortHint: 'drive / rap · City Pop 节拍' },
+  tipsy: { title: '深夜微醺', shortHint: '小酌 / 情绪 · 落日飞车' },
+  zen: { title: '清透留白', shortHint: 'peace / Rose · 专注器乐' },
+  center: { title: '此刻平衡', shortHint: '顺应时段与天气' },
+};
+
+function resolveMood(raw) {
+  const x = Math.max(-1, Math.min(1, Number(raw?.x) || 0));
+  const y = Math.max(-1, Math.min(1, Number(raw?.y) || 0));
+  let quadrant = raw?.quadrant;
+  if (!MOOD_QUADRANTS[quadrant]) {
+    if (Math.hypot(x, y) < 0.22) quadrant = 'center';
+    else if (x <= 0 && y >= 0) quadrant = 'surge';
+    else if (x > 0 && y >= 0) quadrant = 'drive';
+    else if (x <= 0) quadrant = 'tipsy';
+    else quadrant = 'zen';
+  }
+  const meta = MOOD_QUADRANTS[quadrant];
+  return {
+    x: Math.round(x * 100) / 100,
+    y: Math.round(y * 100) / 100,
+    quadrant,
+    title: raw?.title || meta.title,
+    shortHint: raw?.shortHint || meta.shortHint,
+  };
+}
+
+function renderMoodReadout(text) {
+  if ($('moodPadReadout')) $('moodPadReadout').textContent = text;
+  if ($('historyMoodReadout')) $('historyMoodReadout').textContent = text;
+}
+
+function formatMoodCoords(mood) {
+  const x = Number(mood?.x) || 0;
+  const y = Number(mood?.y) || 0;
+  return `X:${x >= 0 ? '+' : ''}${x.toFixed(2)} Y:${y >= 0 ? '+' : ''}${y.toFixed(2)}`;
 }
 
 function handleMoodPreview(mood) {
   if (!mood) return;
-  if ($('moodPadReadout')) {
-    $('moodPadReadout').textContent = mood.title || '此刻平衡';
-  }
-  updateMoodAxisHighlights(mood);
+  renderMoodReadout(mood.title || '此刻平衡');
+  if ($('moodCoordReadout')) $('moodCoordReadout').textContent = formatMoodCoords(mood);
+  document.querySelectorAll('#moodPadStage [data-quad]').forEach((el) => {
+    const matched = el.dataset.quad === mood.quadrant;
+    el.classList.toggle('active', matched);
+    el.classList.toggle('is-active', matched);
+  });
 }
 
-function handleMoodCommit(mood) {
-  if (!mood) return;
+function handleMoodCommit(payload) {
+  if (!payload) return;
+  const mood = resolveMood(payload);
+  const mode = payload.mode === 'now' ? 'now' : 'next';
   handleMoodPreview(mood);
   const coordKey = `${mood.x},${mood.y}`;
-  if (coordKey === appState.lastCommittedMoodKey) return;
+  if (coordKey === appState.lastCommittedMoodKey && mode !== 'now') return;
+  runMoodTune(mood, mode);
+}
 
-  if (appState.moodCommitTimer) clearTimeout(appState.moodCommitTimer);
-  appState.moodCommitTimer = setTimeout(async () => {
-    appState.moodCommitTimer = null;
-    const mySeq = ++appState.moodTuneSeq;
+function setMoodBusy(busy) {
+  if (!moodPad) return;
+  if (typeof moodPad.setBusy === 'function') moodPad.setBusy(busy);
+  else moodPad.setLoading?.(busy);
+}
+
+function applyServerMessages(messages) {
+  if (!Array.isArray(messages)) return;
+  const prevLen = appState.messages.length;
+  appState.messages = messages;
+  if (!appState.historyOpen && messages.length > prevLen) {
+    appState.unreadHistoryCount += messages.length - prevLen;
+  }
+  renderMessages();
+  updateHistoryBadges();
+}
+
+// Swap everything after the current track for a fresh batch; the current song keeps playing.
+function replaceUpcoming(tracks) {
+  const cut = appState.currentIndex >= 0 ? appState.currentIndex + 1 : 0;
+  const previous = appState.queue.slice(cut);
+  appState.queue.splice(cut, appState.queue.length - cut, ...tracks);
+  renderQueue();
+  requestPreload(tracks.slice(0, 3));
+  requestBridges(appState.queue.slice(Math.max(0, cut - 1), cut + 3));
+  syncWaveformUI();
+  return { cut, previous };
+}
+
+function undoMoodTune(swap, prevCoord, prevKey) {
+  if (appState.currentIndex + 1 !== swap.cut) {
+    setStatus('已经换到新歌了，这次撤销不了');
+    return;
+  }
+  appState.moodTuneSeq += 1;
+  appState.queue.splice(swap.cut, appState.queue.length - swap.cut, ...swap.previous);
+  appState.lastCommittedMoodKey = prevKey;
+  appState.settings.moodCoord = { ...prevCoord };
+  moodPad?.setCoord?.(prevCoord.x, prevCoord.y, { silent: true });
+  moodPad?.setError?.(null);
+  handleMoodPreview(resolveMood(prevCoord));
+  scheduleSettingsPersist({ moodCoord: prevCoord });
+  renderQueue();
+  requestBridges(appState.queue.slice(Math.max(0, swap.cut - 1), swap.cut + 3));
+  syncWaveformUI();
+  setStatus('已撤销，接着放原来的歌单');
+}
+
+async function runMoodTune(mood, mode = 'next') {
+  const mySeq = ++appState.moodTuneSeq;
+  const coordKey = `${mood.x},${mood.y}`;
+  const prevCoord = { x: 0, y: 0, ...(appState.settings.moodCoord || {}) };
+  const prevKey = appState.lastCommittedMoodKey;
+
+  setMoodBusy(true);
+  moodPad?.setError?.(null);
+  renderMoodReadout(`调频中 · ${mood.title}`);
+
+  try {
+    const nowPlaying = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
+    const res = await fetch('/api/radio/mood', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ x: mood.x, y: mood.y, nowPlaying }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (mySeq !== appState.moodTuneSeq) return;
+    if (!res.ok) throw new Error(data.error || '情绪调频失败');
+
     appState.lastCommittedMoodKey = coordKey;
     appState.settings.moodCoord = { x: mood.x, y: mood.y };
 
-    moodPad?.setLoading(true);
-    if ($('moodPadReadout')) $('moodPadReadout').textContent = `调频 · ${mood.title}...`;
-    setStatus(`MOOD · ${mood.title}`);
-    updateLiveTicker(`情绪坐标拨向「${mood.title}」· ${mood.shortHint || ''}，正在切歌...`);
-
-    try {
-      const nowPlaying = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
-      const res = await fetch('/api/radio/mood', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ x: mood.x, y: mood.y, nowPlaying }),
-      });
-      const data = await res.json();
-      if (mySeq !== appState.moodTuneSeq) return;
-      if (!res.ok) throw new Error(data.error || '情绪调频失败');
-
-      if (data.readyBridges) ingestBridgesPayload(data.readyBridges);
-      if (data.host) setActiveHost(data.host);
-      if (data.readyBridges) {
-      ingestBridgesPayload(data.readyBridges);
-    }
+    if (data.host) setActiveHost(data.host);
+    if (data.readyBridges) ingestBridgesPayload(data.readyBridges);
     if (data.weather) {
-        appState.weather = data.weather;
-        renderWeatherStrip();
-        syncWeatherFx();
-      }
-      if (data.messages) {
-        const prevLen = appState.messages.length;
-        appState.messages = data.messages;
-        if (!appState.historyOpen && data.messages.length > prevLen) {
-          appState.unreadHistoryCount += data.messages.length - prevLen;
-        }
-        renderMessages();
-        updateHistoryBadges();
-      }
+      appState.weather = data.weather;
+      renderWeatherStrip();
+      syncWeatherFx();
+    }
+    if (data.messages) applyServerMessages(data.messages);
 
-      const tracks = data.tracks?.length ? data.tracks : data.dj?.tracks || [];
-      if (tracks.length) {
-        enqueueAndPlay(tracks, true);
+    const tracks = data.tracks?.length ? data.tracks : data.dj?.tracks || [];
+    const wasLive = Boolean(musicAudio.src);
+    let swap = null;
+    if (tracks.length) {
+      swap = replaceUpcoming(tracks);
+      if (mode === 'now' || !wasLive) {
+        playTrackAt(swap.cut);
       }
-
-      if (data.readyBridges) {
-      ingestBridgesPayload(data.readyBridges);
     }
 
     const dj = data.dj;
-      const parts = normalizeDjParts(dj?.parts, dj?.say || dj?.text, dj?.ttsUrl);
-      if (parts.length && dj?.segmentType !== 'silence') {
-        playDjParts(parts, {
-          text: dj?.say || dj?.text,
-          ttsUrl: dj?.ttsUrl,
-          voiceLabel: dj?.voice,
-          hostId: dj?.hostId || data.host?.id,
-          hostName: dj?.hostName || data.host?.name,
-          segmentTitle: dj?.segmentTitle || mood.title,
-          segmentType: dj?.segmentType || 'bridge',
-          openOverlay: false,
-        });
-      }
-
-      if ($('moodPadReadout')) $('moodPadReadout').textContent = mood.title;
-      setStatus(`ON AIR · ${mood.title}`);
-    } catch (err) {
-      if (mySeq !== appState.moodTuneSeq) return;
-      if ($('moodPadReadout')) $('moodPadReadout').textContent = mood.title;
-      updateLiveTicker(`情绪调频稍有波动：${err.message}`);
-      setStatus('MOOD TUNE ERROR');
-    } finally {
-      if (mySeq === appState.moodTuneSeq) {
-        moodPad?.setLoading(false);
-        syncHardwareWidgets();
-      }
+    const parts = normalizeDjParts(dj?.parts, dj?.say || dj?.text, dj?.ttsUrl);
+    if (parts.length && dj?.segmentType !== 'silence') {
+      playDjParts(parts, {
+        text: dj?.say || dj?.text,
+        ttsUrl: dj?.ttsUrl,
+        voiceLabel: dj?.voice,
+        hostId: dj?.hostId || data.host?.id,
+        hostName: dj?.hostName || data.host?.name,
+        segmentTitle: dj?.segmentTitle || mood.title,
+        segmentType: dj?.segmentType || 'bridge',
+        openOverlay: false,
+      });
     }
-  }, 260);
+
+    renderMoodReadout(mood.title);
+    if (swap && mode === 'next' && wasLive) {
+      flashStrip(`已调到「${mood.title}」· 下一首生效`, {
+        duration: 5000,
+        undo: () => undoMoodTune(swap, prevCoord, prevKey),
+      });
+    } else {
+      flashStrip(`已调到「${mood.title}」`);
+    }
+  } catch (err) {
+    if (mySeq !== appState.moodTuneSeq) return;
+    renderMoodReadout(mood.title);
+    moodPad?.setError?.('没调上 · 点此重试', () => runMoodTune(mood, mode));
+    setStatus(`情绪没调上：${err.message}`, { error: true });
+  } finally {
+    if (mySeq === appState.moodTuneSeq) {
+      setMoodBusy(false);
+      syncHardwareWidgets();
+    }
+  }
 }
 
 // --- Smooth Audio Mixer, Ducking & Concurrency Guards ---
-const volumeRampRafs = new WeakMap();
 let pendingSettingsPatch = {};
 let settingsSaveTimer = null;
 let previewRequestSeq = 0;
@@ -451,37 +752,27 @@ function clampPct(val, fallback = 80) {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
-function cancelVolumeRamp(audioEl) {
-  if (!audioEl) return;
-  const raf = volumeRampRafs.get(audioEl);
-  if (raf) {
-    cancelAnimationFrame(raf);
-    volumeRampRafs.delete(audioEl);
-  }
+// Every music / voice level write goes through the audio graph controller (gain nodes,
+// audio-clock ramps that keep running while rAF is paused). Without Web Audio the
+// controller-less fallback writes el.volume directly.
+function setMusicLevel(vol) {
+  const v = clamp01(vol);
+  if (audioGraph) audioGraph.setMusicVolume(v);
+  else musicAudio.volume = v;
 }
 
-function rampVolume(audioEl, targetVol, durationMs = 450) {
-  if (!audioEl) return;
-  cancelVolumeRamp(audioEl);
-  const end = clamp01(targetVol);
-  const start = clamp01(audioEl.volume);
-  if (durationMs <= 0 || Math.abs(end - start) < 0.004) {
-    audioEl.volume = end;
-    return;
-  }
-  const t0 = performance.now();
-  function step(now) {
-    const p = Math.min(1, (now - t0) / durationMs);
-    const eased = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
-    audioEl.volume = clamp01(start + (end - start) * eased);
-    if (p < 1) {
-      volumeRampRafs.set(audioEl, requestAnimationFrame(step));
-    } else {
-      audioEl.volume = end;
-      volumeRampRafs.delete(audioEl);
-    }
-  }
-  volumeRampRafs.set(audioEl, requestAnimationFrame(step));
+function rampMusicLevel(vol, durationMs) {
+  const v = clamp01(vol);
+  if (audioGraph) audioGraph.rampMusicVolume(v, Math.max(0, durationMs) / 1000);
+  else musicAudio.volume = v;
+}
+
+function setVoiceLevel(vol) {
+  const v = clamp01(vol);
+  if (audioGraph) audioGraph.setVoiceVolume(v);
+  else ttsAudio.volume = v;
+  previewAudio.volume = v;
+  callerAudio.volume = v;
 }
 
 function getMusicTargetVol() {
@@ -515,25 +806,21 @@ function isAnyVoicePlaying() {
   return isTtsPlaying() || isPreviewPlaying() || isCallerPlaying();
 }
 
+function currentMusicLevel() {
+  return isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol();
+}
+
 function duckMusicSmooth() {
   const target = getMusicDuckedVol();
-  if (!musicAudio.paused && Boolean(musicAudio.src)) {
-    rampVolume(musicAudio, target, 450);
-  } else {
-    cancelVolumeRamp(musicAudio);
-    musicAudio.volume = target;
-  }
+  if (isMusicPlaying()) rampMusicLevel(target, 450);
+  else setMusicLevel(target);
 }
 
 function restoreMusicSmooth() {
   if (isAnyVoicePlaying() || appState.previewState.loading) return;
   const target = getMusicTargetVol();
-  if (!musicAudio.paused && Boolean(musicAudio.src)) {
-    rampVolume(musicAudio, target, 600);
-  } else {
-    cancelVolumeRamp(musicAudio);
-    musicAudio.volume = target;
-  }
+  if (isMusicPlaying()) rampMusicLevel(target, 600);
+  else setMusicLevel(target);
 }
 
 // --- Web Audio API FM Hotline Connect Chime ---
@@ -595,8 +882,7 @@ function applyMusicVolume(volPct, { persist = false } = {}) {
   if ($('volBar')) $('volBar').value = String(clamped);
   if ($('musicVolSlider')) $('musicVolSlider').value = String(clamped);
   if ($('musicVolVal')) $('musicVolVal').textContent = `${clamped}%`;
-  cancelVolumeRamp(musicAudio);
-  musicAudio.volume = isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol();
+  setMusicLevel(currentMusicLevel());
   if (persist) {
     scheduleSettingsPersist({ musicVolume: clamped });
   }
@@ -607,20 +893,104 @@ function applyDjVolume(volPct, { persist = false } = {}) {
   appState.settings.djVolume = clamped;
   if ($('djVolSlider')) $('djVolSlider').value = String(clamped);
   if ($('djVolVal')) $('djVolVal').textContent = `${clamped}%`;
-  const target = getDjTargetVol();
-  ttsAudio.volume = target;
-  previewAudio.volume = target;
-  callerAudio.volume = target;
+  setVoiceLevel(getDjTargetVol());
   if (persist) {
     scheduleSettingsPersist({ djVolume: clamped });
   }
 }
 
-// --- Helpers ---
-function setStatus(text) {
-  if ($('footerRight')) {
-    $('footerRight').textContent = String(text || 'CONNECTED').toUpperCase();
+// --- Transient Live Strip Notifications, Helpers & Host Presence ---
+function clearMiniSubtitleResetTimer() {
+  if (appState.miniSubtitleResetTimer) {
+    clearTimeout(appState.miniSubtitleResetTimer);
+    appState.miniSubtitleResetTimer = null;
   }
+}
+
+function scheduleMiniSubtitleReset(delayMs = 1200) {
+  clearMiniSubtitleResetTimer();
+  appState.miniSubtitleResetTimer = setTimeout(() => {
+    appState.miniSubtitleResetTimer = null;
+    if (!isTtsPlaying()) {
+      renderMiniSubtitle({ forceStatic: true });
+    }
+  }, delayMs);
+}
+
+function clearStripFlash({ restore = true } = {}) {
+  if (appState.stripFlashTimer) {
+    clearTimeout(appState.stripFlashTimer);
+    appState.stripFlashTimer = null;
+  }
+  appState.stripUndoFn = null;
+  $('liveStripUndoBtn')?.classList.add('hidden');
+  $('liveOnAirStrip')?.classList.remove('is-system', 'is-error');
+  if ($('liveStripHost')) {
+    $('liveStripHost').textContent = appState.activeHost?.shortLabel || appState.activeHost?.name || '陆云舟';
+  }
+  if (restore) {
+    if (isTtsPlaying() && appState.speechSession) {
+      const part = appState.speechSession.parts[appState.speechSession.partIndex];
+      const line = String(part?.text || appState.baseTickerText || '').replace(/\s+/g, ' ').trim();
+      if (stripTyper) {
+        stripTyper.setText(line);
+        stripTyper.setProgress(appState.speechSession.maxPartProg || 0);
+        if (appState.speechSession.gapTimer || appState.speechSession.paused) {
+          stripTyper.setCursorState('pause');
+        }
+      } else if ($('liveStripTicker')) {
+        $('liveStripTicker').textContent = line;
+      }
+    } else {
+      setTyperStatic(stripTyper, $('liveStripTicker'), appState.baseTickerText);
+    }
+  }
+}
+
+function flashStrip(text, { duration = 4000, undo = null, error = false, force = false } = {}) {
+  const clean = String(text || '')
+    .replace(/^\[(?:SYS|ERR)\]\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return;
+  if (isTtsPlaying() && !error && !undo && !force) return;
+
+  if (appState.stripFlashTimer) {
+    clearTimeout(appState.stripFlashTimer);
+    appState.stripFlashTimer = null;
+  }
+  appState.stripUndoFn = typeof undo === 'function' ? undo : null;
+  $('liveStripUndoBtn')?.classList.toggle('hidden', !appState.stripUndoFn);
+  $('liveOnAirStrip')?.classList.add('is-system');
+  $('liveOnAirStrip')?.classList.toggle('is-error', Boolean(error));
+  if ($('liveStripHost')) {
+    $('liveStripHost').textContent = error ? 'ERROR' : 'SYSTEM';
+  }
+
+  if (stripTyper) {
+    stripTyper.startTimed(clean, 40, {
+      decode: false,
+      onComplete: () => stripTyper?.setCursorState('idle'),
+    });
+  } else if ($('liveStripTicker')) {
+    $('liveStripTicker').textContent = clean;
+  }
+
+  appState.stripFlashTimer = setTimeout(() => {
+    clearStripFlash({ restore: true });
+  }, Math.max(1200, Number(duration) || 4000));
+}
+
+$('liveStripUndoBtn')?.addEventListener('click', () => {
+  const fn = appState.stripUndoFn;
+  clearStripFlash({ restore: false });
+  if (typeof fn === 'function') fn();
+});
+
+function setStatus(text, opts = {}) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  flashStrip(clean, { duration: 4000, ...opts });
 }
 
 function fmtTime(sec) {
@@ -628,6 +998,13 @@ function fmtTime(sec) {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function fmtTimePad(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function escapeHtml(str) {
@@ -673,39 +1050,193 @@ function setActiveHost(hostInfo) {
 
 function renderActiveHostUI() {
   const hostName = appState.activeHost?.shortLabel || appState.activeHost?.name || '陆云舟';
-  if ($('activeHostName')) $('activeHostName').textContent = hostName;
-  if ($('liveStripHost')) $('liveStripHost').textContent = hostName;
+  if ($('liveStripHost') && !appState.stripFlashTimer) $('liveStripHost').textContent = hostName;
   if ($('miniHostName')) $('miniHostName').textContent = hostName;
+  if ($('chatInput')) {
+    $('chatInput').placeholder = `跟${hostName}说点什么，或点一首歌…`;
+  }
 }
 
-function updateLiveTicker(text, hostName) {
+function updateLiveTicker(text, hostName, { preserveBase = true, liveType = false, timedCps = 0 } = {}) {
   const clean = String(text || '')
     .replace(/\s+/g, ' ')
     .trim();
-  if (clean && $('liveStripTicker')) {
-    $('liveStripTicker').textContent = clean;
+  if (clean) {
+    if (preserveBase) {
+      appState.baseTickerText = clean;
+      if (!appState.stripUndoFn) clearStripFlash({ restore: false });
+    }
+    if (!appState.stripFlashTimer) {
+      if (stripTyper) {
+        if (liveType) {
+          stripTyper.setText(clean);
+          stripTyper.setProgress(0);
+        } else if (timedCps > 0) {
+          stripTyper.startTimed(clean, timedCps, { decode: true });
+        } else {
+          setTyperStatic(stripTyper, $('liveStripTicker'), clean);
+        }
+      } else if ($('liveStripTicker')) {
+        $('liveStripTicker').textContent = clean;
+      }
+    }
   }
-  if (hostName) {
-    if ($('liveStripHost')) $('liveStripHost').textContent = hostName;
+  if (hostName && $('liveStripHost') && !appState.stripFlashTimer) {
+    $('liveStripHost').textContent = hostName;
   }
 }
 
-// --- Weather Display & Particle FX Sync ---
+function pulseBroadcastCardPill() {
+  const btn = $('reopenCardBtn');
+  if (!btn || prefersReducedMotion()) return;
+  btn.classList.remove('pulse-twice');
+  void btn.offsetWidth;
+  btn.classList.add('pulse-twice');
+}
+
+function renderMiniSubtitle({ forceStatic = false } = {}) {
+  const outerEl = $('miniSubtitle');
+  if (!outerEl) return;
+
+  if (!forceStatic && isTtsPlaying() && appState.speechSession) {
+    clearMiniSubtitleResetTimer();
+    const session = appState.speechSession;
+    const part = session.parts[session.partIndex];
+    const hostName = appState.activeBroadcast?.hostName || appState.activeHost?.shortLabel || appState.activeHost?.name || '主播';
+    if ($('miniSubPrefix')) $('miniSubPrefix').textContent = `${hostName} ›`;
+    const line = String(part?.text || appState.activeBroadcast?.text || '').replace(/\s+/g, ' ').trim();
+    if (line) {
+      if (miniTyper) {
+        if (miniTyper.text !== line) {
+          miniTyper.setText(line);
+          miniTyper.setProgress(session.maxPartProg || 0);
+        }
+        if (session.gapTimer || session.paused) {
+          miniTyper.setCursorState('pause');
+        }
+      } else {
+        outerEl.textContent = line;
+      }
+    }
+    return;
+  }
+
+  if (!forceStatic && appState.miniSubtitleResetTimer) {
+    return;
+  }
+
+  if ($('miniSubPrefix')) $('miniSubPrefix').textContent = 'NEXT //';
+  const nextTrack =
+    appState.currentIndex >= 0 && appState.currentIndex + 1 < appState.queue.length
+      ? appState.queue[appState.currentIndex + 1]
+      : null;
+  const nextText = nextTrack
+    ? `${nextTrack.name}${nextTrack.artist ? ` · ${nextTrack.artist}` : ''}`
+    : '队列待续…';
+  if (!miniTyper || miniTyper.text !== nextText || miniTyper.cursorState !== 'idle') {
+    setTyperStatic(miniTyper, outerEl, nextText);
+  }
+}
+
+// --- Weather Display & Particle FX Sync (OPT-18) ---
+function normalizeFxKind(kindOrText) {
+  if (typeof window.WeatherFxEngine?.normalizeKind === 'function') {
+    return window.WeatherFxEngine.normalizeKind(kindOrText);
+  }
+  return String(kindOrText || '').trim().toLowerCase() || 'cloudy';
+}
+
 function resolveEffectiveFxKind() {
-  const override = String(appState.settings.weatherFxOverride || 'auto').trim();
-  if (override && override !== 'auto') return override;
-  if (appState.weather?.fxKind) return appState.weather.fxKind;
+  const override = String(appState.settings.weatherFxOverride || 'auto').trim().toLowerCase();
+  if (override && override !== 'auto') return normalizeFxKind(override);
+  const w = appState.weather;
+  if (w) {
+    const direct = w.fxKind || w.skycon || w.condition || w.skyconLabel;
+    if (direct) return normalizeFxKind(direct);
+  }
   const h = new Date().getHours();
   return h >= 19 || h < 6 ? 'clear_night' : 'cloudy';
+}
+
+function isQueueDrawerOpen() {
+  const drawer = $('queueDrawer');
+  return Boolean(drawer && !drawer.classList.contains('hidden'));
+}
+
+function syncWeatherMaskRect() {
+  if (!weatherFx || typeof weatherFx.setMaskRect !== 'function') return;
+  const canvas = $('weatherFxCanvas');
+  const clock = $('dotClock');
+  if (!canvas || !clock || appState.isMini || appState.historyOpen || isQueueDrawerOpen()) {
+    weatherFx.setMaskRect(null);
+    return;
+  }
+  const cRect = canvas.getBoundingClientRect();
+  const dRect = clock.getBoundingClientRect();
+  if (cRect.width <= 0 || cRect.height <= 0 || dRect.width <= 0 || dRect.height <= 0) {
+    weatherFx.setMaskRect(null);
+    return;
+  }
+  weatherFx.setMaskRect({
+    x: dRect.left - cRect.left,
+    y: dRect.top - cRect.top,
+    width: dRect.width,
+    height: dRect.height,
+  });
 }
 
 function syncWeatherFx() {
   if (!weatherFx) return;
   const enabled = appState.settings.weatherFxEnabled !== false;
+  weatherFx.setReducedMotion?.(prefersReducedMotion());
+  weatherFx.setPaused?.(appState.isMini || appState.historyOpen || isQueueDrawerOpen());
   weatherFx.setEnabled(enabled);
   if (enabled) {
     weatherFx.setWeather(resolveEffectiveFxKind(), appState.settings.theme || 'dark');
+    requestAnimationFrame(syncWeatherMaskRect);
   }
+}
+
+if (typeof ResizeObserver !== 'undefined' && $('clockWindow')) {
+  new ResizeObserver(() => syncWeatherMaskRect()).observe($('clockWindow'));
+}
+if (reducedMotionMQ && typeof reducedMotionMQ.addEventListener === 'function') {
+  reducedMotionMQ.addEventListener('change', () => {
+    const rm = prefersReducedMotion();
+    syncWeatherFx();
+    stripTyper?.setReducedMotion?.(rm);
+    miniTyper?.setReducedMotion?.(rm);
+    cardTyper?.setReducedMotion?.(rm);
+    renderVoiceMeters(0, isAnyVoicePlaying(), { force: true });
+    renderAsciiEq(0, isMusicPlaying(), { force: true });
+    if (isBroadcastCardOpen() && appState.activeBroadcast) {
+      syncBroadcastTranscriptCard();
+    }
+  });
+}
+
+function compactWeatherHint(rawHint) {
+  const s = String(rawHint || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  const clockTrans = s.match(/(\d{1,2}:\d{2})[^，。；,.]*?((?:转|有|雨停|雪停|降)[^，。；,.]{1,6})/);
+  if (clockTrans) {
+    return `${clockTrans[1]} ${clockTrans[2].trim()}`;
+  }
+  const hourClockTrans = s.match(/(\d{1,2})\s*点钟?后[^，。；,.]*?((?:转|有|雨停|雪停|降)[^，。；,.]{1,6})/);
+  if (hourClockTrans) {
+    const hh = String(Number(hourClockTrans[1]) % 24).padStart(2, '0');
+    return `${hh}:00 ${hourClockTrans[2].trim()}`;
+  }
+  const hoursTrans = s.match(/(?:预计)?(?:约\s*)?(\d+)\s*小时后[^，。；,.]*?((?:转|有|雨停|雪停|降)[^，。；,.]{1,6})/);
+  if (hoursTrans) {
+    return `约${hoursTrans[1]}h后${hoursTrans[2].trim()}`;
+  }
+  const minsTrans = s.match(/(?:预计)?(?:约\s*)?(\d+)\s*分钟后[^，。；,.]*?((?:雨停|雪停|转|有)[^，。；,.]{0,6})/);
+  if (minsTrans) {
+    return `${minsTrans[1]}分钟后${minsTrans[2].trim()}`;
+  }
+  const firstClause = s.split(/[，。；,]/)[0].trim();
+  return firstClause.length > 14 ? `${firstClause.slice(0, 13)}…` : firstClause;
 }
 
 function formatWeatherStripLine(w) {
@@ -713,9 +1244,9 @@ function formatWeatherStripLine(w) {
   const city = w.city || appState.settings.city || '';
   const sky = w.skyconLabel || '';
   const temp = Number.isFinite(Number(w.temperature)) ? `${Math.round(Number(w.temperature))}°C` : '';
-  const hint = (w.hourlyRainHint || w.forecastKeypoint || '').trim();
-  const main = [city, [sky, temp].filter(Boolean).join(' ')].filter(Boolean).join(' · ');
-  return hint ? `${main} · ${hint}` : main;
+  const hint = compactWeatherHint(w.hourlyRainHint || w.forecastKeypoint || '');
+  const segments = [city, [sky, temp].filter(Boolean).join(' '), hint].filter(Boolean);
+  return segments.join(' ┊ ');
 }
 
 function renderWeatherStrip() {
@@ -740,8 +1271,8 @@ function renderWeatherStrip() {
     const fallbackCity = (appState.settings.city || '').trim();
     if ($('weatherStripText')) {
       $('weatherStripText').textContent = fallbackCity
-        ? `${fallbackCity} · 点击刷新实时天气与预报`
-        : '点击设置城市 · 开启实况天气与雨雪预报';
+        ? `${fallbackCity} ┊ 点击刷新实时天气与预报`
+        : '点击设置城市 ┊ 获取实况天气';
     }
     if ($('miniWeather')) $('miniWeather').textContent = `${icon} --°C`;
     if ($('consoleWeatherPreview')) {
@@ -752,41 +1283,22 @@ function renderWeatherStrip() {
   }
 }
 
-// --- Dot-Matrix Wordmark Renderer ---
-function renderWordmark(el, text, color = 'currentColor') {
+// --- Monospace Brand Wordmark Renderer ---
+function renderWordmark(el, text) {
   if (!el) return;
   const clean = (text || 'ChrisFM').trim() || 'ChrisFM';
-  if (/[^\x20-\x7E]/.test(clean)) {
-    el.innerHTML = `<span class="brand-fallback-text">${escapeHtml(clean)}</span>`;
-    return;
-  }
-
-  let xCursor = 0;
-  const circles = [];
-  for (const ch of clean) {
-    const glyph = ALPHA_GLYPHS[ch] || ALPHA_GLYPHS[ch.toUpperCase()] || ALPHA_GLYPHS[' '];
-    const cols = glyph[0].length;
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < cols; c++) {
-        if (glyph[r][c] === '1') {
-          circles.push(`<circle cx="${xCursor + c * 3 + 1.2}" cy="${r * 3 + 1.2}" r="1.08" fill="${color}"/>`);
-        }
-      }
-    }
-    xCursor += cols * 3 + 3;
-  }
-  const width = Math.max(10, xCursor - 2);
-  el.innerHTML = `<svg viewBox="0 0 ${width} 21" aria-label="${escapeHtml(clean)}">${circles.join('')}</svg>`;
+  const display = /^chrisfm$/i.test(clean) ? 'CHRIS.FM' : clean.toUpperCase();
+  el.textContent = display;
+  el.setAttribute('aria-label', clean);
 }
 
 function renderAllWordmarks() {
   const name = appState.settings.radioName || 'ChrisFM';
   renderWordmark($('brandWordmark'), name);
   renderWordmark($('profileWordmark'), name);
-  renderWordmark($('bcWordmark'), name, '#f5f7fa');
 }
 
-// --- Dot-Matrix Clock (Main + Mini Bar) ---
+// --- Block-Matrix Main Clock + Monospace Mini & Topbar Clocks (Minute-Cached OPT-30) ---
 function buildDotClockHtml(hh, mm, blinkOn, prefix = 'dot') {
   const makeDigit = (ch) => {
     const grid = DIGITS[ch] || DIGITS['0'];
@@ -812,34 +1324,59 @@ function renderDotClock() {
   const hh = String(now.getHours()).padStart(2, '0');
   const mm = String(now.getMinutes()).padStart(2, '0');
   const blinkOn = now.getSeconds() % 2 === 0;
+  const minuteKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${hh}:${mm}`;
 
-  if ($('dotClock')) {
-    $('dotClock').innerHTML = buildDotClockHtml(hh, mm, blinkOn, 'dot');
-  }
-  if ($('miniDotClock')) {
-    $('miniDotClock').innerHTML = buildDotClockHtml(hh, mm, blinkOn, 'mini-dot');
-  }
+  if (minuteKey !== appState.lastClockMinuteKey) {
+    appState.lastClockMinuteKey = minuteKey;
+    if ($('dotClock')) {
+      $('dotClock').innerHTML = buildDotClockHtml(hh, mm, blinkOn, 'dot');
+    }
+    if ($('miniDotClock')) {
+      $('miniDotClock').textContent = `${hh}:${mm}`;
+    }
+    if ($('topbarClock')) {
+      $('topbarClock').textContent = `${hh}:${mm}`;
+    }
 
-  const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-  if ($('clockWeekday')) $('clockWeekday').textContent = weekdays[now.getDay()];
-  if ($('clockDate')) {
-    $('clockDate').textContent = `${String(now.getDate()).padStart(2, '0')} ${months[now.getMonth()]} ${now.getFullYear()}`;
+    const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+    if ($('clockWeekday')) $('clockWeekday').textContent = weekdays[now.getDay()];
+    if ($('clockDate')) {
+      $('clockDate').textContent = `${String(now.getDate()).padStart(2, '0')} ${months[now.getMonth()]} ${now.getFullYear()}`;
+    }
+    requestAnimationFrame(syncWeatherMaskRect);
+  } else {
+    document.querySelectorAll('.dot-cell.colon-dot').forEach((el) => {
+      el.classList.toggle('dim', !blinkOn);
+    });
   }
 }
 
 setInterval(renderDotClock, 1000);
 renderDotClock();
 
-// --- Theme ---
+// --- Theme (1-Frame Transition Suppress per OPT-06) ---
 function applyTheme(theme) {
   const next = theme === 'light' ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', next);
+  const root = document.documentElement;
+  const changed = root.getAttribute('data-theme') !== next;
+  if (changed) root.classList.add('theme-swap');
+  root.setAttribute('data-theme', next);
   document.querySelectorAll('.theme-opt').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.themeSet === next);
   });
+  initAvatars(next);
+  window.chrisDesktop?.setTheme?.(next);
   syncWeatherFx();
   syncHardwareWidgets();
+  renderVoiceMeters(0, isAnyVoicePlaying(), { force: true });
+  if (changed) {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        root.classList.remove('theme-swap');
+      });
+    });
+  }
 }
 
 document.querySelectorAll('.theme-opt').forEach((btn) => {
@@ -855,15 +1392,58 @@ document.querySelectorAll('.theme-opt').forEach((btn) => {
   });
 });
 
-// --- Modals ---
-function openModal(id) {
+// --- Modals, Focus Trap, Focus Restore & Global Keyboard Dispatcher (OPT-04 & OPT-21) ---
+const MODAL_Z_ORDER = ['qrModal', 'onboardingModal', 'shortcutModal', 'planModal', 'profileModal'];
+const modalOpeners = new Map();
+
+function getFocusableElements(container) {
+  if (!container) return [];
+  const selector =
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+  return Array.from(container.querySelectorAll(selector)).filter((el) => {
+    if (el.closest('.hidden')) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && el.getClientRects().length > 0;
+  });
+}
+
+function getTopmostOpenModal() {
+  for (const id of MODAL_Z_ORDER) {
+    const el = $(id);
+    if (el && !el.classList.contains('hidden')) return el;
+  }
+  return null;
+}
+
+function openModal(id, { focusId = '' } = {}) {
   const el = $(id);
-  if (el) el.classList.remove('hidden');
+  if (!el) return;
+  const wasHidden = el.classList.contains('hidden');
+  if (wasHidden && document.activeElement && document.activeElement !== document.body) {
+    modalOpeners.set(id, document.activeElement);
+  }
+  if (id === 'onboardingModal') {
+    $('obCloseConfirm')?.classList.add('hidden');
+  }
+  el.classList.remove('hidden');
+  requestAnimationFrame(() => {
+    const explicit = focusId && $(focusId) ? $(focusId) : null;
+    if (explicit && typeof explicit.focus === 'function') {
+      explicit.focus();
+      return;
+    }
+    const card = el.querySelector('.modal-card') || el;
+    if (card && typeof card.focus === 'function') {
+      if (!card.hasAttribute('tabindex')) card.setAttribute('tabindex', '-1');
+      card.focus({ preventScroll: true });
+    }
+  });
 }
 
 function closeModal(id) {
   const el = $(id);
-  if (el) el.classList.add('hidden');
+  if (!el || el.classList.contains('hidden')) return;
+  el.classList.add('hidden');
   if (id === 'qrModal' && appState.qrPollTimer) {
     clearInterval(appState.qrPollTimer);
     appState.qrPollTimer = null;
@@ -876,9 +1456,38 @@ function closeModal(id) {
     stopVoicePreview({ restoreMusic: true });
   }
   if (id === 'onboardingModal') {
+    $('obCloseConfirm')?.classList.add('hidden');
     stopVoicePreview({ restoreMusic: true });
   }
+  const opener = modalOpeners.get(id);
+  modalOpeners.delete(id);
+  if (opener && opener.isConnected && typeof opener.focus === 'function' && !opener.closest('.hidden')) {
+    opener.focus();
+  }
 }
+
+function requestCloseOnboarding() {
+  const confirmBar = $('obCloseConfirm');
+  if (!confirmBar) {
+    closeModal('onboardingModal');
+    return;
+  }
+  if (confirmBar.classList.contains('hidden')) {
+    confirmBar.classList.remove('hidden');
+    $('obConfirmExitBtn')?.focus();
+  } else {
+    closeModal('onboardingModal');
+  }
+}
+
+$('obConfirmCancelBtn')?.addEventListener('click', () => {
+  $('obCloseConfirm')?.classList.add('hidden');
+  $('obCloseBtn')?.focus();
+});
+
+$('obConfirmExitBtn')?.addEventListener('click', () => {
+  closeModal('onboardingModal');
+});
 
 document.querySelectorAll('[data-close-modal]').forEach((btn) => {
   btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
@@ -892,29 +1501,182 @@ document.querySelectorAll('.modal-backdrop').forEach((bg) => {
   });
 });
 
-// --- Collapsible Chat History Drawer ---
+function isEditableTarget(el) {
+  if (!el || el === document.body) return false;
+  const tag = String(el.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  return Boolean(el.isContentEditable);
+}
+
+function isInteractiveActivationTarget(el) {
+  if (!el || el === document.body) return false;
+  return Boolean(el.closest('button, a[href], summary, [role="button"], [role="tab"], [role="slider"]'));
+}
+
+function seekByDelta(deltaSec) {
+  if (!musicAudio.src || !Number.isFinite(musicAudio.duration) || musicAudio.duration <= 0) return;
+  const next = Math.max(0, Math.min(musicAudio.duration, (musicAudio.currentTime || 0) + deltaSec));
+  musicAudio.currentTime = next;
+  if ($('curTime')) $('curTime').textContent = fmtTime(next);
+  updateMiniTimeReadout(next, musicAudio.duration);
+  syncWaveformUI();
+  syncPrevBtnState();
+}
+
+function toggleMuteShortcut() {
+  const cur = clampPct(appState.settings.musicVolume, 80);
+  if (cur > 0) {
+    appState.preMuteVolume = cur;
+    applyMusicVolume(0, { persist: true });
+    flashStrip('已静音');
+  } else {
+    const restored = clampPct(appState.preMuteVolume || 80, 80) || 80;
+    applyMusicVolume(restored, { persist: true });
+    flashStrip(`已恢复音量 · ${restored}%`);
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.defaultPrevented) return;
+
+  const topModal = getTopmostOpenModal();
+
+  // Tab focus trap inside modal dialogs (OPT-04)
+  if (e.key === 'Tab' && topModal) {
+    const focusables = getFocusableElements(topModal);
+    if (!focusables.length) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (!topModal.contains(active) || active === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!topModal.contains(active) || active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+    return;
+  }
+
+  // Esc closes topmost overlay (onboarding confirms first) (OPT-04)
+  if (e.key === 'Escape') {
+    if (topModal) {
+      e.preventDefault();
+      if (topModal.id === 'onboardingModal') {
+        requestCloseOnboarding();
+      } else {
+        closeModal(topModal.id);
+      }
+      return;
+    }
+    if (isBroadcastCardOpen()) {
+      e.preventDefault();
+      closeBroadcastCard();
+      return;
+    }
+    return;
+  }
+
+  // Toggle shortcut cheat-sheet with `?` (OPT-21)
+  const isQuestionMark = e.key === '?' || (e.key === '/' && e.shiftKey);
+  if (isQuestionMark && !isEditableTarget(e.target) && !(e.ctrlKey || e.metaKey || e.altKey)) {
+    if (!topModal) {
+      e.preventDefault();
+      openModal('shortcutModal');
+      return;
+    }
+    if (topModal.id === 'shortcutModal') {
+      e.preventDefault();
+      closeModal('shortcutModal');
+      return;
+    }
+  }
+
+  // Block player shortcuts while any modal is open or user is typing
+  if (topModal) return;
+  if (isEditableTarget(e.target)) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+  if (e.code === 'Space' || e.key === ' ') {
+    if (isInteractiveActivationTarget(e.target)) return;
+    e.preventDefault();
+    $('playPauseBtn')?.click();
+    return;
+  }
+
+  if (e.key === 'ArrowRight') {
+    e.preventDefault();
+    if (e.shiftKey) advanceNextManual();
+    else seekByDelta(5);
+    return;
+  }
+
+  if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    seekByDelta(-5);
+    return;
+  }
+
+  if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    const next = clampPct((appState.settings.musicVolume ?? 80) + 5, 80);
+    applyMusicVolume(next, { persist: true });
+    flashStrip(`音量 ${next}%`, { duration: 1600 });
+    return;
+  }
+
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    const next = clampPct((appState.settings.musicVolume ?? 80) - 5, 80);
+    applyMusicVolume(next, { persist: true });
+    flashStrip(`音量 ${next}%`, { duration: 1600 });
+    return;
+  }
+
+  if (e.key === 'm' || e.key === 'M') {
+    e.preventDefault();
+    toggleMuteShortcut();
+    return;
+  }
+
+  if (e.key === 'h' || e.key === 'H') {
+    e.preventDefault();
+    setHistoryOpen(!appState.historyOpen);
+  }
+});
+
+// --- Collapsible Chat History Drawer (OPT-09, OPT-20) ---
 function updateHistoryBadges() {
   const badge = $('historyBadge');
+  const headLabel = $('historyHeadLabel');
   const unread = appState.unreadHistoryCount;
   const total = appState.messages.length;
 
-  if (!appState.historyOpen && unread > 0) {
-    if (badge) {
+  if (headLabel) {
+    headLabel.textContent = `对话 ${total} 条`;
+  }
+
+  if (badge) {
+    if (!appState.historyOpen && unread > 0) {
       badge.textContent = unread > 99 ? '99+' : String(unread);
       badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
     }
-  } else if (total > 0) {
-    if (badge) {
-      badge.textContent = total > 99 ? '99+' : String(total);
-      badge.classList.remove('hidden');
-    }
-  } else {
-    if (badge) badge.classList.add('hidden');
   }
 }
 
 function setHistoryOpen(open) {
-  appState.historyOpen = Boolean(open);
+  const next = Boolean(open);
+  if (next && isQueueDrawerOpen()) {
+    setQueueDrawerOpen(false);
+  }
+  appState.historyOpen = next;
   document.body.classList.toggle('history-open', appState.historyOpen);
 
   const drawer = $('chatHistoryDrawer');
@@ -928,6 +1690,10 @@ function setHistoryOpen(open) {
     toggleBtn.classList.toggle('active', appState.historyOpen);
     toggleBtn.setAttribute('aria-expanded', String(appState.historyOpen));
   }
+  if ($('historyToggleLabel')) {
+    $('historyToggleLabel').textContent = '历史';
+  }
+  $('liveTickerBtn')?.setAttribute('aria-expanded', String(appState.historyOpen));
 
   if (appState.historyOpen) {
     appState.unreadHistoryCount = 0;
@@ -942,32 +1708,33 @@ function setHistoryOpen(open) {
     updateHistoryBadges();
   }
 
-  setTimeout(() => {
-    weatherFx?.resize();
-    coverMatrix?.resize();
-    coverMatrix?.renderOnce();
-    waveformScrubber?.resize();
-    waveformScrubber?.render();
-    moodPad?.resize();
-    moodPad?.renderOnce();
-  }, 280);
+  syncWeatherFx();
+  if (!appState.historyOpen && !isQueueDrawerOpen()) {
+    requestAnimationFrame(() => {
+      syncWeatherMaskRect();
+      syncHardwareWidgets();
+    });
+  }
 }
 
 $('historyToggleBtn')?.addEventListener('click', () => setHistoryOpen(!appState.historyOpen));
 $('collapseHistoryBtn')?.addEventListener('click', () => setHistoryOpen(false));
-$('liveTickerBtn')?.addEventListener('click', () => {
-  if (appState.activeBroadcast) {
-    openBroadcastCard();
-  } else {
+// OPT-09: clicking the live strip ONLY toggles chat history (播报卡 pill opens the transcript card)
+$('liveTickerBtn')?.addEventListener('click', () => setHistoryOpen(!appState.historyOpen));
+$('liveStripTicker')?.addEventListener('click', () => setHistoryOpen(!appState.historyOpen));
+$('liveStripTicker')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
     setHistoryOpen(!appState.historyOpen);
   }
 });
 
-// --- Mini Floating Always-on-Top Hardware Bar ---
+// --- Mini Floating Always-on-Top Hardware Bar (OPT-18, OPT-19) ---
 function updateMiniTrackMarquee() {
   const titleEl = $('miniTrackTitle');
   if (!titleEl || !titleEl.parentElement) return;
   titleEl.classList.remove('marquee');
+  if (prefersReducedMotion()) return;
   const overflow = titleEl.scrollWidth - titleEl.parentElement.clientWidth;
   if (overflow > 6) {
     titleEl.style.setProperty('--marquee-shift', `-${overflow + 12}px`);
@@ -981,22 +1748,20 @@ function applyMiniModeUI(enabled) {
   if ($('miniModeBtn')) {
     $('miniModeBtn').classList.toggle('accent', appState.isMini);
   }
+  syncWeatherFx();
+  renderMiniSubtitle();
+  ensureEnergyLoop();
   if (appState.isMini) {
     requestAnimationFrame(() => {
       updateMiniTrackMarquee();
-      coverMatrix?.resize();
-      coverMatrix?.renderOnce();
+      coverMatrix?.resize?.();
+      coverMatrix?.renderOnce?.();
     });
   } else {
-    setTimeout(() => {
-      weatherFx?.resize();
-      coverMatrix?.resize();
-      coverMatrix?.renderOnce();
-      waveformScrubber?.resize();
-      waveformScrubber?.render();
-      moodPad?.resize();
-      moodPad?.renderOnce();
-    }, 60);
+    requestAnimationFrame(() => {
+      syncWeatherMaskRect();
+      syncHardwareWidgets();
+    });
   }
 }
 
@@ -1014,27 +1779,31 @@ async function toggleMiniMode(target) {
 
 $('miniModeBtn')?.addEventListener('click', () => toggleMiniMode(!appState.isMini));
 $('miniExpandBtn')?.addEventListener('click', () => toggleMiniMode(false));
+$('miniTrackWrap')?.addEventListener('dblclick', () => toggleMiniMode(false));
 $('miniPrevBtn')?.addEventListener('click', () => $('prevBtn')?.click());
 $('miniPlayPauseBtn')?.addEventListener('click', () => $('playPauseBtn')?.click());
 $('miniNextBtn')?.addEventListener('click', () => $('nextBtn')?.click());
 
-// --- Browser Autoplay Unlock Helper ---
+// --- Browser Autoplay Unlock Helper (OPT-10, OPT-13, OPT-29) ---
 function armAutoplayUnlock({ music = false, dj = false } = {}) {
   if (music) appState.pendingAutoplay.music = true;
   if (dj) appState.pendingAutoplay.dj = true;
-  if (appState.autoplayUnlockArmed) return;
+  if (appState.autoplayUnlockArmed) {
+    renderStation();
+    return;
+  }
   appState.autoplayUnlockArmed = true;
-
-  setStatus('TAP ANYWHERE TO UNMUTE');
-  updateLiveTicker('浏览器需要一次点击即可出声 · 点任意处或「▶」立刻开播');
+  renderStation();
+  updateLiveTicker('浏览器需要一次点击即可出声 · 点任意处立刻开播', undefined, { preserveBase: false });
 
   const unlockHandler = (ev) => {
     appState.autoplayUnlockArmed = false;
     window.removeEventListener('pointerdown', unlockHandler, true);
     window.removeEventListener('keydown', unlockHandler, true);
+    resumeAudioGraph();
 
     const target = ev && ev.target && typeof ev.target.closest === 'function' ? ev.target : null;
-    const hitPlayToggle = Boolean(target && target.closest('#playPauseBtn, #miniPlayPauseBtn, #bcMusicPlayBtn'));
+    const hitPlayToggle = Boolean(target && target.closest('#playPauseBtn, #miniPlayPauseBtn'));
     const hitVoiceToggle = Boolean(target && target.closest('#bcVoicePlayBtn'));
 
     const wantMusic = appState.pendingAutoplay.music && !hitPlayToggle;
@@ -1042,23 +1811,15 @@ function armAutoplayUnlock({ music = false, dj = false } = {}) {
     appState.pendingAutoplay = { music: false, dj: false };
 
     if (wantMusic && musicAudio.src && musicAudio.paused) {
-      cancelVolumeRamp(musicAudio);
-      musicAudio.volume = isAnyVoicePlaying() || wantDj ? getMusicDuckedVol() : getMusicTargetVol();
-      musicAudio.play().then(syncBroadcastPlayIcons).catch(() => {});
+      setMusicLevel(isAnyVoicePlaying() || wantDj ? getMusicDuckedVol() : getMusicTargetVol());
+      musicAudio.play().then(renderStation).catch(() => renderStation());
     }
     if (wantDj && appState.speechSession && ttsAudio.src && ttsAudio.paused) {
-      ttsAudio.volume = getDjTargetVol();
+      setVoiceLevel(getDjTargetVol());
       duckMusicSmooth();
-      ttsAudio
-        .play()
-        .then(() => {
-          startWaveAnim();
-          syncBroadcastPlayIcons();
-          setStatus('ON AIR · LIVE');
-        })
-        .catch(() => {});
-    } else if (wantMusic) {
-      setStatus('ON AIR · LIVE');
+      ttsAudio.play().then(renderStation).catch(() => renderStation());
+    } else {
+      renderStation();
     }
   };
 
@@ -1066,7 +1827,78 @@ function armAutoplayUnlock({ music = false, dj = false } = {}) {
   window.addEventListener('keydown', unlockHandler, true);
 }
 
-// --- Signature Two-Tone DJ Broadcast Card & Sentence-Split Voice Playback ---
+// --- Single Station State Writer (OPT-10: strictly one write site for station status) ---
+const STATION_PHASE_COPY = {
+  unlock: '点击任意处开启声音',
+  speaking: '主播说话中',
+  tuning: '正在接听…',
+  playing: '播放中',
+  paused: '已暂停',
+};
+
+function syncPrevBtnState() {
+  const disabled = appState.currentIndex <= 0 && (musicAudio.currentTime || 0) <= 3;
+  if ($('prevBtn')) $('prevBtn').disabled = disabled;
+  if ($('miniPrevBtn')) $('miniPrevBtn').disabled = disabled;
+}
+
+function renderStation() {
+  const musicPlaying = isMusicPlaying();
+  const voiceSpeaking = isAnyVoicePlaying();
+  const ttsPlaying = isTtsPlaying();
+
+  let phase = 'paused';
+  if (appState.autoplayUnlockArmed) phase = 'unlock';
+  else if (voiceSpeaking) phase = 'speaking';
+  else if (appState.startingStation || appState.transitioning || appState.hotlinePending) phase = 'tuning';
+  else if (musicPlaying) phase = 'playing';
+
+  document.body.dataset.music = musicPlaying ? 'playing' : 'paused';
+  document.body.dataset.voice = voiceSpeaking ? 'speaking' : 'idle';
+  document.body.dataset.phase = phase;
+  document.body.classList.toggle('dj-speaking', voiceSpeaking);
+
+  if ($('onAirStatus')) $('onAirStatus').textContent = STATION_PHASE_COPY[phase] || '已暂停';
+
+  ['liveStripDot', 'miniLiveDot'].forEach((id) => {
+    $(id)?.classList.toggle('speaking', voiceSpeaking);
+  });
+
+  $('playIcon')?.classList.toggle('hidden', musicPlaying);
+  $('pauseIcon')?.classList.toggle('hidden', !musicPlaying);
+  $('miniPlayIcon')?.classList.toggle('hidden', musicPlaying);
+  $('miniPauseIcon')?.classList.toggle('hidden', !musicPlaying);
+  $('miniEq')?.classList.toggle('active', musicPlaying);
+
+  const startBtn = $('startStationBtn');
+  if (startBtn) {
+    startBtn.disabled = Boolean(appState.startingStation);
+    if (appState.startingStation) {
+      startBtn.textContent = '调频中…';
+      startBtn.title = '正在为你调频选歌';
+    } else if (musicPlaying || appState.started || appState.queue.length) {
+      startBtn.textContent = '↻ 重新选台';
+      startBtn.title = '按当前时段/天气/情绪重排整组歌单';
+    } else {
+      startBtn.textContent = '▶ 开播';
+      startBtn.title = '一键调频开播私人电台';
+    }
+  }
+
+  const voiceLabel = ttsPlaying ? '暂停主播' : appState.speechSession ? '继续主播' : '重播本段';
+  if ($('bcVoiceGlyph')) $('bcVoiceGlyph').textContent = ttsPlaying ? '❚❚' : '▶';
+  if ($('bcVoicePlayLabel')) $('bcVoicePlayLabel').textContent = voiceLabel;
+  if ($('bcVoicePlayBtn')) $('bcVoicePlayBtn').setAttribute('aria-label', voiceLabel);
+  $('reopenCardBtn')?.setAttribute('aria-expanded', String(isBroadcastCardOpen()));
+
+  renderAsciiEq(0, musicPlaying, { force: !musicPlaying });
+  renderVoiceMeters(0, voiceSpeaking, { force: !voiceSpeaking });
+  syncPrevBtnState();
+  renderMiniSubtitle();
+  syncHardwareWidgets();
+}
+
+// --- On-Demand ASCII Broadcast Transcript Card & Typewriter-Synced Playback ---
 function splitIntoLines(text) {
   const raw = String(text || '').trim();
   if (!raw) return [''];
@@ -1074,211 +1906,199 @@ function splitIntoLines(text) {
   return parts.map((s) => s.trim()).filter(Boolean);
 }
 
-function tokenizeLine(line) {
-  return line.match(/[A-Za-z0-9'-]+\s*|\S/g) || [line];
-}
-
-function getSpeechProgress() {
-  const session = appState.speechSession;
-  if (session && session.parts.length > 0) {
-    const partDur = ttsAudio.duration || 0;
-    const partProg = partDur > 0 ? Math.min(1, ttsAudio.currentTime / partDur) : 0;
-    return Math.min(1, (session.partIndex + partProg) / session.parts.length);
+function destroyCardTyper() {
+  if (cardTyper) {
+    cardTyper.destroy();
+    cardTyper = null;
   }
-  const dur = ttsAudio.duration || 0;
-  return dur > 0 ? Math.min(1, ttsAudio.currentTime / dur) : 0;
 }
 
-function drawBroadcastWaves(progress = 0) {
-  const waveCanvas = $('waveCanvas');
-  if (waveCanvas) {
-    const ctx = waveCanvas.getContext('2d');
-    const w = waveCanvas.width;
-    const h = waveCanvas.height;
-    ctx.clearRect(0, 0, w, h);
+function buildGutterHtml(idx, isActive, reducedMotion) {
+  const num = String(idx + 1).padStart(2, '0');
+  const mark = isActive ? (reducedMotion ? '■' : '▸') : '';
+  return `<span class="tr-gutter-mark">${mark}</span><span class="tr-gutter-num">${num}</span>`;
+}
 
-    const active = !ttsAudio.paused && !ttsAudio.ended;
-    const t = performance.now() * 0.005;
-    const bars = 68;
-    const step = w / bars;
+function buildFuturePlaceholder(text) {
+  const len = Array.from(String(text || '').trim()).length;
+  const count = Math.max(8, Math.min(48, Math.round(len * 0.85)));
+  return '░'.repeat(count);
+}
 
-    for (let i = 0; i < bars; i++) {
-      const env = Math.sin((i / bars) * Math.PI);
-      const wave = active
-        ? Math.abs(Math.sin(t + i * 0.31) * Math.cos(t * 0.63 + i * 0.17))
-        : 0.14 + 0.12 * Math.abs(Math.sin(i * 0.45));
-      const barH = Math.max(8, (0.14 + wave * 0.86) * (0.45 + 0.55 * env) * (h - 10));
-      const x = i * step + step * 0.25;
-      const barW = Math.max(2.5, step * 0.46);
-      ctx.fillStyle = active ? 'rgba(242, 180, 94, 0.90)' : 'rgba(242, 180, 94, 0.30)';
-      ctx.fillRect(x, h - barH, barW, barH);
+function renderBroadcastTranscript(
+  parts,
+  activeIdx,
+  { allComplete = false, progress01 = 0, cursorState = 'typing', timedCps = 0 } = {}
+) {
+  destroyCardTyper();
+  const container = $('djTranscript');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const rm = prefersReducedMotion();
+  const safeParts = Array.isArray(parts) ? parts : [];
+  let activeTextEl = null;
+  let activeLineEl = null;
+
+  safeParts.forEach((part, idx) => {
+    const lineEl = document.createElement('div');
+    const isPast = allComplete || idx < activeIdx;
+    const isCurrent = !allComplete && idx === activeIdx;
+    const stateClass = isPast ? 'past' : isCurrent ? 'current' : 'future';
+    lineEl.className = `tr-line ${stateClass}`;
+    lineEl.dataset.li = String(idx);
+
+    const gutter = document.createElement('span');
+    gutter.className = 'tr-gutter';
+    gutter.setAttribute('aria-hidden', 'true');
+    gutter.innerHTML = buildGutterHtml(idx, isCurrent, rm);
+
+    const textEl = document.createElement('div');
+    textEl.className = 'tr-line-text';
+    if (isPast) {
+      textEl.textContent = part.text || '';
+    } else if (isCurrent) {
+      activeTextEl = textEl;
+      activeLineEl = lineEl;
+    } else {
+      textEl.textContent = rm ? part.text || '' : buildFuturePlaceholder(part.text);
     }
-  }
 
-  const mini = $('bcMiniWave');
-  if (mini) {
-    const mctx = mini.getContext('2d');
-    const mw = mini.width;
-    const mh = mini.height;
-    mctx.clearRect(0, 0, mw, mh);
-    const mbars = 44;
-    const mstep = mw / mbars;
-    for (let i = 0; i < mbars; i++) {
-      const shape = 0.28 + 0.72 * Math.abs(Math.sin(i * 0.42) * Math.cos(i * 0.19));
-      const bh = Math.max(5, shape * (mh - 4));
-      const played = i / mbars <= progress;
-      mctx.fillStyle = played ? '#c27018' : '#d6d4ce';
-      mctx.beginPath();
-      if (typeof mctx.roundRect === 'function') {
-        mctx.roundRect(i * mstep + 2, (mh - bh) / 2, Math.max(3, mstep - 5), bh, 2);
+    lineEl.appendChild(gutter);
+    lineEl.appendChild(textEl);
+    container.appendChild(lineEl);
+  });
+
+  if (activeTextEl && safeParts[activeIdx]) {
+    const activeText = safeParts[activeIdx].text || '';
+    cardTyper = createAsciiTyper(activeTextEl, 'card');
+    if (cardTyper) {
+      if (timedCps > 0) {
+        cardTyper.startTimed(activeText, timedCps, { decode: true });
       } else {
-        mctx.rect(i * mstep + 2, (mh - bh) / 2, Math.max(3, mstep - 5), bh);
+        cardTyper.setText(activeText);
+        cardTyper.setProgress(progress01);
+        cardTyper.setCursorState(cursorState);
       }
-      mctx.fill();
+    } else {
+      activeTextEl.textContent = activeText;
+    }
+    if (activeLineEl && isBroadcastCardOpen()) {
+      activeLineEl.scrollIntoView({ block: 'nearest', behavior: rm ? 'auto' : 'smooth' });
     }
   }
 }
 
-function startWaveAnim() {
-  function loop() {
-    drawBroadcastWaves(getSpeechProgress());
-    if (isTtsPlaying()) {
-      appState.waveRaf = requestAnimationFrame(loop);
+function syncBroadcastTranscriptCard() {
+  const bc = appState.activeBroadcast;
+  if (!bc) return;
+  const session = appState.speechSession;
+  if (session) {
+    session.cardPartIndex = session.partIndex;
+    const cState = session.paused || session.gapTimer ? 'pause' : session.maxPartProg >= 1 ? 'done' : 'typing';
+    renderBroadcastTranscript(session.parts, session.partIndex, {
+      allComplete: false,
+      progress01: session.maxPartProg || 0,
+      cursorState: cState,
+    });
+    if ($('bcVoiceTime')) {
+      const curT = Number.isFinite(ttsAudio.currentTime) ? ttsAudio.currentTime : 0;
+      const elapsed = session.elapsedBeforePart + curT;
+      const totalEst = Math.max(elapsed, getSessionTotalDuration(session));
+      $('bcVoiceTime').textContent = `${fmtTimePad(elapsed)} / ${fmtTimePad(totalEst)}`;
+    }
+  } else {
+    renderBroadcastTranscript(bc.parts, bc.parts.length, { allComplete: true });
+    if ($('bcVoiceTime')) {
+      if (Number.isFinite(bc.totalDurationSec) && bc.totalDurationSec > 0) {
+        const totalTxt = fmtTimePad(bc.totalDurationSec);
+        $('bcVoiceTime').textContent = `${totalTxt} / ${totalTxt}`;
+      } else {
+        $('bcVoiceTime').textContent = '00:00';
+      }
     }
   }
-  cancelAnimationFrame(appState.waveRaf);
-  loop();
-}
-
-function setSpeakingIndicators(speaking) {
-  document.body.classList.toggle('dj-speaking', Boolean(speaking));
-  if ($('onAirStatus')) $('onAirStatus').textContent = speaking ? 'SPEAKING' : 'ON AIR';
-  ['liveDot', 'liveStripDot', 'miniLiveDot', 'bcDot'].forEach((id) => {
-    $(id)?.classList.toggle('speaking', speaking);
-  });
-  syncHardwareWidgets();
-}
-
-function syncBroadcastPlayIcons() {
-  const ttsPlaying = isTtsPlaying();
-  $('bcVoicePlayIcon')?.classList.toggle('hidden', ttsPlaying);
-  $('bcVoicePauseIcon')?.classList.toggle('hidden', !ttsPlaying);
-  const hostName = appState.activeBroadcast?.hostName || appState.activeHost?.name || 'DJ';
-  if ($('bcSpeakingLabel')) {
-    $('bcSpeakingLabel').textContent = ttsPlaying ? `${hostName} Speaking...` : `${hostName} · Ready`;
-  }
-  $('bcDot')?.classList.toggle('speaking', ttsPlaying);
-
-  const musicPlaying = !musicAudio.paused && !musicAudio.ended && Boolean(musicAudio.src);
-  $('bcMusicPlayIcon')?.classList.toggle('hidden', musicPlaying);
-  $('bcMusicPauseIcon')?.classList.toggle('hidden', !musicPlaying);
-  $('playIcon')?.classList.toggle('hidden', musicPlaying);
-  $('pauseIcon')?.classList.toggle('hidden', !musicPlaying);
-  $('miniPlayIcon')?.classList.toggle('hidden', musicPlaying);
-  $('miniPauseIcon')?.classList.toggle('hidden', !musicPlaying);
-  $('miniEq')?.classList.toggle('active', musicPlaying);
-  $('miniWidgetEq')?.classList.toggle('active', musicPlaying);
-  if ($('startStationBtn') && !appState.startingStation) {
-    $('startStationBtn').textContent = musicPlaying || appState.started ? '↻ 换台' : '▶ 开播';
-  }
-  syncHardwareWidgets();
-}
-
-function populateBroadcastPartsTranscript(parts, hostName) {
-  const label = hostName || appState.activeHost?.name || appState.settings.radioName || 'ChrisFM';
-  const partTokenMeta = [];
-  let html = '';
-  let estSec = 0;
-
-  parts.forEach((part, lIdx) => {
-    const toks = tokenizeLine(part.text || '');
-    const secLabel = fmtTime(estSec);
-    estSec += Math.max(2, Math.round(toks.length * 0.22));
-    partTokenMeta.push(toks.length);
-    const tokHtml = toks
-      .map((tok, tIdx) => `<span class="tr-tok" data-li="${lIdx}" data-ti="${tIdx}">${escapeHtml(tok)}</span>`)
-      .join('');
-    html += `
-      <div class="tr-line ${lIdx === 0 ? 'current' : ''}" data-li="${lIdx}">
-        <div class="tr-line-meta">${escapeHtml(label)} · ${secLabel}</div>
-        <div class="tr-line-text">${tokHtml}</div>
-      </div>`;
-  });
-
-  if ($('djTranscript')) $('djTranscript').innerHTML = html;
-  return partTokenMeta;
 }
 
 function formatSegmentBadge(segmentType) {
   const clean = String(segmentType || '').trim().toLowerCase();
   if (!clean || clean === 'silence') return '';
   const map = {
-    cold_open: 'COLD OPEN',
-    bridge: 'BRIDGE',
-    quick_touch: 'QUICK TOUCH',
-    station_id: 'STATION ID',
-    hourly: 'HOURLY',
-    call_in: 'HOTLINE',
+    cold_open: '开场',
+    bridge: '串场',
+    quick_touch: '轻报幕',
+    station_id: '台呼',
+    hourly: '整点',
+    call_in: '热线',
   };
-  return map[clean] || clean.replace(/[_-]+/g, ' ').toUpperCase();
+  return map[clean] || '串场';
 }
 
 function updateBroadcastMeta() {
-  const track = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
   const now = new Date();
-  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-  const dayName = days[now.getDay()];
-  const slots = [
-    [6, 10, `${dayName} Morning Brew`],
-    [10, 13, `${dayName} Deep Focus`],
-    [13, 18, `${dayName} Afternoon Drift`],
-    [18, 22, `${dayName} Evening Commute`],
-  ];
-  let fallbackHeadline = `${dayName} Night Exhale`;
   const h = now.getHours();
-  for (const [s, e, label] of slots) {
-    if (h >= s && h < e) {
-      fallbackHeadline = label;
-      break;
-    }
-  }
-  const radioName = appState.settings.radioName || 'ChrisFM';
+  let fallbackHeadline = '深夜独白';
+  if (h >= 6 && h < 10) fallbackHeadline = '晨间微风';
+  else if (h >= 10 && h < 13) fallbackHeadline = '上午专注';
+  else if (h >= 13 && h < 18) fallbackHeadline = '午后漫游';
+  else if (h >= 18 && h < 22) fallbackHeadline = '傍晚归途';
+
   const hostName = appState.activeBroadcast?.hostName || appState.activeHost?.name || '陆云舟';
   const customTitle = String(appState.activeBroadcast?.segmentTitle || '').trim();
 
   if ($('bcHeadline')) $('bcHeadline').textContent = customTitle || fallbackHeadline;
-  if ($('bcSubline')) {
-    $('bcSubline').textContent = track
-      ? `${hostName} · ${radioName} — ${track.name}`
-      : `${hostName} · ${radioName}`;
-  }
+  if ($('bcSubline')) $('bcSubline').textContent = hostName;
 
   const badgeEl = $('bcSegmentBadge');
   if (badgeEl) {
-    const badgeLabel = formatSegmentBadge(appState.activeBroadcast?.segmentType);
+    const badgeLabel = formatSegmentBadge(appState.activeBroadcast?.segmentType) || '串场';
     badgeEl.textContent = badgeLabel;
-    badgeEl.classList.toggle('hidden', !badgeLabel);
+    badgeEl.classList.remove('hidden');
   }
 }
 
 function openBroadcastCard() {
   if (!appState.activeBroadcast) return;
+  const overlay = $('broadcastOverlay');
+  if (!overlay) return;
+  if (overlay.classList.contains('hidden') && document.activeElement && document.activeElement !== document.body) {
+    modalOpeners.set('broadcastOverlay', document.activeElement);
+  }
   updateBroadcastMeta();
-  $('broadcastOverlay')?.classList.remove('hidden');
-  $('reopenCardBtn')?.classList.add('hidden');
-  drawBroadcastWaves(getSpeechProgress());
-  syncBroadcastPlayIcons();
+  overlay.classList.remove('hidden');
+  syncBroadcastTranscriptCard();
+  renderVoiceMeters(isTtsPlaying() && audioGraph ? audioGraph.getVoiceEnergy() : 0, isAnyVoicePlaying(), { force: true });
+  renderStation();
+  requestAnimationFrame(() => {
+    const card = $('broadcastCard');
+    if (card && typeof card.focus === 'function') {
+      card.focus({ preventScroll: true });
+    }
+  });
 }
 
 function closeBroadcastCard() {
-  $('broadcastOverlay')?.classList.add('hidden');
+  const overlay = $('broadcastOverlay');
+  if (!overlay || overlay.classList.contains('hidden')) return;
+  overlay.classList.add('hidden');
+  destroyCardTyper();
+  if (appState.speechSession) {
+    appState.speechSession.cardPartIndex = -1;
+  }
   if (appState.activeBroadcast) {
     $('reopenCardBtn')?.classList.remove('hidden');
+  }
+  renderStation();
+  const opener = modalOpeners.get('broadcastOverlay');
+  modalOpeners.delete('broadcastOverlay');
+  if (opener && opener.isConnected && typeof opener.focus === 'function' && !opener.closest('.hidden')) {
+    opener.focus();
   }
 }
 
 function stopDjSpeech({ restoreMusic = true } = {}) {
   speechSeq += 1;
+  clearMiniSubtitleResetTimer();
   if (appState.speechSession?.gapTimer) {
     clearTimeout(appState.speechSession.gapTimer);
   }
@@ -1289,39 +2109,62 @@ function stopDjSpeech({ restoreMusic = true } = {}) {
   if (!ttsAudio.paused) {
     ttsAudio.pause();
   }
-  cancelAnimationFrame(appState.waveRaf);
-  if (!isAnyVoicePlaying()) {
-    setSpeakingIndicators(false);
+  destroyCardTyper();
+  if (!appState.stripFlashTimer) {
+    stripTyper?.setCursorState('idle');
   }
+  miniTyper?.setCursorState('idle');
+  renderVoiceMeters(0, false, { force: true });
   if (restoreMusic) {
     restoreMusicSmooth();
   }
-  syncBroadcastPlayIcons();
+  renderStation();
 }
 
 function finishDjSpeech({ markComplete = false } = {}) {
-  if (appState.speechSession?.gapTimer) {
-    clearTimeout(appState.speechSession.gapTimer);
+  const finishedSession = appState.speechSession;
+  if (finishedSession?.gapTimer) {
+    clearTimeout(finishedSession.gapTimer);
   }
   appState.speechSession = null;
   ttsAudio.ontimeupdate = null;
   ttsAudio.onended = null;
   ttsAudio.onerror = null;
 
-  if (markComplete && $('djTranscript')) {
-    $('djTranscript').querySelectorAll('.tr-tok').forEach((el) => el.classList.remove('active'));
-    $('djTranscript').querySelectorAll('.tr-line').forEach((el) => {
-      el.classList.remove('current');
-      el.classList.add('past');
-    });
+  if (markComplete) {
+    if (!appState.stripFlashTimer) {
+      stripTyper?.revealAll();
+      stripTyper?.setCursorState('done');
+    }
+    miniTyper?.revealAll();
+    miniTyper?.setCursorState('done');
+    scheduleMiniSubtitleReset(1200);
+
+    if (appState.activeBroadcast && finishedSession) {
+      appState.activeBroadcast.totalDurationSec = finishedSession.elapsedBeforePart;
+    }
+    if (isBroadcastCardOpen() && appState.activeBroadcast) {
+      renderBroadcastTranscript(appState.activeBroadcast.parts, appState.activeBroadcast.parts.length, {
+        allComplete: true,
+      });
+      if ($('bcVoiceTime') && appState.activeBroadcast.totalDurationSec > 0) {
+        const totalTxt = fmtTimePad(appState.activeBroadcast.totalDurationSec);
+        $('bcVoiceTime').textContent = `${totalTxt} / ${totalTxt}`;
+      }
+    } else {
+      destroyCardTyper();
+    }
+  } else {
+    if (!appState.stripFlashTimer) {
+      stripTyper?.setCursorState('idle');
+    }
+    miniTyper?.setCursorState('idle');
+    destroyCardTyper();
   }
-  if (!isAnyVoicePlaying()) {
-    setSpeakingIndicators(false);
-  }
-  cancelAnimationFrame(appState.waveRaf);
-  drawBroadcastWaves(markComplete ? 1 : 0);
+
+  renderVoiceMeters(0, false, { force: true });
   restoreMusicSmooth();
-  syncBroadcastPlayIcons();
+  renderStation();
   renderMessages();
 }
 
@@ -1350,6 +2193,7 @@ function playDjParts(rawParts, meta = {}) {
 
   stopVoicePreview({ restoreMusic: false });
   stopDjSpeech({ restoreMusic: false });
+  clearMiniSubtitleResetTimer();
 
   const matchedHost = resolveHostById(meta.hostId);
   const hostId = meta.hostId || matchedHost?.id || appState.activeHost?.id || 'luyunzhou';
@@ -1366,35 +2210,49 @@ function playDjParts(rawParts, meta = {}) {
     voiceLabel: meta.voiceLabel || meta.voice || hostName,
     segmentTitle,
     segmentType,
+    totalDurationSec: 0,
   };
 
-  const partTokenCounts = populateBroadcastPartsTranscript(parts, hostName);
   updateBroadcastMeta();
-  if ($('bcElapsed')) $('bcElapsed').textContent = '0:00';
-  if ($('bcVoiceTime')) $('bcVoiceTime').textContent = '0:00';
-  updateLiveTicker(parts[0].text, hostName);
+  renderVoiceMeters(0, false, { force: true });
 
-  if (meta.openOverlay) {
-    openBroadcastCard();
-  } else {
-    $('reopenCardBtn')?.classList.remove('hidden');
-  }
+  $('reopenCardBtn')?.classList.remove('hidden');
 
   const hasAnyAudio = parts.some((p) => Boolean(p.ttsUrl));
   if (!hasAnyAudio || !appState.settings.ttsEnabled) {
-    $('djTranscript')?.querySelectorAll('.tr-line').forEach((el) => el.classList.add('past'));
-    updateLiveTicker(fullText, hostName);
+    updateLiveTicker(fullText, hostName, { preserveBase: true, timedCps: 12 });
+    if ($('miniSubPrefix')) $('miniSubPrefix').textContent = `${hostName} ›`;
+    if (miniTyper) {
+      miniTyper.startTimed(fullText, 12, {
+        decode: true,
+        onComplete: () => scheduleMiniSubtitleReset(1200),
+      });
+    } else if ($('miniSubtitle')) {
+      $('miniSubtitle').textContent = fullText;
+    }
+    if ($('bcVoiceTime')) $('bcVoiceTime').textContent = '00:00';
+    if (meta.openOverlay) {
+      openBroadcastCard();
+    } else {
+      pulseBroadcastCardPill();
+      if (isBroadcastCardOpen()) {
+        renderBroadcastTranscript(parts, parts.length, { allComplete: true });
+      }
+    }
     restoreMusicSmooth();
-    drawBroadcastWaves(1);
-    syncBroadcastPlayIcons();
+    renderStation();
     return;
   }
 
+  const partDurations = parts.map((p) => estimatePartDurationSec(p.text));
   const mySeq = ++speechSeq;
   const session = {
     seq: mySeq,
     parts,
     partIndex: 0,
+    cardPartIndex: -1,
+    partDurations,
+    maxPartProg: 0,
     paused: false,
     elapsedBeforePart: 0,
     gapTimer: null,
@@ -1402,38 +2260,38 @@ function playDjParts(rawParts, meta = {}) {
   };
   appState.speechSession = session;
 
-  setSpeakingIndicators(true);
-  duckMusicSmooth();
-
-  function highlightLine(idx) {
-    const tr = $('djTranscript');
-    if (!tr) return;
-    tr.querySelectorAll('.tr-tok.active').forEach((el) => el.classList.remove('active'));
-    tr.querySelectorAll('.tr-line').forEach((lineEl, lIdx) => {
-      lineEl.classList.toggle('past', lIdx < idx);
-      lineEl.classList.toggle('current', lIdx === idx);
-    });
-    const curLineEl = tr.querySelector(`.tr-line[data-li="${idx}"]`);
-    if (curLineEl) {
-      curLineEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    }
+  if ($('bcVoiceTime')) {
+    $('bcVoiceTime').textContent = `00:00 / ${fmtTimePad(getSessionTotalDuration(session))}`;
   }
+  if (meta.openOverlay) {
+    openBroadcastCard();
+  } else {
+    pulseBroadcastCardPill();
+  }
+
+  duckMusicSmooth();
+  renderStation();
 
   function advanceAfterPart(idx, partDuration) {
     if (mySeq !== speechSeq) return;
-    session.elapsedBeforePart += Number.isFinite(partDuration) ? partDuration : 0;
-    const tr = $('djTranscript');
-    if (tr) {
-      tr.querySelectorAll(`.tr-tok[data-li="${idx}"].active`).forEach((el) => el.classList.remove('active'));
-      const lineEl = tr.querySelector(`.tr-line[data-li="${idx}"]`);
-      if (lineEl) {
-        lineEl.classList.remove('current');
-        lineEl.classList.add('past');
-      }
+    const realDur = Number.isFinite(partDuration) && partDuration > 0 ? partDuration : session.partDurations[idx] || 0;
+    session.partDurations[idx] = realDur;
+    session.elapsedBeforePart += realDur;
+    session.maxPartProg = 1;
+
+    if (!appState.stripFlashTimer) {
+      stripTyper?.revealAll();
+    }
+    miniTyper?.revealAll();
+    if (isBroadcastCardOpen() && cardTyper && session.cardPartIndex === idx) {
+      cardTyper.revealAll();
     }
 
     if (idx + 1 < parts.length) {
       session.partIndex = idx + 1;
+      if (!appState.stripFlashTimer) stripTyper?.setCursorState('pause');
+      miniTyper?.setCursorState('pause');
+      cardTyper?.setCursorState('pause');
       session.gapTimer = setTimeout(() => {
         session.gapTimer = null;
         if (mySeq !== speechSeq || session.paused) return;
@@ -1452,34 +2310,34 @@ function playDjParts(rawParts, meta = {}) {
     }
 
     session.partIndex = idx;
+    session.maxPartProg = 0;
     const part = parts[idx];
-    highlightLine(idx);
-    updateLiveTicker(part.text, hostName);
+
+    updateLiveTicker(part.text, hostName, { preserveBase: true, liveType: true });
+    if ($('miniSubPrefix')) $('miniSubPrefix').textContent = `${hostName} ›`;
+    if (miniTyper) {
+      miniTyper.setText(part.text);
+      miniTyper.setProgress(0);
+    } else if ($('miniSubtitle')) {
+      $('miniSubtitle').textContent = part.text;
+    }
+
+    if (isBroadcastCardOpen()) {
+      syncBroadcastTranscriptCard();
+    }
 
     if (!part.ttsUrl) {
       advanceAfterPart(idx, 0);
       return;
     }
 
-    ttsAudio.volume = getDjTargetVol();
+    resumeAudioGraph();
+    setVoiceLevel(getDjTargetVol());
     ttsAudio.src = part.ttsUrl;
 
     ttsAudio.ontimeupdate = () => {
-      if (mySeq !== speechSeq || !ttsAudio.duration) return;
-      const partProg = Math.min(1, ttsAudio.currentTime / ttsAudio.duration);
-      const totalElapsed = session.elapsedBeforePart + ttsAudio.currentTime;
-      const elapsedLabel = fmtTime(totalElapsed);
-      if ($('bcElapsed')) $('bcElapsed').textContent = elapsedLabel;
-      if ($('bcVoiceTime')) $('bcVoiceTime').textContent = elapsedLabel;
-
-      const tokCount = partTokenCounts[idx] || 1;
-      const activeTokIdx = Math.min(tokCount - 1, Math.floor(partProg * tokCount));
-      const tr = $('djTranscript');
-      if (tr) {
-        tr.querySelectorAll(`.tr-tok[data-li="${idx}"]`).forEach((el, tIdx) => {
-          el.classList.toggle('active', tIdx === activeTokIdx);
-        });
-      }
+      if (mySeq !== speechSeq) return;
+      syncSpeechTypewritersTick();
     };
 
     ttsAudio.onended = () => advanceAfterPart(idx, ttsAudio.duration || 0);
@@ -1489,15 +2347,14 @@ function playDjParts(rawParts, meta = {}) {
       .play()
       .then(() => {
         if (mySeq !== speechSeq) return;
-        startWaveAnim();
-        syncBroadcastPlayIcons();
+        renderStation();
         renderMessages();
       })
       .catch((err) => {
         if (mySeq !== speechSeq) return;
         if (err && err.name === 'NotAllowedError') {
           armAutoplayUnlock({ dj: true });
-          syncBroadcastPlayIcons();
+          renderStation();
         } else {
           advanceAfterPart(idx, 0);
         }
@@ -1522,10 +2379,8 @@ function playDjVoice(ttsUrl, text, voiceLabel, opts = {}) {
 
 ttsAudio.addEventListener('pause', () => {
   if (!ttsAudio.ended && !isAnyVoicePlaying() && !appState.previewState.loading) {
-    setSpeakingIndicators(false);
-    cancelAnimationFrame(appState.waveRaf);
     restoreMusicSmooth();
-    syncBroadcastPlayIcons();
+    renderStation();
   }
 });
 
@@ -1533,7 +2388,10 @@ $('closeBroadcastBtn')?.addEventListener('click', closeBroadcastCard);
 $('broadcastOverlay')?.addEventListener('click', (e) => {
   if (e.target === $('broadcastOverlay')) closeBroadcastCard();
 });
-$('reopenCardBtn')?.addEventListener('click', openBroadcastCard);
+$('reopenCardBtn')?.addEventListener('click', () => {
+  if (isBroadcastCardOpen()) closeBroadcastCard();
+  else openBroadcastCard();
+});
 
 $('bcVoicePlayBtn')?.addEventListener('click', () => {
   const session = appState.speechSession;
@@ -1545,22 +2403,27 @@ $('bcVoicePlayBtn')?.addEventListener('click', () => {
         session.gapTimer = null;
       }
       if (!ttsAudio.paused) ttsAudio.pause();
-      setSpeakingIndicators(false);
+      if (!appState.stripFlashTimer) stripTyper?.setCursorState('pause');
+      miniTyper?.setCursorState('pause');
+      cardTyper?.setCursorState('pause');
+      renderVoiceMeters(0, false, { force: true });
       restoreMusicSmooth();
-      syncBroadcastPlayIcons();
+      renderStation();
       renderMessages();
     } else {
       stopVoicePreview({ restoreMusic: false });
       session.paused = false;
-      ttsAudio.volume = getDjTargetVol();
-      setSpeakingIndicators(true);
+      resumeAudioGraph();
+      setVoiceLevel(getDjTargetVol());
       duckMusicSmooth();
+      if (!appState.stripFlashTimer) stripTyper?.setCursorState('typing');
+      miniTyper?.setCursorState('typing');
+      cardTyper?.setCursorState('typing');
       if (ttsAudio.src && !ttsAudio.ended) {
         ttsAudio
           .play()
           .then(() => {
-            startWaveAnim();
-            syncBroadcastPlayIcons();
+            renderStation();
             renderMessages();
           })
           .catch(() => finishDjSpeech({ markComplete: false }));
@@ -1579,23 +2442,75 @@ $('bcVoicePlayBtn')?.addEventListener('click', () => {
   }
 });
 
-$('bcMusicPlayBtn')?.addEventListener('click', () => $('playPauseBtn')?.click());
-
-// --- Favorites & Queue Drawer ---
+// --- Favorites, Queue Strip, Mobile Peek & Drawer (OPT-08, OPT-20) ---
 function isFav(trackId) {
   return appState.favs.some((f) => String(f.id) === String(trackId));
 }
 
 function updateFavBtn() {
   const track = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
-  $('favBtn')?.classList.toggle('faved', Boolean(track && isFav(track.id)));
+  const faved = Boolean(track && isFav(track.id));
+  const btn = $('favBtn');
+  if (btn) {
+    btn.classList.toggle('faved', faved);
+    btn.setAttribute('aria-pressed', String(faved));
+    btn.title = faved ? '取消收藏当前曲目' : '收藏当前曲目';
+  }
+}
+
+function playOrJumpTrack(track) {
+  if (!track || !track.id) return;
+  const existingIdx = appState.queue.findIndex((q) => String(q.id) === String(track.id));
+  if (existingIdx >= 0) {
+    playTrackAt(existingIdx);
+  } else {
+    enqueueAndPlay([track], true);
+  }
+}
+
+function renderQueuePeek() {
+  const peek = $('queuePeek');
+  if (!peek) return;
+  const drawerOpen = $('queueDrawer') && !$('queueDrawer').classList.contains('hidden');
+  const start = appState.currentIndex >= 0 ? appState.currentIndex + 1 : 0;
+  const upcoming = appState.queue.slice(start, start + 3);
+  if (drawerOpen || !upcoming.length) {
+    peek.classList.add('hidden');
+    peek.innerHTML = '';
+    return;
+  }
+  peek.classList.remove('hidden');
+  peek.innerHTML = upcoming
+    .map(
+      (t, offset) => `
+      <li>
+        <button type="button" class="queue-peek-item" data-peek-idx="${start + offset}">
+          <span class="queue-peek-left">
+            <span class="q-idx">${String(start + offset + 1).padStart(2, '0')}</span>
+            <span class="queue-peek-name">${escapeHtml(t.name)}</span>
+          </span>
+          <span class="q-leader" aria-hidden="true"></span>
+          <span class="queue-peek-artist">${escapeHtml(t.artist || '')}</span>
+        </button>
+      </li>`
+    )
+    .join('');
+  peek.querySelectorAll('[data-peek-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => playTrackAt(Number(btn.dataset.peekIdx)));
+  });
 }
 
 function renderQueue() {
   const isFavMode = appState.drawerMode === 'fav';
   const list = isFavMode ? appState.favs : appState.queue;
-  if ($('queueCount')) $('queueCount').textContent = String(list.length);
-  if ($('queueDrawerTitle')) $('queueDrawerTitle').textContent = isFavMode ? 'FAVORITES' : 'QUEUE';
+  if ($('queueCount')) $('queueCount').textContent = String(appState.queue.length);
+
+  document.querySelectorAll('[data-drawer-tab]').forEach((btn) => {
+    const active = btn.dataset.drawerTab === appState.drawerMode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+
   if ($('queueEmpty')) {
     $('queueEmpty').textContent = isFavMode
       ? '还没有收藏曲目，点击播放器上的 ♡ 即可收藏'
@@ -1608,25 +2523,28 @@ function renderQueue() {
     $('queueList').innerHTML = list
       .map((t, idx) => {
         const isCurrent = isFavMode
-          ? curTrack && String(curTrack.id) === String(t.id)
+          ? Boolean(curTrack && String(curTrack.id) === String(t.id))
           : idx === appState.currentIndex;
         return `
-        <li class="queue-item ${isCurrent ? 'current' : ''}" data-qidx="${idx}">
-          <span class="q-left">
-            <span class="q-idx">${isCurrent ? '▶' : idx + 1}</span>
-            <span class="q-name">${escapeHtml(t.name)}</span>
-          </span>
-          <span class="q-artist">${escapeHtml(t.artist)}</span>
+        <li class="queue-item ${isCurrent ? 'current' : ''}">
+          <button type="button" class="queue-item-btn" data-qidx="${idx}">
+            <span class="q-left">
+              <span class="q-idx">${isCurrent ? '▸' : String(idx + 1).padStart(2, '0')}</span>
+              <span class="q-name">${escapeHtml(t.name)}</span>
+            </span>
+            <span class="q-leader" aria-hidden="true"></span>
+            <span class="q-artist">${escapeHtml(t.artist || '')}</span>
+          </button>
         </li>`;
       })
       .join('');
 
-    $('queueList').querySelectorAll('.queue-item').forEach((li) => {
-      li.addEventListener('click', () => {
-        const idx = Number(li.dataset.qidx);
+    $('queueList').querySelectorAll('[data-qidx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.qidx);
         if (isFavMode) {
           const picked = appState.favs[idx];
-          if (picked) enqueueAndPlay([picked], true);
+          if (picked) playOrJumpTrack(picked);
         } else {
           playTrackAt(idx);
         }
@@ -1634,37 +2552,63 @@ function renderQueue() {
     });
   }
 
+  const footer = $('queueFooter');
+  if (footer) {
+    footer.textContent = `── END OF ${isFavMode ? 'FAVORITES' : 'QUEUE'} · ${list.length} ──`;
+    footer.classList.toggle('hidden', list.length === 0);
+  }
+
+  renderQueuePeek();
+  renderMiniSubtitle();
   updateFavBtn();
+  syncPrevBtnState();
 }
 
-function toggleDrawer(mode) {
+function setQueueDrawerOpen(open) {
   const drawer = $('queueDrawer');
   if (!drawer) return;
-  const open = !drawer.classList.contains('hidden');
-  if (open && appState.drawerMode === mode) {
-    drawer.classList.add('hidden');
-    if ($('queueToggleBtn')) $('queueToggleBtn').textContent = 'LIST';
-  } else {
-    appState.drawerMode = mode;
-    renderQueue();
-    drawer.classList.remove('hidden');
-    if ($('queueToggleBtn')) $('queueToggleBtn').textContent = mode === 'queue' ? 'HIDE' : 'LIST';
+  const next = Boolean(open);
+  if (next && appState.historyOpen) {
+    setHistoryOpen(false);
+  }
+  drawer.classList.toggle('hidden', !next);
+  document.body.classList.toggle('queue-open', next);
+  $('queueStripBtn')?.setAttribute('aria-expanded', String(next));
+  if ($('queueCaret')) $('queueCaret').textContent = next ? '▴' : '▾';
+  if ($('queueExpandHint')) $('queueExpandHint').textContent = next ? ' · 收起' : ' · 全部';
+  if (next) renderQueue();
+  else renderQueuePeek();
+  syncWeatherFx();
+  if (!next && !appState.historyOpen) {
+    requestAnimationFrame(() => {
+      syncWeatherMaskRect();
+      syncHardwareWidgets();
+    });
   }
 }
 
-$('queueToggleBtn')?.addEventListener('click', () => toggleDrawer('queue'));
-$('queueStripBtn')?.addEventListener('click', () => toggleDrawer(appState.drawerMode));
-$('favToggleBtn')?.addEventListener('click', () => toggleDrawer('fav'));
+$('queueStripBtn')?.addEventListener('click', () => {
+  const open = $('queueDrawer') && !$('queueDrawer').classList.contains('hidden');
+  setQueueDrawerOpen(!open);
+});
+
+document.querySelectorAll('[data-drawer-tab]').forEach((tabBtn) => {
+  tabBtn.addEventListener('click', () => {
+    const mode = tabBtn.dataset.drawerTab === 'fav' ? 'fav' : 'queue';
+    appState.drawerMode = mode;
+    renderQueue();
+  });
+});
 
 $('favBtn')?.addEventListener('click', () => {
   const track = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
   if (!track) return;
   if (isFav(track.id)) {
     appState.favs = appState.favs.filter((f) => String(f.id) !== String(track.id));
-    setStatus(`UNFAV · ${track.name}`);
+    setStatus(`已取消收藏 · ${track.name}`);
   } else {
     appState.favs.unshift(track);
-    setStatus(`FAVED · ${track.name}`);
+    setStatus(`已收藏 · ${track.name}`);
   }
   saveFavs(appState.favs);
   renderQueue();
@@ -1861,21 +2805,38 @@ async function maybeRefillQueue() {
   }
 }
 
+function updateMiniTimeReadout(curSec = 0, durSec = 0) {
+  if ($('miniTimeReadout')) {
+    $('miniTimeReadout').textContent = `${fmtTimePad(curSec)}/${fmtTimePad(durSec)}`;
+  }
+}
+
 // --- Race-Safe Music Player (`playSeq`) + Preloading + Auto-Recovery ---
 function updateTrackDisplay(track) {
   if (!track) return;
   if ($('trackTitle')) $('trackTitle').textContent = track.name || '未知曲目';
-  if ($('trackArtist')) $('trackArtist').textContent = track.artist || 'NETEASE';
+  if ($('trackArtist')) $('trackArtist').textContent = track.artist || '网易云';
   if ($('miniTrackTitle')) $('miniTrackTitle').textContent = track.name || '未知曲目';
-  if ($('miniTrackArtist')) $('miniTrackArtist').textContent = track.artist || 'NETEASE';
+  if ($('miniTrackArtist')) $('miniTrackArtist').textContent = track.artist || '网易云';
   coverMatrix?.setCoverUrl(track.cover || '');
+  waveformScrubber?.resetMeasured?.();
   waveformScrubber?.setTrack(track);
+  updateMiniTimeReadout(0, 0);
+  if ($('miniScrubFill')) {
+    $('miniScrubFill').style.width = '0%';
+    $('miniScrubFill').classList.remove('in-outro');
+  }
   syncWaveformUI();
   if ($('systemStrip')) {
-    $('systemStrip').textContent = `Now playing: ${track.name} - ${track.artist}`;
+    $('systemStrip').textContent = `NOW PLAYING // ${track.name} · ${track.artist || '网易云'}`;
   }
   updateMiniTrackMarquee();
+  if (!isTtsPlaying()) {
+    clearMiniSubtitleResetTimer();
+    renderMiniSubtitle({ forceStatic: true });
+  }
   updateBroadcastMeta();
+  syncPrevBtnState();
 }
 
 async function playTrackAt(index, { retryCount = 0 } = {}) {
@@ -1887,7 +2848,6 @@ async function playTrackAt(index, { retryCount = 0 } = {}) {
   renderQueue();
   renderMessages();
   updateTrackDisplay(track);
-  setStatus(`LOADING · ${track.name}`);
 
   // Immediately kick off lookahead preload & bridge synthesis for upcoming songs
   const upcomingPreload = appState.queue.slice(index + 1, index + 3);
@@ -1924,16 +2884,15 @@ async function playTrackAt(index, { retryCount = 0 } = {}) {
       return;
     }
 
+    resumeAudioGraph();
     musicAudio.src = audioUrl;
-    cancelVolumeRamp(musicAudio);
-    musicAudio.volume = isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol();
+    setMusicLevel(currentMusicLevel());
 
     await musicAudio.play();
     if (mySeq !== playSeq) return;
 
     consecutiveMusicErrors = 0;
-    syncBroadcastPlayIcons();
-    setStatus(`PLAYING · ${track.name}`);
+    renderStation();
 
     fetch('/api/music/played', {
       method: 'POST',
@@ -1944,11 +2903,11 @@ async function playTrackAt(index, { retryCount = 0 } = {}) {
     if (mySeq !== playSeq) return;
     if (err && err.name === 'NotAllowedError') {
       armAutoplayUnlock({ music: true });
-      syncBroadcastPlayIcons();
+      renderStation();
       return;
     }
-    setStatus('PLAYBACK RECOVERING');
-    syncBroadcastPlayIcons();
+    setStatus('播放遇到波动，正在切下一首…', { error: true });
+    renderStation();
     if (retryCount < 4 && index + 1 < appState.queue.length) {
       setTimeout(() => {
         if (mySeq === playSeq) playTrackAt(index + 1, { retryCount: retryCount + 1 });
@@ -1970,6 +2929,7 @@ function enqueueAndPlay(tracks, autoplayFirst = true) {
 }
 
 $('playPauseBtn')?.addEventListener('click', () => {
+  resumeAudioGraph();
   if (!musicAudio.src) {
     if (appState.queue.length) {
       playTrackAt(Math.max(0, appState.currentIndex));
@@ -1979,31 +2939,26 @@ $('playPauseBtn')?.addEventListener('click', () => {
     return;
   }
   if (musicAudio.paused) {
-    cancelVolumeRamp(musicAudio);
-    musicAudio.volume = isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol();
-    musicAudio.play().then(syncBroadcastPlayIcons).catch(() => {});
-    setStatus('PLAYING');
+    setMusicLevel(currentMusicLevel());
+    musicAudio.play().then(renderStation).catch(() => renderStation());
   } else {
     musicAudio.pause();
-    syncBroadcastPlayIcons();
-    setStatus('PAUSED');
+    renderStation();
   }
 });
 
-$('stopBtn')?.addEventListener('click', () => {
-  musicAudio.pause();
-  if (musicAudio.duration) musicAudio.currentTime = 0;
-  if ($('curTime')) $('curTime').textContent = '0:00';
-  if ($('bcMusicFill')) $('bcMusicFill').style.width = '0%';
-  if ($('miniScrubFill')) $('miniScrubFill').style.width = '0%';
-  syncBroadcastPlayIcons();
-  syncWaveformUI();
-  setStatus('STOPPED');
-});
-
+// OPT-29: restart current song when >3s in, otherwise step to previous track
 $('prevBtn')?.addEventListener('click', () => {
   appState.pendingManualIntroKey = '';
   appState.pendingManualIntroTrackId = '';
+  if (musicAudio.src && (musicAudio.currentTime || 0) > 3) {
+    musicAudio.currentTime = 0;
+    if ($('curTime')) $('curTime').textContent = '0:00';
+    updateMiniTimeReadout(0, musicAudio.duration || 0);
+    syncWaveformUI();
+    syncPrevBtnState();
+    return;
+  }
   if (appState.currentIndex > 0) playTrackAt(appState.currentIndex - 1);
 });
 
@@ -2013,21 +2968,25 @@ $('nextBtn')?.addEventListener('click', () => {
 
 musicAudio.addEventListener('playing', () => {
   consecutiveMusicErrors = 0;
-  syncBroadcastPlayIcons();
+  renderStation();
+});
+
+musicAudio.addEventListener('pause', () => {
+  if (!musicAudio.ended) renderStation();
 });
 
 musicAudio.addEventListener('error', () => {
   if (!musicAudio.src || appState.currentIndex < 0) return;
   const mySeq = playSeq;
   consecutiveMusicErrors += 1;
-  syncBroadcastPlayIcons();
+  renderStation();
 
   if (consecutiveMusicErrors > 5) {
-    setStatus('STREAM INTERRUPTED');
+    setStatus('音频流连续中断，请稍后重试', { error: true });
     return;
   }
 
-  setStatus('AUTO RECOVERY · NEXT TRACK');
+  setStatus('信号中断，自动切到下一首…');
   setTimeout(async () => {
     if (mySeq !== playSeq) return;
     if (appState.currentIndex + 1 < appState.queue.length) {
@@ -2048,14 +3007,22 @@ musicAudio.addEventListener('timeupdate', () => {
   const dur = fmtTime(musicAudio.duration);
   const pct = Math.min(100, Math.max(0, (musicAudio.currentTime / musicAudio.duration) * 100));
 
+  const remaining = musicAudio.duration - musicAudio.currentTime;
   if ($('curTime')) $('curTime').textContent = cur;
   if ($('durTime')) $('durTime').textContent = dur;
-  if ($('bcMusicFill')) $('bcMusicFill').style.width = `${pct}%`;
-  if ($('bcMusicTime')) $('bcMusicTime').textContent = `${cur} / ${dur}`;
-  if ($('miniScrubFill')) $('miniScrubFill').style.width = `${pct}%`;
+  updateMiniTimeReadout(musicAudio.currentTime, musicAudio.duration);
+  if ($('miniScrubFill')) {
+    $('miniScrubFill').style.width = pct > 0 ? `${Math.max(1, pct)}%` : '0%';
+    const inOutro =
+      appState.settings.autoDj !== false &&
+      musicAudio.duration > SEGUE_LEAD_S &&
+      Number.isFinite(remaining) &&
+      remaining <= SEGUE_LEAD_S;
+    $('miniScrubFill').classList.toggle('in-outro', inOutro);
+  }
   syncWaveformUI();
+  syncPrevBtnState();
 
-  const remaining = musicAudio.duration - musicAudio.currentTime;
   if (musicAudio.duration <= 20 || !Number.isFinite(remaining)) return;
 
   // Endless Watermark Refill
@@ -2115,7 +3082,7 @@ async function handleTrackEnded() {
     if (hasNext) {
       playTrackAt(appState.currentIndex + 1);
     } else {
-      syncBroadcastPlayIcons();
+      renderStation();
     }
     return;
   }
@@ -2126,15 +3093,14 @@ async function handleTrackEnded() {
       hasNext = appState.currentIndex + 1 < appState.queue.length;
     }
     if (hasNext) playTrackAt(appState.currentIndex + 1);
-    else syncBroadcastPlayIcons();
+    else renderStation();
     return;
   }
 
   const nextTrack = hasNext ? appState.queue[appState.currentIndex + 1] : null;
   if (appState.transitioning) return;
   appState.transitioning = true;
-  setStatus('DJ TRANSITION');
-  if ($('onAirStatus')) $('onAirStatus').textContent = 'TUNING';
+  renderStation();
 
   try {
     const res = await fetch('/api/dj/transition', {
@@ -2148,15 +3114,7 @@ async function handleTrackEnded() {
     });
     const data = await res.json();
     if (res.ok && data.transition) {
-      if (data.messages) {
-        const prevCount = appState.messages.length;
-        appState.messages = data.messages;
-        if (!appState.historyOpen && data.messages.length > prevCount) {
-          appState.unreadHistoryCount += data.messages.length - prevCount;
-        }
-        renderMessages();
-        updateHistoryBadges();
-      }
+      if (data.messages) applyServerMessages(data.messages);
       if (!nextTrack && data.nextTracks?.length) {
         appState.queue.push(...data.nextTracks);
         renderQueue();
@@ -2186,23 +3144,22 @@ async function handleTrackEnded() {
     // Fallback directly to next track
   } finally {
     appState.transitioning = false;
-    if (!isAnyVoicePlaying() && $('onAirStatus')) {
-      $('onAirStatus').textContent = 'ON AIR';
-    }
+    renderStation();
   }
 
   if (appState.currentIndex + 1 < appState.queue.length) {
     playTrackAt(appState.currentIndex + 1);
   } else {
-    syncBroadcastPlayIcons();
+    renderStation();
   }
 }
 
 musicAudio.addEventListener('ended', handleTrackEnded);
 
 musicAudio.addEventListener('loadedmetadata', () => {
-  if (musicAudio.duration && Number.isFinite(musicAudio.duration) && $('durTime')) {
-    $('durTime').textContent = fmtTime(musicAudio.duration);
+  if (musicAudio.duration && Number.isFinite(musicAudio.duration)) {
+    if ($('durTime')) $('durTime').textContent = fmtTime(musicAudio.duration);
+    updateMiniTimeReadout(musicAudio.currentTime || 0, musicAudio.duration);
   }
   syncWaveformUI();
 });
@@ -2240,88 +3197,83 @@ function renderMessages() {
   }
 
   const userName = appState.settings.userCallName || appState.user?.nickname || 'YOU';
-  const userAvatar = appState.user?.avatarUrl || '';
   const radioName = appState.settings.radioName || 'ChrisFM';
 
   for (const m of appState.messages) {
     if (m.role === 'dj' && !String(m.text || '').trim() && !(m.tracks && m.tracks.length)) {
       continue;
     }
-    const row = document.createElement('div');
-    row.className = `msg-row ${m.role}`;
-    const time = m.ts ? new Date(m.ts).toTimeString().slice(0, 5) : '';
+    const isDj = m.role === 'dj';
+    const entry = document.createElement('article');
+    entry.className = `log-entry ${isDj ? 'dj' : 'user'}`;
+    const time = m.ts ? new Date(m.ts).toTimeString().slice(0, 5) : '--:--';
 
     let tracksHtml = '';
     if (m.tracks && m.tracks.length) {
       tracksHtml = `<div class="msg-tracks">${m.tracks
-        .map((t, idx) => {
-          const isCurrent = activeTrackId ? String(t.id) === activeTrackId : idx === 0;
+        .map((t) => {
+          const isCurrent = Boolean(activeTrackId && String(t.id) === activeTrackId);
           return `
-          <div class="track-tile ${isCurrent ? 'active' : ''}" data-track-json='${escapeHtml(JSON.stringify(t))}'>
-            <span class="tile-icon">${isCurrent ? '★' : '▶'}</span>
-            <div class="tile-info">
-              <div class="tile-name">${escapeHtml(t.name)}</div>
-              <div class="tile-artist">${escapeHtml(t.artist)}</div>
-            </div>
-          </div>`;
+          <button type="button" class="track-tile ${isCurrent ? 'is-playing' : ''}" data-track-json='${escapeHtml(JSON.stringify(t))}'>
+            <span class="tile-icon" aria-hidden="true">${isCurrent ? '▸' : '·'}</span>
+            <span class="tile-info">
+              <span class="tile-name">${escapeHtml(t.name)}</span>
+              <span class="tile-artist">${escapeHtml(t.artist || '')}</span>
+            </span>
+            <span class="tile-cue" aria-hidden="true">${isCurrent ? '[ON]' : '[▸]'}</span>
+          </button>`;
         })
         .join('')}</div>`;
     }
 
     const msgSpoken = m.say || m.text || '';
     const isSpeakingThis =
-      m.role === 'dj' &&
+      isDj &&
       isTtsPlaying() &&
       appState.activeBroadcast?.text === msgSpoken;
-    const senderLabel = m.hostName ? `${m.hostName} · ${radioName}` : radioName;
+    const speakerLabel = isDj ? m.hostName || radioName : userName;
+    const bodyText = String(m.text || '').trim();
 
-    if (m.role === 'dj') {
+    if (isDj) {
       const partsJson = m.parts && m.parts.length ? escapeHtml(JSON.stringify(m.parts)) : '';
-      row.innerHTML = `
-        <img class="msg-avatar" src="${DJ_AVATAR_URI}" alt="${escapeHtml(senderLabel)}" />
-        <div class="msg-col">
-          <span class="msg-sender">${escapeHtml(senderLabel)}</span>
-          <div class="msg-bubble">${escapeHtml(m.text)}</div>
-          <div class="msg-actions">
-            <span class="msg-ts">${time}</span>
-            ${
-              m.say || m.ttsUrl || partsJson
-                ? `<button type="button" class="replay-pill ${isSpeakingThis ? 'playing' : ''}"
-                    data-tts="${escapeHtml(m.ttsUrl || '')}"
-                    data-parts='${partsJson}'
-                    data-say="${escapeHtml(msgSpoken)}"
-                    data-voice="${escapeHtml(m.voice || '')}"
-                    data-host-id="${escapeHtml(m.hostId || m.persona || '')}"
-                    data-host-name="${escapeHtml(m.hostName || '')}"
-                    data-segment-title="${escapeHtml(m.segmentTitle || '')}"
-                    data-segment-type="${escapeHtml(m.segmentType || '')}">
-                    ${isSpeakingThis ? '● PLAYING' : '▶ REPLAY'}
-                   </button>`
-                : ''
-            }
-          </div>
-          ${tracksHtml}
-        </div>`;
-    } else {
-      const avatarEl = userAvatar
-        ? `<img class="msg-avatar" src="${escapeHtml(userAvatar)}" alt="${escapeHtml(userName)}" />`
-        : `<div class="msg-avatar-fallback">${escapeHtml(userName.slice(0, 1).toUpperCase())}</div>`;
-      row.innerHTML = `
-        <div class="msg-col">
-          <span class="msg-sender">${escapeHtml(userName)}</span>
-          <div class="msg-bubble">${escapeHtml(m.text)}</div>
-          <div class="msg-actions"><span class="msg-ts">${time}</span></div>
+      const replayHtml =
+        m.say || m.ttsUrl || partsJson
+          ? `<button type="button" class="replay-pill ${isSpeakingThis ? 'playing' : ''}"
+              data-tts="${escapeHtml(m.ttsUrl || '')}"
+              data-parts='${partsJson}'
+              data-say="${escapeHtml(msgSpoken)}"
+              data-voice="${escapeHtml(m.voice || '')}"
+              data-host-id="${escapeHtml(m.hostId || m.persona || '')}"
+              data-host-name="${escapeHtml(m.hostName || '')}"
+              data-segment-title="${escapeHtml(m.segmentTitle || '')}"
+              data-segment-type="${escapeHtml(m.segmentType || '')}">
+              ${isSpeakingThis ? '● 正在说' : '▶ 重播'}
+             </button>`
+          : '';
+      entry.innerHTML = `
+        <div class="log-head">
+          <span class="log-ts">${escapeHtml(time)}</span>
+          <span class="log-speaker">${escapeHtml(speakerLabel)}</span>
+          ${replayHtml}
         </div>
-        ${avatarEl}`;
+        ${bodyText ? `<div class="log-body">${escapeHtml(bodyText)}</div>` : ''}
+        ${tracksHtml}`;
+    } else {
+      entry.innerHTML = `
+        <div class="log-head">
+          <span class="log-ts">${escapeHtml(time)}</span>
+          <span class="log-speaker">${escapeHtml(speakerLabel)}</span>
+        </div>
+        ${bodyText ? `<div class="log-body">${escapeHtml(bodyText)}</div>` : ''}`;
     }
-    container.appendChild(row);
+    container.appendChild(entry);
   }
 
   container.querySelectorAll('.track-tile').forEach((tile) => {
     tile.addEventListener('click', () => {
       try {
         const track = JSON.parse(tile.dataset.trackJson);
-        enqueueAndPlay([track], true);
+        playOrJumpTrack(track);
       } catch {}
     });
   });
@@ -2349,7 +3301,7 @@ function renderMessages() {
           hostName,
           segmentTitle,
           segmentType,
-          openOverlay: true,
+          openOverlay: false,
         });
         return;
       }
@@ -2358,7 +3310,7 @@ function renderMessages() {
       let voice = btn.dataset.voice;
 
       if (!ttsUrl) {
-        setStatus('SYNTHESIZING VOICE');
+        setStatus('正在合成语音…');
         try {
           const res = await fetch('/api/tts/speak', {
             method: 'POST',
@@ -2372,11 +3324,10 @@ function renderMessages() {
             btn.dataset.tts = ttsUrl;
           }
         } catch {}
-        setStatus('ON AIR');
       }
 
       playDjVoice(ttsUrl, say, voice, {
-        openOverlay: true,
+        openOverlay: false,
         hostId,
         hostName,
         segmentTitle,
@@ -2395,43 +3346,37 @@ function handleInstantControl(control) {
   if (action === 'next') {
     if (appState.currentIndex + 1 < appState.queue.length) {
       advanceNextManual();
-      setStatus('CONTROL · NEXT');
-      updateLiveTicker('已为你切到下一首');
+      flashStrip('已为你切到下一首');
     } else if (appState.queue.length) {
-      setStatus('CONTROL · NEXT');
-      updateLiveTicker('已是队列最后一首，正在为你续播...');
+      flashStrip('已是队列最后一首，正在为你续播…');
       handleTrackEnded();
     } else {
-      setStatus('QUEUE EMPTY');
-      updateLiveTicker('队列为空，点击「▶ 开播」启动电台');
+      flashStrip('队列为空，点击「▶ 开播」启动电台');
     }
     return;
   }
 
   if (action === 'pause') {
     if (!musicAudio.paused) musicAudio.pause();
-    syncBroadcastPlayIcons();
-    setStatus('CONTROL · PAUSED');
-    updateLiveTicker('已暂停音乐播放');
+    renderStation();
+    flashStrip('已暂停音乐播放');
     return;
   }
 
   if (action === 'resume') {
+    resumeAudioGraph();
     if (!musicAudio.src) {
       if (appState.queue.length) {
         playTrackAt(Math.max(0, appState.currentIndex));
-        setStatus('CONTROL · PLAYING');
-        updateLiveTicker('已开始播放');
+        flashStrip('已开始播放');
       } else {
         startRadioStation();
       }
       return;
     }
-    cancelVolumeRamp(musicAudio);
-    musicAudio.volume = isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol();
-    musicAudio.play().then(syncBroadcastPlayIcons).catch(() => {});
-    setStatus('CONTROL · RESUMED');
-    updateLiveTicker('已恢复播放');
+    setMusicLevel(currentMusicLevel());
+    musicAudio.play().then(renderStation).catch(() => renderStation());
+    flashStrip('已恢复播放');
     return;
   }
 
@@ -2442,8 +3387,7 @@ function handleInstantControl(control) {
     const current = clampPct(appState.settings.musicVolume, 80);
     const nextVol = clampPct(current + delta, current);
     applyMusicVolume(nextVol, { persist: true });
-    setStatus(`CONTROL · VOL ${nextVol}%`);
-    updateLiveTicker(`音乐音量已调至 ${nextVol}%`);
+    flashStrip(`音乐音量已调至 ${nextVol}%`);
   }
 }
 
@@ -2477,7 +3421,6 @@ function playCallerVoiceAsync(text) {
       callerAudio.volume = getDjTargetVol();
       callerAudio.src = data.url;
       duckMusicSmooth();
-      setStatus('CALL-IN · LISTENER');
 
       callerAudio.onended = () => {
         if (mySeq !== callerSeq) return resolve(false);
@@ -2494,17 +3437,10 @@ function playCallerVoiceAsync(text) {
 
 async function startRadioStation({ auto = false } = {}) {
   if (appState.startingStation) return;
-  const btn = $('startStationBtn');
   appState.startingStation = true;
   appState.started = true;
-
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '调频中...';
-  }
-  setStatus('正在调频开播...');
-  if ($('onAirStatus')) $('onAirStatus').textContent = 'TUNING...';
-  updateLiveTicker('正在为你调频、接入天气与策展曲目...');
+  renderStation();
+  updateLiveTicker('正在为你调频、接入天气与策展曲目…', undefined, { preserveBase: false });
 
   try {
     const res = await fetch('/api/radio/start', {
@@ -2527,18 +3463,18 @@ async function startRadioStation({ auto = false } = {}) {
       setActiveHost(data.host);
     }
     if (data.messages) {
-      const prevLen = appState.messages.length;
-      appState.messages = data.messages;
-      if (!appState.historyOpen && data.messages.length > prevLen) {
-        appState.unreadHistoryCount += data.messages.length - prevLen;
-      }
-      updateHistoryBadges();
+      applyServerMessages(data.messages);
     }
 
     const dj = data.dj;
     const tracks = data.tracks?.length ? data.tracks : dj?.tracks || [];
     if (tracks.length) {
-      enqueueAndPlay(tracks, true);
+      appState.queue = [...tracks];
+      appState.currentIndex = -1;
+      renderQueue();
+      requestPreload(tracks.slice(0, 3));
+      requestBridges(tracks.slice(0, 4));
+      playTrackAt(0);
     }
 
     renderMessages();
@@ -2553,49 +3489,51 @@ async function startRadioStation({ auto = false } = {}) {
         hostName: dj?.hostName || data.host?.name,
         segmentTitle: dj?.segmentTitle || '',
         segmentType: dj?.segmentType || 'cold_open',
-        openOverlay: !auto && !appState.isMini,
+        openOverlay: false,
       });
     }
-
-    setStatus('ON AIR · LIVE');
   } catch (err) {
-    setStatus('START ERROR');
-    updateLiveTicker(`开播失败：${err.message}`);
+    setStatus(`开播失败：${err.message}`, { error: true });
   } finally {
     appState.startingStation = false;
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = appState.queue.length ? '↻ 换台' : '▶ 开播';
-    }
-    if (!isAnyVoicePlaying() && $('onAirStatus')) {
-      $('onAirStatus').textContent = 'ON AIR';
-    }
+    renderStation();
   }
 }
 
 $('startStationBtn')?.addEventListener('click', () => startRadioStation({ auto: false }));
 
+function syncSendBtnState() {
+  const hasText = Boolean(($('chatInput')?.value || '').trim());
+  $('sendBtn')?.classList.toggle('has-text', hasText);
+}
+
+$('chatInput')?.addEventListener('input', syncSendBtnState);
+
+// OPT-03: keep #chatInput enabled & focused; show "<Host> 正在想…" + brief user echo; openOverlay: false
 async function sendChat(text) {
   const clean = (text || '').trim();
   if (!clean) return;
   const input = $('chatInput');
-  const btn = $('sendBtn');
   if (input) {
     input.value = '';
-    input.disabled = true;
+    syncSendBtnState();
+    input.focus();
   }
-  if (btn) btn.disabled = true;
 
   // FM Hotline Connect Chime + Smooth Music Duck
+  resumeAudioGraph();
   playCallInChime();
   duckMusicSmooth();
 
   appState.messages.push({ role: 'user', text: clean, ts: Date.now() });
   renderMessages();
   updateHistoryBadges();
-  setStatus('HOTLINE · TUNING');
-  if ($('onAirStatus')) $('onAirStatus').textContent = 'TUNING...';
-  updateLiveTicker(`热线已接通：「${clean}」`);
+
+  const hostName = appState.activeHost?.shortLabel || appState.activeHost?.name || '主播';
+  const shortEcho = clean.length > 20 ? `${clean.slice(0, 20)}…` : clean;
+  appState.hotlinePending = true;
+  renderStation();
+  updateLiveTicker(`${hostName} 正在想… · 「${shortEcho}」`, hostName, { preserveBase: false });
 
   // Optional parallel caller TTS
   const shouldPlayCaller =
@@ -2660,28 +3598,20 @@ async function sendChat(text) {
         hostName: dj?.hostName,
         segmentTitle: dj?.segmentTitle || '',
         segmentType: dj?.segmentType || 'call_in',
-        openOverlay: !appState.isMini,
+        openOverlay: false,
       });
     } else {
       restoreMusicSmooth();
     }
-    setStatus('CONNECTED');
   } catch (err) {
     stopCallerAudio();
     restoreMusicSmooth();
     appState.messages.push({ role: 'dj', text: `刚刚信号断了一下：${err.message}`, ts: Date.now() });
     renderMessages();
-    updateLiveTicker(`信号波动：${err.message}`);
-    setStatus('ERROR');
+    setStatus(`信号波动：${err.message}`, { error: true });
   } finally {
-    if (!isAnyVoicePlaying() && $('onAirStatus')) {
-      $('onAirStatus').textContent = 'ON AIR';
-    }
-    if (input) {
-      input.disabled = false;
-      input.focus();
-    }
-    if (btn) btn.disabled = false;
+    appState.hotlinePending = false;
+    renderStation();
   }
 }
 
@@ -2871,13 +3801,9 @@ async function startQrLogin() {
   }
 }
 
-$('authBtn')?.addEventListener('click', () => {
-  if (appState.user) {
-    openProfileModal('console');
-  } else {
-    startQrLogin();
-  }
-});
+// OPT-05: top-bar auth chip is the single explicit Settings entry (with ⚙ badge)
+$('authBtn')?.addEventListener('click', () => openProfileModal('console'));
+$('consoleLoginBtn')?.addEventListener('click', () => startQrLogin());
 
 $('refreshQrBtn')?.addEventListener('click', startQrLogin);
 
@@ -2887,16 +3813,16 @@ async function syncLibrary() {
   const obBtn = $('obSyncLibBtn');
   if (btn) btn.disabled = true;
   if (obBtn) obBtn.disabled = true;
-  setStatus('SYNCING LIBRARY');
+  setStatus('正在同步网易云歌单…');
   try {
     const res = await fetch('/api/library/sync', { method: 'POST' });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '同步失败');
     await loadState({ bootAutoStart: false });
     refreshOnboardingLibraryUI();
-    setStatus(`SYNCED · ${data.songCount} TRACKS`);
+    setStatus(`已同步 ${data.songCount} 首曲目`);
   } catch {
-    setStatus('SYNC ERROR');
+    setStatus('歌单同步失败', { error: true });
   } finally {
     if (btn) btn.disabled = false;
     if (obBtn) obBtn.disabled = false;
@@ -2907,9 +3833,9 @@ async function distillTaste() {
   const btn = $('distillBtn');
   if (btn) {
     btn.disabled = true;
-    btn.textContent = '蒸馏中...';
+    btn.textContent = '蒸馏中…';
   }
-  setStatus('DISTILLING TASTE');
+  setStatus('正在蒸馏品味档案…');
   try {
     const res = await fetch('/api/library/distill', { method: 'POST' });
     const data = await res.json();
@@ -2942,10 +3868,9 @@ async function distillTaste() {
     if (appState.user && songCount && $('modalLibSummary')) {
       $('modalLibSummary').textContent = `当前账号：${appState.user.nickname}（已蒸馏 ${playlistCount} 个歌单 / ${songCount} 首歌）`;
     }
-    setStatus(songCount ? `DISTILLED · ${songCount} TRACKS` : 'TASTE UPDATED');
+    setStatus(songCount ? `品味档案已更新 · ${songCount} 首歌` : '品味档案已更新');
   } catch (err) {
-    setStatus('DISTILL ERROR');
-    alert(`蒸馏失败：${err.message}`);
+    setStatus(`蒸馏失败：${err.message}`, { error: true });
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -2994,7 +3919,7 @@ function parseTasteTags(md) {
 
 function refreshProfileCardView() {
   const nick = appState.settings.userCallName || appState.user?.nickname || 'Chris';
-  if ($('profileOwnerLine')) $('profileOwnerLine').textContent = `${nick} 的私人 DJ，会打碟的 taste.md 🎧`;
+  if ($('profileOwnerLine')) $('profileOwnerLine').textContent = `${nick} 的私人 DJ，会打碟的品味档案 🎧`;
   if ($('profileTracksStat')) $('profileTracksStat').textContent = appState.stats.songs ? String(appState.stats.songs) : '∞';
   if ($('profileSignature')) {
     $('profileSignature').textContent = `${(appState.settings.radioName || 'CHRISFM').toUpperCase()} × ${nick.toUpperCase()}`;
@@ -3045,14 +3970,16 @@ function startGlobeAnim() {
     const cx = w * 0.54;
     const cy = h * 0.56;
 
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const dotRgb = isLight ? '18, 18, 18' : '243, 243, 243';
     for (const p of pts) {
       const rx = p.x * cosA - p.z * sinA;
       const rz = p.x * sinA + p.z * cosA;
       const ry = p.y * cosT - rz * sinT;
       const fz = p.y * sinT + rz * cosT;
-      const alpha = Math.max(0.04, (fz + 1) * 0.24);
-      const radius = 1.0 + (fz + 1) * 0.55;
-      ctx.fillStyle = `rgba(86, 207, 176, ${alpha.toFixed(2)})`;
+      const alpha = Math.max(0.04, (fz + 1) * 0.22);
+      const radius = 1.0 + (fz + 1) * 0.5;
+      ctx.fillStyle = `rgba(${dotRgb}, ${alpha.toFixed(2)})`;
       ctx.beginPath();
       ctx.arc(cx + rx * R, cy + ry * R, radius, 0, Math.PI * 2);
       ctx.fill();
@@ -3118,7 +4045,6 @@ async function auditionVoice(target, { customSpeaker = '' } = {}) {
     (appState.previewState.loading || appState.previewState.playing);
   if (sameActive) {
     stopVoicePreview({ restoreMusic: true });
-    setStatus('AUDITION STOPPED');
     return;
   }
 
@@ -3132,8 +4058,6 @@ async function auditionVoice(target, { customSpeaker = '' } = {}) {
   updatePreviewButtonsUI();
 
   const hostId = target === '__custom__' ? appState.activeHost?.id || 'luyunzhou' : target;
-  const hostObj = resolveHostById(hostId);
-  setStatus(`AUDITION · ${target === '__custom__' ? 'CUSTOM' : hostObj?.shortLabel || hostId}`);
 
   try {
     const payload = { persona: hostId };
@@ -3152,12 +4076,11 @@ async function auditionVoice(target, { customSpeaker = '' } = {}) {
     previewAudio.onended = () => {
       if (reqSeq !== previewRequestSeq) return;
       stopVoicePreview({ restoreMusic: true });
-      setStatus('ON AIR');
     };
     previewAudio.onerror = () => {
       if (reqSeq !== previewRequestSeq) return;
       stopVoicePreview({ restoreMusic: true });
-      setStatus('PREVIEW ERROR');
+      setStatus('音色试听失败', { error: true });
     };
 
     duckMusicSmooth();
@@ -3169,7 +4092,7 @@ async function auditionVoice(target, { customSpeaker = '' } = {}) {
   } catch {
     if (reqSeq !== previewRequestSeq) return;
     stopVoicePreview({ restoreMusic: true });
-    setStatus('PREVIEW ERROR');
+    setStatus('音色试听失败', { error: true });
   }
 }
 
@@ -3184,7 +4107,7 @@ function renderHostRosterGrid(container, { language, pinnedHost, onSelectPinned 
     <div class="persona-card full-span ${isAuto ? 'selected' : ''}" role="button" tabindex="0" data-host-pick="">
       <div class="persona-card-head">
         <div class="persona-card-title">自动随机轮班（推荐）</div>
-        <span class="persona-pin-tag">${isAuto ? '● AUTO ROTATION' : '点击切回轮班'}</span>
+        <span class="persona-pin-tag">${isAuto ? '● 自动轮班' : '点击切回轮班'}</span>
       </div>
       <div class="persona-card-sub">
         ${
@@ -3239,15 +4162,15 @@ function renderHostRosterGrid(container, { language, pinnedHost, onSelectPinned 
 // --- 3-Tab Listener DNA Editor & Streamlined CONSOLE ---
 const DNA_TAB_META = {
   taste: {
-    label: '音乐品味档案（taste.md · 可直接微调）',
+    label: '品味档案（可直接微调）',
     placeholder: '扫码登录并点击「蒸馏品味」，AI 会自动分析你的网易云红心与歌单生成品味档案。',
   },
   routines: {
-    label: '作息节律档案（routines.md · 分时段选曲与播报节奏）',
+    label: '作息节律（分时段选曲与播报节奏）',
     placeholder: '定义清晨 / 专注 / 午后 / 通勤 / 夜晚 / 深夜的音乐偏好与电台氛围。',
   },
   moodRules: {
-    label: '情绪规则档案（mood-rules.md · 情绪与场景映射规则）',
+    label: '情绪规则（情绪与场景映射规则）',
     placeholder: '定义「累了」「专注」「微醺」「夜驾」「下雨天」等关键词对应的风格与边界。',
   },
 };
@@ -3303,7 +4226,7 @@ function renderConsoleLanguageAndHosts() {
         patch.persona = nextPinned;
       }
       scheduleSettingsPersist(patch);
-      setStatus(nextPinned ? `PINNED · ${resolveHostById(nextPinned)?.shortLabel || nextPinned}` : 'HOST · AUTO ROTATION');
+      setStatus(nextPinned ? `已固定主播 · ${resolveHostById(nextPinned)?.shortLabel || nextPinned}` : '已切换为自动轮班');
     },
   });
 }
@@ -3333,7 +4256,7 @@ $('previewCustomSpeakerBtn')?.addEventListener('click', (e) => {
   const customId = ($('customSpeakerInput')?.value || '').trim();
   if (!customId) {
     $('customSpeakerInput')?.focus();
-    setStatus('ENTER CUSTOM SPEAKER ID');
+    setStatus('请先填写自定义音色 ID');
     return;
   }
   auditionVoice('__custom__', { customSpeaker: customId });
@@ -3348,9 +4271,8 @@ async function updateCityWeather(city, { statusEl = null, buttonEl = null } = {}
   const origLabel = buttonEl ? buttonEl.textContent : '';
   if (buttonEl) {
     buttonEl.disabled = true;
-    buttonEl.textContent = '获取中...';
+    buttonEl.textContent = '获取中…';
   }
-  setStatus(`WEATHER · ${cleanCity}`);
 
   try {
     const res = await fetch('/api/location', {
@@ -3374,11 +4296,11 @@ async function updateCityWeather(city, { statusEl = null, buttonEl = null } = {}
 
     renderWeatherStrip();
     syncWeatherFx();
-    setStatus('WEATHER UPDATED');
+    setStatus(`已更新 ${appState.settings.city} 实况天气`);
     return data;
   } catch (err) {
     if (statusEl) statusEl.textContent = `获取失败：${err.message}`;
-    setStatus('WEATHER ERROR');
+    setStatus(`天气获取失败：${err.message}`, { error: true });
     return null;
   } finally {
     if (buttonEl) {
@@ -3416,10 +4338,30 @@ $('weatherFxToggle')?.addEventListener('change', () => {
   scheduleSettingsPersist({ weatherFxEnabled: enabled });
 });
 
+function syncDesktopClosePrefs() {
+  const exit = Boolean(appState.settings.exitOnClose);
+  window.chrisDesktop?.setExitOnClose?.(exit);
+  const closeBtn = $('winCloseBtn');
+  if (closeBtn) {
+    const label = exit ? '退出 ChrisFM' : '收起到系统托盘';
+    closeBtn.title = label;
+    closeBtn.setAttribute('aria-label', label);
+  }
+}
+
+$('exitOnCloseToggle')?.addEventListener('change', () => {
+  const exitOnClose = Boolean($('exitOnCloseToggle').checked);
+  appState.settings.exitOnClose = exitOnClose;
+  syncDesktopClosePrefs();
+  scheduleSettingsPersist({ exitOnClose });
+});
+
 function switchProfileTab(tab) {
   const isProfile = tab === 'profile';
   document.querySelectorAll('[data-profile-tab]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.profileTab === tab);
+    const active = b.dataset.profileTab === tab;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', String(active));
   });
   $('profileTabView')?.classList.toggle('hidden', !isProfile);
   $('consoleTabView')?.classList.toggle('hidden', isProfile);
@@ -3446,6 +4388,7 @@ function openProfileModal(defaultTab = 'profile', { focusId = '' } = {}) {
   if ($('ttsToggle')) $('ttsToggle').checked = appState.settings.ttsEnabled !== false;
   if ($('callerVoiceToggle')) $('callerVoiceToggle').checked = Boolean(appState.settings.callerVoiceEnabled);
   if ($('weatherFxToggle')) $('weatherFxToggle').checked = appState.settings.weatherFxEnabled !== false;
+  if ($('exitOnCloseToggle')) $('exitOnCloseToggle').checked = Boolean(appState.settings.exitOnClose);
 
   appState.consoleLang = normalizeHostLang(appState.settings.djLanguage || 'zh');
   appState.consolePinnedHost = appState.settings.pinnedHost || '';
@@ -3463,11 +4406,8 @@ function openProfileModal(defaultTab = 'profile', { focusId = '' } = {}) {
   switchDnaTab(appState.activeDnaTab, { saveCurrent: false });
   refreshProfileCardView();
 
-  openModal('profileModal');
   switchProfileTab(defaultTab);
-  if (focusId && $(focusId)) {
-    setTimeout(() => $(focusId)?.focus(), 60);
-  }
+  openModal('profileModal', { focusId });
 }
 
 document.querySelectorAll('[data-profile-tab]').forEach((btn) => {
@@ -3475,10 +4415,7 @@ document.querySelectorAll('[data-profile-tab]').forEach((btn) => {
 });
 
 $('openProfileBtn')?.addEventListener('click', () => openProfileModal('profile'));
-$('activeHostBadge')?.addEventListener('click', () => openProfileModal('console'));
 $('weatherStrip')?.addEventListener('click', () => openProfileModal('console', { focusId: 'cityInput' }));
-$('quickConsoleBtn')?.addEventListener('click', () => openProfileModal('console'));
-$('goConsoleBtn')?.addEventListener('click', () => switchProfileTab('console'));
 
 $('saveSettingsBtn')?.addEventListener('click', async () => {
   clearPendingSettingsPersist();
@@ -3498,6 +4435,7 @@ $('saveSettingsBtn')?.addEventListener('click', async () => {
   const callerVoiceEnabled = Boolean($('callerVoiceToggle')?.checked);
   const weatherFxEnabled = $('weatherFxToggle')?.checked !== false;
   const weatherFxOverride = $('weatherFxOverrideSelect')?.value || 'auto';
+  const exitOnClose = Boolean($('exitOnCloseToggle')?.checked);
   const musicVolume = clampPct($('musicVolSlider')?.value ?? appState.settings.musicVolume, 80);
   const djVolume = clampPct($('djVolSlider')?.value ?? appState.settings.djVolume, 92);
   const customSpeaker = ($('customSpeakerInput')?.value || '').trim();
@@ -3516,6 +4454,7 @@ $('saveSettingsBtn')?.addEventListener('click', async () => {
     callerVoiceEnabled,
     weatherFxEnabled,
     weatherFxOverride,
+    exitOnClose,
     musicVolume,
     djVolume,
     customSpeaker,
@@ -3559,7 +4498,7 @@ $('saveSettingsBtn')?.addEventListener('click', async () => {
   }
   await loadState({ bootAutoStart: false });
   closeModal('profileModal');
-  setStatus('SETTINGS SAVED');
+  setStatus('设置已保存');
 });
 
 $('clearChatBtn')?.addEventListener('click', async () => {
@@ -3649,10 +4588,10 @@ function renderOnboardingSummary() {
     : '轮班模式：自动随机轮班';
 
   box.innerHTML = `
-    <div>LISTENER : ${escapeHtml(callName)}</div>
-    <div>LOCATION : ${escapeHtml(city)} (${escapeHtml(weatherTxt)})</div>
-    <div>CHANNEL  : ${escapeHtml(langTxt)}</div>
-    <div>ON DUTY  : ${escapeHtml(hostTxt)}</div>
+    <div>称呼：${escapeHtml(callName)}</div>
+    <div>城市：${escapeHtml(city)}（${escapeHtml(weatherTxt)}）</div>
+    <div>频道：${escapeHtml(langTxt)}</div>
+    <div>主播：${escapeHtml(hostTxt)}</div>
   `;
 }
 
@@ -3801,8 +4740,7 @@ $('obCompleteBtn')?.addEventListener('click', async () => {
     await loadState({ bootAutoStart: false });
     await startRadioStation({ auto: false });
   } catch (err) {
-    setStatus('ONBOARDING ERROR');
-    alert(`初始化失败：${err.message}`);
+    setStatus(`初始化失败：${err.message}`, { error: true });
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -3822,7 +4760,7 @@ function renderPlan() {
       '<p class="qr-hint">点击右上角按钮，AI 会按你今天的时段（清晨/工作/午后/深夜）排出一整天的歌单与开场词。</p>';
     return;
   }
-  if ($('planDateLabel')) $('planDateLabel').textContent = `${plan.date} · ${plan.slots.length} SLOTS`;
+  if ($('planDateLabel')) $('planDateLabel').textContent = `${plan.date} · ${plan.slots.length} 个时段`;
   content.innerHTML = plan.slots
     .map(
       (slot) => `
@@ -3836,13 +4774,14 @@ function renderPlan() {
           ${(slot.tracks || [])
             .map(
               (t) => `
-              <div class="track-tile" data-plan-track='${escapeHtml(JSON.stringify(t))}'>
-                <span class="tile-icon">▶</span>
-                <div class="tile-info">
-                  <div class="tile-name">${escapeHtml(t.name)}</div>
-                  <div class="tile-artist">${escapeHtml(t.artist)}${t.reason ? ' · ' + escapeHtml(t.reason) : ''}</div>
-                </div>
-              </div>`
+              <button type="button" class="track-tile" data-plan-track='${escapeHtml(JSON.stringify(t))}'>
+                <span class="tile-icon" aria-hidden="true">·</span>
+                <span class="tile-info">
+                  <span class="tile-name">${escapeHtml(t.name)}</span>
+                  <span class="tile-artist">${escapeHtml(t.artist)}${t.reason ? ' · ' + escapeHtml(t.reason) : ''}</span>
+                </span>
+                <span class="tile-cue" aria-hidden="true">[▸]</span>
+              </button>`
             )
             .join('')}
         </div>
@@ -3854,7 +4793,7 @@ function renderPlan() {
     el.addEventListener('click', () => {
       try {
         const track = JSON.parse(el.dataset.planTrack);
-        enqueueAndPlay([track], true);
+        playOrJumpTrack(track);
         closeModal('planModal');
       } catch {}
     });
@@ -3870,9 +4809,9 @@ $('generatePlanBtn')?.addEventListener('click', async () => {
   const btn = $('generatePlanBtn');
   if (btn) {
     btn.disabled = true;
-    btn.textContent = '策展中...';
+    btn.textContent = '策展中…';
   }
-  setStatus('CURATING PLAN');
+  setStatus('正在生成今日节目单…');
   try {
     const res = await fetch('/api/plan/generate', { method: 'POST' });
     const data = await res.json();
@@ -3881,15 +4820,14 @@ $('generatePlanBtn')?.addEventListener('click', async () => {
     renderPlan();
     if (data.plan?.greeting) {
       playDjVoice(data.plan.ttsUrl, data.plan.greeting, '今日策展开场', {
-        openOverlay: true,
+        openOverlay: false,
         segmentTitle: '今日电台节目单',
         segmentType: 'station_id',
       });
     }
-    setStatus('PLAN READY');
+    setStatus('今日节目单已就绪');
   } catch (err) {
-    setStatus('PLAN ERROR');
-    alert(`策展失败：${err.message}`);
+    setStatus(`策展失败：${err.message}`, { error: true });
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -3918,7 +4856,7 @@ function initDesktopBridge() {
         const pinned = await window.chrisDesktop.togglePin?.();
         pinBtn.classList.toggle('pinned', Boolean(pinned));
         pinBtn.setAttribute('aria-pressed', String(Boolean(pinned)));
-        setStatus(pinned ? 'PINNED ON TOP' : 'UNPINNED');
+        setStatus(pinned ? '已置顶窗口' : '已取消置顶');
       } catch {}
     });
   }
@@ -3939,10 +4877,10 @@ function initDesktopBridge() {
 }
 
 // --- Bootstrap ---
-function initAvatars() {
-  if ($('headerDjAvatar')) $('headerDjAvatar').src = DJ_AVATAR_URI;
-  if ($('bcAvatar')) $('bcAvatar').src = DJ_AVATAR_URI;
-  if ($('profileDjAvatar')) $('profileDjAvatar').src = DJ_AVATAR_URI;
+function initAvatars(theme = appState.settings.theme || 'dark') {
+  const src = theme === 'light' ? DJ_AVATAR_URI_LIGHT : DJ_AVATAR_URI;
+  if ($('headerDjAvatar')) $('headerDjAvatar').src = src;
+  if ($('profileDjAvatar')) $('profileDjAvatar').src = src;
 }
 
 async function loadState({ bootAutoStart = true } = {}) {
@@ -4006,6 +4944,7 @@ async function loadState({ bootAutoStart = true } = {}) {
     applyTheme(appState.settings.theme || 'dark');
     applyMusicVolume(appState.settings.musicVolume ?? 80, { persist: false });
     applyDjVolume(appState.settings.djVolume ?? 92, { persist: false });
+    syncDesktopClosePrefs();
     renderAllWordmarks();
     renderWeatherStrip();
     syncWeatherFx();
@@ -4017,28 +4956,47 @@ async function loadState({ bootAutoStart = true } = {}) {
       moodPad.setCoord(mx, my, { silent: true });
       handleMoodPreview(moodPad.getMood());
     }
-    syncHardwareWidgets();
 
-    if ($('footerLeft')) $('footerLeft').textContent = `${radioName.toUpperCase()} · NETEASE`;
     document.title = `${radioName} · 私人 AI 网易云电台`;
 
     if (appState.user) {
+      const authLabel = `已登录 · ${appState.user.nickname} · 点击打开设置`;
       if ($('authBtnText')) $('authBtnText').textContent = appState.user.nickname;
-      $('authDot')?.classList.remove('hidden');
+      if ($('authBtn')) {
+        $('authBtn').title = authLabel;
+        $('authBtn').setAttribute('aria-label', authLabel);
+      }
+      const authAvatar = $('authAvatar');
+      if (authAvatar) {
+        if (appState.user.avatarUrl) {
+          authAvatar.onerror = () => authAvatar.classList.add('hidden');
+          authAvatar.src = appState.user.avatarUrl;
+          authAvatar.classList.remove('hidden');
+        } else {
+          authAvatar.classList.add('hidden');
+        }
+      }
+      $('consoleLoginBtn')?.classList.add('hidden');
       $('logoutBtn')?.classList.remove('hidden');
       if ($('systemStrip')) {
-        $('systemStrip').textContent = `Connected to ${radioName} · ${appState.user.nickname}（${appState.stats.songs} 首歌）`;
+        $('systemStrip').textContent = `${(/^chrisfm$/i.test(radioName) ? 'CHRIS.FM' : radioName.toUpperCase())} // ${appState.user.nickname}（${appState.stats.songs} 首歌）`;
       }
       if ($('modalLibSummary')) {
         $('modalLibSummary').textContent = `当前账号：${appState.user.nickname}（${appState.stats.playlists} 个歌单 / ${appState.stats.songs} 首歌）`;
       }
     } else {
-      if ($('authBtnText')) $('authBtnText').textContent = 'LOGIN';
-      $('authDot')?.classList.add('hidden');
+      const authLabel = '未登录 · 点击打开设置';
+      if ($('authBtnText')) $('authBtnText').textContent = '未登录';
+      if ($('authBtn')) {
+        $('authBtn').title = authLabel;
+        $('authBtn').setAttribute('aria-label', authLabel);
+      }
+      $('authAvatar')?.classList.add('hidden');
+      $('consoleLoginBtn')?.classList.remove('hidden');
       $('logoutBtn')?.classList.add('hidden');
-      if ($('systemStrip')) $('systemStrip').textContent = `Connected to ${radioName} · 未登录网易云`;
+      if ($('systemStrip')) $('systemStrip').textContent = `${(/^chrisfm$/i.test(radioName) ? 'CHRIS.FM' : radioName.toUpperCase())} // 未登录网易云`;
       if ($('modalLibSummary')) {
-        $('modalLibSummary').textContent = '尚未登录网易云音乐，点击右上角「LOGIN」同步歌单';
+        $('modalLibSummary').textContent = '尚未登录网易云音乐，可点击右侧按钮扫码同步歌单';
       }
     }
 
@@ -4062,6 +5020,7 @@ async function loadState({ bootAutoStart = true } = {}) {
     renderQueue();
     renderMessages();
     updateHistoryBadges();
+    renderStation();
 
     // First-launch onboarding OR auto-start on enter
     if (bootAutoStart) {
@@ -4072,12 +5031,13 @@ async function loadState({ bootAutoStart = true } = {}) {
       }
     }
   } catch {
-    setStatus('OFFLINE · RETRYING');
+    setStatus('连接断开，正在重连…', { error: true });
   }
 }
 
 initDesktopBridge();
 initAvatars();
 setHistoryOpen(false);
+renderStation();
 connectEvents();
 loadState({ bootAutoStart: true });

@@ -235,6 +235,8 @@ app.post('/api/settings', (req, res) => {
     'customSpeaker',
     'theme',
     'moodCoord',
+    'exitOnClose',
+    'closeToTrayTipShown',
   ];
   const prev = state.getSettings();
   const patch = {};

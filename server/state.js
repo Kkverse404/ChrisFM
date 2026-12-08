@@ -57,6 +57,8 @@ const DEFAULT_SETTINGS = {
   customSpeaker: '',
   theme: 'dark',
   moodCoord: { x: 0, y: 0 },
+  exitOnClose: false,
+  closeToTrayTipShown: false,
 };
 
 const DEFAULT_ROUTINES = `# 作息节律
@@ -190,6 +192,12 @@ function normalizeSettings(raw = {}) {
     customSpeaker,
     theme: raw.theme === 'light' ? 'light' : 'dark',
     moodCoord: normalizeMoodCoord(raw.moodCoord),
+    exitOnClose:
+      raw.exitOnClose !== undefined ? Boolean(raw.exitOnClose) : DEFAULT_SETTINGS.exitOnClose,
+    closeToTrayTipShown:
+      raw.closeToTrayTipShown !== undefined
+        ? Boolean(raw.closeToTrayTipShown)
+        : DEFAULT_SETTINGS.closeToTrayTipShown,
   };
 }
 

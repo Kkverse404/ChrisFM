@@ -818,6 +818,9 @@ async function runTests() {
   });
 
   console.log(`\nAll ${passed} radio-core tests passed!`);
+
+  const { runEgmGuards } = require('./ui-egm-guards.test.js');
+  await runEgmGuards();
 }
 
 runTests().catch((err) => {

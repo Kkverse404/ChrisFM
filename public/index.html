@@ -7,36 +7,39 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='2' y='2' width='60' height='60' rx='14' fill='%23141518' stroke='%232c2f36' stroke-width='2.5'/%3E%3Ccircle cx='49' cy='15' r='3.5' fill='%23e59a3c'/%3E%3Crect x='14' y='30' width='5' height='14' rx='2.5' fill='%233eb89a'/%3E%3Crect x='22' y='22' width='5' height='26' rx='2.5' fill='%2356cfb0'/%3E%3Crect x='30' y='16' width='5' height='36' rx='2.5' fill='%233eb89a'/%3E%3Crect x='38' y='24' width='5' height='22' rx='2.5' fill='%23e59a3c'/%3E%3Crect x='46' y='31' width='5' height='12' rx='2.5' fill='%23f2b45e'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
 </head>
-<body>
+<body data-music="paused" data-voice="idle" data-phase="idle">
   <div class="chassis" id="chassis">
     <!-- Top Header Strip -->
     <header class="topbar">
       <div class="topbar-left">
-        <button class="brand-btn" id="openProfileBtn" type="button" title="打开 DJ 名片与电台控制台">
+        <button class="brand-btn" id="openProfileBtn" type="button" title="DJ 名片">
           <span class="dj-avatar-ring" id="headerDjAvatarWrap">
             <img class="dj-avatar" id="headerDjAvatar" alt="DJ" />
           </span>
-          <span class="brand-wordmark" id="brandWordmark" aria-label="ChrisFM"></span>
+          <span class="brand-wordmark" id="brandWordmark" aria-label="ChrisFM">CHRIS.FM</span>
         </button>
-        <button class="host-badge-btn" id="activeHostBadge" type="button" title="当前当班主播 · 点击切换语种或固定主播">
-          <span class="host-badge-prefix">当班:</span>
-          <span id="activeHostName">陆云舟</span>
-        </button>
+        <span class="topbar-live-pill" aria-hidden="true">
+          <span class="live-signal-dot"></span>
+          <span class="topbar-live-label">ON AIR</span>
+        </span>
+        <span class="topbar-clock" id="topbarClock" aria-label="当前时间">00:00</span>
       </div>
 
       <div class="topbar-actions">
-        <button class="cap-btn" id="miniModeBtn" type="button" title="切换悬浮迷你硬件条">MINI</button>
-        <button class="cap-btn" id="planBtn" type="button" title="今日电台节目单">PLAN</button>
-        <button class="cap-btn" id="authBtn" type="button" title="网易云扫码登录">
-          <span class="auth-dot hidden" id="authDot"></span>
-          <span id="authBtnText">LOGIN</span>
+        <button class="cap-btn bracket-btn" id="miniModeBtn" type="button" title="切换悬浮迷你小窗">MINI</button>
+        <button class="cap-btn bracket-btn" id="planBtn" type="button" title="今日电台节目单">PLAN</button>
+        <button class="cap-btn bracket-btn auth-chip" id="authBtn" type="button" title="未登录 · 点击打开设置" aria-label="未登录 · 点击打开设置">
+          <img class="auth-avatar hidden" id="authAvatar" alt="" />
+          <span id="authBtnText">未登录</span>
+          <span class="auth-gear" aria-hidden="true">⚙</span>
         </button>
         <div class="theme-switch" role="group" aria-label="深浅色切换">
           <button class="theme-opt active" type="button" data-theme-set="dark">DARK</button>
+          <span class="theme-sep" aria-hidden="true">|</span>
           <button class="theme-opt" type="button" data-theme-set="light">LIGHT</button>
         </div>
         <div class="desktop-win-controls" id="desktopWinControls" aria-label="窗口控制">
-          <button class="win-ctrl-btn" id="winPinBtn" type="button" title="窗口置顶 (Always on Top)" aria-label="窗口置顶" aria-pressed="false">
+          <button class="win-ctrl-btn" id="winPinBtn" type="button" title="窗口置顶" aria-label="窗口置顶" aria-pressed="false">
             <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
               <path d="M5.5 2.5h5l-.8 4.2 2.1 2.1v1.2H4.2V8.8l2.1-2.1-.8-4.2z"/>
               <path d="M8 10v4"/>
@@ -48,25 +51,28 @@
       </div>
     </header>
 
-    <!-- Recessed OLED Dot-Matrix Clock Window with Weather FX Canvas -->
-    <section class="clock-window" id="clockWindow">
-      <canvas id="weatherFxCanvas" class="weather-fx-canvas" aria-hidden="true"></canvas>
+    <!-- Blueprint Hairline Grid Clock Window with ASCII Weather FX Canvas -->
+    <section class="clock-window ascii-section" id="clockWindow" data-section="01 CLOCK">
+      <div class="clock-bg-clip" aria-hidden="true">
+        <canvas id="weatherFxCanvas" class="weather-fx-canvas" aria-hidden="true"></canvas>
+      </div>
       <div class="clock-foreground">
         <div class="dot-clock" id="dotClock" aria-label="当前时间"></div>
         <div class="clock-meta">
           <div class="clock-date-line">
             <span class="clock-weekday" id="clockWeekday">周一</span>
-            <span class="clock-date-sep" aria-hidden="true">·</span>
+            <span class="clock-date-sep" aria-hidden="true">//</span>
             <span class="clock-date" id="clockDate">07 DEC 2026</span>
           </div>
-          <button class="weather-strip" id="weatherStrip" type="button" title="点击编辑所在城市与实时天气">
+          <button class="weather-strip" id="weatherStrip" type="button" title="编辑所在城市与实时天气">
             <span class="weather-strip-icon" id="weatherStripIcon">◌</span>
-            <span class="weather-strip-text" id="weatherStripText">点击设置城市 · 获取实况天气</span>
+            <span class="weather-strip-text" id="weatherStripText">点击设置城市 ┊ 获取实况天气</span>
+            <span class="weather-strip-edit" aria-hidden="true">[✎]</span>
           </button>
           <div class="on-air-row">
-            <span class="on-air-indicator">
-              <span class="live-dot" id="liveDot"></span>
-              <span class="on-air-text" id="onAirStatus">ON AIR</span>
+            <span class="on-air-status-wrap">
+              <span class="on-air-dot" aria-hidden="true"></span>
+              <span class="on-air-text" id="onAirStatus" role="status">已暂停</span>
             </span>
             <button class="start-station-btn" id="startStationBtn" type="button" title="一键调频开播私人电台">▶ 开播</button>
           </div>
@@ -74,76 +80,82 @@
       </div>
     </section>
 
-    <!-- Recessed Darkroom Studio Bay: Dot-Matrix Cover + 2D Mood Coordinate Pad -->
-    <section class="studio-bay" id="studioBay" aria-label="点阵专辑封面与情绪坐标盘">
-      <div class="bay-module cover-matrix-bay">
-        <div class="bay-head">
-          <span class="bay-label">COVER · MATRIX</span>
-          <span class="bay-sig-dot" id="coverMatrixDot" aria-hidden="true"></span>
-        </div>
-        <div class="cover-matrix-frame" id="coverMatrixFrame" title="鼠标扫过可微光呼吸">
-          <canvas id="coverMatrixCanvas" class="cover-matrix-canvas" width="132" height="132" aria-label="实时点阵微光专辑封面"></canvas>
+    <!-- Flattened ASCII Studio Bay: Direct 1px Vertical Divider (No Nested Card Boxes) -->
+    <section class="studio-bay ascii-section" id="studioBay" data-section="02 STUDIO" aria-label="专辑封面与情绪调频">
+      <div class="cover-matrix-bay">
+        <div class="cover-matrix-frame" id="coverMatrixFrame">
+          <span class="frame-corner tl" aria-hidden="true">+</span>
+          <span class="frame-corner tr" aria-hidden="true">+</span>
+          <span class="frame-corner bl" aria-hidden="true">+</span>
+          <span class="frame-corner br" aria-hidden="true">+</span>
+          <canvas id="coverMatrixCanvas" class="cover-matrix-canvas" width="132" height="132" aria-label="当前曲目 ASCII 封面"></canvas>
         </div>
       </div>
 
-      <div class="bay-module mood-pad-bay">
+      <div class="mood-pad-bay">
         <div class="bay-head">
-          <span class="bay-label">MOOD · XY</span>
-          <span class="mood-pad-readout" id="moodPadReadout">此刻平衡</span>
+          <div class="mood-head-left">
+            <span class="bay-label" id="moodPadLabel">MOOD //</span>
+            <span class="mood-pad-readout" id="moodPadReadout">此刻平衡</span>
+          </div>
+          <span class="mood-coord-readout" id="moodCoordReadout" aria-hidden="true">X:+0.00 Y:+0.00</span>
         </div>
         <div class="mood-pad-stage" id="moodPadStage">
-          <span class="mood-axis axis-top" data-axis="top">呐喊 · 律动</span>
-          <span class="mood-axis axis-bottom" data-axis="bottom">静心 · 留白</span>
-          <span class="mood-axis axis-left" data-axis="left">微醺</span>
-          <span class="mood-axis axis-right" data-axis="right">夜驾</span>
+          <div class="mood-quad-row top" aria-hidden="true">
+            <span class="mood-quad" data-quad="surge">暗涌宣泄</span>
+            <span class="mood-quad" data-quad="drive">律动夜驾</span>
+          </div>
           <canvas
             id="moodPadCanvas"
             class="mood-pad-canvas"
             width="280"
-            height="104"
+            height="118"
             tabindex="0"
             role="application"
-            aria-label="二维点阵情绪坐标盘，拖拽或方向键调整电台氛围，双击归中"
+            aria-labelledby="moodPadLabel"
+            aria-describedby="moodPadCaption"
           ></canvas>
+          <div class="mood-quad-row bottom" aria-hidden="true">
+            <span class="mood-quad" data-quad="tipsy">深夜微醺</span>
+            <span class="mood-quad" data-quad="zen">清透留白</span>
+          </div>
         </div>
+        <p class="mood-pad-caption" id="moodPadCaption">拖动选择氛围 · 松手后下一首生效</p>
       </div>
     </section>
 
-    <!-- Flush Precision Transport Deck -->
-    <section class="transport-deck">
+    <!-- Precision ASCII Transport Deck -->
+    <section class="transport-deck ascii-section" data-section="03 DECK">
       <div class="deck-row">
         <div class="deck-track">
-          <div class="mini-eq" id="miniEq" aria-hidden="true">
-            <span></span><span></span><span></span><span></span>
-          </div>
+          <div class="mini-eq" id="miniEq" aria-hidden="true">▯▯▯</div>
           <div class="deck-meta">
             <div class="deck-title" id="trackTitle">等待调频或点击「▶ 开播」</div>
-            <div class="deck-sub" id="trackArtist">READY · NETEASE</div>
+            <div class="deck-sub" id="trackArtist">网易云 · 待机</div>
           </div>
         </div>
 
         <div class="deck-controls">
-          <button class="round-btn" id="prevBtn" type="button" title="上一首" aria-label="上一首">
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M3 3h1.6v10H3V3zm2.6 5 7.4 4.5v-9L5.6 8z"/></svg>
-          </button>
-          <button class="round-btn primary" id="playPauseBtn" type="button" title="播放 / 暂停" aria-label="播放或暂停">
-            <svg id="playIcon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4.5 3.2 12.8 8l-8.3 4.8V3.2z"/></svg>
-            <svg id="pauseIcon" class="hidden" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4 3h2.8v10H4V3zm5.2 0H12v10H9.2V3z"/></svg>
-          </button>
-          <button class="round-btn" id="nextBtn" type="button" title="下一首" aria-label="下一首">
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M11.4 3H13v10h-1.6V3zM3 3.5l7.4 4.5L3 12.5v-9z"/></svg>
-          </button>
-          <button class="round-btn" id="stopBtn" type="button" title="停止" aria-label="停止">
-            <svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor"><rect x="3.5" y="3.5" width="9" height="9" rx="1.2"/></svg>
-          </button>
-          <button class="round-btn fav-btn" id="favBtn" type="button" title="收藏当前曲目" aria-label="收藏">
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 13.4s-5-3.2-5-6.9A3 3 0 0 1 8 4.4a3 3 0 0 1 5 2.1c0 3.7-5 6.9-5 6.9z"/></svg>
-          </button>
-          <button class="cap-btn compact" id="queueToggleBtn" type="button">LIST</button>
-          <button class="cap-btn compact" id="favToggleBtn" type="button">FAV</button>
-          <div class="vol-wrap">
-            <span class="vol-label">VOL</span>
-            <input type="range" id="volBar" min="0" max="100" value="80" aria-label="音量" />
+          <div class="deck-transport">
+            <button class="round-btn" id="prevBtn" type="button" title="上一首（播放超过 3 秒时重播本曲）" aria-label="上一首">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M3 3h1.6v10H3V3zm2.6 5 7.4 4.5v-9L5.6 8z"/></svg>
+            </button>
+            <button class="round-btn primary" id="playPauseBtn" type="button" title="播放 / 暂停（空格）" aria-label="播放或暂停">
+              <svg id="playIcon" viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M4.5 3.2 12.8 8l-8.3 4.8V3.2z"/></svg>
+              <svg id="pauseIcon" class="hidden" viewBox="0 0 16 16" width="13" height="13" fill="currentColor"><path d="M4 3h2.8v10H4V3zm5.2 0H12v10H9.2V3z"/></svg>
+            </button>
+            <button class="round-btn" id="nextBtn" type="button" title="下一首（Shift+→）" aria-label="下一首">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M11.4 3H13v10h-1.6V3zM3 3.5l7.4 4.5L3 12.5v-9z"/></svg>
+            </button>
+          </div>
+          <div class="deck-aux">
+            <button class="round-btn fav-btn" id="favBtn" type="button" title="收藏当前曲目" aria-label="收藏当前曲目" aria-pressed="false">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 13.4s-5-3.2-5-6.9A3 3 0 0 1 8 4.4a3 3 0 0 1 5 2.1c0 3.7-5 6.9-5 6.9z"/></svg>
+            </button>
+            <div class="vol-wrap">
+              <span class="vol-label" aria-hidden="true">VOL</span>
+              <input type="range" id="volBar" min="0" max="100" value="80" aria-label="音乐音量" />
+            </div>
           </div>
         </div>
       </div>
@@ -158,7 +170,7 @@
             height="42"
             tabindex="0"
             role="slider"
-            aria-label="音频波形进度与尾奏主播切入刻度"
+            aria-label="播放进度与尾奏主播串场标记"
             aria-valuemin="0"
             aria-valuemax="100"
             aria-valuenow="0"
@@ -167,28 +179,35 @@
         <span class="mono-time right" id="durTime">0:00</span>
       </div>
 
-      <div class="queue-strip">
-        <button class="queue-strip-btn" id="queueStripBtn" type="button">
-          <span class="queue-strip-left" id="queueDrawerTitle">QUEUE</span>
-          <span class="queue-strip-right"><span id="queueCount">0</span> TRACKS</span>
+      <div class="queue-strip ascii-section" data-section="04 QUEUE">
+        <button class="queue-strip-btn" id="queueStripBtn" type="button" aria-expanded="false" aria-controls="queueDrawer">
+          <span class="queue-strip-left">即将播放</span>
+          <span class="queue-strip-right"><span id="queueCount">0</span> 首<span class="queue-expand-hint" id="queueExpandHint"> · 全部</span> <span class="queue-caret" id="queueCaret" aria-hidden="true">▾</span></span>
         </button>
+        <ol class="queue-peek" id="queuePeek" aria-label="接下来"></ol>
         <div class="queue-drawer hidden" id="queueDrawer">
+          <div class="drawer-tabs" role="tablist" aria-label="队列与收藏">
+            <button class="drawer-tab active" type="button" role="tab" aria-selected="true" data-drawer-tab="queue">队列</button>
+            <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-drawer-tab="fav">收藏</button>
+          </div>
           <div class="queue-empty" id="queueEmpty">队列为空，点击「▶ 开播」或跟主播说一句想听什么</div>
           <ul class="queue-list" id="queueList"></ul>
+          <div class="queue-footer hidden" id="queueFooter" aria-hidden="true"></div>
         </div>
       </div>
     </section>
 
-    <!-- Minimalist Console: Collapsible History Drawer + Compact On-Air Strip + Hotline Input -->
-    <section class="console-section" id="consoleSection">
-      <!-- Expandable Full Chat History Drawer (COLLAPSED BY DEFAULT) -->
+    <!-- ASCII Broadcast Log + 2-Line Teletype Strip + Prompt Input -->
+    <section class="console-section ascii-section" id="consoleSection" data-section="05 ON-AIR">
+      <!-- Expandable Broadcast Log Drawer (COLLAPSED BY DEFAULT) -->
       <div class="chat-history-drawer collapsed" id="chatHistoryDrawer" aria-hidden="true">
         <div class="history-drawer-head">
-          <span class="history-head-label">HOTLINE LOG · 对话与点歌记录</span>
-          <button class="history-close-btn" id="collapseHistoryBtn" type="button" title="收起历史对话">收起 ✕</button>
+          <span class="history-head-label" id="historyHeadLabel">对话 0 条</span>
+          <span class="history-mood-readout" id="historyMoodReadout" title="当前情绪调频">此刻平衡</span>
+          <button class="history-close-btn bracket-btn" id="collapseHistoryBtn" type="button" title="收起历史对话（H）">收起 ×</button>
         </div>
         <div class="chat-stream" id="chatMessages">
-          <div class="system-strip" id="systemStrip">Connected to ChrisFM · 网易云已连接</div>
+          <div class="system-strip" id="systemStrip">CHRIS.FM // 网易云已连接</div>
           <div class="welcome-block" id="welcomeBlock">
             <p class="welcome-line">把你的网易云歌单蒸馏成 24 小时私人电台。</p>
             <div class="quick-chips">
@@ -201,71 +220,86 @@
         </div>
       </div>
 
-      <!-- Compact Live On-Air Strip (directly above bottom input bar) -->
+      <!-- Fixed 2-Line Full-Width ASCII Teletype On-Air Strip -->
       <div class="live-onair-strip" id="liveOnAirStrip">
-        <button class="live-strip-main" id="liveTickerBtn" type="button" title="点击展开播报卡或对话历史">
-          <span class="live-dot" id="liveStripDot"></span>
-          <span class="live-strip-host" id="liveStripHost">陆云舟</span>
-          <span class="live-strip-ticker" id="liveStripTicker">调频待机中 · 点击「▶ 开播」或给当班主播发一条热线</span>
-        </button>
+        <div class="live-strip-header">
+          <button class="live-strip-prefix-btn" id="liveTickerBtn" type="button" title="展开 / 收起对话历史（H）" aria-controls="chatHistoryDrawer" aria-expanded="false">
+            <span class="live-strip-prefix">
+              <span class="live-dot" id="liveStripDot" aria-hidden="true"></span>
+              <span class="live-strip-host" id="liveStripHost">陆云舟</span>
+              <span class="ascii-voice-meter" id="liveVoiceMeter" aria-hidden="true">[··········]</span>
+            </span>
+          </button>
 
-        <div class="live-strip-actions">
-          <button class="strip-pill-btn hidden" id="reopenCardBtn" type="button" title="展开双色播报卡">
-            <span class="dock-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-            <span>播报卡</span>
-          </button>
-          <button class="strip-pill-btn history-toggle-btn" id="historyToggleBtn" type="button" aria-expanded="false" title="展开/收起完整对话与点歌历史">
-            <span>历史</span>
-            <span class="history-badge hidden" id="historyBadge">0</span>
-          </button>
+          <div class="live-strip-actions">
+            <button class="strip-pill-btn bracket-btn strip-undo-btn hidden" id="liveStripUndoBtn" type="button">撤销</button>
+            <button class="strip-pill-btn bracket-btn hidden" id="reopenCardBtn" type="button" title="打开本段串场文稿" aria-controls="broadcastOverlay" aria-expanded="false">
+              <span>播报卡</span>
+            </button>
+            <button class="strip-pill-btn bracket-btn history-toggle-btn" id="historyToggleBtn" type="button" aria-expanded="false" aria-controls="chatHistoryDrawer" title="展开 / 收起对话历史（H）">
+              <span id="historyToggleLabel">历史</span>
+              <span class="history-badge hidden" id="historyBadge" aria-label="未读消息">0</span>
+            </button>
+          </div>
         </div>
+
+        <div class="live-strip-ticker" id="liveStripTicker" role="button" tabindex="0" title="展开 / 收起对话历史（H）"><span class="ticker-inner" id="liveStripTickerText">调频待机中 · 点击「▶ 开播」或给当班主播发一条热线</span></div>
       </div>
 
-      <!-- Single-line Bottom Hotline Input Bar -->
+      <!-- Single-line Terminal Prompt Hotline Input Bar -->
       <form class="input-dock" id="chatForm">
+        <span class="input-prompt" aria-hidden="true">›</span>
         <input
           type="text"
           id="chatInput"
-          placeholder="Say something to the DJ..."
+          placeholder="跟主播说点什么，或点一首歌…"
+          aria-label="热线留言"
           autocomplete="off"
         />
-        <button type="button" class="dock-round-btn" id="quickConsoleBtn" title="主播与电台控制台" aria-label="主播与电台控制台">
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="6" y="2" width="4" height="7" rx="2"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.2M5.8 14.2h4.4"/></svg>
-        </button>
-        <button type="submit" class="dock-round-btn send" id="sendBtn" aria-label="发送">↑</button>
+        <button type="submit" class="dock-round-btn send" id="sendBtn" aria-label="发送" title="发送">↑</button>
       </form>
     </section>
-
-    <footer class="statusbar">
-      <span id="footerLeft">CHRISFM · NETEASE</span>
-      <span id="footerRight">CONNECTED</span>
-    </footer>
   </div>
 
-  <!-- Mini Floating Always-on-Top Hardware Bar (body.is-mini) -->
+  <!-- Mini Floating Always-on-Top ASCII Bar (body.is-mini) -->
   <div class="mini-widget" id="miniWidget" aria-label="ChrisFM 迷你悬浮电台">
+    <span class="frame-corner tl" aria-hidden="true">+</span>
+    <span class="frame-corner tr" aria-hidden="true">+</span>
     <div class="mini-top-row">
       <div class="mini-clock-weather">
-        <div class="mini-dot-clock" id="miniDotClock" aria-label="当前时间"></div>
+        <span class="mini-mono-clock" id="miniDotClock" aria-label="当前时间">00:00</span>
         <span class="mini-weather-chip" id="miniWeather">◌ --°C</span>
       </div>
       <div class="mini-top-right">
         <span class="mini-host-chip">
-          <span class="live-dot" id="miniLiveDot"></span>
+          <span class="live-dot" id="miniLiveDot" aria-hidden="true"></span>
           <span id="miniHostName">陆云舟</span>
         </span>
-        <button type="button" class="cap-btn compact mini-expand-btn" id="miniExpandBtn" title="展开完整电台">⤢ 展开</button>
+        <button type="button" class="cap-btn bracket-btn mini-expand-btn" id="miniExpandBtn" title="展开完整电台（也可双击封面或曲名）">⤢ 展开</button>
+      </div>
+    </div>
+
+    <div class="mini-subtitle-bar">
+      <span class="mini-sub-prefix" id="miniSubPrefix">NEXT //</span>
+      <div class="mini-subtitle" id="miniSubtitle" aria-live="off">
+        <span class="ticker-inner" id="miniSubtitleText">队列待续…</span>
       </div>
     </div>
 
     <div class="mini-bottom-row">
-      <div class="mini-track-wrap">
-        <canvas id="miniCoverCanvas" class="mini-cover-canvas" width="32" height="32" aria-hidden="true"></canvas>
+      <div class="mini-track-wrap" id="miniTrackWrap" title="双击展开完整电台">
+        <span class="mini-cover" id="miniCover">
+          <canvas class="mini-cover-canvas" id="miniCoverCanvas" width="36" height="36" aria-hidden="true"></canvas>
+          <img class="mini-cover-img hidden" id="miniCoverImg" alt="" />
+        </span>
         <div class="mini-track-meta">
           <div class="mini-marquee-clip">
             <span class="mini-track-title" id="miniTrackTitle">ChrisFM · 等待开播</span>
           </div>
-          <div class="mini-track-artist" id="miniTrackArtist">READY · NETEASE</div>
+          <div class="mini-artist-row">
+            <span class="mini-track-artist" id="miniTrackArtist">网易云 · 待机</span>
+            <span class="mini-time-readout" id="miniTimeReadout" aria-hidden="true">00:00/00:00</span>
+          </div>
         </div>
       </div>
 
@@ -274,8 +308,8 @@
           <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor"><path d="M3 3h1.6v10H3V3zm2.6 5 7.4 4.5v-9L5.6 8z"/></svg>
         </button>
         <button class="round-btn primary mini-btn" id="miniPlayPauseBtn" type="button" title="播放 / 暂停" aria-label="播放或暂停">
-          <svg id="miniPlayIcon" viewBox="0 0 16 16" width="11" height="11" fill="currentColor"><path d="M4.5 3.2 12.8 8l-8.3 4.8V3.2z"/></svg>
-          <svg id="miniPauseIcon" class="hidden" viewBox="0 0 16 16" width="11" height="11" fill="currentColor"><path d="M4 3h2.8v10H4V3zm5.2 0H12v10H9.2V3z"/></svg>
+          <svg id="miniPlayIcon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4.5 3.2 12.8 8l-8.3 4.8V3.2z"/></svg>
+          <svg id="miniPauseIcon" class="hidden" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4 3h2.8v10H4V3zm5.2 0H12v10H9.2V3z"/></svg>
         </button>
         <button class="round-btn mini-btn" id="miniNextBtn" type="button" title="下一首" aria-label="下一首">
           <svg viewBox="0 0 16 16" width="11" height="11" fill="currentColor"><path d="M11.4 3H13v10h-1.6V3zM3 3.5l7.4 4.5L3 12.5v-9z"/></svg>
@@ -283,77 +317,75 @@
       </div>
     </div>
 
-    <div class="mini-progress-track">
+    <div class="mini-progress-track" aria-hidden="true">
       <div class="mini-progress-fill" id="miniScrubFill"></div>
     </div>
   </div>
 
-  <!-- Signature Two-Tone DJ Broadcast Card Overlay -->
-  <div class="broadcast-backdrop hidden" id="broadcastOverlay" role="dialog" aria-modal="true" aria-label="DJ 播报卡">
-    <div class="broadcast-card" id="broadcastCard">
-      <div class="bc-top">
-        <div class="bc-top-bar">
-          <div class="bc-dj-id">
-            <img class="bc-avatar" id="bcAvatar" alt="DJ" />
-            <div>
-              <div class="brand-wordmark bc" id="bcWordmark"></div>
-              <div class="bc-speaking-row">
-                <span class="live-dot speaking" id="bcDot"></span>
-                <span id="bcSpeakingLabel">Speaking...</span>
-              </div>
-            </div>
-          </div>
-          <div class="bc-top-right">
-            <span class="bc-segment-badge hidden" id="bcSegmentBadge">COLD OPEN</span>
-            <span class="bc-elapsed" id="bcElapsed">0:00</span>
-            <button class="bc-close" id="closeBroadcastBtn" type="button" aria-label="收起播报卡">✕</button>
-          </div>
+  <!-- On-Demand ASCII Broadcast Transcript Card -->
+  <div class="transcript-layer hidden" id="broadcastOverlay">
+    <section class="broadcast-card" id="broadcastCard" tabindex="-1" role="dialog" aria-modal="false" aria-labelledby="bcHeadline">
+      <span class="frame-corner tl" aria-hidden="true">+</span>
+      <span class="frame-corner tr" aria-hidden="true">+</span>
+      <span class="frame-corner bl" aria-hidden="true">+</span>
+      <span class="frame-corner br" aria-hidden="true">+</span>
+      <header class="bc-topbar">
+        <div class="bc-top-meta">
+          <span class="bc-top-tag">TRANSCRIPT //</span>
+          <span class="bc-segment-badge" id="bcSegmentBadge">串场</span>
+          <span class="bc-top-sep" aria-hidden="true">·</span>
+          <span class="bc-subline" id="bcSubline">陆云舟</span>
         </div>
-        <canvas id="waveCanvas" width="760" height="140"></canvas>
+        <button class="icon-mini-btn bc-close" id="closeBroadcastBtn" type="button" aria-label="收起播报卡" title="收起（Esc）">✕</button>
+      </header>
+
+      <div class="bc-title-row">
+        <h2 class="bc-headline" id="bcHeadline">本段串场</h2>
       </div>
 
-      <div class="bc-bottom">
-        <div class="bc-title-block">
-          <h2 class="bc-headline" id="bcHeadline">Late Night Radio</h2>
-          <p class="bc-subline" id="bcSubline">陆云舟 · ChrisFM</p>
-        </div>
-
-        <div class="bc-music-row">
-          <span class="bc-row-tag track">TRACK</span>
-          <button class="bc-mini-play" id="bcMusicPlayBtn" type="button" aria-label="播放或暂停歌曲">
-            <svg id="bcMusicPlayIcon" viewBox="0 0 16 16" width="10" height="10" fill="currentColor"><path d="M4.5 3.2 12.8 8l-8.3 4.8V3.2z"/></svg>
-            <svg id="bcMusicPauseIcon" class="hidden" viewBox="0 0 16 16" width="10" height="10" fill="currentColor"><path d="M4 3h2.8v10H4V3zm5.2 0H12v10H9.2V3z"/></svg>
-          </button>
-          <div class="bc-music-bar">
-            <div class="bc-music-fill" id="bcMusicFill"></div>
-          </div>
-          <span class="bc-music-time" id="bcMusicTime">0:00 / 0:00</span>
-        </div>
-
-        <div class="bc-transcript-box" id="bcTranscriptBox">
-          <div class="dj-transcript" id="djTranscript"></div>
-        </div>
-
-        <div class="bc-voice-bar">
-          <span class="bc-row-tag voice">VOICE</span>
-          <span class="bc-voice-time" id="bcVoiceTime">0:00</span>
-          <canvas id="bcMiniWave" width="520" height="32"></canvas>
-          <button class="bc-voice-play" id="bcVoicePlayBtn" type="button" aria-label="播放或暂停主播语音">
-            <svg id="bcVoicePlayIcon" class="hidden" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4.5 3.2 12.8 8l-8.3 4.8V3.2z"/></svg>
-            <svg id="bcVoicePauseIcon" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M4 3h2.8v10H4V3zm5.2 0H12v10H9.2V3z"/></svg>
-          </button>
-        </div>
+      <div class="bc-transcript-box" id="bcTranscriptBox">
+        <div class="dj-transcript" id="djTranscript"></div>
       </div>
+
+      <div class="bc-voice-bar">
+        <span class="bc-voice-time" id="bcVoiceTime">00:00</span>
+        <span class="ascii-voice-meter bc-meter" id="bcVoiceMeter" aria-hidden="true">[··········]</span>
+        <button class="bc-voice-play" id="bcVoicePlayBtn" type="button" aria-label="暂停主播">
+          <span class="bc-voice-glyph" id="bcVoiceGlyph" aria-hidden="true">❚❚</span>
+          <span id="bcVoicePlayLabel">暂停主播</span>
+        </button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Keyboard Shortcut Cheat-Sheet -->
+  <div class="modal-backdrop hidden" id="shortcutModal" role="dialog" aria-modal="true" aria-labelledby="shortcutModalTitle">
+    <div class="modal-card shortcut-card" tabindex="-1">
+      <div class="modal-head">
+        <h3 id="shortcutModalTitle">键盘快捷键</h3>
+        <button class="icon-mini-btn" type="button" data-close-modal="shortcutModal" aria-label="关闭">✕</button>
+      </div>
+      <dl class="shortcut-list">
+        <div><dt><kbd>空格</kbd></dt><dd>播放 / 暂停</dd></div>
+        <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>后退 / 前进 5 秒</dd></div>
+        <div><dt><kbd>Shift</kbd> + <kbd>→</kbd></dt><dd>下一首</dd></div>
+        <div><dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>音量</dd></div>
+        <div><dt><kbd>M</kbd></dt><dd>静音</dd></div>
+        <div><dt><kbd>H</kbd></dt><dd>展开 / 收起对话历史</dd></div>
+        <div><dt><kbd>Esc</kbd></dt><dd>关闭最上层面板</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd>显示本速查表</dd></div>
+      </dl>
     </div>
   </div>
 
   <!-- Hardware DJ Profile & Console Modal -->
-  <div class="modal-backdrop hidden" id="profileModal">
+  <div class="modal-backdrop hidden" id="profileModal" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
     <div class="modal-card profile-hardware" id="profileModalCard">
       <div class="modal-head">
+        <h2 class="sr-only" id="profileModalTitle">DJ 名片与设置</h2>
         <div class="modal-tabs" role="tablist">
-          <button class="modal-tab active" type="button" data-profile-tab="profile">PROFILE</button>
-          <button class="modal-tab" type="button" data-profile-tab="console">CONSOLE</button>
+          <button class="modal-tab active" type="button" role="tab" data-profile-tab="profile">名片</button>
+          <button class="modal-tab" type="button" role="tab" data-profile-tab="console">设置</button>
         </div>
         <button class="icon-mini-btn" type="button" data-close-modal="profileModal" aria-label="关闭">✕</button>
       </div>
@@ -374,7 +406,7 @@
           </div>
 
           <div class="profile-manifesto">
-            <p id="profileOwnerLine">你的私人 DJ，会打碟的 taste.md 🎧</p>
+            <p id="profileOwnerLine">你的私人 DJ，会打碟的品味档案 🎧</p>
             <p>Your mood is my prompt.</p>
             <p>I hate algorithm. I have taste.</p>
           </div>
@@ -400,7 +432,6 @@
 
           <div class="profile-foot">
             <span class="profile-sig" id="profileSignature">CHRISFM × NETEASE</span>
-            <button class="cap-btn compact" id="goConsoleBtn" type="button">OPEN CONSOLE →</button>
           </div>
         </div>
       </div>
@@ -433,13 +464,16 @@
           <div class="persona-grid" id="personaGrid"></div>
         </div>
 
-        <div class="form-row">
-          <label for="customSpeakerInput">自定义复刻音色（可选，填值后播报优先使用）</label>
-          <div class="custom-speaker-row">
-            <input type="text" id="customSpeakerInput" maxlength="96" placeholder="可选：豆包复刻音色 ID (S_...)" />
-            <button type="button" class="cap-btn compact" id="previewCustomSpeakerBtn" title="试听自定义复刻音色">▶ 试听</button>
+        <details class="advanced-panel">
+          <summary>高级</summary>
+          <div class="form-row">
+            <label for="customSpeakerInput">自定义复刻音色（可选，填值后播报优先使用）</label>
+            <div class="custom-speaker-row">
+              <input type="text" id="customSpeakerInput" maxlength="96" placeholder="可选：豆包复刻音色 ID (S_...)" />
+              <button type="button" class="cap-btn compact" id="previewCustomSpeakerBtn" title="试听自定义复刻音色">▶ 试听</button>
+            </div>
           </div>
-        </div>
+        </details>
 
         <!-- City & Weather Config -->
         <div class="weather-config-panel">
@@ -506,6 +540,10 @@
             <span>天气粒子特效</span>
             <input type="checkbox" id="weatherFxToggle" checked />
           </label>
+          <label class="toggle-item desktop-only" title="开启后点 ✕ 直接退出，而不是收进托盘">
+            <span>关闭时退出</span>
+            <input type="checkbox" id="exitOnCloseToggle" />
+          </label>
         </div>
 
         <div class="divider"></div>
@@ -513,6 +551,7 @@
         <div class="library-actions">
           <div class="library-summary" id="modalLibSummary">尚未同步网易云歌单</div>
           <div class="btn-group">
+            <button class="cap-btn accent hidden" type="button" id="consoleLoginBtn">网易云扫码登录</button>
             <button class="cap-btn" type="button" id="syncLibBtn">同步歌单</button>
             <button class="cap-btn accent" type="button" id="distillBtn">蒸馏品味</button>
             <button class="cap-btn danger hidden" type="button" id="logoutBtn">退出登录</button>
@@ -521,11 +560,11 @@
 
         <div class="form-row">
           <div class="dna-header">
-            <label for="tasteTextarea" id="dnaEditorLabel">听歌 DNA 档案（三份 Markdown · 可直接微调）</label>
-            <div class="dna-tabs" id="dnaTabs" role="tablist" aria-label="Listener DNA 档案切换">
-              <button type="button" class="dna-tab active" data-dna-tab="taste" role="tab" aria-selected="true">品味档案 taste.md</button>
-              <button type="button" class="dna-tab" data-dna-tab="routines" role="tab" aria-selected="false">作息节律 routines.md</button>
-              <button type="button" class="dna-tab" data-dna-tab="moodRules" role="tab" aria-selected="false">情绪规则 mood-rules.md</button>
+            <label for="tasteTextarea" id="dnaEditorLabel">品味档案（可直接微调）</label>
+            <div class="dna-tabs" id="dnaTabs" role="tablist" aria-label="听歌档案切换">
+              <button type="button" class="dna-tab active" data-dna-tab="taste" role="tab" aria-selected="true">品味档案</button>
+              <button type="button" class="dna-tab" data-dna-tab="routines" role="tab" aria-selected="false">作息节律</button>
+              <button type="button" class="dna-tab" data-dna-tab="moodRules" role="tab" aria-selected="false">情绪规则</button>
             </div>
           </div>
           <textarea id="tasteTextarea" rows="7" placeholder="扫码登录并点击「蒸馏品味」，AI 会自动分析你的网易云红心与歌单生成品味档案。"></textarea>
@@ -543,14 +582,21 @@
   </div>
 
   <!-- First-Launch 3-Step Onboarding Wizard -->
-  <div class="modal-backdrop hidden" id="onboardingModal" role="dialog" aria-modal="true" aria-label="ChrisFM 初次调频引导">
+  <div class="modal-backdrop hidden" id="onboardingModal" role="dialog" aria-modal="true" aria-labelledby="onboardingModalTitle">
     <div class="modal-card modal-wide onboarding-card">
       <div class="modal-head">
         <div class="ob-head-left">
-          <span class="live-dot"></span>
-          <h3>CHRISFM · 调频初始化</h3>
+          <h3 id="onboardingModalTitle">CHRISFM · 调频初始化</h3>
         </div>
         <button class="icon-mini-btn" id="obCloseBtn" type="button" aria-label="暂时关闭">✕</button>
+      </div>
+
+      <div class="ob-close-confirm hidden" id="obCloseConfirm" role="alert">
+        <span>确认暂时跳过初始化引导？稍后可在设置中重新打开。</span>
+        <div class="ob-close-confirm-actions">
+          <button type="button" class="cap-btn compact" id="obConfirmCancelBtn">继续引导</button>
+          <button type="button" class="cap-btn compact danger" id="obConfirmExitBtn">确认跳过</button>
+        </div>
       </div>
 
       <div class="ob-stepper" aria-label="引导步骤">
@@ -661,10 +707,10 @@
   </div>
 
   <!-- QR Login Modal -->
-  <div class="modal-backdrop hidden" id="qrModal">
+  <div class="modal-backdrop hidden" id="qrModal" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>NETEASE · 扫码登录</h3>
+        <h3 id="qrModalTitle">网易云 · 扫码登录</h3>
         <button class="icon-mini-btn" type="button" data-close-modal="qrModal" aria-label="关闭">✕</button>
       </div>
       <div class="qr-body">
@@ -679,10 +725,10 @@
   </div>
 
   <!-- Daily Plan Modal -->
-  <div class="modal-backdrop hidden" id="planModal">
+  <div class="modal-backdrop hidden" id="planModal" role="dialog" aria-modal="true" aria-labelledby="planModalTitle">
     <div class="modal-card modal-wide">
       <div class="modal-head">
-        <h3>TODAY'S CURATION · 今日电台节目单</h3>
+        <h3 id="planModalTitle">今日电台节目单</h3>
         <button class="icon-mini-btn" type="button" data-close-modal="planModal" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
@@ -698,8 +744,10 @@
   <audio id="musicAudio" crossorigin="anonymous"></audio>
   <audio id="ttsAudio"></audio>
 
+  <script src="/audio-graph.js"></script>
   <script src="/weather-fx.js"></script>
   <script src="/hardware-widgets.js"></script>
+  <script src="/ascii-type.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
