@@ -5,6 +5,14 @@ const state = require('./state');
 const urlCache = new Map();
 const URL_CACHE_TTL_MS = 10 * 60 * 1000;
 
+// 10-minute in-memory LRU cache for synced song lyrics (max 80 entries)
+const lyricCache = new Map();
+const LYRIC_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_LYRIC_CACHE = 80;
+
+const LRC_TIME_RE = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+const LRC_CREDIT_HEADER_RE = /^(作词|作曲|编曲|制作人|混音|录音|吉他|贝斯|鼓|词|曲)\s*[:：]/;
+
 function getCookie() {
   return state.getCookie();
 }
@@ -268,6 +276,121 @@ async function getSongDetail(ids) {
   return (res.body?.songs || []).map(normalizeSong);
 }
 
+function parseLrc(lrcText) {
+  if (!lrcText || typeof lrcText !== 'string') return [];
+  const entries = [];
+  const rawLines = lrcText.split(/\r?\n/);
+
+  for (const rawLine of rawLines) {
+    if (!rawLine || !rawLine.includes('[')) continue;
+    LRC_TIME_RE.lastIndex = 0;
+    const timestamps = [];
+    let match;
+    while ((match = LRC_TIME_RE.exec(rawLine)) !== null) {
+      const mins = Number(match[1]);
+      const secs = Number(match[2]);
+      const fracStr = match[3] || '';
+      const frac = fracStr ? Number(fracStr) / Math.pow(10, fracStr.length) : 0;
+      if (Number.isFinite(mins) && Number.isFinite(secs) && Number.isFinite(frac)) {
+        timestamps.push(Math.round((mins * 60 + secs + frac) * 1000) / 1000);
+      }
+    }
+    if (!timestamps.length) continue;
+
+    const text = rawLine.replace(LRC_TIME_RE, '').trim();
+    if (!text || /^[-–—~·•.\s]+$/.test(text)) continue;
+
+    for (const t of timestamps) {
+      if (t <= 3 && LRC_CREDIT_HEADER_RE.test(text)) continue;
+      entries.push({ t, text });
+    }
+  }
+
+  entries.sort((a, b) => a.t - b.t);
+  return entries;
+}
+
+async function getSongLyric(id) {
+  const normalizedId = Number(id) || id;
+  const cacheKey = String(normalizedId ?? '').trim();
+  const emptyResult = {
+    id: normalizedId,
+    instrumental: true,
+    hasTranslation: false,
+    lines: [],
+  };
+  if (!cacheKey) return emptyResult;
+
+  const cached = lyricCache.get(cacheKey);
+  if (cached) {
+    if (Date.now() - cached.ts < LYRIC_CACHE_TTL_MS) {
+      lyricCache.delete(cacheKey);
+      lyricCache.set(cacheKey, cached);
+      return cached.data;
+    }
+    lyricCache.delete(cacheKey);
+  }
+
+  try {
+    const cookie = getCookie();
+    const res = await api.lyric({ id: cacheKey, cookie });
+    const body = res?.body || {};
+    const mainLines = parseLrc(body.lrc?.lyric || '');
+    const isInstrumental =
+      body.nolyric === true ||
+      mainLines.length === 0 ||
+      (mainLines.length === 1 && /纯音乐/.test(mainLines[0].text));
+
+    let data;
+    if (isInstrumental) {
+      data = {
+        id: normalizedId,
+        instrumental: true,
+        hasTranslation: false,
+        lines: [],
+      };
+    } else {
+      const transLines = parseLrc(body.tlyric?.lyric || '');
+      let hasTranslation = false;
+
+      const lines = mainLines.map((line) => {
+        if (!transLines.length) return { t: line.t, text: line.text };
+        let best = null;
+        let bestDiff = Infinity;
+        for (const tr of transLines) {
+          const diff = Math.abs(tr.t - line.t);
+          if (diff <= 0.5 && diff < bestDiff) {
+            bestDiff = diff;
+            best = tr;
+          }
+          if (tr.t - line.t > 0.5) break;
+        }
+        if (best && best.text) {
+          hasTranslation = true;
+          return { t: line.t, text: line.text, trans: best.text };
+        }
+        return { t: line.t, text: line.text };
+      });
+
+      data = {
+        id: normalizedId,
+        instrumental: false,
+        hasTranslation,
+        lines,
+      };
+    }
+
+    lyricCache.set(cacheKey, { ts: Date.now(), data });
+    while (lyricCache.size > MAX_LYRIC_CACHE) {
+      const oldest = lyricCache.keys().next().value;
+      lyricCache.delete(oldest);
+    }
+    return data;
+  } catch {
+    return emptyResult;
+  }
+}
+
 module.exports = {
   createQrLogin,
   checkQrLogin,
@@ -277,5 +400,7 @@ module.exports = {
   getSongUrl,
   isTrialOrUnavailable,
   getSongDetail,
+  getSongLyric,
+  parseLrc,
   normalizeSong,
 };

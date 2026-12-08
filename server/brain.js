@@ -2,6 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const hosts = require('./hosts');
+const state = require('./state');
+const { DEFAULT_MOOD_QUADS, normalizeMoodQuads, deriveMoodQuadsFromLibrary } = require('./distill');
 const { splitSpeechParts } = require('./tts');
 
 const PERSONA_DOC_PATH = path.join(__dirname, '..', 'prompts', 'dj-persona.md');
@@ -277,7 +279,7 @@ function sampleSongsForPrompt(songs = [], avoidTracks = [], limit = 85) {
   return picked.join('\n');
 }
 
-function describeMoodCoord(x = 0, y = 0) {
+function describeMoodCoord(x = 0, y = 0, moodQuads = null) {
   const cx = Number.isFinite(Number(x)) ? Math.max(-1, Math.min(1, Number(x))) : 0;
   const cy = Number.isFinite(Number(y)) ? Math.max(-1, Math.min(1, Number(y))) : 0;
   const dist = Math.hypot(cx, cy);
@@ -290,60 +292,75 @@ function describeMoodCoord(x = 0, y = 0) {
       dist,
       intensity,
       quadrant: 'center',
+      label: '平衡',
       title: '此刻平衡',
       hint: '顺应当前时段与窗外天气自然选曲',
       playlists: [],
+      artists: [],
       promptBlock: '',
     };
   }
 
-  let quadrant = 'tipsy';
-  let title = '深夜微醺';
-  let hint = '小酌 / 情绪 · 落日飞车、deca joins 与暖色迷幻';
-  let playlists = ['小酌', '情绪', 'e', 'in my mind'];
-  let directionText = '低能量偏暖湿、微醺慵懒的独立浪漫与深夜情绪（参考「小酌」「情绪」「in my mind」歌单质感）';
-
+  const quads = normalizeMoodQuads(moodQuads);
+  let cornerKey = 'bl';
   if (cx <= 0 && cy >= 0) {
-    quadrant = 'surge';
-    title = '暗涌宣泄';
-    hint = '大酌 / 呐喊 · 失真吉他、草东与深夜张力';
-    playlists = ['呐喊', '大酌', '情绪', 'rap'];
-    directionText = '高张力、粗粝失真、地下暗涌与情绪释放（参考「呐喊」「大酌」「情绪」歌单质感）';
+    cornerKey = 'tl';
   } else if (cx > 0 && cy >= 0) {
-    quadrant = 'drive';
-    title = '律动夜驾';
-    hint = 'drive / rap · 复古 City Pop、街头节拍与推进感';
-    playlists = ['drive', 'rap', 'Drewkey5000', 'op/ed'];
-    directionText = '明亮有推进感的节拍、复古 City Pop、夜驾兜风与清爽律动说唱（参考「drive」「rap」「Drewkey5000」歌单质感）';
+    cornerKey = 'tr';
   } else if (cx > 0 && cy < 0) {
-    quadrant = 'zen';
-    title = '清透留白';
-    hint = 'peace / Rose · Ruben Wan、Mildlife 与专注器乐';
-    playlists = ['peace', 'Rose', 'Drewkey5000', '古典'];
-    directionText = '松弛通透、低干扰的器乐声场、清透 R&B 吉他与专注留白（参考「peace」「Rose」「Drewkey5000」歌单质感）';
+    cornerKey = 'br';
   }
 
+  const corner = quads[cornerKey] || DEFAULT_MOOD_QUADS[cornerKey];
   const promptBlock = `## 当前情绪坐标盘锚点 (XY Mood Pad)
-坐标：X=${cx.toFixed(2)}（左=微醺夜色 / 右=夜驾漫游），Y=${cy.toFixed(2)}（下=静心留白 / 上=呐喊律动）
-象限：${title}（强度 ${intensity}%）
-选曲方向：${directionText}`;
+坐标：X=${cx.toFixed(2)}（左=${quads.bl.label}/${quads.tl.label} / 右=${quads.tr.label}/${quads.br.label}），Y=${cy.toFixed(2)}（下=${quads.bl.label}/${quads.br.label} / 上=${quads.tl.label}/${quads.tr.label}）
+象限：${corner.title}（强度 ${intensity}%）
+选曲方向：${corner.directionText}`;
 
   return {
     x: cx,
     y: cy,
     dist,
     intensity,
-    quadrant,
-    title,
-    hint,
-    playlists,
+    quadrant: corner.quadrant,
+    label: corner.label,
+    title: corner.title,
+    hint: corner.hint,
+    playlists: [...corner.playlists],
+    artists: [...corner.artists],
     promptBlock,
   };
 }
 
-function sampleSongsForMood(songs = [], x = 0, y = 0, avoidTracks = [], limit = 85) {
-  const mood = describeMoodCoord(x, y);
-  if (!mood.playlists.length || !Array.isArray(songs) || !songs.length) {
+function playlistMatchesTarget(playlistName, lowerTargets) {
+  const lp = String(playlistName || '').trim().toLowerCase();
+  if (!lp) return false;
+  return lowerTargets.some((t) => {
+    if (!t) return false;
+    if (lp === t) return true;
+    // Avoid false substring matches on ultra-short 1-2 char ASCII playlist names
+    if (/^[a-z0-9]{1,2}$/.test(t)) return false;
+    return lp.includes(t);
+  });
+}
+
+function sampleSongsForMood(songs = [], x = 0, y = 0, avoidTracks = [], limit = 85, moodQuads = null) {
+  if (!Array.isArray(songs) || !songs.length) {
+    return sampleSongsForPrompt(songs, avoidTracks, limit);
+  }
+
+  let mood = describeMoodCoord(x, y, moodQuads);
+  if (mood.quadrant === 'center') {
+    return sampleSongsForPrompt(songs, avoidTracks, limit);
+  }
+
+  // If no explicit personalized quad playlists/artists exist yet, derive ephemerally from songs
+  if (!mood.playlists.length && !mood.artists.length) {
+    const derived = deriveMoodQuadsFromLibrary({ playlists: [], songs });
+    mood = describeMoodCoord(x, y, derived);
+  }
+
+  if (!mood.playlists.length && !mood.artists.length) {
     return sampleSongsForPrompt(songs, avoidTracks, limit);
   }
 
@@ -357,25 +374,42 @@ function sampleSongsForMood(songs = [], x = 0, y = 0, avoidTracks = [], limit = 
     }
   }
 
-  const lowerTargets = mood.playlists.map((p) => p.toLowerCase());
-  const prioritySongs = [];
+  const lowerTargets = mood.playlists.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean);
+  const artistTargets = new Set(
+    (mood.artists || []).map((a) => String(a || '').trim().toLowerCase()).filter(Boolean)
+  );
+
+  const playlistMatched = [];
+  const artistMatched = [];
   for (const s of songs) {
     if (!s || !s.name) continue;
     if (s.id !== undefined && avoidIdSet.has(String(s.id))) continue;
     const key = `${(s.name || '').toLowerCase()}::${(s.artist || '').toLowerCase()}`;
     if (avoidKeySet.has(key)) continue;
+
     const pls = Array.isArray(s.fromPlaylists)
       ? s.fromPlaylists
       : s.fromPlaylist
         ? [s.fromPlaylist]
         : [];
-    const matched = pls.some((pl) => {
-      const lp = String(pl || '').toLowerCase();
-      return lowerTargets.some((t) => lp.includes(t));
-    });
-    if (matched) prioritySongs.push(s);
+    const matchedPl = lowerTargets.length > 0 && pls.some((pl) => playlistMatchesTarget(pl, lowerTargets));
+    if (matchedPl) {
+      playlistMatched.push(s);
+      continue;
+    }
+
+    if (artistTargets.size > 0 && s.artist) {
+      const songArtists = String(s.artist)
+        .split(/\s*\/\s*/)
+        .map((a) => a.trim().toLowerCase())
+        .filter(Boolean);
+      if (songArtists.some((a) => artistTargets.has(a))) {
+        artistMatched.push(s);
+      }
+    }
   }
 
+  const prioritySongs = [...playlistMatched, ...artistMatched];
   const priorityBudget = Math.min(
     prioritySongs.length,
     limit <= 4 ? limit : Math.round(limit * 0.72)
@@ -632,6 +666,7 @@ async function openStation({
   taste,
   routines,
   moodRules,
+  moodQuads = null,
   songs,
   settings = {},
   recentPlays = [],
@@ -648,9 +683,10 @@ async function openStation({
     recentMessages,
   });
 
-  const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y);
+  const effectiveMoodQuads = moodQuads || state.getMoodQuads();
+  const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, effectiveMoodQuads);
   const songSample = mood.promptBlock
-    ? sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 95)
+    ? sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 95, effectiveMoodQuads)
     : sampleSongsForPrompt(songs, recentPlays, 95);
   const lengthRule = isEn
     ? `Write a soulful cold_open narration as 2-4 natural breath-paced English sentences in "parts" (60-110 words total) following the five-part arc (Anchor -> Heart -> Turn -> Image -> Invitation) organically, weaving in live weather/rain/sunset only if it elevates the moment. Casually sign in as ${activeHost.name}. segmentTitle must be 2-5 evocative English words.`
@@ -789,6 +825,7 @@ async function chatWithDJ({
   taste,
   routines,
   moodRules,
+  moodQuads = null,
   songs,
   settings = {},
   nowPlaying,
@@ -808,7 +845,13 @@ async function chatWithDJ({
   });
 
   const isSpeechOnly = mode === 'speech-only';
-  const songSample = isSpeechOnly ? '' : sampleSongsForPrompt(songs, recentPlays, 85);
+  const effectiveMoodQuads = moodQuads || state.getMoodQuads();
+  const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, effectiveMoodQuads);
+  const songSample = isSpeechOnly
+    ? ''
+    : mood.promptBlock
+      ? sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 85, effectiveMoodQuads)
+      : sampleSongsForPrompt(songs, recentPlays, 85);
 
   const intentRule = isSpeechOnly
     ? `【本轮模式：speech-only（只说话不换歌）】
@@ -826,7 +869,7 @@ async function chatWithDJ({
 - 如果听众纯粹在聊音乐、问这首歌的故事或聊天气而不要求换歌：设置 "action": "chat"，"tracks": []，segmentType 选 "quick_touch"（1 句）或 "bridge"（1~2 句）。`;
 
   const prompt = `${contextText}
-
+${!isSpeechOnly && mood.promptBlock ? `\n${mood.promptBlock}\n` : ''}
 ## 当前播放状态
 正在播放：${nowPlaying ? `${nowPlaying.name} - ${nowPlaying.artist}${nowPlaying.album ? `（专辑：${nowPlaying.album}）` : ''}` : '暂无'}
 
@@ -979,6 +1022,7 @@ async function generateTransition({
   taste,
   routines,
   moodRules,
+  moodQuads = null,
   songs,
   settings = {},
   recentPlays = [],
@@ -1002,10 +1046,11 @@ async function generateTransition({
   const allowedTypes = pacingInfo.mustSpeak
     ? '"bridge" | "quick_touch" | "station_id"'
     : '"bridge" | "quick_touch" | "station_id" | "silence"';
-  const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y);
+  const effectiveMoodQuads = moodQuads || state.getMoodQuads();
+  const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, effectiveMoodQuads);
   const songSample = needMoreTracks
     ? mood.promptBlock
-      ? sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 75)
+      ? sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 75, effectiveMoodQuads)
       : sampleSongsForPrompt(songs, recentPlays, 75)
     : '';
   const lengthRule = isEn
@@ -1102,6 +1147,7 @@ async function retuneByMood({
   taste,
   routines,
   moodRules,
+  moodQuads = null,
   songs = [],
   settings = {},
   recentPlays = [],
@@ -1120,8 +1166,9 @@ async function retuneByMood({
     recentMessages,
   });
 
-  const mood = describeMoodCoord(x, y);
-  const songSample = sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 95);
+  const effectiveMoodQuads = moodQuads || state.getMoodQuads();
+  const mood = describeMoodCoord(x, y, effectiveMoodQuads);
+  const songSample = sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 95, effectiveMoodQuads);
   const lengthRule = isEn
     ? `Write 1-2 effortless English sentences (20-45 words) smoothly pivoting the frequency toward "${mood.title}" (${mood.hint}) and introducing the first track. Sign naturally as ${activeHost.name} only if it flows.`
     : `请用 1~2 句贴耳克制的自然中文口语（30~65 字），像顺手拧了一下电台旋钮那样把氛围带向「${mood.title}」（${mood.hint}），并轻声引出第 1 首歌。严禁报坐标数字、严禁 AI 客服腔或 Markdown。`;
@@ -1183,6 +1230,7 @@ async function generateRefill({
   taste,
   routines,
   moodRules,
+  moodQuads = null,
   settings = {},
   songs = [],
 }) {
@@ -1198,9 +1246,10 @@ async function generateRefill({
   });
 
   const avoidAll = [...(recentPlays || []), ...(currentQueue || [])];
-  const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y);
+  const effectiveMoodQuads = moodQuads || state.getMoodQuads();
+  const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, effectiveMoodQuads);
   const songSample = mood.promptBlock
-    ? sampleSongsForMood(songs, mood.x, mood.y, avoidAll, 95)
+    ? sampleSongsForMood(songs, mood.x, mood.y, avoidAll, 95, effectiveMoodQuads)
     : sampleSongsForPrompt(songs, avoidAll, 95);
   const queueSummary = (currentQueue || [])
     .slice(-6)
@@ -1340,6 +1389,8 @@ module.exports = {
   cleanSpokenText,
   normalizeParts,
   analyzeRecentPacing,
+  DEFAULT_MOOD_QUADS,
+  normalizeMoodQuads,
   describeMoodCoord,
   sampleSongsForMood,
   getTimeContext,

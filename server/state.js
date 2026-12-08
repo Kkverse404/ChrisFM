@@ -18,6 +18,7 @@ const FILES = {
   taste: path.join(DATA_DIR, 'taste.md'),
   routines: path.join(DATA_DIR, 'routines.md'),
   moodRules: path.join(DATA_DIR, 'mood-rules.md'),
+  moodQuads: path.join(DATA_DIR, 'mood-quads.json'),
   plan: path.join(DATA_DIR, 'plan.json'),
   messages: path.join(DATA_DIR, 'messages.json'),
   settings: path.join(DATA_DIR, 'settings.json'),
@@ -32,9 +33,14 @@ const VALID_WEATHER_FX = new Set([
   'rain',
   'storm',
   'snow',
+  'sleet',
   'fog',
   'wind',
+  'off',
 ]);
+
+const VALID_HERO_LAYOUTS = new Set(['split', 'center']);
+const VALID_COVER_STYLES = new Set(['braille', 'hyper', 'subblock', 'ascii60']);
 
 const DEFAULT_SETTINGS = {
   radioName: 'ChrisFM',
@@ -52,6 +58,11 @@ const DEFAULT_SETTINGS = {
   callerVoiceEnabled: false,
   weatherFxEnabled: true,
   weatherFxOverride: 'auto',
+  weatherIntensity: 2,
+  heroLayout: 'split',
+  coverStyle: 'braille',
+  coverTint: true,
+  showLyricTranslation: false,
   musicVolume: 80,
   djVolume: 92,
   customSpeaker: '',
@@ -162,6 +173,22 @@ function normalizeSettings(raw = {}) {
   const fxRaw = typeof raw.weatherFxOverride === 'string' ? raw.weatherFxOverride.trim().toLowerCase() : 'auto';
   const weatherFxOverride = VALID_WEATHER_FX.has(fxRaw) ? fxRaw : DEFAULT_SETTINGS.weatherFxOverride;
 
+  const heroLayoutRaw =
+    typeof raw.heroLayout === 'string' ? raw.heroLayout.trim().toLowerCase() : DEFAULT_SETTINGS.heroLayout;
+  const heroLayout = VALID_HERO_LAYOUTS.has(heroLayoutRaw) ? heroLayoutRaw : DEFAULT_SETTINGS.heroLayout;
+
+  const coverStyleRaw =
+    typeof raw.coverStyle === 'string' ? raw.coverStyle.trim().toLowerCase() : DEFAULT_SETTINGS.coverStyle;
+  const coverStyle = VALID_COVER_STYLES.has(coverStyleRaw) ? coverStyleRaw : DEFAULT_SETTINGS.coverStyle;
+
+  const rawWeatherIntensity =
+    raw.weatherIntensity !== undefined && raw.weatherIntensity !== null && raw.weatherIntensity !== ''
+      ? Number(raw.weatherIntensity)
+      : NaN;
+  const weatherIntensity = Number.isFinite(rawWeatherIntensity)
+    ? Math.max(1, Math.min(3, Math.round(rawWeatherIntensity)))
+    : DEFAULT_SETTINGS.weatherIntensity;
+
   return {
     radioName,
     djLanguage,
@@ -187,6 +214,14 @@ function normalizeSettings(raw = {}) {
         ? Boolean(raw.weatherFxEnabled)
         : DEFAULT_SETTINGS.weatherFxEnabled,
     weatherFxOverride,
+    weatherIntensity,
+    heroLayout,
+    coverStyle,
+    coverTint: raw.coverTint !== undefined ? Boolean(raw.coverTint) : DEFAULT_SETTINGS.coverTint,
+    showLyricTranslation:
+      raw.showLyricTranslation !== undefined
+        ? Boolean(raw.showLyricTranslation)
+        : DEFAULT_SETTINGS.showLyricTranslation,
     musicVolume: clampVolume(raw.musicVolume, DEFAULT_SETTINGS.musicVolume),
     djVolume: clampVolume(raw.djVolume, DEFAULT_SETTINGS.djVolume),
     customSpeaker,
@@ -241,6 +276,9 @@ module.exports = {
     return fs.readFileSync(FILES.moodRules, 'utf8');
   },
   setMoodRules: (m) => writeText(FILES.moodRules, m),
+
+  getMoodQuads: () => readJson(FILES.moodQuads, null),
+  saveMoodQuads: (quads) => writeJson(FILES.moodQuads, quads),
 
   getPlan: () => readJson(FILES.plan, null),
   setPlan: (p) => writeJson(FILES.plan, p),

@@ -7,7 +7,6 @@ contextBridge.exposeInMainWorld('chrisDesktop', {
   togglePin: () => ipcRenderer.invoke('win:toggle-pin'),
   setMiniMode: (enabled) => ipcRenderer.invoke('win:set-mini', Boolean(enabled)),
   setExitOnClose: (enabled) => ipcRenderer.invoke('win:set-exit-on-close', Boolean(enabled)),
-  setTheme: (theme) => ipcRenderer.invoke('win:set-theme', theme === 'light' ? 'light' : 'dark'),
   onMiniModeChanged: (cb) => {
     if (typeof cb !== 'function') return () => {};
     const listener = (_e, enabled) => cb(Boolean(enabled));

@@ -1,16 +1,19 @@
 /**
  * ChrisFM Unified ASCII Slow-Typewriter & Voice Meter Engine (`window.ChrisAsciiType`).
  *
- * Drives all three broadcast surfaces (bottom Live Strip, Broadcast Transcript Card,
- * and Mini 360x132 subtitle) with:
+ * Drives all four broadcast & lyric surfaces (bottom Live Strip, Broadcast Transcript Card,
+ * Mini 360x132 subtitle, and Hero Synced Lyrics) with:
  * - Zero-reflow pre-layout: every character is wrapped up-front in `<span class="ascii-ch">`
  *   so line breaks and character widths are locked from frame 0 (0.0px horizontal jitter).
  * - Punctuation & script breathing weights (CJK, Latin, digits, commas, sentence stops, ellipsis).
  * - Restrained 2-frame settle decode (`░` 35ms -> `▒` 35ms -> settled) on at most 2 frontier
  *   characters simultaneously, overlaid via CSS `::before` using `data-g`.
+ * - `'lyric'` mode: Chalk `#f3f3f3` baseline underscore `_` while actively typing,
+ *   cleanly hidden once the line completes or pauses (zero stray trailing hyphen),
+ *   zero horizontal/vertical transform shift, and instant line reveal under reduced-motion.
  * - Accessible `.sr-only` text mirror updated once per `setText(text)`.
- * - Full `prefers-reduced-motion` degradation: sentence-by-sentence reveal, zero decode glyphs,
- *   static `_` cursor, zero scroll animations, and `[ VOICE ON ]` voice meter.
+ * - Full `prefers-reduced-motion` degradation: sentence-by-sentence / instant lyric reveal,
+ *   zero decode glyphs, static `_` cursor, zero scroll animations, and `[ VOICE ON ]` voice meter.
  */
 (function (globalScope) {
   const DEFAULT_GLYPHS = ['░', '▒'];
@@ -122,10 +125,40 @@
     return ends;
   }
 
+  const LYRIC_STYLE_ID = 'chris-ascii-lyric-style';
+
+  function ensureLyricModeStyles() {
+    if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
+      return;
+    }
+    if (document.getElementById(LYRIC_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = LYRIC_STYLE_ID;
+    style.textContent = [
+      '[data-mode="lyric"] .ascii-type-inner { display: inline; transform: none !important; }',
+      '[data-mode="lyric"][data-cursor="typing"] .ascii-ch.is-head::after { content: "_"; top: auto; bottom: 0; line-height: 1; color: #f3f3f3; opacity: 0.82; }',
+      '[data-mode="lyric"][data-cursor="done"] .ascii-ch.is-head::after, [data-mode="lyric"][data-cursor="idle"] .ascii-ch.is-head::after, [data-mode="lyric"][data-cursor="pause"] .ascii-ch.is-head::after { content: ""; opacity: 0; display: none; }',
+      '[data-mode="lyric"][data-reduced-motion="true"] .ascii-ch.is-head::after { content: ""; opacity: 0; display: none; animation: none !important; }',
+    ].join('\n');
+    // Prepend before main style.css so explicit stylesheet rules for [data-mode="lyric"] win if provided,
+    // while specificity still cleanly overrides generic amber DJ cursor defaults.
+    if (document.head.firstChild) {
+      document.head.insertBefore(style, document.head.firstChild);
+    } else {
+      document.head.appendChild(style);
+    }
+  }
+
   class AsciiTypewriter {
     constructor(containerEl, opts = {}) {
       this.container = containerEl || null;
-      this.mode = opts.mode === 'card' || opts.mode === 'mini' ? opts.mode : 'strip';
+      this.mode =
+        opts.mode === 'card' || opts.mode === 'mini' || opts.mode === 'lyric'
+          ? opts.mode
+          : 'strip';
+      if (this.mode === 'lyric') {
+        ensureLyricModeStyles();
+      }
       this.glyphs =
         Array.isArray(opts.glyphs) && opts.glyphs.length >= 2
           ? [String(opts.glyphs[0]), String(opts.glyphs[1])]
@@ -193,18 +226,26 @@
         state === 'typing' || state === 'pause' || state === 'done' || state === 'idle'
           ? state
           : 'idle';
+      const changed = this.cursorState !== normalized;
       this.cursorState = normalized;
-      if (this.container) {
+      if (
+        this.container &&
+        (changed ||
+          typeof this.container.getAttribute !== 'function' ||
+          this.container.getAttribute('data-cursor') !== normalized)
+      ) {
         this.container.setAttribute('data-cursor', normalized);
       }
-      // Reset scroll transform when strip finishes/idles (or mini idles) so CSS line-clamp /
-      // text-overflow: ellipsis renders cleanly from line 1 without mid-word slicing.
+      // Reset scroll transform when strip finishes/idles, mini idles, or in fixed-row lyric mode.
       if (
         this._innerEl &&
-        ((this.mode === 'strip' && (normalized === 'done' || normalized === 'idle')) ||
+        (this.mode === 'lyric' ||
+          (this.mode === 'strip' && (normalized === 'done' || normalized === 'idle')) ||
           (this.mode === 'mini' && normalized === 'idle'))
       ) {
-        this._innerEl.style.transform = '';
+        if (this._innerEl.style.transform) {
+          this._innerEl.style.transform = '';
+        }
       }
     }
 
@@ -221,6 +262,8 @@
           this._stopTimedLoop();
           this.revealAll();
           if (typeof cb === 'function') cb();
+        } else if (this.mode === 'lyric' && this.spans.length > 0) {
+          this.revealAll();
         } else if (this.revealedCount > 0 && this.revealedCount < this.spans.length) {
           this._applyRevealCount(this._snapToSentence(this.revealedCount), false);
         }
@@ -259,6 +302,10 @@
         }
         this._innerEl.appendChild(frag);
       }
+      if (this.mode === 'lyric' && this.reducedMotion && this.metrics.chars.length > 0) {
+        this.revealAll();
+        return;
+      }
       this.setCursorState(this.metrics.chars.length > 0 ? 'typing' : 'idle');
     }
 
@@ -270,10 +317,19 @@
         return;
       }
 
+      if (this.mode === 'lyric' && this.reducedMotion) {
+        if (this.revealedCount !== len || this.cursorState !== 'done') {
+          this.revealAll();
+        }
+        return;
+      }
+
       const p = clamp(Number(p01) || 0, 0, 1);
       let targetCount = this.metrics.countAt(p);
       if (this.reducedMotion) {
         targetCount = this._snapToSentence(targetCount);
+      } else if (this.mode === 'lyric' && p >= 0.98) {
+        targetCount = len;
       }
 
       if (p >= 1 || targetCount >= len) {
@@ -538,6 +594,10 @@
 
     _updateScroll() {
       if (!this._innerEl || !this.container) return;
+      if (this.mode === 'lyric') {
+        if (this._innerEl.style.transform) this._innerEl.style.transform = '';
+        return;
+      }
       if (this.headIndex < 0 || this.headIndex >= this.spans.length) {
         this._innerEl.style.transform = '';
         return;

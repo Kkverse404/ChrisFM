@@ -40,10 +40,7 @@ let isQuitting = false;
 let exitOnClose = false;
 let closeToTrayTipShown = false;
 
-const THEME_BG_COLORS = {
-  dark: '#101010',
-  light: '#f6f5f0',
-};
+const OBSIDIAN_BG_COLOR = '#0e0e0e';
 
 // Allow global media keys, tray controls, and DJ voice transitions without gesture blocks
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -703,9 +700,7 @@ function registerMediaShortcuts() {
 
 function createMainWindow(port) {
   const localOrigin = `http://127.0.0.1:${port}`;
-  const savedSettings = syncDesktopPrefsFromDisk();
-  const initialTheme = savedSettings.theme === 'light' ? 'light' : 'dark';
-  const initialBg = THEME_BG_COLORS[initialTheme] || THEME_BG_COLORS.dark;
+  syncDesktopPrefsFromDisk();
 
   mainWindow = new BrowserWindow({
     width: NORMAL_DEFAULT_WIDTH,
@@ -715,7 +710,7 @@ function createMainWindow(port) {
     frame: false,
     show: false,
     autoHideMenuBar: true,
-    backgroundColor: initialBg,
+    backgroundColor: OBSIDIAN_BG_COLOR,
     icon: ICON_PNG_PATH,
     title: 'ChrisFM',
     webPreferences: {
@@ -796,14 +791,6 @@ function registerIpcHandlers() {
   ipcMain.handle('win:set-exit-on-close', (_e, enabled) => {
     exitOnClose = Boolean(enabled);
     return exitOnClose;
-  });
-
-  ipcMain.handle('win:set-theme', (_e, theme) => {
-    const bg = theme === 'light' ? THEME_BG_COLORS.light : THEME_BG_COLORS.dark;
-    if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.setBackgroundColor === 'function') {
-      mainWindow.setBackgroundColor(bg);
-    }
-    return bg;
   });
 }
 

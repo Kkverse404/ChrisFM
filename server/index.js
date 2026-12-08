@@ -8,10 +8,38 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const state = require('./state');
 const hosts = require('./hosts');
 const netease = require('./netease');
+const distill = require('./distill');
 const brain = require('./brain');
 const tts = require('./tts');
 const router = require('./router');
 const radioEngine = require('./radio-engine');
+
+const VALID_HERO_LAYOUTS = new Set(['split', 'center']);
+const VALID_COVER_STYLES = new Set(['braille', 'hyper', 'subblock', 'ascii60']);
+
+function getEffectiveMoodQuads({ forceRefresh = false } = {}) {
+  const songs = state.getSongs();
+  const playlists = state.getPlaylists();
+
+  if (!forceRefresh) {
+    const saved = state.getMoodQuads();
+    if (saved && saved.tl && saved.tr && saved.bl && saved.br) {
+      return distill.normalizeMoodQuads(saved);
+    }
+  }
+
+  if (songs.length > 0) {
+    const derived = distill.deriveMoodQuadsFromLibrary({
+      playlists,
+      songs,
+      user: state.getUser(),
+    });
+    state.saveMoodQuads(derived);
+    return derived;
+  }
+
+  return distill.normalizeMoodQuads(null);
+}
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3790;
@@ -186,6 +214,7 @@ app.get('/api/state', async (req, res) => {
     const settings = state.getSettings();
     const activeHost = radioEngine.getActiveHost(settings);
     const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
+    const moodQuads = getEffectiveMoodQuads();
 
     res.json({
       user,
@@ -204,6 +233,7 @@ app.get('/api/state', async (req, res) => {
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
+      moodQuads,
       plan: state.getPlan(),
       messages: state.getMessages(),
       playlists: state.getPlaylists().slice(0, 12),
@@ -230,6 +260,11 @@ app.post('/api/settings', (req, res) => {
     'callerVoiceEnabled',
     'weatherFxEnabled',
     'weatherFxOverride',
+    'weatherIntensity',
+    'heroLayout',
+    'coverStyle',
+    'coverTint',
+    'showLyricTranslation',
     'musicVolume',
     'djVolume',
     'customSpeaker',
@@ -242,6 +277,31 @@ app.post('/api/settings', (req, res) => {
   const patch = {};
   for (const k of allowed) {
     if (req.body && req.body[k] !== undefined) patch[k] = req.body[k];
+  }
+
+  if (patch.heroLayout !== undefined) {
+    const val = typeof patch.heroLayout === 'string' ? patch.heroLayout.trim().toLowerCase() : '';
+    if (VALID_HERO_LAYOUTS.has(val)) patch.heroLayout = val;
+    else delete patch.heroLayout;
+  }
+  if (patch.coverStyle !== undefined) {
+    const val = typeof patch.coverStyle === 'string' ? patch.coverStyle.trim().toLowerCase() : '';
+    if (VALID_COVER_STYLES.has(val)) patch.coverStyle = val;
+    else delete patch.coverStyle;
+  }
+  if (patch.coverTint !== undefined) {
+    patch.coverTint = Boolean(patch.coverTint);
+  }
+  if (patch.showLyricTranslation !== undefined) {
+    patch.showLyricTranslation = Boolean(patch.showLyricTranslation);
+  }
+  if (patch.weatherIntensity !== undefined) {
+    const num = Number(patch.weatherIntensity);
+    if (Number.isFinite(num)) {
+      patch.weatherIntensity = Math.max(1, Math.min(3, Math.round(num)));
+    } else {
+      delete patch.weatherIntensity;
+    }
   }
 
   const nextLang =
@@ -528,8 +588,9 @@ app.post('/api/auth/logout', (req, res) => {
 app.post('/api/library/sync', async (req, res) => {
   try {
     const result = await netease.syncUserLibrary();
+    const moodQuads = getEffectiveMoodQuads({ forceRefresh: true });
     radioEngine.invalidatePrewarm();
-    res.json(result);
+    res.json({ ...result, moodQuads });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -546,7 +607,6 @@ app.post('/api/library/distill', async (req, res) => {
       playlists = state.getPlaylists();
       user = synced.user || state.getUser();
     }
-    const distill = require('./distill');
     const result = await distill.distillDeepTaste({
       user,
       playlists,
@@ -556,11 +616,14 @@ app.post('/api/library/distill', async (req, res) => {
     if (result.taste) state.setTaste(result.taste);
     if (result.routines) state.setRoutines(result.routines);
     if (result.moodRules) state.setMoodRules(result.moodRules);
+    const moodQuads = result.moodQuads || getEffectiveMoodQuads({ forceRefresh: true });
+    if (songs.length > 0) state.saveMoodQuads(moodQuads);
     radioEngine.invalidatePrewarm();
     res.json({
       taste: result.taste,
       routines: result.routines,
       moodRules: result.moodRules,
+      moodQuads,
       profile: result.profile,
       songCount: songs.length,
       playlistCount: playlists.length,
@@ -592,6 +655,16 @@ app.get('/api/music/url/:id', async (req, res) => {
     res.json({ ...data, streamUrl: `/api/music/stream/${req.params.id}` });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/music/lyric/:id', async (req, res) => {
+  try {
+    const data = await netease.getSongLyric(req.params.id);
+    res.json(data);
+  } catch {
+    const id = Number(req.params.id) || req.params.id;
+    res.json({ id, instrumental: true, hasTranslation: false, lines: [] });
   }
 });
 
@@ -710,6 +783,7 @@ app.post('/api/radio/start', async (req, res) => {
         taste: state.getTaste(),
         routines: state.getRoutines(),
         moodRules: state.getMoodRules(),
+        moodQuads: getEffectiveMoodQuads(),
         songs: state.getSongs(),
         settings,
         recentPlays,
@@ -908,6 +982,7 @@ app.post('/api/radio/mood', async (req, res) => {
     const host = radioEngine.selectNextHost(settings, time.slotId);
     const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
     const recentPlays = state.getPlays();
+    const moodQuads = getEffectiveMoodQuads();
 
     const ai = await brain.retuneByMood({
       x,
@@ -917,6 +992,7 @@ app.post('/api/radio/mood', async (req, res) => {
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
+      moodQuads,
       songs: state.getSongs(),
       settings,
       recentPlays,
@@ -986,7 +1062,8 @@ app.post('/api/radio/mood', async (req, res) => {
       host: hosts.toPublicHost(host),
       weather,
       moodCoord: { x, y },
-      mood: ai.mood || brain.describeMoodCoord(x, y),
+      mood: ai.mood || brain.describeMoodCoord(x, y, moodQuads),
+      moodQuads,
       readyBridges,
       messages,
     });
@@ -1014,6 +1091,7 @@ app.post('/api/radio/refill', async (req, res) => {
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
+      moodQuads: getEffectiveMoodQuads(),
       settings,
       songs: state.getSongs(),
     });
@@ -1192,6 +1270,7 @@ app.post('/api/dj/transition', async (req, res) => {
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
+      moodQuads: getEffectiveMoodQuads(),
       songs: state.getSongs(),
       settings,
       recentPlays,
@@ -1328,6 +1407,7 @@ app.post('/api/chat', async (req, res) => {
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
+      moodQuads: getEffectiveMoodQuads(),
       songs: state.getSongs(),
       settings,
       nowPlaying,

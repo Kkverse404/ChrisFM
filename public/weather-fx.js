@@ -1,46 +1,75 @@
 /**
- * ChrisFM ASCII Weather Character Canvas Engine
- * Renders understated, monochrome monospace ASCII atmospheric characters behind the clock.
- * Supported fxKind: rain | storm | snow | clear_day | clear_night | cloudy | fog | wind
+ * ChrisFM Full-Chassis Translucent Screen-Blended ASCII Weather Overlay Engine
  *
- * Restraint & performance rules (Hyperstudio ASCII / OPT-15 / OPT-18):
- * - Monochrome `--text` ink ONLY (`rgba(textRgb, alpha)`), alpha strictly 0.08..0.22.
- * - Strictly <= 40 rendered characters simultaneously across every weather condition.
- * - Zero vector slashes, zero circles, zero radial fog blobs, zero splashes.
- * - Optional per-frame elliptical `destination-out` radial soft mask over the dot clock
- *   (`setMaskRect`) preserving effortless clock readability.
- * - Render loop throttled to <= 24fps; 0 rAF calls when paused, reduced-motion, hidden, or 0x0.
- * - Storm grid flash is OFF by default (`setLightning(true)` opt-in only).
+ * Atmospheric render modes:
+ * - 'fog' (default — 流雾地带): dual-direction slow drifting ASCII mist ribbons
+ * - 'rain' (景深细雨): depth-layered `/` `│` `·` rain with fleeting `· ·` / `v` hairline seam splashes
+ * - 'snow' (双层飘雪): dual-layer `*` `+` `·` `.` flakes with gentle sine sway
+ * - 'sleet' (雨夹雪): mixed rain & snow layers with seam splashes on rain drops
+ * - 'off': disabled (clears canvas, 0 rAF)
+ *
+ * Auto-mapping:
+ * - rain / drizzle / storm -> 'rain'
+ * - snow -> 'snow'
+ * - sleet -> 'sleet'
+ * - cloudy / fog / clear_night / clear_day / wind -> 'fog'
+ * - off / none -> 'off'
+ *
+ * Performance & legibility guards:
+ * - Capped at 30fps (33ms interval); 0 rAF when off, paused, hidden, 0x0, or reduced-motion.
+ * - Renders 1 calm static frame under prefers-reduced-motion.
+ * - Soft `destination-out` alpha attenuation (~0.58) over `softMaskRects` (lyrics & DJ ticker)
+ *   plus legacy `maskRect` support so text stays razor-legible.
  */
 (function (globalScope) {
   const VALID_KINDS = new Set([
     'rain',
     'storm',
     'snow',
+    'sleet',
     'clear_day',
     'clear_night',
     'cloudy',
     'fog',
     'wind',
+    'off',
   ]);
 
-  // Monochrome Chalk / Ink tokens matching style.css --text (#f3f3f3 / #121212).
-  const DARK_TEXT_RGB = '243, 243, 243';
-  const LIGHT_TEXT_RGB = '18, 18, 18';
-  const MONO_FONT = '"JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace';
+  const FOG_RIBBONS = [
+    '░░░░░░░░░░',
+    '· · ░░░ · ·',
+    '~~~  ---  ~~~',
+    '··· ▒▒▒ ···',
+    '--- ··· ---',
+  ];
 
-  // <= 24fps cap (42ms -> <= 23.8fps on high-refresh displays, crisp 20fps on 60Hz).
-  const FRAME_INTERVAL_MS = 42;
-  const MAX_TOTAL_CHARS = 40;
-  const MIN_CHAR_ALPHA = 0.08;
-  const MAX_CHAR_ALPHA = 0.22;
+  // Pure Dark Obsidian Chalk ink (#f3f3f3) & Maple Mono CN stack
+  const CHALK_RGB = '243, 243, 243';
+  const MONO_FONT = '"Maple Mono CN", "Geist Mono", "JetBrainsMonoNL NF", Consolas, monospace';
+
+  // 30fps cap (33ms interval)
+  const FRAME_INTERVAL_MS = 33;
+  const SPLASH_TTL_MS = 240;
+  const MAX_SPLASHES = 18;
+  // Multi-ring feathered destination-out veil: cumulative interior erase = 1 - 0.78*0.66*0.50*0.31 = 0.920 (exact 0.92!)
+  const SOFT_MASK_RINGS = [
+    { expand: 8, radius: 10, alpha: 0.22 },
+    { expand: 5, radius: 8, alpha: 0.34 },
+    { expand: 2, radius: 5, alpha: 0.5 },
+    { expand: 0, radius: 3, alpha: 0.69 },
+  ];
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    if (r > 0 && typeof ctx.roundRect === 'function') {
+      ctx.roundRect(x, y, w, h, r);
+    } else {
+      ctx.rect(x, y, w, h);
+    }
+  }
 
   function rand(min, max) {
     return min + Math.random() * (max - min);
-  }
-
-  function pick(arr) {
-    return arr[Math.floor(Math.random() * arr.length)];
   }
 
   function clamp(val, min, max) {
@@ -51,12 +80,27 @@
     return typeof performance !== 'undefined' ? performance.now() : Date.now();
   }
 
-  function textRgb(isLight) {
-    return isLight ? LIGHT_TEXT_RGB : DARK_TEXT_RGB;
-  }
-
   function isDocHidden() {
     return typeof document !== 'undefined' && Boolean(document.hidden);
+  }
+
+  function sanitizeRect(rect) {
+    if (!rect || typeof rect !== 'object') return null;
+    const x = Number.isFinite(Number(rect.x)) ? Number(rect.x) : Number(rect.left);
+    const y = Number.isFinite(Number(rect.y)) ? Number(rect.y) : Number(rect.top);
+    const width = Number(rect.width);
+    const height = Number(rect.height);
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      return null;
+    }
+    return { x, y, width, height };
   }
 
   const FORECAST_CUT_RE =
@@ -66,6 +110,7 @@
     const raw = String(fragment || '').trim();
     if (!raw) return null;
     const lower = raw.toLowerCase();
+    if (lower === 'none' || lower === 'off') return 'off';
     if (VALID_KINDS.has(lower)) return lower;
     if (lower === 'auto') return 'cloudy';
 
@@ -85,6 +130,10 @@
       return 'cloudy';
     }
 
+    if (lower.includes('sleet') || raw.includes('雨夹雪')) {
+      return 'sleet';
+    }
+
     if (
       lower.includes('storm_rain') ||
       lower.includes('thunder') ||
@@ -100,7 +149,6 @@
 
     if (
       lower.includes('snow') ||
-      lower.includes('sleet') ||
       lower.includes('blizzard') ||
       (raw.includes('雪') && !raw.includes('无雪'))
     ) {
@@ -180,6 +228,16 @@
     return null;
   }
 
+  function resolveRenderMode(fxKind) {
+    const k = String(fxKind || '').toLowerCase();
+    if (k === 'off' || k === 'none') return 'off';
+    if (k === 'rain' || k === 'drizzle' || k === 'storm') return 'rain';
+    if (k === 'snow') return 'snow';
+    if (k === 'sleet') return 'sleet';
+    // cloudy / fog / clear_night / clear_day / wind -> calm 流雾地带
+    return 'fog';
+  }
+
   class WeatherFxEngine {
     /**
      * Map any fxKind, Caiyun skycon, English condition, or Chinese weather label
@@ -190,10 +248,14 @@
       const raw = String(kindOrText || '').trim();
       if (!raw) return 'cloudy';
       const lower = raw.toLowerCase();
+      if (lower === 'none' || lower === 'off') return 'off';
       if (VALID_KINDS.has(lower)) return lower;
       if (lower === 'auto') return 'cloudy';
 
-      const clauses = raw.split(/[，,。；;·\r\n]+/).map((s) => s.trim()).filter(Boolean);
+      const clauses = raw
+        .split(/[，,。；;·\r\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       for (const clause of clauses) {
         const cutIdx = clause.search(FORECAST_CUT_RE);
         if (cutIdx === 0) {
@@ -210,12 +272,16 @@
     constructor(canvas) {
       this.canvas = canvas || null;
       this.ctx = canvas ? canvas.getContext('2d') : null;
-      this.fxKind = 'cloudy';
+      this.fxKind = 'fog';
+      this.renderMode = 'fog';
+      this.intensity = 2; // 1 轻柔 | 2 适中 | 3 浓密
       this.theme = 'dark';
       this.enabled = true;
       this.paused = false;
       this.lightningEnabled = false;
-      this.maskRect = null; // { x, y, width, height } in canvas CSS px
+      this.seamYs = [];
+      this.softMaskRects = [];
+      this.maskRect = null; // legacy single mask rect support
 
       this._motionMq =
         typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -228,10 +294,7 @@
       this.dpr = 1;
 
       this.particles = [];
-      this.shootingStar = null;
-      this.lightningAlpha = 0;
-      this.nextLightningAt = 0;
-      this.nextShootingStarAt = 0;
+      this.seamSplashes = [];
 
       this.rafId = null;
       this.lastDrawTs = 0;
@@ -267,29 +330,84 @@
       }
 
       this.resize();
-      if (this.width > 0 && this.height > 0) {
+      if (this.width > 0 && this.height > 0 && this.renderMode !== 'off') {
         this._rebuildScene();
       }
       this._syncLoop();
     }
 
-    setWeather(fxKind, theme) {
+    setWeather(fxKind) {
       const nextKind = WeatherFxEngine.normalizeKind(fxKind);
-      const kindChanged = nextKind !== this.fxKind;
+      const nextMode = resolveRenderMode(nextKind);
+      const modeChanged = nextMode !== this.renderMode || (nextKind === 'storm') !== (this.fxKind === 'storm');
       this.fxKind = nextKind;
-      if (theme !== undefined) {
-        this.theme = theme === 'light' ? 'light' : 'dark';
+      this.renderMode = nextMode;
+
+      if (this.renderMode === 'off') {
+        this.particles = [];
+        this.seamSplashes = [];
+        this._stopLoop();
+        this._clear();
+        return;
       }
-      if (kindChanged && this.width > 0 && this.height > 0) {
+
+      if ((modeChanged || !this.particles.length) && this.width > 0 && this.height > 0) {
         this._rebuildScene();
       }
       this._syncLoop();
     }
 
-    setTheme(theme) {
-      const next = theme === 'light' ? 'light' : 'dark';
-      if (next === this.theme) return;
-      this.theme = next;
+    /** Alias of setWeather for callers using setKind(kind). */
+    setKind(fxKind) {
+      this.setWeather(fxKind);
+    }
+
+    /** Set atmospheric density: 1 (轻柔), 2 (适中, default), or 3 (浓密). */
+    setIntensity(level) {
+      const n = Math.round(Number(level));
+      const clamped = n === 1 || n === 3 ? n : 2;
+      if (clamped === this.intensity) return;
+      this.intensity = clamped;
+      if (this.width > 0 && this.height > 0 && this.renderMode !== 'off') {
+        this._rebuildScene();
+      }
+      this._renderStaticIfNeeded();
+    }
+
+    /** Set horizontal section divider Y coordinates (canvas CSS px) for rain/sleet seam splashes. */
+    setSeamYs(ysArray) {
+      if (!Array.isArray(ysArray)) {
+        this.seamYs = [];
+        return;
+      }
+      this.seamYs = ysArray
+        .map((y) => Math.round(Number(y)))
+        .filter((y) => Number.isFinite(y) && y > 16)
+        .sort((a, b) => a - b);
+    }
+
+    /**
+     * Softly attenuate overlay alpha (~0.58 destination-out) over readability rects
+     * (such as #heroLyricsList and #liveStripTicker) in canvas CSS pixels.
+     */
+    setSoftMaskRects(rectsArray) {
+      if (!Array.isArray(rectsArray)) {
+        this.softMaskRects = [];
+      } else {
+        this.softMaskRects = rectsArray.map(sanitizeRect).filter(Boolean);
+      }
+      this._renderStaticIfNeeded();
+    }
+
+    /** Legacy single-rect soft mask compatibility. */
+    setMaskRect(rect) {
+      this.maskRect = sanitizeRect(rect);
+      this._renderStaticIfNeeded();
+    }
+
+    setTheme() {
+      // Pure Dark Obsidian: Chalk ink only.
+      this.theme = 'dark';
       this._renderStaticIfNeeded();
     }
 
@@ -300,7 +418,7 @@
         this._clear();
       } else {
         this.resize();
-        if (!this.particles.length && this.width > 0 && this.height > 0) {
+        if (!this.particles.length && this.width > 0 && this.height > 0 && this.renderMode !== 'off') {
           this._rebuildScene();
         }
         this._syncLoop();
@@ -315,7 +433,7 @@
         this._stopLoop();
       } else {
         this.resize();
-        if (!this.particles.length && this.width > 0 && this.height > 0) {
+        if (!this.particles.length && this.width > 0 && this.height > 0 && this.renderMode !== 'off') {
           this._rebuildScene();
         }
         this._syncLoop();
@@ -323,44 +441,14 @@
     }
 
     setReducedMotion(bool) {
-      this.reducedMotion = Boolean(bool);
+      const next = Boolean(bool);
+      if (next === this.reducedMotion) return;
+      this.reducedMotion = next;
       this._syncLoop();
     }
 
     setLightning(bool) {
       this.lightningEnabled = Boolean(bool);
-      if (!this.lightningEnabled) {
-        this.lightningAlpha = 0;
-      }
-    }
-
-    /**
-     * Protect the dot-matrix clock area with a soft `destination-out` radial mask.
-     * Pass `{ x, y, width, height }` in weather-canvas CSS pixels, or `null` to clear.
-     */
-    setMaskRect(rect) {
-      if (!rect) {
-        this.maskRect = null;
-        this._renderStaticIfNeeded();
-        return;
-      }
-      const x = Number.isFinite(Number(rect.x)) ? Number(rect.x) : Number(rect.left);
-      const y = Number.isFinite(Number(rect.y)) ? Number(rect.y) : Number(rect.top);
-      const width = Number(rect.width);
-      const height = Number(rect.height);
-      if (
-        !Number.isFinite(x) ||
-        !Number.isFinite(y) ||
-        !Number.isFinite(width) ||
-        !Number.isFinite(height) ||
-        width <= 0 ||
-        height <= 0
-      ) {
-        this.maskRect = null;
-      } else {
-        this.maskRect = { x, y, width, height };
-      }
-      this._renderStaticIfNeeded();
     }
 
     _measureSize() {
@@ -399,7 +487,9 @@
       this.canvas.width = Math.round(w * dpr);
       this.canvas.height = Math.round(h * dpr);
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      this._rebuildScene();
+      if (this.renderMode !== 'off') {
+        this._rebuildScene();
+      }
     }
 
     destroy() {
@@ -441,6 +531,7 @@
 
     _canDraw() {
       if (this.destroyed || !this.enabled || this.paused || !this.ctx) return false;
+      if (this.renderMode === 'off') return false;
       if (this.width <= 0 || this.height <= 0) return false;
       return true;
     }
@@ -461,7 +552,7 @@
     _syncLoop() {
       if (!this._shouldAnimate()) {
         this._stopLoop();
-        if (!this.enabled) {
+        if (!this.enabled || this.renderMode === 'off') {
           this._clear();
         } else if (this.reducedMotion && this._canDraw()) {
           if (!this.particles.length) this._rebuildScene();
@@ -488,126 +579,94 @@
       this.ctx.clearRect(0, 0, this.width, this.height);
     }
 
+    _intensityCountMult() {
+      return this.intensity === 1 ? 0.65 : this.intensity === 3 ? 1.45 : 1.0;
+    }
+
+    _intensityAlphaScale() {
+      return this.intensity === 1 ? 0.65 : this.intensity === 3 ? 1.35 : 1.0;
+    }
+
     _rebuildScene() {
-      const w = Math.max(120, this.width || 480);
-      const h = Math.max(80, this.height || 180);
-      const areaScale = clamp((w * h) / (520 * 210), 0.65, 1.2);
-
       this.particles = [];
-      this.shootingStar = null;
-      this.lightningAlpha = 0;
+      this.seamSplashes = [];
+      if (this.renderMode === 'off') return;
 
-      const now = nowMs();
-      this.nextLightningAt = now + rand(7000, 15000);
-      this.nextShootingStarAt = now + rand(7000, 16000);
+      const w = Math.max(240, this.width || 540);
+      const h = Math.max(240, this.height || 690);
+      const areaScale = clamp((w * h) / (540 * 690), 0.55, 1.35);
+      const mult = this._intensityCountMult() * areaScale;
+      const isStorm = this.fxKind === 'storm';
 
-      if (this.fxKind === 'rain' || this.fxKind === 'storm') {
-        const isStorm = this.fxKind === 'storm';
-        const count = Math.min(isStorm ? 38 : 34, Math.round((isStorm ? 34 : 28) * areaScale));
-        for (let i = 0; i < count; i++) {
-          this.particles.push(this._makeRainChar(w, h, isStorm, true));
-        }
-      } else if (this.fxKind === 'snow') {
-        const count = Math.min(34, Math.round(28 * areaScale));
-        const glyphs = ['*', '·', '+'];
-        for (let i = 0; i < count; i++) {
+      let baseCount = 22;
+      if (this.renderMode === 'snow') baseCount = 56;
+      else if (this.renderMode === 'rain') baseCount = isStorm ? 74 : 64;
+      else if (this.renderMode === 'sleet') baseCount = 64;
+
+      const count = Math.max(6, Math.round(baseCount * mult));
+      const fpsBase = 30;
+
+      for (let i = 0; i < count; i++) {
+        const depth = Math.random(); // 0 = far, 1 = foreground
+        if (this.renderMode === 'rain') {
+          const stormBoost = isStorm ? 1.2 : 1.0;
           this.particles.push({
-            glyph: glyphs[i % glyphs.length],
-            x: rand(6, w - 6),
-            y: rand(6, h - 6),
-            vy: rand(12, 26),
-            vx: rand(-4, 4),
-            swayPhase: rand(0, Math.PI * 2),
-            swaySpeed: rand(0.6, 1.5),
-            swayAmp: rand(6, 15),
-            alpha: rand(0.11, MAX_CHAR_ALPHA),
+            x: Math.random() * w,
+            y: Math.random() * h,
+            depth,
+            isSnow: false,
+            isRainStreak: true,
+            vx: -(0.9 + depth * 1.4) * fpsBase * stormBoost,
+            vy: (4.5 + depth * 6.5) * fpsBase * stormBoost,
+            ch: depth > 0.62 ? '/' : depth > 0.3 ? '│' : '·',
+            a: 0.06 + depth * 0.095,
+            sz: depth > 0.65 ? 12 : depth > 0.3 ? 10 : 8.5,
           });
-        }
-      } else if (this.fxKind === 'clear_day') {
-        const count = Math.min(26, Math.round(20 * areaScale));
-        const glyphs = ['·', ':'];
-        for (let i = 0; i < count; i++) {
+        } else if (this.renderMode === 'snow') {
           this.particles.push({
-            glyph: glyphs[i % glyphs.length],
-            x: rand(8, w - 8),
-            y: rand(8, h - 8),
-            vy: rand(-9, -3),
-            vx: rand(-3, 4),
-            phase: rand(0, Math.PI * 2),
-            pulseSpeed: rand(0.5, 1.3),
-            baseAlpha: rand(0.1, 0.19),
+            x: Math.random() * w,
+            y: Math.random() * h,
+            depth,
+            isSnow: true,
+            vx: (Math.random() - 0.5) * 0.4 * fpsBase,
+            vy: (0.55 + depth * 1.35) * fpsBase,
+            phase: Math.random() * Math.PI * 2,
+            ch: depth > 0.72 ? '*' : depth > 0.42 ? '+' : depth > 0.2 ? '·' : '.',
+            a: 0.14 + depth * 0.24,
+            sz: depth > 0.72 ? 12.5 : depth > 0.4 ? 10 : 8.5,
           });
-        }
-      } else if (this.fxKind === 'clear_night') {
-        // Reserve 4 chars for occasional `---.` ASCII shooting star so total <= 40
-        const count = Math.min(MAX_TOTAL_CHARS - 4, Math.round(30 * areaScale));
-        const glyphs = ['·', "'", '+'];
-        for (let i = 0; i < count; i++) {
+        } else if (this.renderMode === 'sleet') {
+          const isSnow = Math.random() > 0.5;
           this.particles.push({
-            glyph: glyphs[i % glyphs.length],
-            x: rand(8, w - 8),
-            y: rand(8, h - 10),
-            phase: rand(0, Math.PI * 2),
-            twinkleSpeed: rand(0.6, 1.8),
-            baseAlpha: rand(0.11, MAX_CHAR_ALPHA),
+            x: Math.random() * w,
+            y: Math.random() * h,
+            depth,
+            isSnow,
+            isRainStreak: !isSnow,
+            vx: (isSnow ? -0.35 : -(1.1 + depth * 1.2)) * fpsBase,
+            vy: (isSnow ? 0.9 + depth * 1.1 : 4.8 + depth * 5.8) * fpsBase,
+            phase: Math.random() * Math.PI * 2,
+            ch: isSnow ? (depth > 0.55 ? '*' : '·') : depth > 0.5 ? '/' : '│',
+            a: isSnow ? 0.14 + depth * 0.22 : 0.06 + depth * 0.09,
+            sz: depth > 0.6 ? 11.5 : 9.5,
           });
-        }
-      } else if (this.fxKind === 'fog') {
-        // 4-char horizontal `░░░░` drift bands: max 8 bands * 4 chars = 32 <= 40 chars
-        const count = Math.min(8, Math.max(4, Math.round(6 * areaScale)));
-        for (let i = 0; i < count; i++) {
+        } else {
+          // 'fog' — 流雾地带: dual-direction slow drifting ASCII mist ribbons
           this.particles.push({
-            glyph: '░░░░',
-            x: rand(-24, w + 24),
-            y: rand(12, h - 12),
-            vx: rand(4, 10),
-            vy: rand(-0.6, 0.6),
-            alpha: rand(MIN_CHAR_ALPHA, 0.13),
-          });
-        }
-      } else if (this.fxKind === 'cloudy') {
-        // Slow horizontal `~` / `-` / `=` drift glyphs (max 24 chars <= 40)
-        const count = Math.min(24, Math.round(18 * areaScale));
-        const glyphs = ['~', '-', '='];
-        for (let i = 0; i < count; i++) {
-          this.particles.push({
-            glyph: glyphs[i % glyphs.length],
-            x: rand(-16, w + 16),
-            y: rand(10, h - 10),
-            vx: rand(5, 13),
-            vy: rand(-0.8, 0.8),
-            alpha: rand(MIN_CHAR_ALPHA, 0.14),
-          });
-        }
-      } else if (this.fxKind === 'wind') {
-        // 2-3 char horizontal wind streaks (`---` / `~~`): max 12 * 3 = 36 <= 40 chars
-        const count = Math.min(12, Math.round(10 * areaScale));
-        const glyphs = ['---', '~~'];
-        for (let i = 0; i < count; i++) {
-          this.particles.push({
-            glyph: glyphs[i % glyphs.length],
-            x: rand(-40, w),
-            y: rand(10, h - 10),
-            vx: rand(90, 175),
-            vy: rand(-4, 4),
-            alpha: rand(MIN_CHAR_ALPHA, 0.19),
+            x: Math.random() * w,
+            y: 28 + Math.random() * Math.max(40, h - 56),
+            depth,
+            isSnow: false,
+            isFog: true,
+            phase: Math.random() * Math.PI * 2,
+            vx: (depth > 0.5 ? 1 : -1) * (0.18 + depth * 0.34) * fpsBase,
+            vy: 0,
+            ch: FOG_RIBBONS[i % FOG_RIBBONS.length],
+            a: 0.11 + depth * 0.18,
+            sz: 9.5 + Math.round(depth * 2.5),
           });
         }
       }
-    }
-
-    _makeRainChar(w, h, isStorm, randomY = false) {
-      const speed = isStorm ? rand(200, 310) : rand(135, 220);
-      const angle = isStorm ? -0.25 : -0.14;
-      const glyph = isStorm ? '/' : pick(['/', '|', "'", ',']);
-      return {
-        glyph,
-        x: rand(-16, w + 36),
-        y: randomY ? rand(0, h) : rand(-28, -4),
-        vx: Math.sin(angle) * speed,
-        vy: Math.cos(angle) * speed,
-        alpha: isStorm ? rand(0.11, MAX_CHAR_ALPHA) : rand(0.09, 0.19),
-      };
     }
 
     _onFrame(ts) {
@@ -616,7 +675,7 @@
 
       const elapsedMs = ts - this.lastDrawTs;
       if (elapsedMs >= FRAME_INTERVAL_MS) {
-        const dt = Math.min(0.09, Math.max(0.001, elapsedMs / 1000));
+        const dt = Math.min(0.08, Math.max(0.001, elapsedMs / 1000));
         this.lastDrawTs = ts;
         this._drawFrame(dt, ts);
       }
@@ -632,227 +691,136 @@
       const h = this.height;
       if (!ctx || w <= 0 || h <= 0) return;
 
-      const isLight = this.theme === 'light';
       ctx.clearRect(0, 0, w, h);
+      if (this.renderMode === 'off') return;
+      if (!this.particles.length) this._rebuildScene();
 
-      ctx.font = `400 10px ${MONO_FONT}`;
+      const alphaScale = this._intensityAlphaScale();
+      const canSplash =
+        dt > 0 &&
+        !this.reducedMotion &&
+        (this.renderMode === 'rain' || this.renderMode === 'sleet') &&
+        this.seamYs.length > 0;
+      const seams = this.seamYs;
+
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
-      if (this.fxKind === 'rain' || this.fxKind === 'storm') {
-        this._drawRain(ctx, w, h, dt, ts, isLight, this.fxKind === 'storm');
-      } else if (this.fxKind === 'snow') {
-        this._drawSnow(ctx, w, h, dt, ts, isLight);
-      } else if (this.fxKind === 'clear_day') {
-        this._drawClearDay(ctx, w, h, dt, ts, isLight);
-      } else if (this.fxKind === 'clear_night') {
-        this._drawClearNight(ctx, w, h, dt, ts, isLight);
-      } else if (this.fxKind === 'cloudy' || this.fxKind === 'fog') {
-        this._drawDrift(ctx, w, h, dt, isLight);
-      } else if (this.fxKind === 'wind') {
-        this._drawWind(ctx, w, h, dt, isLight);
+      let lastFontSize = -1;
+      for (let i = 0; i < this.particles.length; i++) {
+        const p = this.particles[i];
+        const prevY = p.y;
+
+        if (dt > 0) {
+          const sway =
+            p.phase !== undefined
+              ? Math.sin(ts * 0.0014 + p.phase) * (0.35 + p.depth * 0.35) * 30
+              : 0;
+          p.x += (p.vx + sway) * dt;
+          p.y += p.vy * dt;
+
+          // Subtle micro-splash when foreground rain crosses a horizontal section seam
+          if (canSplash && !p.isSnow && p.depth > 0.55 && Math.random() < 0.18) {
+            for (let sIdx = 0; sIdx < seams.length; sIdx++) {
+              const sy = seams[sIdx];
+              if (prevY < sy && p.y >= sy && this.seamSplashes.length < MAX_SPLASHES) {
+                this.seamSplashes.push({
+                  x: p.x,
+                  y: sy - 2,
+                  born: ts,
+                  ch: Math.random() > 0.5 ? '· ·' : 'v',
+                });
+                break;
+              }
+            }
+          }
+
+          if (p.isFog) {
+            if (p.x < -90) p.x = w + 80;
+            if (p.x > w + 90) p.x = -80;
+          } else {
+            if (p.y > h + 14) {
+              p.y = -12;
+              p.x = Math.random() * (w + 90);
+            }
+            if (p.x < -40) p.x = w + 32;
+            if (p.x > w + 60) p.x = -32;
+          }
+        }
+
+        // Ultra-restrained rain/storm streaks strictly 0.06..0.18 behind UI text while keeping silky fog ribbons clearly visible
+        const finalA = p.isRainStreak
+          ? clamp(p.a * alphaScale, 0.06, 0.18)
+          : Math.min(p.isFog ? 0.42 : 0.38, p.a * alphaScale);
+        if (p.sz !== lastFontSize) {
+          ctx.font = `400 ${p.sz}px ${MONO_FONT}`;
+          lastFontSize = p.sz;
+        }
+        ctx.fillStyle = `rgba(${CHALK_RGB}, ${finalA.toFixed(3)})`;
+        ctx.fillText(p.ch, p.x, p.y);
+      }
+
+      // Render fleeting hairline seam ripples (~240ms)
+      if (this.seamSplashes.length) {
+        ctx.font = `400 8.5px ${MONO_FONT}`;
+        const alive = [];
+        for (let i = 0; i < this.seamSplashes.length; i++) {
+          const s = this.seamSplashes[i];
+          const age = ts - s.born;
+          if (age > SPLASH_TTL_MS) continue;
+          const a = (1 - age / SPLASH_TTL_MS) * 0.15 * alphaScale;
+          ctx.fillStyle = `rgba(${CHALK_RGB}, ${Math.min(0.16, a).toFixed(3)})`;
+          ctx.fillText(s.ch, s.x, s.y);
+          alive.push(s);
+        }
+        this.seamSplashes = alive;
       }
 
       ctx.textAlign = 'start';
 
+      // Apply soft readability attenuation over text rects (lyrics + DJ ticker)
+      if (this.softMaskRects.length) {
+        this._applySoftMaskRects(ctx);
+      }
       if (this.maskRect) {
-        this._applyClockMask(ctx);
+        this._applyLegacyMaskRect(ctx, this.maskRect);
       }
     }
 
-    /**
-     * Soft elliptical `destination-out` radial mask centered on the dot clock.
-     * Drops particle opacity strictly below 0.35 across the clock rectangle.
-     */
-    _applyClockMask(ctx) {
-      const r = this.maskRect;
-      if (!r || r.width <= 0 || r.height <= 0) return;
+    _applySoftMaskRects(ctx) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      for (let i = 0; i < this.softMaskRects.length; i++) {
+        const r = this.softMaskRects[i];
+        for (let k = 0; k < SOFT_MASK_RINGS.length; k++) {
+          const ring = SOFT_MASK_RINGS[k];
+          const e = ring.expand;
+          ctx.fillStyle = `rgba(0, 0, 0, ${ring.alpha})`;
+          roundRectPath(ctx, r.x - e, r.y - e, r.width + e * 2, r.height + e * 2, ring.radius);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    _applyLegacyMaskRect(ctx, r) {
       const cx = r.x + r.width / 2;
       const cy = r.y + r.height / 2;
       const rx = r.width * 0.76 + 16;
       const ry = r.height * 0.86 + 14;
-
       ctx.save();
       ctx.globalCompositeOperation = 'destination-out';
       ctx.translate(cx, cy);
       ctx.scale(rx, ry);
       const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-      grad.addColorStop(0, 'rgba(0, 0, 0, 0.88)');
-      grad.addColorStop(0.55, 'rgba(0, 0, 0, 0.84)');
-      grad.addColorStop(0.78, 'rgba(0, 0, 0, 0.72)');
+      grad.addColorStop(0, 'rgba(0, 0, 0, 0.75)');
+      grad.addColorStop(0.6, 'rgba(0, 0, 0, 0.65)');
       grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(0, 0, 1, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
-    }
-
-    _drawRain(ctx, w, h, dt, ts, isLight, isStorm) {
-      const rgb = textRgb(isLight);
-
-      // Opt-in subtle blueprint grid flash ONLY when `setLightning(true)` is explicitly enabled.
-      if (isStorm && this.lightningEnabled && !this.reducedMotion && dt > 0) {
-        if (ts >= this.nextLightningAt) {
-          this.lightningAlpha = rand(0.1, 0.18);
-          this.nextLightningAt = ts + rand(7000, 15000);
-        }
-        if (this.lightningAlpha > 0.008) {
-          ctx.strokeStyle = `rgba(${rgb}, ${clamp(this.lightningAlpha, MIN_CHAR_ALPHA, MAX_CHAR_ALPHA).toFixed(3)})`;
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          for (let gx = 24; gx < w; gx += 24) {
-            ctx.moveTo(gx + 0.5, 0);
-            ctx.lineTo(gx + 0.5, h);
-          }
-          for (let gy = 24; gy < h; gy += 24) {
-            ctx.moveTo(0, gy + 0.5);
-            ctx.lineTo(w, gy + 0.5);
-          }
-          ctx.stroke();
-          this.lightningAlpha *= Math.pow(0.03, dt);
-        }
-      }
-
-      for (let i = 0; i < this.particles.length; i++) {
-        const p = this.particles[i];
-        if (dt > 0) {
-          p.x += p.vx * dt;
-          p.y += p.vy * dt;
-        }
-
-        const alpha = clamp(p.alpha * (isLight ? 0.92 : 1), MIN_CHAR_ALPHA, MAX_CHAR_ALPHA);
-        ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-        ctx.fillText(p.glyph, p.x, p.y);
-
-        if (dt > 0 && (p.y > h + 8 || p.x < -30)) {
-          this.particles[i] = this._makeRainChar(w, h, isStorm, false);
-        }
-      }
-    }
-
-    _drawSnow(ctx, w, h, dt, ts, isLight) {
-      const rgb = textRgb(isLight);
-      const tSec = ts * 0.001;
-      for (const p of this.particles) {
-        if (dt > 0) {
-          const sway = Math.sin(tSec * p.swaySpeed + p.swayPhase) * p.swayAmp;
-          p.x += (p.vx + sway * 0.4) * dt;
-          p.y += p.vy * dt;
-
-          if (p.y > h + 8) {
-            p.y = -6;
-            p.x = rand(6, w - 6);
-          }
-          if (p.x < -8) p.x = w + 8;
-          if (p.x > w + 8) p.x = -8;
-        }
-
-        const alpha = clamp(p.alpha * (isLight ? 0.85 : 0.95), MIN_CHAR_ALPHA, MAX_CHAR_ALPHA);
-        ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-        ctx.fillText(p.glyph, p.x, p.y);
-      }
-    }
-
-    _drawClearDay(ctx, w, h, dt, ts, isLight) {
-      const rgb = textRgb(isLight);
-      const tSec = ts * 0.001;
-      for (const p of this.particles) {
-        if (dt > 0) {
-          p.x += (p.vx + Math.sin(tSec * 0.5 + p.phase) * 2.5) * dt;
-          p.y += p.vy * dt;
-
-          if (p.y < -8) {
-            p.y = h + 6;
-            p.x = rand(8, w - 8);
-          }
-          if (p.x < -8) p.x = w + 8;
-          if (p.x > w + 8) p.x = -8;
-        }
-
-        const pulse = dt > 0 ? 0.65 + 0.35 * Math.sin(tSec * p.pulseSpeed + p.phase) : 0.8;
-        const alpha = clamp(p.baseAlpha * pulse, MIN_CHAR_ALPHA, MAX_CHAR_ALPHA);
-        ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-        ctx.fillText(p.glyph, p.x, p.y);
-      }
-    }
-
-    _drawClearNight(ctx, w, h, dt, ts, isLight) {
-      const rgb = textRgb(isLight);
-      const tSec = ts * 0.001;
-      for (const p of this.particles) {
-        const twinkle = dt > 0 ? 0.5 + 0.5 * Math.abs(Math.sin(tSec * p.twinkleSpeed + p.phase)) : 0.75;
-        const alpha = clamp(p.baseAlpha * twinkle, MIN_CHAR_ALPHA, MAX_CHAR_ALPHA);
-        ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-        ctx.fillText(p.glyph, p.x, p.y);
-      }
-
-      if (dt <= 0 || this.reducedMotion) return;
-
-      // Occasional whisper-quiet ASCII shooting star (`---.`)
-      if (!this.shootingStar && ts >= this.nextShootingStarAt) {
-        this.shootingStar = {
-          x: rand(w * 0.25, w * 0.85),
-          y: rand(10, h * 0.35),
-          vx: rand(-200, -140),
-          vy: rand(22, 45),
-          life: 0,
-          maxLife: rand(0.45, 0.7),
-        };
-        this.nextShootingStarAt = ts + rand(10000, 19000);
-      }
-
-      if (this.shootingStar) {
-        const s = this.shootingStar;
-        s.life += dt;
-        s.x += s.vx * dt;
-        s.y += s.vy * dt;
-        const prog = s.life / s.maxLife;
-        if (prog >= 1) {
-          this.shootingStar = null;
-        } else {
-          const alpha = clamp(Math.sin(prog * Math.PI) * MAX_CHAR_ALPHA, MIN_CHAR_ALPHA, MAX_CHAR_ALPHA);
-          ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-          ctx.fillText('---.', s.x, s.y);
-        }
-      }
-    }
-
-    _drawDrift(ctx, w, h, dt, isLight) {
-      const rgb = textRgb(isLight);
-      for (const p of this.particles) {
-        if (dt > 0) {
-          p.x += p.vx * dt;
-          p.y += p.vy * dt;
-          if (p.x > w + 28) {
-            p.x = -28;
-            p.y = rand(10, h - 10);
-          }
-          if (p.y < 6) p.y = h - 6;
-          if (p.y > h - 6) p.y = 6;
-        }
-
-        const alpha = clamp(p.alpha, MIN_CHAR_ALPHA, MAX_CHAR_ALPHA);
-        ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-        ctx.fillText(p.glyph, p.x, p.y);
-      }
-    }
-
-    _drawWind(ctx, w, h, dt, isLight) {
-      const rgb = textRgb(isLight);
-      for (const p of this.particles) {
-        if (dt > 0) {
-          p.x += p.vx * dt;
-          p.y += p.vy * dt;
-          if (p.x > w + 32) {
-            p.x = -rand(16, 48);
-            p.y = rand(10, h - 10);
-          }
-        }
-        const alpha = clamp(p.alpha, MIN_CHAR_ALPHA, MAX_CHAR_ALPHA);
-        ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
-        ctx.fillText(p.glyph, p.x, p.y);
-      }
     }
   }
 

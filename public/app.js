@@ -1,6 +1,6 @@
 // =========================================================================
 // ChrisFM Frontend Controller
-// Hyperstudio ASCII Console + Weather FX + Mini Mode + Live Broadcast Mechanics
+// Pure Dark Obsidian Console + Synced Lyrics + Dynamic Mood + Weather Overlay
 // =========================================================================
 
 // Live Broadcast Timing Constants
@@ -9,18 +9,38 @@ const SEGUE_LEAD_S = 15;
 const REFILL_LOW_WATER_TRACKS = 2;
 const REFILL_LEAD_S = 120;
 
-// 5x7 block-matrix glyphs for main clock digits
-const DIGITS = {
-  '0': ['01110', '10001', '10011', '10101', '11001', '10001', '01110'],
-  '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
-  '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
-  '3': ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
-  '4': ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
-  '5': ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
-  '6': ['01110', '10000', '11110', '10001', '10001', '10001', '01110'],
-  '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
-  '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
-  '9': ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
+// ASCII Box-Drawing Digits for 02 CLOCK // MOOD
+const BOX_DIGITS = {
+  '0': ['┌─┐', '│ │', '└─┘'],
+  '1': [' ┐', ' │', ' ┴'],
+  '2': ['──┐', '┌─┘', '└──'],
+  '3': ['──┐', ' ─┤', '──┘'],
+  '4': ['╷ ╷', '└─┤', '  ╵'],
+  '5': ['┌──', '└─┐', '──┘'],
+  '6': ['┌──', '├─┐', '└─┘'],
+  '7': ['──┐', '  │', '  ╵'],
+  '8': ['┌─┐', '├─┤', '└─┘'],
+  '9': ['┌─┐', '└─┤', '──┘'],
+  ':': ['   ', ' : ', '   '],
+};
+
+const COVER_STYLE_ORDER = ['braille', 'hyper', 'subblock', 'ascii60'];
+const COVER_STYLE_BADGES = {
+  braille: '88×88 BRAILLE',
+  hyper: 'HYPERSTUDIO',
+  subblock: '46×46 BLOCKS',
+  ascii60: '52×32 EDGE',
+};
+
+const SPECTRUM_GLYPHS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+// Universal fallback 4-corner mood quads (overridden by backend dynamic moodQuads)
+const DEFAULT_MOOD_QUADS = {
+  tl: { key: 'tl', quadrant: 'surge', label: '呐喊', title: '呐喊 · 高能宣泄', hint: '高张力摇滚 / 现场失真 / 释放节拍', playlists: [], artists: [] },
+  tr: { key: 'tr', quadrant: 'drive', label: '夜驾', title: '夜驾 · 都会律动', hint: '明快推进 / 复古律动 / 霓虹兜风', playlists: [], artists: [] },
+  bl: { key: 'bl', quadrant: 'tipsy', label: '微醺', title: '微醺 · 深夜慢拍', hint: '暖色氛围 / 慵懒迷幻 / 深夜独处', playlists: [], artists: [] },
+  br: { key: 'br', quadrant: 'zen', label: '留白', title: '留白 · 清透专注', hint: '器乐心流 / 轻柔人声 / 安静留白', playlists: [], artists: [] },
+  personalized: false,
 };
 
 // Built-in fallback roster mirroring server/hosts.js (overridden by /api/state)
@@ -35,16 +55,22 @@ const FALLBACK_HOSTS = [
   { id: 'dacey', name: 'Dacey', label: 'Dacey · 加州午后', shortLabel: 'Dacey', language: 'en', desc: '加州公路午后电台女主播，温暖明朗、自带微风与日落氛围' },
 ];
 
-const WEATHER_ICON_MAP = {
-  clear_day: '☀\uFE0E',
-  clear_night: '☽\uFE0E',
-  cloudy: '☁\uFE0E',
-  rain: '☂\uFE0E',
-  storm: '⚡\uFE0E',
-  snow: '❄\uFE0E',
-  fog: '〰\uFE0E',
-  wind: '༄',
+const WEATHER_SVG_PATHS = {
+  clear_day: '<circle cx="8" cy="8" r="3"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/>',
+  clear_night: '<path d="M12.6 10.2A4.8 4.8 0 0 1 5.8 3.4a5.2 5.2 0 1 0 6.8 6.8Z"/>',
+  cloudy: '<path d="M4.5 12.2h7.3a2.7 2.7 0 0 0 .4-5.36A4 4 0 0 0 4.6 5.9a2.8 2.8 0 0 0-.1 6.3Z"/>',
+  rain: '<path d="M4.5 10.2h7.1a2.4 2.4 0 0 0 .4-4.76A3.6 3.6 0 0 0 4.8 4.6a2.5 2.5 0 0 0-.3 5.6Z"/><path d="M5.6 12.2l-.9 2.2M8.6 12.2l-.9 2.2M11.4 12.2l-.9 2.2"/>',
+  storm: '<path d="M4.3 9.8h7.3a2.4 2.4 0 0 0 .4-4.76A3.6 3.6 0 0 0 4.8 4.2a2.5 2.5 0 0 0-.5 5.6Z"/><path d="M8.6 9.8 6.8 12.4h2.1L7.5 14.8"/>',
+  snow: '<path d="M8 2.2v11.6M2.9 5.1l10.2 5.8M13.1 5.1 2.9 10.9"/>',
+  sleet: '<path d="M4.5 9.8h7.1a2.4 2.4 0 0 0 .4-4.76A3.6 3.6 0 0 0 4.8 4.2a2.5 2.5 0 0 0-.3 5.6Z"/><path d="M5.8 11.8l-.8 2.2M10.4 11.8v2.4M9.3 13h2.2"/>',
+  fog: '<path d="M2.5 5.2h11M3.8 8.2h9.4M2.5 11.2h8.5"/>',
+  wind: '<path d="M2.5 6.4h7.8a1.8 1.8 0 1 0-1.6-2.6M2.5 9.6h9.6a1.8 1.8 0 1 1-1.6 2.6"/>',
 };
+
+function renderWeatherIconSvg(kind) {
+  const paths = WEATHER_SVG_PATHS[kind] || WEATHER_SVG_PATHS.cloudy;
+  return `<svg class="mini-weather-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+}
 
 // Warm inline SVG avatar (headphone vinyl DJ icon, zero external dependencies)
 const DJ_AVATAR_URI =
@@ -67,29 +93,6 @@ const DJ_AVATAR_URI =
       <path d="M23 52 A25 25 0 0 1 73 52" fill="none" stroke="#f3f4f6" stroke-width="4.5" stroke-linecap="round"/>
       <rect x="18" y="45" width="9" height="18" rx="4.5" fill="#e59a3c"/>
       <rect x="69" y="45" width="9" height="18" rx="4.5" fill="#e59a3c"/>
-    </svg>`
-  );
-
-const DJ_AVATAR_URI_LIGHT =
-  'data:image/svg+xml,' +
-  encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
-      <defs>
-        <radialGradient id="gl" cx="35%" cy="30%" r="75%">
-          <stop offset="0%" stop-color="#f6f5f0"/>
-          <stop offset="100%" stop-color="#e3e0d6"/>
-        </radialGradient>
-      </defs>
-      <rect width="96" height="96" fill="url(#gl)"/>
-      <circle cx="48" cy="54" r="22" fill="#deb080"/>
-      <path d="M30 42 L35 28 L44 37 Z" fill="#deb080"/>
-      <path d="M66 42 L61 28 L52 37 Z" fill="#deb080"/>
-      <circle cx="41" cy="53" r="2.5" fill="#181818"/>
-      <circle cx="55" cy="53" r="2.5" fill="#181818"/>
-      <path d="M45 59 Q48 62 51 59" stroke="#181818" stroke-width="2" fill="none" stroke-linecap="round"/>
-      <path d="M23 52 A25 25 0 0 1 73 52" fill="none" stroke="#181818" stroke-width="4.5" stroke-linecap="round"/>
-      <rect x="18" y="45" width="9" height="18" rx="4.5" fill="#b8610f"/>
-      <rect x="69" y="45" width="9" height="18" rx="4.5" fill="#b8610f"/>
     </svg>`
   );
 
@@ -127,6 +130,11 @@ const appState = {
     callerVoiceEnabled: false,
     weatherFxEnabled: true,
     weatherFxOverride: 'auto',
+    weatherIntensity: 2,
+    heroLayout: 'split',
+    coverStyle: 'braille',
+    coverTint: true,
+    showLyricTranslation: false,
     musicVolume: 80,
     djVolume: 92,
     customSpeaker: '',
@@ -134,9 +142,24 @@ const appState = {
     moodCoord: { x: 0, y: 0 },
     exitOnClose: false,
   },
+  moodQuads: DEFAULT_MOOD_QUADS,
+  lyrics: {
+    trackId: '',
+    loading: false,
+    instrumental: false,
+    hasTranslation: false,
+    lines: [],
+    activeIdx: -1,
+    visibleCount: 5,
+    seq: 0,
+    abortCtrl: null,
+    cache: new Map(),
+    lastSpectrumTs: 0,
+    lastCenterStripText: '',
+  },
   hosts: [...FALLBACK_HOSTS],
   voicePresets: [...FALLBACK_HOSTS],
-  activeHost: { id: 'luyunzhou', name: '陆云舟', shortLabel: '陆云舟', language: 'zh' },
+  activeHost: { id: 'hean', name: '何安', shortLabel: '何安', language: 'zh' },
   weather: null,
   stats: { playlists: 0, songs: 0, hasTaste: false },
   taste: '',
@@ -175,6 +198,7 @@ const appState = {
   eqFrameIdx: 0,
   miniSubtitleResetTimer: null,
   lastClockMinuteKey: '',
+  lastClockSecKey: '',
   preMuteVolume: 80,
   baseTickerText: '调频待机中 · 点击「▶ 开播」或给当班主播发一条热线',
   stripFlashTimer: null,
@@ -231,19 +255,22 @@ function prefersReducedMotion() {
   return Boolean(reducedMotionMQ && reducedMotionMQ.matches);
 }
 
-// --- Weather Particle Canvas Engine ---
+// --- Full-Chassis Translucent ASCII Weather Overlay Engine ---
 const weatherFx =
-  typeof window !== 'undefined' && typeof window.WeatherFxEngine === 'function' && $('weatherFxCanvas')
-    ? new window.WeatherFxEngine($('weatherFxCanvas'))
+  typeof window !== 'undefined' && typeof window.WeatherFxEngine === 'function' && $('fullWeatherCanvas')
+    ? new window.WeatherFxEngine($('fullWeatherCanvas'))
     : null;
 
-// --- Hardware Visual Modules (ASCII Matrix Cover, Waveform Scrubber, XY Mood Pad) ---
+// --- Hardware Visual Modules (4-Mode ASCII Cover, Waveform Scrubber, Dynamic XY Mood Pad) ---
 const coverMatrix =
   typeof window !== 'undefined' && window.ChrisHardware?.DotMatrixCoverEngine && $('coverMatrixCanvas')
-    ? new window.ChrisHardware.DotMatrixCoverEngine($('coverMatrixCanvas'), $('miniCoverCanvas'))
+    ? new window.ChrisHardware.DotMatrixCoverEngine($('coverMatrixCanvas'), $('miniCoverCanvas'), {
+        coverStyle: appState.settings.coverStyle,
+        filmTint: appState.settings.coverTint,
+      })
     : null;
 
-// --- Unified ASCII Slow-Typewriter Instances (Live Strip, Mini Subtitle, Broadcast Card) ---
+// --- Unified ASCII Slow-Typewriter Instances (Live Strip, Mini Subtitle, Broadcast Card, Active Lyric) ---
 function createAsciiTyper(containerEl, mode) {
   if (!containerEl) return null;
   if (typeof window !== 'undefined' && typeof window.ChrisAsciiType?.AsciiTypewriter === 'function') {
@@ -270,6 +297,8 @@ function setTyperStatic(typer, containerEl, text) {
 const stripTyper = createAsciiTyper($('liveStripTicker'), 'strip');
 const miniTyper = createAsciiTyper($('miniSubtitle'), 'mini');
 let cardTyper = null;
+let lyricTyper = null;
+let heroInstrSpectrumEl = null;
 
 setTyperStatic(stripTyper, $('liveStripTicker'), appState.baseTickerText);
 setTyperStatic(miniTyper, $('miniSubtitle'), '队列待续…');
@@ -278,12 +307,15 @@ const waveformScrubber =
   typeof window !== 'undefined' && window.ChrisHardware?.WaveformScrubber && $('waveformCanvas')
     ? new window.ChrisHardware.WaveformScrubber($('waveformCanvas'), {
         onScrubPreview: (sec) => {
-          if (Number.isFinite(sec) && $('curTime')) $('curTime').textContent = fmtTime(sec);
+          if (Number.isFinite(sec) && $('curTime')) $('curTime').textContent = fmtTimePad(sec);
         },
         onSeek: (sec) => {
           if (!musicAudio.duration || !Number.isFinite(musicAudio.duration) || !Number.isFinite(sec)) return;
           musicAudio.currentTime = Math.max(0, Math.min(musicAudio.duration, sec));
+          if ($('curTime')) $('curTime').textContent = fmtTimePad(musicAudio.currentTime);
           updateMiniTimeReadout(musicAudio.currentTime, musicAudio.duration);
+          appState.lyrics.activeIdx = -1;
+          syncLyricsUI({ forceRebuild: true });
           syncWaveformUI();
           syncPrevBtnState();
         },
@@ -293,6 +325,7 @@ const waveformScrubber =
 const moodPad =
   typeof window !== 'undefined' && window.ChrisHardware?.MoodXYPad && $('moodPadCanvas')
     ? new window.ChrisHardware.MoodXYPad($('moodPadCanvas'), {
+        moodQuads: appState.moodQuads,
         onPreview: (mood) => handleMoodPreview(resolveMood(mood)),
         onCommit: (payload) => handleMoodCommit(payload),
       })
@@ -336,7 +369,7 @@ function syncWaveformUI() {
     duration: Number.isFinite(musicAudio.duration) ? musicAudio.duration : 0,
     playing: musicPlaying,
     speaking: isAnyVoicePlaying(),
-    theme: appState.settings.theme || 'dark',
+    theme: 'dark',
     autoDj: appState.settings.autoDj !== false,
     outroLeadSec: SEGUE_LEAD_S,
     bridgeState,
@@ -348,13 +381,26 @@ function isMusicPlaying() {
   return !musicAudio.paused && !musicAudio.ended && Boolean(musicAudio.src);
 }
 
+function isMobileNarrow() {
+  return (
+    typeof window !== 'undefined' &&
+    window.innerWidth <= 580 &&
+    !document.body.classList.contains('is-desktop')
+  );
+}
+
 function syncHardwareWidgets() {
-  const theme = appState.settings.theme || 'dark';
   const musicPlaying = isMusicPlaying();
   const speaking = isAnyVoicePlaying();
-  coverMatrix?.setState({ theme, playing: musicPlaying, speaking });
-  coverMatrix?.setSpeaking?.(speaking);
-  moodPad?.setTheme(theme);
+  coverMatrix?.setState({
+    theme: 'dark',
+    playing: musicPlaying,
+    speaking,
+    reducedMotion: prefersReducedMotion(),
+    coverStyle: appState.settings.coverStyle || 'braille',
+    filmTint: appState.settings.coverTint !== false,
+  });
+  moodPad?.setTheme?.('dark');
   syncWaveformUI();
   ensureEnergyLoop();
 }
@@ -364,8 +410,11 @@ function isBroadcastCardOpen() {
   return Boolean(overlay && !overlay.classList.contains('hidden'));
 }
 
-// --- ASCII Voice Meter (15fps, [||||||....]) & 3-Char Track Equalizer (`▮▮▯`) ---
-function formatMeterHtml(res) {
+// --- ASCII Voice Meter (15fps, [||||||....] or calm [ STANDBY ]) & 3-Char Track Equalizer (`▮▮▯`) ---
+function formatMeterHtml(res, speaking) {
+  if (!speaking) {
+    return '[<span class="meter-standby"> STANDBY </span>]';
+  }
   const text = res?.text || '[··········]';
   if (text === '[ VOICE ON ]') {
     return '[<span class="meter-label"> VOICE ON </span>]';
@@ -383,15 +432,16 @@ function renderVoiceMeters(energy01, speaking, { force = false } = {}) {
   if (!force && now - appState.lastVoiceMeterTs < 66) return;
   appState.lastVoiceMeterTs = now;
 
+  const isSpk = Boolean(speaking);
   const rm = prefersReducedMotion();
   const res =
     typeof window !== 'undefined' && typeof window.ChrisAsciiType?.formatAsciiVoiceMeter === 'function'
-      ? window.ChrisAsciiType.formatAsciiVoiceMeter(energy01, speaking, rm)
+      ? window.ChrisAsciiType.formatAsciiVoiceMeter(energy01, isSpk, rm)
       : {
-          text: speaking ? (rm ? '[ VOICE ON ]' : '[||||......]') : '[··········]',
-          activeCount: speaking ? 4 : 0,
+          text: isSpk ? (rm ? '[ VOICE ON ]' : '[||||......]') : '[ STANDBY ]',
+          activeCount: isSpk ? 4 : 0,
         };
-  const html = formatMeterHtml(res);
+  const html = formatMeterHtml(res, isSpk);
   if ($('liveVoiceMeter')) $('liveVoiceMeter').innerHTML = html;
   if ($('bcVoiceMeter')) $('bcVoiceMeter').innerHTML = html;
 }
@@ -501,8 +551,10 @@ function ensureEnergyLoop() {
     if (liveMusic) {
       const energy = audioGraph ? audioGraph.getMusicEnergy() : 0;
       coverMatrix?.setBeatEnergy?.(energy);
+      syncLyricsUI();
       if (!appState.isMini) {
         renderAsciiEq(energy, true);
+        renderInstrumentalSpectrum(energy, true);
         if (
           audioGraph &&
           typeof audioGraph.isActive === 'function' &&
@@ -517,6 +569,7 @@ function ensureEnergyLoop() {
     } else {
       coverMatrix?.setBeatEnergy?.(0);
       renderAsciiEq(0, false);
+      renderInstrumentalSpectrum(0, false, { force: true });
     }
 
     if (liveVoice) {
@@ -542,33 +595,69 @@ if (typeof document !== 'undefined') {
   });
 }
 
-// Quadrant titles mirror describeMoodCoordClient in hardware-widgets.js (TL/TR/BL/BR).
-const MOOD_QUADRANTS = {
-  surge: { title: '暗涌宣泄', shortHint: '呐喊 / 大酌 · 草东与失真' },
-  drive: { title: '律动夜驾', shortHint: 'drive / rap · City Pop 节拍' },
-  tipsy: { title: '深夜微醺', shortHint: '小酌 / 情绪 · 落日飞车' },
-  zen: { title: '清透留白', shortHint: 'peace / Rose · 专注器乐' },
-  center: { title: '此刻平衡', shortHint: '顺应时段与天气' },
-};
+// Dynamic 4-Corner Mood Quads (aligned with backend moodQuads & hardware-widgets.js)
+function normalizeMoodQuadsLocal(raw) {
+  const src = raw && typeof raw === 'object' ? (raw.quads && typeof raw.quads === 'object' ? raw.quads : raw) : {};
+  const mapCorner = (pos, legacyKey) => {
+    const fb = DEFAULT_MOOD_QUADS[pos];
+    const item = src[pos] || src[legacyKey] || {};
+    return {
+      key: pos,
+      quadrant: fb.quadrant,
+      label: String(item.label || '').trim() || fb.label,
+      title: String(item.title || '').trim() || fb.title,
+      hint: String(item.hint || item.shortHint || '').trim() || fb.hint,
+      playlists: Array.isArray(item.playlists) ? item.playlists : [],
+      artists: Array.isArray(item.artists) ? item.artists : [],
+    };
+  };
+  return {
+    tl: mapCorner('tl', 'surge'),
+    tr: mapCorner('tr', 'drive'),
+    bl: mapCorner('bl', 'tipsy'),
+    br: mapCorner('br', 'zen'),
+    personalized: Boolean(raw?.personalized),
+  };
+}
+
+function applyMoodQuadsUI(rawQuads) {
+  const quads = normalizeMoodQuadsLocal(rawQuads || appState.moodQuads);
+  appState.moodQuads = quads;
+  moodPad?.setMoodQuads?.(quads);
+
+  ['tl', 'tr', 'bl', 'br'].forEach((pos) => {
+    const el = document.querySelector(`#moodPadStage [data-quad-pos="${pos}"]`);
+    if (el && quads[pos]) {
+      el.textContent = quads[pos].label;
+      el.dataset.quad = quads[pos].quadrant;
+    }
+  });
+
+  const curCoord = moodPad?.getMood ? moodPad.getMood() : appState.settings.moodCoord || { x: 0, y: 0 };
+  handleMoodPreview(resolveMood(curCoord));
+}
 
 function resolveMood(raw) {
   const x = Math.max(-1, Math.min(1, Number(raw?.x) || 0));
   const y = Math.max(-1, Math.min(1, Number(raw?.y) || 0));
-  let quadrant = raw?.quadrant;
-  if (!MOOD_QUADRANTS[quadrant]) {
-    if (Math.hypot(x, y) < 0.22) quadrant = 'center';
-    else if (x <= 0 && y >= 0) quadrant = 'surge';
-    else if (x > 0 && y >= 0) quadrant = 'drive';
-    else if (x <= 0) quadrant = 'tipsy';
-    else quadrant = 'zen';
+  if (typeof window !== 'undefined' && typeof window.ChrisHardware?.describeMoodCoordClient === 'function') {
+    return window.ChrisHardware.describeMoodCoordClient(x, y, appState.moodQuads);
   }
-  const meta = MOOD_QUADRANTS[quadrant];
+  const dist = Math.hypot(x, y);
+  const base = { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
+  if (dist < 0.22) {
+    return { ...base, key: 'center', quadrant: 'center', label: '平衡', title: '此刻平衡', hint: '顺应时段与天气', shortHint: '顺应时段与天气' };
+  }
+  const pos = y >= 0 ? (x <= 0 ? 'tl' : 'tr') : (x <= 0 ? 'bl' : 'br');
+  const quad = (appState.moodQuads && appState.moodQuads[pos]) || DEFAULT_MOOD_QUADS[pos];
   return {
-    x: Math.round(x * 100) / 100,
-    y: Math.round(y * 100) / 100,
-    quadrant,
-    title: raw?.title || meta.title,
-    shortHint: raw?.shortHint || meta.shortHint,
+    ...base,
+    key: pos,
+    quadrant: quad.quadrant,
+    label: quad.label,
+    title: raw?.title || quad.title,
+    hint: raw?.hint || raw?.shortHint || quad.hint,
+    shortHint: raw?.shortHint || raw?.hint || quad.hint,
   };
 }
 
@@ -583,10 +672,17 @@ function formatMoodCoords(mood) {
   return `X:${x >= 0 ? '+' : ''}${x.toFixed(2)} Y:${y >= 0 ? '+' : ''}${y.toFixed(2)}`;
 }
 
+function formatMoodCaption(mood) {
+  const raw = String(mood?.hint || mood?.shortHint || '顺应时段与天气').trim();
+  if (!raw) return '顺应时段与天气 · 松手下一首生效';
+  return raw.includes('松手') ? raw : `${raw} · 松手下一首生效`;
+}
+
 function handleMoodPreview(mood) {
   if (!mood) return;
   renderMoodReadout(mood.title || '此刻平衡');
   if ($('moodCoordReadout')) $('moodCoordReadout').textContent = formatMoodCoords(mood);
+  if ($('moodPadCaption')) $('moodPadCaption').textContent = formatMoodCaption(mood);
   document.querySelectorAll('#moodPadStage [data-quad]').forEach((el) => {
     const matched = el.dataset.quad === mood.quadrant;
     el.classList.toggle('active', matched);
@@ -677,6 +773,7 @@ async function runMoodTune(mood, mode = 'next') {
     appState.settings.moodCoord = { x: mood.x, y: mood.y };
 
     if (data.host) setActiveHost(data.host);
+    if (data.moodQuads) applyMoodQuadsUI(data.moodQuads);
     if (data.readyBridges) ingestBridgesPayload(data.readyBridges);
     if (data.weather) {
       appState.weather = data.weather;
@@ -876,10 +973,29 @@ function clearPendingSettingsPersist() {
   pendingSettingsPatch = {};
 }
 
+function renderAsciiVolBlocks(volPct) {
+  const el = $('volBlocks');
+  if (el) {
+    const filled = Math.max(0, Math.min(6, Math.round((clampPct(volPct, 80) / 100) * 6)));
+    let html = '';
+    for (let i = 0; i < 6; i += 1) {
+      html += `<span class="vb-seg${i < filled ? ' is-on' : ''}"></span>`;
+    }
+    el.innerHTML = html;
+  }
+  const muteBtn = $('volMuteBtn');
+  if (muteBtn) {
+    const muted = volPct <= 0;
+    muteBtn.classList.toggle('is-muted', muted);
+    muteBtn.title = muted ? '恢复音量 (M)' : '静音 (M)';
+  }
+}
+
 function applyMusicVolume(volPct, { persist = false } = {}) {
   const clamped = clampPct(volPct, 80);
   appState.settings.musicVolume = clamped;
   if ($('volBar')) $('volBar').value = String(clamped);
+  renderAsciiVolBlocks(clamped);
   if ($('musicVolSlider')) $('musicVolSlider').value = String(clamped);
   if ($('musicVolVal')) $('musicVolVal').textContent = `${clamped}%`;
   setMusicLevel(currentMusicLevel());
@@ -887,6 +1003,10 @@ function applyMusicVolume(volPct, { persist = false } = {}) {
     scheduleSettingsPersist({ musicVolume: clamped });
   }
 }
+
+$('volMuteBtn')?.addEventListener('click', () => {
+  toggleMuteShortcut();
+});
 
 function applyDjVolume(volPct, { persist = false } = {}) {
   const clamped = clampPct(volPct, 92);
@@ -941,7 +1061,16 @@ function clearStripFlash({ restore = true } = {}) {
       } else if ($('liveStripTicker')) {
         $('liveStripTicker').textContent = line;
       }
+    } else if (appState.settings.heroLayout === 'center') {
+      appState.lyrics.lastCenterStripText = '';
+      const snap = getActiveLyricSnapshot();
+      if (snap && snap.line && snap.line.text) {
+        syncCenterStripLyric(snap);
+      } else {
+        setTyperStatic(stripTyper, $('liveStripTicker'), appState.baseTickerText);
+      }
     } else {
+      appState.lyrics.lastCenterStripText = '';
       setTyperStatic(stripTyper, $('liveStripTicker'), appState.baseTickerText);
     }
   }
@@ -1094,6 +1223,30 @@ function pulseBroadcastCardPill() {
   btn.classList.add('pulse-twice');
 }
 
+function getActiveLyricSnapshot() {
+  const lyr = appState.lyrics;
+  if (!lyr || lyr.loading || lyr.instrumental || !Array.isArray(lyr.lines) || !lyr.lines.length) {
+    return null;
+  }
+  const curSec = Number.isFinite(musicAudio.currentTime) ? musicAudio.currentTime : 0;
+  const lines = lyr.lines;
+  let idx = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (curSec >= lines[i].t) idx = i;
+    else break;
+  }
+  const line = lines[idx];
+  const nextT =
+    idx + 1 < lines.length
+      ? lines[idx + 1].t
+      : Number.isFinite(musicAudio.duration) && musicAudio.duration > line.t
+        ? musicAudio.duration
+        : line.t + 4;
+  const span = Math.max(1.2, (nextT - line.t) * 0.85);
+  const prog = curSec < line.t ? 0 : clamp01((curSec - line.t) / span);
+  return { idx, line, nextT, prog };
+}
+
 function renderMiniSubtitle({ forceStatic = false } = {}) {
   const outerEl = $('miniSubtitle');
   if (!outerEl) return;
@@ -1125,25 +1278,438 @@ function renderMiniSubtitle({ forceStatic = false } = {}) {
     return;
   }
 
+  // When DJ is silent and current track has synced lyrics, show current lyric line
+  const activeLyr = getActiveLyricSnapshot();
+  if (activeLyr && activeLyr.line && activeLyr.line.text && appState.currentIndex >= 0) {
+    if ($('miniSubPrefix')) $('miniSubPrefix').textContent = '♪';
+    const lyrText = activeLyr.line.text;
+    if (!miniTyper || miniTyper.text !== lyrText || miniTyper.cursorState !== 'idle') {
+      setTyperStatic(miniTyper, outerEl, lyrText);
+    }
+    return;
+  }
+
   if ($('miniSubPrefix')) $('miniSubPrefix').textContent = 'NEXT //';
   const nextTrack =
     appState.currentIndex >= 0 && appState.currentIndex + 1 < appState.queue.length
       ? appState.queue[appState.currentIndex + 1]
       : null;
   const nextText = nextTrack
-    ? `${nextTrack.name}${nextTrack.artist ? ` · ${nextTrack.artist}` : ''}`
+    ? `${nextTrack.name}${nextTrack.artist ? ` — ${nextTrack.artist}` : ''}`
     : '队列待续…';
   if (!miniTyper || miniTyper.text !== nextText || miniTyper.cursorState !== 'idle') {
     setTyperStatic(miniTyper, outerEl, nextText);
   }
 }
 
-// --- Weather Display & Particle FX Sync (OPT-18) ---
+// --- 01 NOW PLAYING: Synced Lyrics, Instrumental 12-Bar Spectrum, Cover Style & Layout ---
+function destroyLyricTyper() {
+  if (lyricTyper) {
+    lyricTyper.destroy();
+    lyricTyper = null;
+  }
+}
+
+function renderInstrumentalSpectrum(energy01, playing, { force = false } = {}) {
+  const el = heroInstrSpectrumEl;
+  if (!el || !el.isConnected) return;
+  if (!playing || prefersReducedMotion()) {
+    el.textContent = '▁▁▁▁▁▁▁▁▁▁▁▁';
+    return;
+  }
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (!force && now - appState.lyrics.lastSpectrumTs < 85) return;
+  appState.lyrics.lastSpectrumTs = now;
+
+  const baseE = clamp01(energy01);
+  const t = now * 0.0055;
+  let bars = '';
+  for (let i = 0; i < 12; i++) {
+    const arch = 1 - Math.abs(i - 5.5) / 6.2;
+    const wave = 0.5 + 0.5 * Math.sin(t + i * 0.72) * Math.cos(t * 0.63 - i * 0.41);
+    const level = clamp01(baseE * (0.45 + arch * 0.75) * (0.55 + wave * 0.65) + wave * 0.14 * arch);
+    const idx = Math.min(SPECTRUM_GLYPHS.length - 1, Math.floor(level * SPECTRUM_GLYPHS.length));
+    bars += SPECTRUM_GLYPHS[idx];
+  }
+  el.textContent = bars;
+}
+
+function syncCenterStripLyric(snap) {
+  if (isAnyVoicePlaying() || appState.stripFlashTimer) return;
+  if (appState.settings.heroLayout !== 'center') {
+    if (appState.lyrics.lastCenterStripText) {
+      appState.lyrics.lastCenterStripText = '';
+      setTyperStatic(stripTyper, $('liveStripTicker'), appState.baseTickerText);
+    }
+    return;
+  }
+  if (snap && snap.line && snap.line.text) {
+    const display = `♪ ${snap.line.text}`;
+    if (display !== appState.lyrics.lastCenterStripText) {
+      appState.lyrics.lastCenterStripText = display;
+      setTyperStatic(stripTyper, $('liveStripTicker'), display);
+    }
+  } else if (appState.lyrics.lastCenterStripText) {
+    appState.lyrics.lastCenterStripText = '';
+    setTyperStatic(stripTyper, $('liveStripTicker'), appState.baseTickerText);
+  }
+}
+
+function renderHeroFallbackPanel(badgeText, subText, { showSpectrum = false } = {}) {
+  destroyLyricTyper();
+  const listEl = $('heroLyricsList');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+  const box = document.createElement('div');
+  box.className = 'hero-instrumental';
+
+  const badge = document.createElement('div');
+  badge.className = 'hero-instr-badge';
+  badge.textContent = badgeText;
+  box.appendChild(badge);
+
+  if (subText) {
+    const album = document.createElement('div');
+    album.className = 'hero-instr-album';
+    album.textContent = subText;
+    box.appendChild(album);
+  }
+
+  if (showSpectrum) {
+    const spec = document.createElement('div');
+    spec.className = 'hero-instr-spectrum';
+    spec.setAttribute('aria-hidden', 'true');
+    spec.textContent = '▁▁▁▁▁▁▁▁▁▁▁▁';
+    box.appendChild(spec);
+    heroInstrSpectrumEl = spec;
+    renderInstrumentalSpectrum(audioGraph ? audioGraph.getMusicEnergy() : 0, isMusicPlaying(), { force: true });
+  } else {
+    heroInstrSpectrumEl = null;
+  }
+
+  listEl.appendChild(box);
+  requestAnimationFrame(syncWeatherGeometry);
+}
+
+function syncLyricsUI({ forceRebuild = false } = {}) {
+  const listEl = $('heroLyricsList');
+  const centerEl = $('centerSingleLyric');
+  const curTrack = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
+  const lyr = appState.lyrics;
+
+  if (!curTrack) {
+    if (forceRebuild || lyr.activeIdx !== -2) {
+      lyr.activeIdx = -2;
+      renderHeroFallbackPanel('[ STANDBY // 等待调频 ]', '点击「▶ 开播」或给主播留言点歌', { showSpectrum: false });
+      if (centerEl) centerEl.textContent = '等待调频或点击「▶ 开播」';
+      syncCenterStripLyric(null);
+    }
+    return;
+  }
+
+  if (lyr.loading) {
+    if (forceRebuild || lyr.activeIdx !== -3) {
+      lyr.activeIdx = -3;
+      renderHeroFallbackPanel('[ LYRICS // SYNCING ]', curTrack.album || curTrack.artist || curTrack.name || '', {
+        showSpectrum: false,
+      });
+      if (centerEl) centerEl.textContent = `${curTrack.name}${curTrack.artist ? ` — ${curTrack.artist}` : ''}`;
+    }
+    return;
+  }
+
+  if (lyr.instrumental || !lyr.lines.length) {
+    if (forceRebuild || lyr.activeIdx !== -4) {
+      lyr.activeIdx = -4;
+      const sub = curTrack.album || curTrack.artist || curTrack.name || '';
+      renderHeroFallbackPanel('[ INSTRUMENTAL // 纯音乐 ]', sub, { showSpectrum: true });
+      if (centerEl) centerEl.textContent = `${curTrack.name}${curTrack.artist ? ` — ${curTrack.artist}` : ''} · 纯音乐`;
+      syncCenterStripLyric(null);
+      if (!isTtsPlaying()) renderMiniSubtitle();
+    }
+    return;
+  }
+
+  const snap = getActiveLyricSnapshot();
+  if (!snap) return;
+
+  const visibleCount = isMobileNarrow() ? 3 : 5;
+  const needRebuild =
+    forceRebuild ||
+    snap.idx !== lyr.activeIdx ||
+    visibleCount !== lyr.visibleCount ||
+    !lyricTyper;
+
+  if (needRebuild && listEl) {
+    destroyLyricTyper();
+    heroInstrSpectrumEl = null;
+    lyr.activeIdx = snap.idx;
+    lyr.visibleCount = visibleCount;
+    listEl.innerHTML = '';
+
+    const lines = lyr.lines;
+    const half = Math.floor(visibleCount / 2);
+    const start = Math.max(0, Math.min(Math.max(0, lines.length - visibleCount), snap.idx - half));
+    const end = Math.min(lines.length, start + visibleCount);
+    const showTrans = Boolean(appState.settings.showLyricTranslation);
+
+    let activeTextEl = null;
+    for (let i = start; i < end; i++) {
+      const item = lines[i];
+      const isActive = i === snap.idx;
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = `hero-lyric-row ${isActive ? 'is-active' : i < snap.idx ? 'is-past' : 'is-future'}`;
+      row.title = `跳转到 ${fmtTimePad(item.t)}`;
+      row.addEventListener('click', () => {
+        if (!musicAudio.src || !Number.isFinite(musicAudio.duration)) return;
+        const targetSec = Math.max(0, Math.min(musicAudio.duration, item.t + 0.05));
+        musicAudio.currentTime = targetSec;
+        if ($('curTime')) $('curTime').textContent = fmtTimePad(targetSec);
+        updateMiniTimeReadout(targetSec, musicAudio.duration);
+        lyr.activeIdx = -1;
+        syncLyricsUI({ forceRebuild: true });
+        syncWaveformUI();
+        syncPrevBtnState();
+      });
+
+      const ts = document.createElement('span');
+      ts.className = 'hero-lyric-ts';
+      ts.textContent = `${fmtTimePad(item.t)} │ ${isActive ? '▸' : ' '}`;
+
+      const body = document.createElement('span');
+      body.className = 'hero-lyric-body';
+
+      const textEl = document.createElement('span');
+      textEl.className = 'hero-lyric-text';
+      if (isActive) {
+        activeTextEl = textEl;
+      } else {
+        textEl.textContent = item.text;
+      }
+      body.appendChild(textEl);
+
+      if (showTrans && item.trans) {
+        const transEl = document.createElement('span');
+        transEl.className = 'hero-lyric-trans';
+        transEl.textContent = item.trans;
+        body.appendChild(transEl);
+      }
+
+      row.appendChild(ts);
+      row.appendChild(body);
+      listEl.appendChild(row);
+    }
+
+    if (activeTextEl) {
+      lyricTyper = createAsciiTyper(activeTextEl, 'lyric');
+      if (lyricTyper) {
+        lyricTyper.setText(snap.line.text);
+      } else {
+        activeTextEl.textContent = snap.line.text;
+      }
+    }
+
+    requestAnimationFrame(syncWeatherGeometry);
+    if (!isTtsPlaying()) renderMiniSubtitle();
+    syncCenterStripLyric(snap);
+  }
+
+  const playing = isMusicPlaying();
+  const curSec = Number.isFinite(musicAudio.currentTime) ? musicAudio.currentTime : 0;
+  if (lyricTyper) {
+    if (!playing && curSec < 0.05) {
+      lyricTyper.revealAll();
+      lyricTyper.setCursorState('done');
+    } else {
+      lyricTyper.setProgress(snap.prog);
+      if (!playing) {
+        lyricTyper.setCursorState(snap.prog >= 0.98 ? 'done' : 'idle');
+      } else if (snap.prog >= 0.98) {
+        lyricTyper.setCursorState('done');
+      }
+    }
+  }
+
+  if (centerEl) {
+    if (prefersReducedMotion() || !playing) {
+      centerEl.textContent = snap.line.text;
+    } else {
+      const chars = Array.from(snap.line.text || '');
+      const revealed = lyricTyper ? Math.max(1, lyricTyper.revealedCount) : chars.length;
+      const sliced = chars.slice(0, revealed).join('');
+      const cursor = snap.prog < 0.98 ? '_' : '';
+      centerEl.textContent = `${sliced}${cursor}`;
+    }
+  }
+}
+
+async function fetchLyricsForTrack(track) {
+  const lyr = appState.lyrics;
+  const trackId = track && track.id ? String(track.id) : '';
+  if (!trackId) {
+    if (lyr.abortCtrl) {
+      try { lyr.abortCtrl.abort(); } catch {}
+      lyr.abortCtrl = null;
+    }
+    lyr.trackId = '';
+    lyr.loading = false;
+    lyr.instrumental = false;
+    lyr.hasTranslation = false;
+    lyr.lines = [];
+    lyr.activeIdx = -1;
+    syncLyricsUI({ forceRebuild: true });
+    return;
+  }
+
+  if (trackId === lyr.trackId && !lyr.loading) {
+    syncLyricsUI({ forceRebuild: true });
+    return;
+  }
+
+  if (lyr.abortCtrl) {
+    try { lyr.abortCtrl.abort(); } catch {}
+    lyr.abortCtrl = null;
+  }
+
+  const mySeq = ++lyr.seq;
+  lyr.trackId = trackId;
+  lyr.activeIdx = -1;
+
+  const cached = lyr.cache.get(trackId);
+  if (cached) {
+    lyr.loading = false;
+    lyr.instrumental = cached.instrumental;
+    lyr.hasTranslation = cached.hasTranslation;
+    lyr.lines = cached.lines;
+    syncLyricsUI({ forceRebuild: true });
+    return;
+  }
+
+  lyr.loading = true;
+  lyr.instrumental = false;
+  lyr.hasTranslation = false;
+  lyr.lines = [];
+  syncLyricsUI({ forceRebuild: true });
+
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  lyr.abortCtrl = ctrl;
+
+  try {
+    const res = await fetch(`/api/music/lyric/${encodeURIComponent(trackId)}`, ctrl ? { signal: ctrl.signal } : undefined);
+    const data = await res.json().catch(() => ({}));
+    if (mySeq !== lyr.seq) return;
+
+    const rawLines = Array.isArray(data.lines) ? data.lines : [];
+    const cleaned = rawLines
+      .map((item) => ({
+        t: Number.isFinite(Number(item?.t)) ? Math.max(0, Number(item.t)) : 0,
+        text: String(item?.text || '').trim(),
+        trans: String(item?.trans || '').trim(),
+      }))
+      .filter((item) => item.text)
+      .sort((a, b) => a.t - b.t);
+
+    const payload = {
+      instrumental: Boolean(data.instrumental) || cleaned.length === 0,
+      hasTranslation: Boolean(data.hasTranslation) || cleaned.some((l) => Boolean(l.trans)),
+      lines: cleaned,
+    };
+
+    if (lyr.cache.size >= 60) {
+      const oldestKey = lyr.cache.keys().next().value;
+      if (oldestKey !== undefined) lyr.cache.delete(oldestKey);
+    }
+    lyr.cache.set(trackId, payload);
+
+    lyr.loading = false;
+    lyr.instrumental = payload.instrumental;
+    lyr.hasTranslation = payload.hasTranslation;
+    lyr.lines = payload.lines;
+    lyr.activeIdx = -1;
+    syncLyricsUI({ forceRebuild: true });
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (mySeq !== lyr.seq) return;
+    lyr.loading = false;
+    lyr.instrumental = true;
+    lyr.hasTranslation = false;
+    lyr.lines = [];
+    lyr.activeIdx = -1;
+    syncLyricsUI({ forceRebuild: true });
+  } finally {
+    if (lyr.abortCtrl === ctrl) lyr.abortCtrl = null;
+  }
+}
+
+function applyCoverVisuals({ persist = false } = {}) {
+  const rawStyle = String(appState.settings.coverStyle || 'braille').trim().toLowerCase();
+  const style = COVER_STYLE_ORDER.includes(rawStyle) ? rawStyle : 'braille';
+  const tint = appState.settings.coverTint !== false;
+  appState.settings.coverStyle = style;
+  appState.settings.coverTint = tint;
+
+  const badgeText = COVER_STYLE_BADGES[style] || COVER_STYLE_BADGES.braille;
+  if ($('coverStyleCycleBtn')) $('coverStyleCycleBtn').textContent = badgeText;
+  if ($('coverStyleCycleCenterBtn')) $('coverStyleCycleCenterBtn').textContent = badgeText;
+  if ($('coverStyleSelect')) $('coverStyleSelect').value = style;
+  if ($('coverTintSelect')) $('coverTintSelect').value = String(tint);
+
+  coverMatrix?.setCoverStyle?.(style);
+  coverMatrix?.setFilmTint?.(tint);
+
+  if (persist) {
+    scheduleSettingsPersist({ coverStyle: style, coverTint: tint });
+  }
+}
+
+function cycleCoverStyle() {
+  const cur = String(appState.settings.coverStyle || 'braille').trim().toLowerCase();
+  const idx = COVER_STYLE_ORDER.indexOf(cur);
+  const next = COVER_STYLE_ORDER[(idx + 1) % COVER_STYLE_ORDER.length];
+  appState.settings.coverStyle = next;
+  applyCoverVisuals({ persist: true });
+}
+
+function applyHeroLayout(layout, { persist = false } = {}) {
+  const next = layout === 'center' ? 'center' : 'split';
+  appState.settings.heroLayout = next;
+
+  const hero = $('seamHero');
+  if (hero) {
+    hero.dataset.heroLayout = next;
+    hero.dataset.section = next === 'center' ? '01 COVER // GALLERY' : '01 NOW PLAYING // COVER + LYRICS';
+  }
+  if ($('heroLayoutSelect')) $('heroLayoutSelect').value = next;
+
+  syncCenterStripLyric(getActiveLyricSnapshot());
+  requestAnimationFrame(() => {
+    coverMatrix?.resize?.();
+    coverMatrix?.renderOnce?.();
+    syncWeatherGeometry();
+  });
+
+  if (persist) {
+    scheduleSettingsPersist({ heroLayout: next });
+  }
+}
+
+$('heroLayoutToggleBtn')?.addEventListener('click', () => applyHeroLayout('center', { persist: true }));
+$('heroBackToSplitBtn')?.addEventListener('click', () => applyHeroLayout('split', { persist: true }));
+$('coverStyleCycleBtn')?.addEventListener('click', cycleCoverStyle);
+$('coverStyleCycleCenterBtn')?.addEventListener('click', cycleCoverStyle);
+
+// --- Full-Chassis Translucent ASCII Weather Overlay Sync ---
+function clampWeatherIntensity(val) {
+  const n = Math.round(Number(val));
+  return n === 1 || n === 3 ? n : 2;
+}
+
 function normalizeFxKind(kindOrText) {
   if (typeof window.WeatherFxEngine?.normalizeKind === 'function') {
     return window.WeatherFxEngine.normalizeKind(kindOrText);
   }
-  return String(kindOrText || '').trim().toLowerCase() || 'cloudy';
+  return String(kindOrText || '').trim().toLowerCase() || 'fog';
 }
 
 function resolveEffectiveFxKind() {
@@ -1154,8 +1720,7 @@ function resolveEffectiveFxKind() {
     const direct = w.fxKind || w.skycon || w.condition || w.skyconLabel;
     if (direct) return normalizeFxKind(direct);
   }
-  const h = new Date().getHours();
-  return h >= 19 || h < 6 ? 'clear_night' : 'cloudy';
+  return 'fog';
 }
 
 function isQueueDrawerOpen() {
@@ -1163,42 +1728,104 @@ function isQueueDrawerOpen() {
   return Boolean(drawer && !drawer.classList.contains('hidden'));
 }
 
-function syncWeatherMaskRect() {
-  if (!weatherFx || typeof weatherFx.setMaskRect !== 'function') return;
-  const canvas = $('weatherFxCanvas');
-  const clock = $('dotClock');
-  if (!canvas || !clock || appState.isMini || appState.historyOpen || isQueueDrawerOpen()) {
-    weatherFx.setMaskRect(null);
+function syncWeatherGeometry() {
+  if (!weatherFx) return;
+  const chassisEl = $('chassis');
+  if (!chassisEl || appState.isMini) {
+    weatherFx.setSeamYs?.([]);
+    weatherFx.setSoftMaskRects?.([]);
     return;
   }
-  const cRect = canvas.getBoundingClientRect();
-  const dRect = clock.getBoundingClientRect();
-  if (cRect.width <= 0 || cRect.height <= 0 || dRect.width <= 0 || dRect.height <= 0) {
-    weatherFx.setMaskRect(null);
-    return;
+  const baseRect = chassisEl.getBoundingClientRect();
+  if (baseRect.width <= 0 || baseRect.height <= 0) return;
+
+  const seamIds = ['seamHero', 'seamStudio', 'seamDeck', 'seamQueue', 'seamOnAir'];
+  const seamYs = seamIds
+    .map((id) => {
+      const el = $(id);
+      if (!el) return -1;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return -1;
+      return Math.round(r.top - baseRect.top);
+    })
+    .filter((y) => y > 20);
+  weatherFx.setSeamYs?.(seamYs);
+
+  const maskPad = 8;
+  const maskTargets = [
+    $('heroLyricsList'),
+    appState.settings.heroLayout === 'center' ? $('heroCenterBar') : null,
+    chassisEl.querySelector('.clock-bay'),
+    $('asciiBoxClock'),
+    $('moodPadStage'),
+    chassisEl.querySelector('.mood-pad-bay .bay-head'),
+    $('moodPadCaption'),
+    chassisEl.querySelector('.deck-row'),
+    chassisEl.querySelector('.scrub-row'),
+    $('queueStripBtn'),
+    isQueueDrawerOpen() ? $('queueDrawer') : null,
+    chassisEl.querySelector('.live-strip-header'),
+    $('liveStripTicker'),
+    appState.historyOpen ? $('chatMessages') : null,
+  ];
+  const seenEls = new Set();
+  const rects = [];
+  for (const el of maskTargets) {
+    if (!el || seenEls.has(el)) continue;
+    seenEls.add(el);
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const x0 = Math.max(0, Math.round(r.left - baseRect.left - maskPad));
+    const y0 = Math.max(0, Math.round(r.top - baseRect.top - maskPad));
+    const x1 = Math.min(Math.round(baseRect.width), Math.round(r.right - baseRect.left + maskPad));
+    const y1 = Math.min(Math.round(baseRect.height), Math.round(r.bottom - baseRect.top + maskPad));
+    if (x1 > x0 && y1 > y0) {
+      rects.push({ x: x0, y: y0, width: x1 - x0, height: y1 - y0 });
+    }
   }
-  weatherFx.setMaskRect({
-    x: dRect.left - cRect.left,
-    y: dRect.top - cRect.top,
-    width: dRect.width,
-    height: dRect.height,
-  });
+  weatherFx.setSoftMaskRects?.(rects);
 }
+
+const updateWeatherSoftMask = syncWeatherGeometry;
 
 function syncWeatherFx() {
   if (!weatherFx) return;
-  const enabled = appState.settings.weatherFxEnabled !== false;
+  const override = String(appState.settings.weatherFxOverride || 'auto').trim().toLowerCase();
+  const isOff = override === 'off' || appState.settings.weatherFxEnabled === false;
+  const intensity = clampWeatherIntensity(appState.settings.weatherIntensity);
+  appState.settings.weatherIntensity = intensity;
+
   weatherFx.setReducedMotion?.(prefersReducedMotion());
-  weatherFx.setPaused?.(appState.isMini || appState.historyOpen || isQueueDrawerOpen());
-  weatherFx.setEnabled(enabled);
-  if (enabled) {
-    weatherFx.setWeather(resolveEffectiveFxKind(), appState.settings.theme || 'dark');
-    requestAnimationFrame(syncWeatherMaskRect);
+  weatherFx.setIntensity?.(intensity);
+  weatherFx.setEnabled?.(!isOff);
+  weatherFx.setPaused?.(appState.isMini || isOff);
+  if (!isOff) {
+    weatherFx.setWeather?.(resolveEffectiveFxKind());
+    requestAnimationFrame(syncWeatherGeometry);
   }
 }
 
-if (typeof ResizeObserver !== 'undefined' && $('clockWindow')) {
-  new ResizeObserver(() => syncWeatherMaskRect()).observe($('clockWindow'));
+if (typeof ResizeObserver !== 'undefined' && $('chassis')) {
+  new ResizeObserver(() => {
+    syncWeatherGeometry();
+    if (appState.lyrics.lines.length) {
+      const wantCount = isMobileNarrow() ? 3 : 5;
+      if (wantCount !== appState.lyrics.visibleCount) {
+        syncLyricsUI({ forceRebuild: true });
+      }
+    }
+  }).observe($('chassis'));
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('resize', () => {
+    syncWeatherGeometry();
+    if (appState.lyrics.lines.length) {
+      const wantCount = isMobileNarrow() ? 3 : 5;
+      if (wantCount !== appState.lyrics.visibleCount) {
+        syncLyricsUI({ forceRebuild: true });
+      }
+    }
+  });
 }
 if (reducedMotionMQ && typeof reducedMotionMQ.addEventListener === 'function') {
   reducedMotionMQ.addEventListener('change', () => {
@@ -1207,58 +1834,25 @@ if (reducedMotionMQ && typeof reducedMotionMQ.addEventListener === 'function') {
     stripTyper?.setReducedMotion?.(rm);
     miniTyper?.setReducedMotion?.(rm);
     cardTyper?.setReducedMotion?.(rm);
+    lyricTyper?.setReducedMotion?.(rm);
+    coverMatrix?.setReducedMotion?.(rm);
     renderVoiceMeters(0, isAnyVoicePlaying(), { force: true });
     renderAsciiEq(0, isMusicPlaying(), { force: true });
+    renderInstrumentalSpectrum(0, isMusicPlaying(), { force: true });
     if (isBroadcastCardOpen() && appState.activeBroadcast) {
       syncBroadcastTranscriptCard();
     }
   });
 }
 
-function compactWeatherHint(rawHint) {
-  const s = String(rawHint || '').replace(/\s+/g, ' ').trim();
-  if (!s) return '';
-  const clockTrans = s.match(/(\d{1,2}:\d{2})[^，。；,.]*?((?:转|有|雨停|雪停|降)[^，。；,.]{1,6})/);
-  if (clockTrans) {
-    return `${clockTrans[1]} ${clockTrans[2].trim()}`;
-  }
-  const hourClockTrans = s.match(/(\d{1,2})\s*点钟?后[^，。；,.]*?((?:转|有|雨停|雪停|降)[^，。；,.]{1,6})/);
-  if (hourClockTrans) {
-    const hh = String(Number(hourClockTrans[1]) % 24).padStart(2, '0');
-    return `${hh}:00 ${hourClockTrans[2].trim()}`;
-  }
-  const hoursTrans = s.match(/(?:预计)?(?:约\s*)?(\d+)\s*小时后[^，。；,.]*?((?:转|有|雨停|雪停|降)[^，。；,.]{1,6})/);
-  if (hoursTrans) {
-    return `约${hoursTrans[1]}h后${hoursTrans[2].trim()}`;
-  }
-  const minsTrans = s.match(/(?:预计)?(?:约\s*)?(\d+)\s*分钟后[^，。；,.]*?((?:雨停|雪停|转|有)[^，。；,.]{0,6})/);
-  if (minsTrans) {
-    return `${minsTrans[1]}分钟后${minsTrans[2].trim()}`;
-  }
-  const firstClause = s.split(/[，。；,]/)[0].trim();
-  return firstClause.length > 14 ? `${firstClause.slice(0, 13)}…` : firstClause;
-}
-
-function formatWeatherStripLine(w) {
-  if (!w) return '';
-  const city = w.city || appState.settings.city || '';
-  const sky = w.skyconLabel || '';
-  const temp = Number.isFinite(Number(w.temperature)) ? `${Math.round(Number(w.temperature))}°C` : '';
-  const hint = compactWeatherHint(w.hourlyRainHint || w.forecastKeypoint || '');
-  const segments = [city, [sky, temp].filter(Boolean).join(' '), hint].filter(Boolean);
-  return segments.join(' ┊ ');
-}
-
 function renderWeatherStrip() {
   const w = appState.weather;
-  const icon = WEATHER_ICON_MAP[w?.fxKind || resolveEffectiveFxKind()] || '◌';
-  if ($('weatherStripIcon')) $('weatherStripIcon').textContent = icon;
+  const fxKind = w?.fxKind || resolveEffectiveFxKind();
+  const iconSvg = renderWeatherIconSvg(fxKind);
 
   if (w) {
-    const stripLine = formatWeatherStripLine(w);
-    if ($('weatherStripText')) $('weatherStripText').textContent = stripLine || '天气已连接';
     const tempTxt = Number.isFinite(Number(w.temperature)) ? `${Math.round(Number(w.temperature))}°C` : '--°C';
-    if ($('miniWeather')) $('miniWeather').textContent = `${icon} ${tempTxt}`;
+    if ($('miniWeather')) $('miniWeather').innerHTML = `${iconSvg}<span>${tempTxt}</span>`;
     if ($('consoleWeatherPreview')) {
       const apparent = Number.isFinite(Number(w.apparentTemperature)) ? `体感 ${Math.round(Number(w.apparentTemperature))}°C` : '';
       const sunset = w.sunset ? `日落 ${w.sunset}` : '';
@@ -1269,12 +1863,7 @@ function renderWeatherStrip() {
     }
   } else {
     const fallbackCity = (appState.settings.city || '').trim();
-    if ($('weatherStripText')) {
-      $('weatherStripText').textContent = fallbackCity
-        ? `${fallbackCity} ┊ 点击刷新实时天气与预报`
-        : '点击设置城市 ┊ 获取实况天气';
-    }
-    if ($('miniWeather')) $('miniWeather').textContent = `${icon} --°C`;
+    if ($('miniWeather')) $('miniWeather').innerHTML = `${iconSvg}<span>--°C</span>`;
     if ($('consoleWeatherPreview')) {
       $('consoleWeatherPreview').textContent = fallbackCity
         ? `当前城市：${fallbackCity}（点击「更新天气」拉取彩云实况）`
@@ -1298,38 +1887,35 @@ function renderAllWordmarks() {
   renderWordmark($('profileWordmark'), name);
 }
 
-// --- Block-Matrix Main Clock + Monospace Mini & Topbar Clocks (Minute-Cached OPT-30) ---
-function buildDotClockHtml(hh, mm, blinkOn, prefix = 'dot') {
-  const makeDigit = (ch) => {
-    const grid = DIGITS[ch] || DIGITS['0'];
-    return `<div class="${prefix}-digit">${grid
-      .map((row) =>
-        row
-          .split('')
-          .map((c) => `<span class="${prefix}-cell ${c === '1' ? 'on' : ''}"></span>`)
-          .join('')
-      )
-      .join('')}</div>`;
-  };
-
-  const colon = `<div class="${prefix}-colon">${[0, 0, 1, 0, 1, 0, 0]
-    .map((c) => `<span class="${prefix}-cell ${c ? `colon-dot ${blinkOn ? '' : 'dim'}` : ''}"></span>`)
-    .join('')}</div>`;
-
-  return makeDigit(hh[0]) + makeDigit(hh[1]) + colon + makeDigit(mm[0]) + makeDigit(mm[1]);
+// --- ASCII Box-Drawing Clock (02 CLOCK // MOOD) + Mini & Topbar Clocks ---
+function buildBoxClockText(hh, mm) {
+  const chars = [hh[0], hh[1], ':', mm[0], mm[1]];
+  return [0, 1, 2]
+    .map((row) => chars.map((c) => (BOX_DIGITS[c] || BOX_DIGITS['0'])[row]).join(' '))
+    .join('\n');
 }
 
-function renderDotClock() {
+function renderBoxClock() {
   const now = new Date();
   const hh = String(now.getHours()).padStart(2, '0');
   const mm = String(now.getMinutes()).padStart(2, '0');
-  const blinkOn = now.getSeconds() % 2 === 0;
-  const minuteKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${hh}:${mm}`;
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  const secKey = `${hh}:${mm}:${ss}`;
+  if (secKey === appState.lastClockSecKey) return;
+  appState.lastClockSecKey = secKey;
 
+  if ($('clockSecText')) $('clockSecText').textContent = `:${ss}`;
+  if ($('clockSecRail')) {
+    const railCols = 14;
+    const lit = Math.max(1, Math.round((now.getSeconds() / 60) * railCols));
+    $('clockSecRail').innerHTML = `<span class="sec-rail-on">${'━'.repeat(lit)}</span><span class="sec-rail-off">${'─'.repeat(railCols - lit)}</span>`;
+  }
+
+  const minuteKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${hh}:${mm}`;
   if (minuteKey !== appState.lastClockMinuteKey) {
     appState.lastClockMinuteKey = minuteKey;
-    if ($('dotClock')) {
-      $('dotClock').innerHTML = buildDotClockHtml(hh, mm, blinkOn, 'dot');
+    if ($('asciiBoxClock')) {
+      $('asciiBoxClock').textContent = buildBoxClockText(hh, mm);
     }
     if ($('miniDotClock')) {
       $('miniDotClock').textContent = `${hh}:${mm}`;
@@ -1338,59 +1924,17 @@ function renderDotClock() {
       $('topbarClock').textContent = `${hh}:${mm}`;
     }
 
-    const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-    if ($('clockWeekday')) $('clockWeekday').textContent = weekdays[now.getDay()];
-    if ($('clockDate')) {
-      $('clockDate').textContent = `${String(now.getDate()).padStart(2, '0')} ${months[now.getMonth()]} ${now.getFullYear()}`;
+    const days = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+    const mon = String(now.getMonth() + 1).padStart(2, '0');
+    const day = String(now.getDate()).padStart(2, '0');
+    if ($('clockDateCompact')) {
+      $('clockDateCompact').textContent = `${days[now.getDay()]} · ${mon}/${day}`;
     }
-    requestAnimationFrame(syncWeatherMaskRect);
-  } else {
-    document.querySelectorAll('.dot-cell.colon-dot').forEach((el) => {
-      el.classList.toggle('dim', !blinkOn);
-    });
   }
 }
 
-setInterval(renderDotClock, 1000);
-renderDotClock();
-
-// --- Theme (1-Frame Transition Suppress per OPT-06) ---
-function applyTheme(theme) {
-  const next = theme === 'light' ? 'light' : 'dark';
-  const root = document.documentElement;
-  const changed = root.getAttribute('data-theme') !== next;
-  if (changed) root.classList.add('theme-swap');
-  root.setAttribute('data-theme', next);
-  document.querySelectorAll('.theme-opt').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.themeSet === next);
-  });
-  initAvatars(next);
-  window.chrisDesktop?.setTheme?.(next);
-  syncWeatherFx();
-  syncHardwareWidgets();
-  renderVoiceMeters(0, isAnyVoicePlaying(), { force: true });
-  if (changed) {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        root.classList.remove('theme-swap');
-      });
-    });
-  }
-}
-
-document.querySelectorAll('.theme-opt').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    const t = btn.dataset.themeSet;
-    appState.settings.theme = t;
-    applyTheme(t);
-    fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ theme: t }),
-    }).catch(() => {});
-  });
-});
+setInterval(renderBoxClock, 1000);
+renderBoxClock();
 
 // --- Modals, Focus Trap, Focus Restore & Global Keyboard Dispatcher (OPT-04 & OPT-21) ---
 const MODAL_Z_ORDER = ['qrModal', 'onboardingModal', 'shortcutModal', 'planModal', 'profileModal'];
@@ -1517,8 +2061,10 @@ function seekByDelta(deltaSec) {
   if (!musicAudio.src || !Number.isFinite(musicAudio.duration) || musicAudio.duration <= 0) return;
   const next = Math.max(0, Math.min(musicAudio.duration, (musicAudio.currentTime || 0) + deltaSec));
   musicAudio.currentTime = next;
-  if ($('curTime')) $('curTime').textContent = fmtTime(next);
+  if ($('curTime')) $('curTime').textContent = fmtTimePad(next);
   updateMiniTimeReadout(next, musicAudio.duration);
+  appState.lyrics.activeIdx = -1;
+  syncLyricsUI({ forceRebuild: true });
   syncWaveformUI();
   syncPrevBtnState();
 }
@@ -1709,12 +2255,12 @@ function setHistoryOpen(open) {
   }
 
   syncWeatherFx();
-  if (!appState.historyOpen && !isQueueDrawerOpen()) {
-    requestAnimationFrame(() => {
-      syncWeatherMaskRect();
+  requestAnimationFrame(() => {
+    syncWeatherGeometry();
+    if (!appState.historyOpen && !isQueueDrawerOpen()) {
       syncHardwareWidgets();
-    });
-  }
+    }
+  });
 }
 
 $('historyToggleBtn')?.addEventListener('click', () => setHistoryOpen(!appState.historyOpen));
@@ -1749,17 +2295,20 @@ function applyMiniModeUI(enabled) {
     $('miniModeBtn').classList.toggle('accent', appState.isMini);
   }
   syncWeatherFx();
+  if (appState.isMini) {
+    syncMiniTrackDisplay();
+  }
   renderMiniSubtitle();
   ensureEnergyLoop();
   if (appState.isMini) {
     requestAnimationFrame(() => {
-      updateMiniTrackMarquee();
+      syncMiniTrackDisplay();
       coverMatrix?.resize?.();
       coverMatrix?.renderOnce?.();
     });
   } else {
     requestAnimationFrame(() => {
-      syncWeatherMaskRect();
+      syncWeatherGeometry();
       syncHardwareWidgets();
     });
   }
@@ -1779,6 +2328,7 @@ async function toggleMiniMode(target) {
 
 $('miniModeBtn')?.addEventListener('click', () => toggleMiniMode(!appState.isMini));
 $('miniExpandBtn')?.addEventListener('click', () => toggleMiniMode(false));
+$('miniCover')?.addEventListener('dblclick', () => toggleMiniMode(false));
 $('miniTrackWrap')?.addEventListener('dblclick', () => toggleMiniMode(false));
 $('miniPrevBtn')?.addEventListener('click', () => $('prevBtn')?.click());
 $('miniPlayPauseBtn')?.addEventListener('click', () => $('playPauseBtn')?.click());
@@ -2453,8 +3003,12 @@ function updateFavBtn() {
   const btn = $('favBtn');
   if (btn) {
     btn.classList.toggle('faved', faved);
+    btn.classList.toggle('is-fav', faved);
     btn.setAttribute('aria-pressed', String(faved));
     btn.title = faved ? '取消收藏当前曲目' : '收藏当前曲目';
+  }
+  if ($('favGlyph')) {
+    $('favGlyph').textContent = faved ? '♥' : '♡';
   }
 }
 
@@ -2504,6 +3058,18 @@ function renderQueue() {
   const isFavMode = appState.drawerMode === 'fav';
   const list = isFavMode ? appState.favs : appState.queue;
   if ($('queueCount')) $('queueCount').textContent = String(appState.queue.length);
+
+  if ($('queueStripSummary')) {
+    const nextIdx = appState.currentIndex >= 0 ? appState.currentIndex + 1 : 0;
+    const nextTrack = nextIdx < appState.queue.length ? appState.queue[nextIdx] : null;
+    if (nextTrack) {
+      $('queueStripSummary').textContent = `队列 · 下一首：${nextTrack.name}${nextTrack.artist ? ` — ${nextTrack.artist}` : ''}`;
+    } else if (appState.queue.length > 0) {
+      $('queueStripSummary').textContent = '队列 · 即将自动续播';
+    } else {
+      $('queueStripSummary').textContent = '队列 · 等待调频';
+    }
+  }
 
   document.querySelectorAll('[data-drawer-tab]').forEach((btn) => {
     const active = btn.dataset.drawerTab === appState.drawerMode;
@@ -2574,17 +3140,16 @@ function setQueueDrawerOpen(open) {
   drawer.classList.toggle('hidden', !next);
   document.body.classList.toggle('queue-open', next);
   $('queueStripBtn')?.setAttribute('aria-expanded', String(next));
-  if ($('queueCaret')) $('queueCaret').textContent = next ? '▴' : '▾';
   if ($('queueExpandHint')) $('queueExpandHint').textContent = next ? ' · 收起' : ' · 全部';
   if (next) renderQueue();
   else renderQueuePeek();
   syncWeatherFx();
-  if (!next && !appState.historyOpen) {
-    requestAnimationFrame(() => {
-      syncWeatherMaskRect();
+  requestAnimationFrame(() => {
+    syncWeatherGeometry();
+    if (!next && !appState.historyOpen) {
       syncHardwareWidgets();
-    });
-  }
+    }
+  });
 }
 
 $('queueStripBtn')?.addEventListener('click', () => {
@@ -2811,17 +3376,57 @@ function updateMiniTimeReadout(curSec = 0, durSec = 0) {
   }
 }
 
+function getTrackMetaDurationSec(track) {
+  const raw = Number(track?.duration ?? track?.dt ?? track?.durationMs ?? 0);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  return raw > 1000 ? raw / 1000 : raw;
+}
+
+function syncMiniTrackDisplay(track, { freshTrack = false } = {}) {
+  const target =
+    track ||
+    (appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : appState.queue[0]) ||
+    null;
+  if (target) {
+    if ($('miniTrackTitle')) $('miniTrackTitle').textContent = target.name || '未知曲目';
+    if ($('miniTrackArtist')) $('miniTrackArtist').textContent = target.artist || '网易云';
+    const curSec = freshTrack
+      ? 0
+      : Number.isFinite(musicAudio.currentTime) && musicAudio.currentTime > 0
+        ? musicAudio.currentTime
+        : 0;
+    const durSec = freshTrack
+      ? getTrackMetaDurationSec(target)
+      : Number.isFinite(musicAudio.duration) && musicAudio.duration > 0
+        ? musicAudio.duration
+        : getTrackMetaDurationSec(target);
+    updateMiniTimeReadout(curSec, durSec);
+  } else {
+    if ($('miniTrackTitle') && !$('miniTrackTitle').textContent.trim()) {
+      $('miniTrackTitle').textContent = 'ChrisFM · 等待开播';
+    }
+    if ($('miniTrackArtist') && !$('miniTrackArtist').textContent.trim()) {
+      $('miniTrackArtist').textContent = '网易云 · 待机';
+    }
+    if ($('miniTimeReadout') && !$('miniTimeReadout').textContent.trim()) {
+      updateMiniTimeReadout(0, 0);
+    }
+  }
+  updateMiniTrackMarquee();
+}
+
 // --- Race-Safe Music Player (`playSeq`) + Preloading + Auto-Recovery ---
 function updateTrackDisplay(track) {
   if (!track) return;
+  const metaDurSec = getTrackMetaDurationSec(track);
   if ($('trackTitle')) $('trackTitle').textContent = track.name || '未知曲目';
   if ($('trackArtist')) $('trackArtist').textContent = track.artist || '网易云';
-  if ($('miniTrackTitle')) $('miniTrackTitle').textContent = track.name || '未知曲目';
-  if ($('miniTrackArtist')) $('miniTrackArtist').textContent = track.artist || '网易云';
+  if ($('curTime')) $('curTime').textContent = '00:00';
+  if ($('durTime')) $('durTime').textContent = fmtTimePad(metaDurSec);
   coverMatrix?.setCoverUrl(track.cover || '');
   waveformScrubber?.resetMeasured?.();
   waveformScrubber?.setTrack(track);
-  updateMiniTimeReadout(0, 0);
+  syncMiniTrackDisplay(track, { freshTrack: true });
   if ($('miniScrubFill')) {
     $('miniScrubFill').style.width = '0%';
     $('miniScrubFill').classList.remove('in-outro');
@@ -2830,7 +3435,7 @@ function updateTrackDisplay(track) {
   if ($('systemStrip')) {
     $('systemStrip').textContent = `NOW PLAYING // ${track.name} · ${track.artist || '网易云'}`;
   }
-  updateMiniTrackMarquee();
+  fetchLyricsForTrack(track);
   if (!isTtsPlaying()) {
     clearMiniSubtitleResetTimer();
     renderMiniSubtitle({ forceStatic: true });
@@ -2953,8 +3558,10 @@ $('prevBtn')?.addEventListener('click', () => {
   appState.pendingManualIntroTrackId = '';
   if (musicAudio.src && (musicAudio.currentTime || 0) > 3) {
     musicAudio.currentTime = 0;
-    if ($('curTime')) $('curTime').textContent = '0:00';
+    if ($('curTime')) $('curTime').textContent = '00:00';
     updateMiniTimeReadout(0, musicAudio.duration || 0);
+    appState.lyrics.activeIdx = -1;
+    syncLyricsUI({ forceRebuild: true });
     syncWaveformUI();
     syncPrevBtnState();
     return;
@@ -3003,8 +3610,8 @@ musicAudio.addEventListener('error', () => {
 // Timeupdate: scrub UI + 15-Second Outro Segue + 120s Watermark Refill
 musicAudio.addEventListener('timeupdate', () => {
   if (!musicAudio.duration || !Number.isFinite(musicAudio.duration)) return;
-  const cur = fmtTime(musicAudio.currentTime);
-  const dur = fmtTime(musicAudio.duration);
+  const cur = fmtTimePad(musicAudio.currentTime);
+  const dur = fmtTimePad(musicAudio.duration);
   const pct = Math.min(100, Math.max(0, (musicAudio.currentTime / musicAudio.duration) * 100));
 
   const remaining = musicAudio.duration - musicAudio.currentTime;
@@ -3020,6 +3627,7 @@ musicAudio.addEventListener('timeupdate', () => {
       remaining <= SEGUE_LEAD_S;
     $('miniScrubFill').classList.toggle('in-outro', inOutro);
   }
+  syncLyricsUI();
   syncWaveformUI();
   syncPrevBtnState();
 
@@ -3158,9 +3766,10 @@ musicAudio.addEventListener('ended', handleTrackEnded);
 
 musicAudio.addEventListener('loadedmetadata', () => {
   if (musicAudio.duration && Number.isFinite(musicAudio.duration)) {
-    if ($('durTime')) $('durTime').textContent = fmtTime(musicAudio.duration);
+    if ($('durTime')) $('durTime').textContent = fmtTimePad(musicAudio.duration);
     updateMiniTimeReadout(musicAudio.currentTime || 0, musicAudio.duration);
   }
+  syncLyricsUI();
   syncWaveformUI();
 });
 
@@ -3818,6 +4427,7 @@ async function syncLibrary() {
     const res = await fetch('/api/library/sync', { method: 'POST' });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '同步失败');
+    if (data.moodQuads) applyMoodQuadsUI(data.moodQuads);
     await loadState({ bootAutoStart: false });
     refreshOnboardingLibraryUI();
     setStatus(`已同步 ${data.songCount} 首曲目`);
@@ -3852,6 +4462,9 @@ async function distillTaste() {
     if (typeof data.moodRules === 'string') {
       appState.moodRules = data.moodRules;
       appState.dnaDrafts.moodRules = data.moodRules;
+    }
+    if (data.moodQuads) {
+      applyMoodQuadsUI(data.moodQuads);
     }
 
     await loadState({ bootAutoStart: false });
@@ -3970,8 +4583,7 @@ function startGlobeAnim() {
     const cx = w * 0.54;
     const cy = h * 0.56;
 
-    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
-    const dotRgb = isLight ? '18, 18, 18' : '243, 243, 243';
+    const dotRgb = '243, 243, 243';
     for (const p of pts) {
       const rx = p.x * cosA - p.z * sinA;
       const rz = p.x * sinA + p.z * cosA;
@@ -4327,15 +4939,38 @@ $('cityInput')?.addEventListener('keydown', (e) => {
 $('weatherFxOverrideSelect')?.addEventListener('change', () => {
   const val = $('weatherFxOverrideSelect').value || 'auto';
   appState.settings.weatherFxOverride = val;
+  appState.settings.weatherFxEnabled = val !== 'off';
   syncWeatherFx();
-  scheduleSettingsPersist({ weatherFxOverride: val });
+  scheduleSettingsPersist({ weatherFxOverride: val, weatherFxEnabled: val !== 'off' });
 });
 
-$('weatherFxToggle')?.addEventListener('change', () => {
-  const enabled = $('weatherFxToggle').checked;
-  appState.settings.weatherFxEnabled = enabled;
+$('weatherIntensitySelect')?.addEventListener('change', () => {
+  const intensity = clampWeatherIntensity($('weatherIntensitySelect').value);
+  appState.settings.weatherIntensity = intensity;
   syncWeatherFx();
-  scheduleSettingsPersist({ weatherFxEnabled: enabled });
+  scheduleSettingsPersist({ weatherIntensity: intensity });
+});
+
+$('coverStyleSelect')?.addEventListener('change', () => {
+  appState.settings.coverStyle = $('coverStyleSelect').value || 'braille';
+  applyCoverVisuals({ persist: true });
+});
+
+$('coverTintSelect')?.addEventListener('change', () => {
+  appState.settings.coverTint = $('coverTintSelect').value !== 'false';
+  applyCoverVisuals({ persist: true });
+});
+
+$('heroLayoutSelect')?.addEventListener('change', () => {
+  applyHeroLayout($('heroLayoutSelect').value, { persist: true });
+});
+
+$('showLyricTranslationToggle')?.addEventListener('change', () => {
+  const show = Boolean($('showLyricTranslationToggle').checked);
+  appState.settings.showLyricTranslation = show;
+  appState.lyrics.activeIdx = -1;
+  syncLyricsUI({ forceRebuild: true });
+  scheduleSettingsPersist({ showLyricTranslation: show });
 });
 
 function syncDesktopClosePrefs() {
@@ -4380,14 +5015,32 @@ function openProfileModal(defaultTab = 'profile', { focusId = '' } = {}) {
   if ($('cityInput')) $('cityInput').value = appState.settings.city || '';
   if ($('customSpeakerInput')) $('customSpeakerInput').value = appState.settings.customSpeaker || '';
   if ($('weatherFxOverrideSelect')) {
-    $('weatherFxOverrideSelect').value = appState.settings.weatherFxOverride || 'auto';
+    const rawFx = appState.settings.weatherFxEnabled === false ? 'off' : appState.settings.weatherFxOverride || 'auto';
+    const validSelectVals = new Set(['auto', 'fog', 'rain', 'snow', 'sleet', 'off']);
+    $('weatherFxOverrideSelect').value = validSelectVals.has(rawFx) ? rawFx : 'auto';
+  }
+  if ($('weatherIntensitySelect')) {
+    $('weatherIntensitySelect').value = String(clampWeatherIntensity(appState.settings.weatherIntensity));
+  }
+  if ($('coverStyleSelect')) {
+    $('coverStyleSelect').value = COVER_STYLE_ORDER.includes(appState.settings.coverStyle)
+      ? appState.settings.coverStyle
+      : 'braille';
+  }
+  if ($('coverTintSelect')) {
+    $('coverTintSelect').value = String(appState.settings.coverTint !== false);
+  }
+  if ($('heroLayoutSelect')) {
+    $('heroLayoutSelect').value = appState.settings.heroLayout === 'center' ? 'center' : 'split';
   }
 
   if ($('autoPlayOnStartToggle')) $('autoPlayOnStartToggle').checked = appState.settings.autoPlayOnStart !== false;
   if ($('autoDjToggle')) $('autoDjToggle').checked = appState.settings.autoDj !== false;
   if ($('ttsToggle')) $('ttsToggle').checked = appState.settings.ttsEnabled !== false;
   if ($('callerVoiceToggle')) $('callerVoiceToggle').checked = Boolean(appState.settings.callerVoiceEnabled);
-  if ($('weatherFxToggle')) $('weatherFxToggle').checked = appState.settings.weatherFxEnabled !== false;
+  if ($('showLyricTranslationToggle')) {
+    $('showLyricTranslationToggle').checked = Boolean(appState.settings.showLyricTranslation);
+  }
   if ($('exitOnCloseToggle')) $('exitOnCloseToggle').checked = Boolean(appState.settings.exitOnClose);
 
   appState.consoleLang = normalizeHostLang(appState.settings.djLanguage || 'zh');
@@ -4415,7 +5068,6 @@ document.querySelectorAll('[data-profile-tab]').forEach((btn) => {
 });
 
 $('openProfileBtn')?.addEventListener('click', () => openProfileModal('profile'));
-$('weatherStrip')?.addEventListener('click', () => openProfileModal('console', { focusId: 'cityInput' }));
 
 $('saveSettingsBtn')?.addEventListener('click', async () => {
   clearPendingSettingsPersist();
@@ -4433,8 +5085,13 @@ $('saveSettingsBtn')?.addEventListener('click', async () => {
   const autoDj = $('autoDjToggle')?.checked !== false;
   const ttsEnabled = $('ttsToggle')?.checked !== false;
   const callerVoiceEnabled = Boolean($('callerVoiceToggle')?.checked);
-  const weatherFxEnabled = $('weatherFxToggle')?.checked !== false;
+  const showLyricTranslation = Boolean($('showLyricTranslationToggle')?.checked);
   const weatherFxOverride = $('weatherFxOverrideSelect')?.value || 'auto';
+  const weatherFxEnabled = weatherFxOverride !== 'off';
+  const weatherIntensity = clampWeatherIntensity($('weatherIntensitySelect')?.value);
+  const coverStyle = $('coverStyleSelect')?.value || 'braille';
+  const coverTint = $('coverTintSelect')?.value !== 'false';
+  const heroLayout = $('heroLayoutSelect')?.value === 'center' ? 'center' : 'split';
   const exitOnClose = Boolean($('exitOnCloseToggle')?.checked);
   const musicVolume = clampPct($('musicVolSlider')?.value ?? appState.settings.musicVolume, 80);
   const djVolume = clampPct($('djVolSlider')?.value ?? appState.settings.djVolume, 92);
@@ -4452,12 +5109,18 @@ $('saveSettingsBtn')?.addEventListener('click', async () => {
     autoDj,
     ttsEnabled,
     callerVoiceEnabled,
+    showLyricTranslation,
     weatherFxEnabled,
     weatherFxOverride,
+    weatherIntensity,
+    coverStyle,
+    coverTint,
+    heroLayout,
     exitOnClose,
     musicVolume,
     djVolume,
     customSpeaker,
+    theme: 'dark',
   };
   if (pinnedHost) {
     settingsPayload.persona = pinnedHost;
@@ -4520,7 +5183,7 @@ function renderOnboardingWeatherCard(weather) {
       '<div class="ob-weather-empty">输入城市并点击「获取实况天气」，实时点亮背景天气粒子与播报气象</div>';
     return;
   }
-  const icon = WEATHER_ICON_MAP[weather.fxKind] || '◌';
+  const icon = renderWeatherIconSvg(weather.fxKind);
   const temp = Number.isFinite(Number(weather.temperature)) ? `${Math.round(Number(weather.temperature))}°C` : '';
   const apparent = Number.isFinite(Number(weather.apparentTemperature))
     ? `体感 ${Math.round(Number(weather.apparentTemperature))}°C`
@@ -4877,10 +5540,8 @@ function initDesktopBridge() {
 }
 
 // --- Bootstrap ---
-function initAvatars(theme = appState.settings.theme || 'dark') {
-  const src = theme === 'light' ? DJ_AVATAR_URI_LIGHT : DJ_AVATAR_URI;
-  if ($('headerDjAvatar')) $('headerDjAvatar').src = src;
-  if ($('profileDjAvatar')) $('profileDjAvatar').src = src;
+function initAvatars() {
+  if ($('profileDjAvatar')) $('profileDjAvatar').src = DJ_AVATAR_URI;
 }
 
 async function loadState({ bootAutoStart = true } = {}) {
@@ -4941,7 +5602,9 @@ async function loadState({ bootAutoStart = true } = {}) {
     }
 
     const radioName = appState.settings.radioName || 'ChrisFM';
-    applyTheme(appState.settings.theme || 'dark');
+    document.documentElement.setAttribute('data-theme', 'dark');
+    applyCoverVisuals({ persist: false });
+    applyHeroLayout(appState.settings.heroLayout || 'split', { persist: false });
     applyMusicVolume(appState.settings.musicVolume ?? 80, { persist: false });
     applyDjVolume(appState.settings.djVolume ?? 92, { persist: false });
     syncDesktopClosePrefs();
@@ -4949,12 +5612,18 @@ async function loadState({ bootAutoStart = true } = {}) {
     renderWeatherStrip();
     syncWeatherFx();
 
+    if (data.moodQuads) {
+      applyMoodQuadsUI(data.moodQuads);
+    } else {
+      applyMoodQuadsUI(appState.moodQuads);
+    }
+
     if (moodPad && appState.settings.moodCoord) {
       const mx = Number(appState.settings.moodCoord.x) || 0;
       const my = Number(appState.settings.moodCoord.y) || 0;
       appState.lastCommittedMoodKey = `${mx},${my}`;
       moodPad.setCoord(mx, my, { silent: true });
-      handleMoodPreview(moodPad.getMood());
+      handleMoodPreview(resolveMood({ x: mx, y: my }));
     }
 
     document.title = `${radioName} · 私人 AI 网易云电台`;
@@ -5037,6 +5706,11 @@ async function loadState({ bootAutoStart = true } = {}) {
 
 initDesktopBridge();
 initAvatars();
+applyMoodQuadsUI(DEFAULT_MOOD_QUADS);
+applyCoverVisuals({ persist: false });
+applyHeroLayout('split', { persist: false });
+renderAsciiVolBlocks(appState.settings.musicVolume ?? 80);
+syncLyricsUI({ forceRebuild: true });
 setHistoryOpen(false);
 renderStation();
 connectEvents();

@@ -1,11 +1,17 @@
 /**
- * Mechanical regression guards for Round 3 EGM visual & interaction optimizations:
+ * Mechanical regression guards for ChrisFM visual, audio, lyrics & mood-quad contracts:
  *   - OPT-01: Mobile @media (max-width: 580px) scoping vs. Electron 540px desktop `.vol-wrap`
  *   - OPT-05: Removed legacy DOM controls (#quickConsoleBtn, .statusbar, etc.) & DOM/script integrity
  *   - OPT-10: Single write site for `onAirStatus.textContent` & client hygiene
  *   - OPT-18: WeatherFxEngine.normalizeKind never maps cloudy/阴 to rain
  *   - OPT-22: server/state.js persistence for `exitOnClose` & `closeToTrayTipShown`
  *   - Contract parity: Electron IPC channels, chrisDesktop API, and ChrisAudioGraph fallback API
+ *   - ASCII-01 / ASCII-02: Unified ASCII typewriter, voice meter, and obsidian/blueprint hygiene
+ *   - LYRICS-01: netease.parseLrc chronological parsing, multi-timestamp, credit filtering & instrumental fallback
+ *   - MOOD-QUAD-01: distill.deriveMoodQuadsFromLibrary dynamic 4-corner derivation & zero hardcoded personal artists
+ *   - OBSIDIAN-01: Dark-only Obsidian cleanup, Maple Mono CN, #fullWeatherCanvas/#heroLyricsList, Electron #0e0e0e bg
+ *   - MINI-LAYOUT-01: Scoped mobile .keybank-b, non-collapsing #miniTrackWrap/#miniCover & Mini track display sync
+ *   - OBSIDIAN-POLISH-01: Uniform BOX_DIGITS 4/7 baseline, weather canvas behind .chassis-content & restrained .mood-quad.active
  */
 
 const assert = require('assert');
@@ -437,6 +443,395 @@ async function runEgmGuards() {
     for (const tok of legacyTealTokens) {
       assert.ok(!lowerCss.includes(tok), `Legacy teal token "${tok}" must not appear in public/style.css`);
     }
+  });
+
+  // LYRICS-01: netease.parseLrc chronological parsing, multi-timestamp, credit filtering & instrumental fallback
+  await test('LYRICS-01: netease.parseLrc parses [mm:ss.xx]/multi-timestamp chronologically, filters t<=3s credits & handles empty/instrumental', async () => {
+    const netease = require(path.join(ROOT, 'server/netease.js'));
+    assert.strictEqual(typeof netease.parseLrc, 'function');
+    assert.strictEqual(typeof netease.getSongLyric, 'function');
+
+    const rawLrc = [
+      '[00:00.00] 作词 : 林夕',
+      '[00:01.25]作曲：陈辉阳',
+      '[00:03.00]编曲: 张亚东',
+      '[00:02.10]前奏后的第一句真实歌词',
+      '[00:04.50]制作人：超过三秒正文里出现不误杀',
+      '[00:08.00]-',
+      '[00:15.00] — ',
+      '[00:18.00]   ',
+      '[01:05.250]第三句较晚出现',
+      '[00:24.20][01:00.18]副歌重复两遍',
+      '[00:12.50]第二句按时间应排在前面',
+    ].join('\n');
+
+    const parsed = netease.parseLrc(rawLrc);
+    assert.deepStrictEqual(parsed, [
+      { t: 2.1, text: '前奏后的第一句真实歌词' },
+      { t: 4.5, text: '制作人：超过三秒正文里出现不误杀' },
+      { t: 12.5, text: '第二句按时间应排在前面' },
+      { t: 24.2, text: '副歌重复两遍' },
+      { t: 60.18, text: '副歌重复两遍' },
+      { t: 65.25, text: '第三句较晚出现' },
+    ]);
+
+    for (let i = 1; i < parsed.length; i++) {
+      assert.ok(parsed[i].t >= parsed[i - 1].t, 'Parsed LRC lines must be sorted chronologically');
+    }
+
+    // Empty / invalid / non-timestamped instrumental inputs degrade to []
+    assert.deepStrictEqual(netease.parseLrc(''), []);
+    assert.deepStrictEqual(netease.parseLrc(null), []);
+    assert.deepStrictEqual(netease.parseLrc(undefined), []);
+    assert.deepStrictEqual(netease.parseLrc('纯音乐，请欣赏'), []);
+    assert.deepStrictEqual(netease.parseLrc('[00:00.00] 作词：测试\n[00:01.00]   '), []);
+
+    // Empty ID short-circuits gracefully as instrumental without network call
+    const emptyRes = await netease.getSongLyric('');
+    assert.strictEqual(emptyRes.instrumental, true);
+    assert.strictEqual(emptyRes.hasTranslation, false);
+    assert.deepStrictEqual(emptyRes.lines, []);
+  });
+
+  // MOOD-QUAD-01: Dynamic per-user 4-corner quad distillation & zero personal artist hardcoding
+  await test('MOOD-QUAD-01: distill.deriveMoodQuadsFromLibrary derives distinct personalized 4-corner quads with zero hardcoded personal artists', () => {
+    const distill = require(path.join(ROOT, 'server/distill.js'));
+    const brain = require(path.join(ROOT, 'server/brain.js'));
+    const hw = require(path.join(ROOT, 'public/hardware-widgets.js'));
+
+    assert.strictEqual(typeof distill.deriveMoodQuadsFromLibrary, 'function');
+    assert.ok(distill.DEFAULT_MOOD_QUADS && brain.DEFAULT_MOOD_QUADS && hw.DEFAULT_MOOD_QUADS);
+
+    const syntheticPlaylists = [
+      { id: 1, name: '我喜欢的音乐', trackCount: 20, isLiked: true, isUserCreated: true, creatorUid: 88888 },
+      { id: 2, name: '摇滚现场', trackCount: 6, isLiked: false, isUserCreated: true, creatorUid: 88888 },
+      { id: 3, name: '动漫OP/ED', trackCount: 6, isLiked: false, isUserCreated: true, creatorUid: 88888 },
+      { id: 4, name: '深夜Lo-Fi', trackCount: 6, isLiked: false, isUserCreated: true, creatorUid: 88888 },
+      { id: 5, name: '古典钢琴', trackCount: 6, isLiked: false, isUserCreated: true, creatorUid: 88888 },
+      { id: 6, name: 'TED英语演讲', trackCount: 10, isLiked: false, isUserCreated: false, creatorUid: 99999 },
+    ];
+    const syntheticSongs = [
+      { id: 101, name: 'Faint', artist: 'Linkin Park', fromPlaylists: ['摇滚现场', '我喜欢的音乐'] },
+      { id: 102, name: 'Numb', artist: 'Linkin Park', fromPlaylists: ['摇滚现场'] },
+      { id: 103, name: 'Hysteria', artist: 'Muse', fromPlaylists: ['摇滚现场'] },
+      { id: 104, name: 'Killing in the Name', artist: 'Rage Against The Machine', fromPlaylists: ['摇滚现场'] },
+
+      { id: 201, name: 'アイドル', artist: 'YOASOBI', fromPlaylists: ['动漫OP/ED', '我喜欢的音乐'] },
+      { id: 202, name: '群青', artist: 'YOASOBI', fromPlaylists: ['动漫OP/ED'] },
+      { id: 203, name: '紅蓮華', artist: 'LiSA', fromPlaylists: ['动漫OP/ED'] },
+      { id: 204, name: '残響散歌', artist: 'Aimer', fromPlaylists: ['动漫OP/ED'] },
+
+      { id: 301, name: 'Donuts (Outro)', artist: 'J Dilla', fromPlaylists: ['深夜Lo-Fi', '我喜欢的音乐'] },
+      { id: 302, name: 'Aruarian Dance', artist: 'Nujabes', fromPlaylists: ['深夜Lo-Fi'] },
+      { id: 303, name: 'Feather', artist: 'Nujabes', fromPlaylists: ['深夜Lo-Fi'] },
+      { id: 304, name: 'Nightrider', artist: 'Tom Misch', fromPlaylists: ['深夜Lo-Fi'] },
+
+      { id: 401, name: 'Nocturne Op.9 No.2', artist: 'Frédéric Chopin', fromPlaylists: ['古典钢琴', '我喜欢的音乐'] },
+      { id: 402, name: 'Clair de Lune', artist: 'Claude Debussy', fromPlaylists: ['古典钢琴'] },
+      { id: 403, name: 'Gymnopédie No.1', artist: 'Erik Satie', fromPlaylists: ['古典钢琴'] },
+      { id: 404, name: 'Ballade No.1', artist: 'Frédéric Chopin', fromPlaylists: ['古典钢琴'] },
+
+      { id: 501, name: 'How Great Leaders Inspire', artist: 'TED Speaker', fromPlaylists: ['TED英语演讲'] },
+    ];
+
+    const quads = distill.deriveMoodQuadsFromLibrary({
+      playlists: syntheticPlaylists,
+      songs: syntheticSongs,
+      user: { uid: 88888 },
+    });
+
+    assert.strictEqual(quads.personalized, true, 'Synthetic library must yield personalized mood quads');
+    const keys = ['tl', 'tr', 'bl', 'br'];
+    const expectedQuadrants = { tl: 'surge', tr: 'drive', bl: 'tipsy', br: 'zen' };
+    const seenLabels = new Set();
+    const seenPrimaryPlaylists = new Set();
+
+    for (const k of keys) {
+      const q = quads[k];
+      assert.ok(q, `Missing quad ${k}`);
+      assert.strictEqual(q.key, k);
+      assert.strictEqual(q.quadrant, expectedQuadrants[k]);
+      assert.ok(typeof q.label === 'string' && q.label.trim().length > 0, `${k} label must be non-empty`);
+      assert.ok(typeof q.title === 'string' && q.title.trim().length > 0, `${k} title must be non-empty`);
+      assert.ok(typeof q.hint === 'string' && q.hint.trim().length > 0, `${k} hint must be non-empty`);
+      assert.ok(Array.isArray(q.playlists) && q.playlists.length >= 1, `${k} must map to a playlist`);
+      assert.ok(Array.isArray(q.artists) && q.artists.length >= 2, `${k} must derive real artists`);
+      assert.ok(!q.playlists.includes('我喜欢的音乐'), `${k} must not assign Liked Songs as a corner playlist`);
+      assert.ok(!q.playlists.includes('TED英语演讲'), `${k} must skip non-music podcast playlists`);
+      seenLabels.add(q.label);
+      seenPrimaryPlaylists.add(q.playlists[0]);
+    }
+
+    assert.strictEqual(seenLabels.size, 4, `Expected 4 distinct corner labels, got: ${[...seenLabels].join(', ')}`);
+    assert.strictEqual(seenPrimaryPlaylists.size, 4, 'All 4 corners must map to distinct primary playlists');
+
+    assert.strictEqual(quads.tl.playlists[0], '摇滚现场');
+    assert.ok(quads.tl.artists.includes('Linkin Park'));
+    assert.strictEqual(quads.tr.playlists[0], '动漫OP/ED');
+    assert.ok(quads.tr.artists.includes('YOASOBI'));
+    assert.strictEqual(quads.bl.playlists[0], '深夜Lo-Fi');
+    assert.ok(quads.bl.artists.includes('Nujabes'));
+    assert.strictEqual(quads.br.playlists[0], '古典钢琴');
+    assert.ok(quads.br.artists.includes('Frédéric Chopin'));
+
+    // Backend brain.describeMoodCoord & client hw.describeMoodCoordClient parity with dynamic quads
+    const cornerCoords = [
+      [-0.8, 0.8, 'tl'],
+      [0.8, 0.8, 'tr'],
+      [-0.8, -0.8, 'bl'],
+      [0.8, -0.8, 'br'],
+    ];
+    for (const [x, y, pos] of cornerCoords) {
+      const serverMood = brain.describeMoodCoord(x, y, quads);
+      const clientMood = hw.describeMoodCoordClient(x, y, quads);
+      assert.strictEqual(serverMood.label, quads[pos].label);
+      assert.strictEqual(clientMood.label, quads[pos].label);
+      assert.strictEqual(serverMood.title, quads[pos].title);
+      assert.strictEqual(clientMood.title, quads[pos].title);
+      assert.strictEqual(serverMood.hint, quads[pos].hint);
+      assert.strictEqual(clientMood.hint, quads[pos].hint);
+    }
+
+    // Empty library degrades to universal non-personalized defaults
+    const emptyQuads = distill.deriveMoodQuadsFromLibrary({ playlists: [], songs: [] });
+    assert.strictEqual(emptyQuads.personalized, false);
+
+    // Zero hardcoded personal artist names across public source files
+    const personalArtistRe = /落日飞车|deca joins|Drewkey5000|草东|Ruben Wan/i;
+    const personalFullRe = /落日飞车|deca joins|Drewkey5000|草东|Ruben Wan|小酌|大酌/i;
+    const brainJs = fs.readFileSync(path.join(ROOT, 'server/brain.js'), 'utf8');
+    const distillJs = fs.readFileSync(path.join(ROOT, 'server/distill.js'), 'utf8');
+
+    for (const [name, src] of [
+      ['server/brain.js', brainJs],
+      ['server/distill.js', distillJs],
+      ['public/hardware-widgets.js', hardwareWidgetsJs],
+      ['public/app.js', appJs],
+    ]) {
+      assert.ok(!personalArtistRe.test(src), `Hardcoded personal artist leaked in ${name}`);
+    }
+
+    for (const [name, src] of [
+      ['server/brain.js', brainJs],
+      ['public/hardware-widgets.js', hardwareWidgetsJs],
+      ['public/app.js', appJs],
+      ['distill.DEFAULT_MOOD_QUADS', JSON.stringify(distill.DEFAULT_MOOD_QUADS)],
+    ]) {
+      assert.ok(!personalFullRe.test(src), `Hardcoded personal artist/playlist leaked in ${name}`);
+    }
+  });
+
+  // OBSIDIAN-01: Dark-only Obsidian cleanup, Maple Mono CN, weather/lyrics DOM & Electron #0e0e0e bg
+  await test('OBSIDIAN-01: Dark-only Obsidian CSS, Maple Mono CN, #fullWeatherCanvas & #heroLyricsList, Electron #0e0e0e backgroundColor', () => {
+    const cleanCss = stripCssComments(styleCss);
+    assert.ok(
+      !/\[data-theme\s*=\s*["']light["']\]/i.test(cleanCss),
+      '[data-theme="light"] must be completely removed from public/style.css'
+    );
+    assert.ok(
+      cleanCss.includes('Maple Mono CN'),
+      'Maple Mono CN must be configured in public/style.css'
+    );
+    assert.ok(
+      /<canvas\b[^>]*\bid\s*=\s*["']fullWeatherCanvas["']/.test(indexHtml),
+      '#fullWeatherCanvas <canvas> must exist in public/index.html'
+    );
+    assert.ok(
+      /\bid\s*=\s*["']heroLyricsList["']/.test(indexHtml),
+      '#heroLyricsList must exist in public/index.html'
+    );
+    assert.ok(
+      /OBSIDIAN_BG_COLOR\s*=\s*['"]#0e0e0e['"]/i.test(mainJs) ||
+        /backgroundColor\s*:\s*['"]#0e0e0e['"]/i.test(mainJs),
+      'electron/main.js must lock BrowserWindow backgroundColor to #0e0e0e'
+    );
+    assert.ok(
+      /backgroundColor\s*:\s*(OBSIDIAN_BG_COLOR|['"]#0e0e0e['"])/i.test(mainJs),
+      'electron/main.js BrowserWindow options must pass #0e0e0e backgroundColor'
+    );
+    assert.ok(!/#f6f5f0/i.test(mainJs), 'Legacy light-theme #f6f5f0 must be removed from electron/main.js');
+    assert.ok(!/win:set-theme/.test(mainJs) && !/win:set-theme/.test(preloadJs), 'Dead win:set-theme IPC must be removed');
+  });
+
+  // MINI-LAYOUT-01: Scoped mobile .keybank-b, non-collapsing #miniTrackWrap/#miniCover & Mini track sync
+  await test('MINI-LAYOUT-01: mobile .keybank-b stays scoped, #miniTrackWrap/#miniCover flex layout holds & app.js syncs Mini track meta', () => {
+    const cleanCss = stripCssComments(styleCss);
+
+    // Must never contain an unscoped `body:not(.is-desktop) .keybank-b` rule that collides with Mini controls
+    assert.ok(
+      !/body:not\(\.is-desktop\)\s+\.keybank-b\b/.test(cleanCss),
+      'Unscoped `body:not(.is-desktop) .keybank-b` rule must not exist (must be scoped to `.transport-deck .keybank-b`)'
+    );
+
+    const mobileBlocks = extractMediaBlocks(styleCss, /max-width\s*:\s*580px/);
+    let sawScopedDeckKeybank = false;
+    for (const block of mobileBlocks) {
+      for (const rule of parseCssRules(block.body)) {
+        for (const sel of rule.selectors) {
+          if (/\.keybank-b\b/.test(sel)) {
+            assert.ok(
+              /\.transport-deck\s+\.keybank-b\b/.test(sel),
+              `Mobile .keybank-b selector must be scoped to .transport-deck: "${sel}"`
+            );
+            sawScopedDeckKeybank = true;
+          }
+        }
+      }
+    }
+    assert.ok(
+      sawScopedDeckKeybank,
+      'Expected scoped `body:not(.is-desktop) .transport-deck .keybank-b` rule inside @media (max-width: 580px)'
+    );
+
+    const collectDecls = (selectorRe) => {
+      const chunks = [];
+      const rx = /([^{}@]+)\{([^{}]+)\}/g;
+      let m;
+      while ((m = rx.exec(cleanCss))) {
+        const sels = m[1].split(',').map((s) => s.trim());
+        if (sels.some((s) => selectorRe.test(s))) {
+          chunks.push(m[2]);
+        }
+      }
+      return chunks.join('\n');
+    };
+
+    const miniTrackDecls = collectDecls(/^(?:#miniTrackWrap|\.mini-track-wrap)$/);
+    assert.ok(
+      /\bmin-width\s*:\s*0\b/i.test(miniTrackDecls),
+      '#miniTrackWrap / .mini-track-wrap must declare `min-width: 0` so it never collapses or overflows'
+    );
+    assert.ok(
+      /\bflex\s*:\s*1\b|\bflex-grow\s*:\s*1\b/i.test(miniTrackDecls),
+      '#miniTrackWrap / .mini-track-wrap must declare flex grow (`flex: 1 ...` or `flex-grow: 1`)'
+    );
+
+    const miniCoverDecls = collectDecls(/^(?:#miniCover|\.mini-cover)$/);
+    assert.ok(
+      /\bflex\s*:\s*0\s+0\s+36px\b|\bflex-shrink\s*:\s*0\b/i.test(miniCoverDecls),
+      '#miniCover / .mini-cover must stay non-shrinking (`flex: 0 0 36px` or `flex-shrink: 0`)'
+    );
+
+    // Verify app.js updates #miniTrackTitle, #miniTrackArtist & #miniTimeReadout on track display
+    const extractFnBody = (src, fnName) => {
+      const m = new RegExp(`function\\s+${fnName}\\s*\\([^)]*\\)\\s*\\{`).exec(src);
+      assert.ok(m, `Expected function ${fnName}() in public/app.js`);
+      let depth = 1;
+      let i = m.index + m[0].length;
+      while (i < src.length && depth > 0) {
+        if (src[i] === '{') depth++;
+        else if (src[i] === '}') depth--;
+        i++;
+      }
+      assert.strictEqual(depth, 0, `Unbalanced braces in ${fnName}()`);
+      return src.slice(m.index + m[0].length, i - 1);
+    };
+
+    const updateTrackBody = extractFnBody(appJs, 'updateTrackDisplay');
+    const syncMiniBody = extractFnBody(appJs, 'syncMiniTrackDisplay');
+    const updateMiniTimeBody = extractFnBody(appJs, 'updateMiniTimeReadout');
+
+    assert.ok(
+      /\bsyncMiniTrackDisplay\s*\(/.test(updateTrackBody),
+      'updateTrackDisplay() must invoke syncMiniTrackDisplay() to populate Mini track metadata'
+    );
+    assert.ok(
+      /\$\(['"]miniTrackTitle['"]\)[^;\n]*\.textContent\s*=/.test(syncMiniBody),
+      'syncMiniTrackDisplay() must update #miniTrackTitle textContent'
+    );
+    assert.ok(
+      /\$\(['"]miniTrackArtist['"]\)[^;\n]*\.textContent\s*=/.test(syncMiniBody),
+      'syncMiniTrackDisplay() must update #miniTrackArtist textContent'
+    );
+    assert.ok(
+      /\bupdateMiniTimeReadout\s*\(/.test(syncMiniBody) &&
+        /\$\(['"]miniTimeReadout['"]\)[^;\n]*\.textContent\s*=/.test(updateMiniTimeBody),
+      'syncMiniTrackDisplay() must update #miniTimeReadout via updateMiniTimeReadout()'
+    );
+  });
+
+  // OBSIDIAN-POLISH-01: Uniform BOX_DIGITS 4/7 baseline, weather z-index layering & restrained .mood-quad.active
+  await test('OBSIDIAN-POLISH-01: BOX_DIGITS 4/7 end row 2 with ╵, weather canvas sits behind .chassis-content & .mood-quad.active avoids solid white bg', () => {
+    // 1. Parse BOX_DIGITS literal from public/app.js and verify uniform bottom baseline on '4' and '7'
+    const boxMatch = /const\s+BOX_DIGITS\s*=\s*(\{[\s\S]*?\});/.exec(appJs);
+    assert.ok(boxMatch, 'Expected const BOX_DIGITS = { ... } in public/app.js');
+    const boxDigits = vm.runInNewContext(`(${boxMatch[1]})`);
+    for (const digit of ['4', '7']) {
+      assert.ok(Array.isArray(boxDigits[digit]) && boxDigits[digit].length === 3, `BOX_DIGITS['${digit}'] must have 3 rows`);
+      const row2 = String(boxDigits[digit][2]);
+      assert.ok(
+        row2.trimEnd().endsWith('╵'),
+        `BOX_DIGITS['${digit}'][2] must end with '╵' for uniform baseline, got ${JSON.stringify(row2)}`
+      );
+      assert.ok(
+        !row2.includes('│'),
+        `BOX_DIGITS['${digit}'][2] must never use protruding full-height '│', got ${JSON.stringify(row2)}`
+      );
+    }
+
+    // 2. Verify #fullWeatherCanvas (.full-weather-canvas, z-index: 1) sits strictly behind .chassis-content (z-index: 2)
+    assert.ok(
+      /<canvas\b[^>]*\bid\s*=\s*["']fullWeatherCanvas["'][^>]*\bclass\s*=\s*["'][^"']*\bfull-weather-canvas\b/.test(indexHtml),
+      '#fullWeatherCanvas must carry class .full-weather-canvas in public/index.html'
+    );
+    const cleanCss = stripCssComments(styleCss);
+    const collectDecls = (selectorRe) => {
+      const chunks = [];
+      const rx = /([^{}@]+)\{([^{}]+)\}/g;
+      let m;
+      while ((m = rx.exec(cleanCss))) {
+        const sels = m[1].split(',').map((s) => s.trim());
+        if (sels.some((s) => selectorRe.test(s))) {
+          chunks.push(m[2]);
+        }
+      }
+      return chunks.join('\n');
+    };
+
+    const weatherDecls = collectDecls(/^(?:#fullWeatherCanvas|\.full-weather-canvas)$/);
+    const contentDecls = collectDecls(/^\.chassis-content$/);
+    const weatherZMatch = /\bz-index\s*:\s*(-?\d+)/i.exec(weatherDecls);
+    const contentZMatch = /\bz-index\s*:\s*(-?\d+)/i.exec(contentDecls);
+    assert.ok(weatherZMatch, '.full-weather-canvas / #fullWeatherCanvas must declare z-index');
+    assert.ok(contentZMatch, '.chassis-content must declare z-index');
+    const weatherZ = Number(weatherZMatch[1]);
+    const contentZ = Number(contentZMatch[1]);
+    assert.strictEqual(weatherZ, 1, `Expected #fullWeatherCanvas z-index: 1, got ${weatherZ}`);
+    assert.strictEqual(contentZ, 2, `Expected .chassis-content z-index: 2, got ${contentZ}`);
+    assert.ok(weatherZ < contentZ, 'Ambient weather canvas must layer strictly behind .chassis-content');
+
+    // 3. Verify .mood-quad.active does NOT use solid white background (preserving [ ❚❚ ] as sole solid-white CTA)
+    const activeQuadDecls = collectDecls(/^\.mood-quad\.(?:active|is-active)$/);
+    assert.ok(activeQuadDecls.length > 0, 'Expected .mood-quad.active rule in public/style.css');
+    assert.ok(
+      !/\bbackground(?:-color)?\s*:\s*(?:var\(--text\)|#f3f3f3|#fff(?:fff)?|white)\b/i.test(activeQuadDecls),
+      `.mood-quad.active must not use solid white background (reserved for primary [ ❚❚ ] CTA), got: ${activeQuadDecls}`
+    );
+
+    // 4. Verify .ascii-box-clock keeps line-height <= 1.0 (continuous vertical box-drawing strokes)
+    const clockDecls = collectDecls(/\.ascii-box-clock\b/);
+    const clockLineHeights = [...clockDecls.matchAll(/\bline-height\s*:\s*([0-9.]+)\s*;/gi)].map((m) => Number(m[1]));
+    assert.ok(clockLineHeights.length >= 1, 'Expected explicit line-height on .ascii-box-clock in public/style.css');
+    for (const lh of clockLineHeights) {
+      assert.ok(
+        Number.isFinite(lh) && lh > 0 && lh <= 1.0,
+        `.ascii-box-clock line-height must be <= 1.0 for continuous vertical strokes, got ${lh}`
+      );
+    }
+
+    // 5. Verify public/hardware-widgets.js keeps _miniDrawnKey staleness tracking for #miniCoverCanvas
+    assert.ok(
+      /\bthis\._miniDrawnKey\s*=\s*['"]['"]/.test(hardwareWidgetsJs),
+      'DotMatrixCoverEngine must initialize & invalidate this._miniDrawnKey'
+    );
+    assert.ok(
+      /\bthis\._miniDrawnKey\s*!==/.test(hardwareWidgetsJs),
+      'DotMatrixCoverEngine must check this._miniDrawnKey staleness on resize/visibility'
+    );
+    assert.ok(
+      /\bthis\._miniDrawnKey\s*=\s*(?!['"]['"])\w+/.test(hardwareWidgetsJs),
+      'DotMatrixCoverEngine must record this._miniDrawnKey after blitting #miniCoverCanvas'
+    );
   });
 
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);

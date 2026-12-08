@@ -22,6 +22,173 @@ const DECADE_ORDER = ['1970s及以前', '1980s', '1990s', '2000s', '2010s', '202
 const TARGET_SAMPLE_SIZE = 260;
 const MAX_PROMPT_CHARS = 18500;
 
+const QUAD_KEYS = ['tl', 'tr', 'bl', 'br'];
+
+// Clean universal fallback mood quadrants (zero personal artist or playlist names)
+const DEFAULT_MOOD_QUADS = {
+  tl: {
+    key: 'tl',
+    quadrant: 'surge',
+    label: '呐喊',
+    title: '呐喊 · 高能宣泄',
+    hint: '高张力摇滚 / 现场失真 / 释放节拍',
+    playlists: [],
+    artists: [],
+    directionText: '高能量、强张力、情绪释放与粗粝律动',
+  },
+  tr: {
+    key: 'tr',
+    quadrant: 'drive',
+    label: '夜驾',
+    title: '夜驾 · 都会律动',
+    hint: '明快推进 / 复古律动 / 霓虹兜风',
+    playlists: [],
+    artists: [],
+    directionText: '明亮推进、流畅节拍与都会律动',
+  },
+  bl: {
+    key: 'bl',
+    quadrant: 'tipsy',
+    label: '微醺',
+    title: '微醺 · 深夜慢拍',
+    hint: '暖色氛围 / 慵懒迷幻 / 深夜独处',
+    playlists: [],
+    artists: [],
+    directionText: '低能量、温润慵懒、私密浪漫与深夜情绪',
+  },
+  br: {
+    key: 'br',
+    quadrant: 'zen',
+    label: '留白',
+    title: '留白 · 清透专注',
+    hint: '器乐心流 / 轻柔人声 / 安静留白',
+    playlists: [],
+    artists: [],
+    directionText: '松弛通透、低干扰器乐声场与安静专注',
+  },
+};
+
+const LIKED_PLAYLIST_NAME_RE =
+  /喜欢的音乐$|^(我喜欢的音乐|红心歌单|红心|liked\s*songs|my\s*favorites?|favorites?)$/i;
+const EXTRA_NON_MUSIC_RE = /播客|有声小说|相声|评书|脱口秀|英语学习|四六级|考研|新闻/i;
+const LOW_SIGNAL_NOISE_RE = /快手|抖音|土嗨|喊麦|广场舞|DJ热歌/i;
+
+const QUAD_SUBTITLES = {
+  tl: '高能宣泄',
+  tr: '都会律动',
+  bl: '深夜慢拍',
+  br: '清透专注',
+};
+
+const QUAD_TWO_CHAR_PREFIX = {
+  tl: '高能',
+  tr: '律动',
+  bl: '深夜',
+  br: '静心',
+};
+
+const QUAD_CUES = {
+  tl: {
+    moodCore: [
+      /呐喊|宣泄|发泄|嘶吼|大酌|燃系|热血|狂躁|躁动|暴躁|硬核/i,
+      /\b(surge|scream|shout|rage|angry|riot|raw|intense|hardcore)\b/i,
+    ],
+    strong: [
+      /重金属|金属|朋克|失真|摇滚|说唱|嘻哈|地下|战歌|排位|健身|跑步|运动/i,
+      /\b(rock|punk|metal|grunge|post[- ]?punk|rap|hip[- ]?hop|hiphop|trap|drill|hype|workout|gym|beast|noise|distortion)\b/i,
+    ],
+    medium: [
+      /燃|燥|炸|核|现场|情绪/i,
+      /\b(emo|heavy|alt[- ]?rock|math[- ]?rock|garage|live|freestyle|cypher)\b/i,
+    ],
+  },
+  tr: {
+    moodCore: [
+      /夜驾|兜风|开车|公路|通勤|在路上|都会|霓虹|律动/i,
+      /\b(drive|driving|roadtrip|cruise|night\s*drive|city\s*pop|citypop|groove|groovy)\b/i,
+    ],
+    strong: [
+      /车载|复古|城市|电音|电子|舞曲|迪斯科|放克|轻快|节奏|动感|动漫|二次元|番剧/i,
+      /\b(funk|disco|synthwave|synthpop|retrowave|vaporwave|electronic|edm|house|techno|dance|club|j-?pop|k-?pop|anime|op\s*\/\s*ed|upbeat|neon|retro)\b/i,
+    ],
+    medium: [
+      /流行|提神|活力|晴天|夏日|阳光|日系|欧美|港风|粤语/i,
+      /\b(pop|ost|op|ed|bounce|rhythm|vibe|80s|90s|road|turbo|rap|hip[- ]?hop)\b/i,
+    ],
+  },
+  bl: {
+    moodCore: [
+      /微醺|小酌|微醉|喝酒|深夜|午夜|凌晨|夜色|慵懒|迷幻|树洞/i,
+      /\b(tipsy|chill|chillout|midnight|late\s*night|in\s+my\s+mind|after\s+hours|lo-?fi|lofi)\b/i,
+    ],
+    strong: [
+      /梦幻|浪漫|松弛|爵士|蓝调|灵魂|节奏布鲁斯|独立|情绪|忧郁|伤感|孤独|蒸汽|低保真/i,
+      /\b(dream|dreamy|dream\s*pop|shoegaze|indie|soul|neo[- ]?soul|r&b|rnb|jazz|blues|melancholy|nostalgia|romantic|bedroom)\b/i,
+    ],
+    medium: [
+      /氛围|夜晚|晚安|夜|下雨|雨|阴天|失恋|想念|回忆|怀旧|温柔|私密|暗调/i,
+      /\b(night|rain|rainy|mood|moody|sad|lonely|slow|vapor|emo|vibes?)\b/i,
+    ],
+  },
+  br: {
+    moodCore: [
+      /留白|安静|静心|平静|平和|宁静|专注|心流|冥想|助眠|睡眠|睡前/i,
+      /\b(zen|peace|peaceful|calm|quiet|still|silence|focus|study|meditation|sleep|bedtime|deep\s*work)\b/i,
+    ],
+    strong: [
+      /学习|工作|写代码|自习|阅读|读书|治愈|纯音|纯音乐|器乐|古典|钢琴|大提琴|小提琴|交响|民谣|木吉他|原声|轻音乐/i,
+      /\b(ambient|instrumental|classical|piano|violin|cello|orchestra|folk|acoustic|coding|work|reading|healing|minimal|rose)\b/i,
+    ],
+    medium: [
+      /放空|发呆|清晨|晨间|早晨|自然|森林|禅|白日梦|吉他/i,
+      /\b(guitar|soft|gentle|post[- ]?rock|new\s*age|bossa|morning|tea|coffee|cafe|bloom)\b/i,
+    ],
+  },
+};
+
+const EXACT_LABEL_MAP = [
+  [/^(呐喊|宣泄|发泄|嘶吼)$/i, '呐喊'],
+  [/^(小酌|微醺|微醉|喝酒)$/i, '微醺'],
+  [/^(drive|driving|夜驾|兜风|开车|公路)$/i, '夜驾'],
+  [/^(peace|peaceful|zen|calm|留白|静心|安静|宁静)$/i, '留白'],
+  [/^(emo|情绪)$/i, '情绪'],
+  [/^(rap|hip[- ]?hop|hiphop|说唱|嘻哈)$/i, '说唱'],
+  [/^(op\s*\/?\s*ed|anime|动漫|二次元)$/i, '二次元'],
+];
+
+const KEYWORD_LABEL_MAP = [
+  [/古典|classical|交响|奏鸣曲|协奏曲/i, '古典'],
+  [/钢琴|piano/i, '钢琴'],
+  [/民谣|folk|木吉他|acoustic/i, '民谣'],
+  [/二次元/i, '二次元'],
+  [/动漫|番剧|anime|op\s*\/?\s*ed/i, '动漫'],
+  [/重金属|金属|metal/i, '金属'],
+  [/朋克|punk/i, '朋克'],
+  [/摇滚|rock|后摇|乐队/i, '摇滚'],
+  [/说唱|嘻哈|\brap\b|hip[- ]?hop|hiphop|trap/i, '说唱'],
+  [/电音|电子|edm|house|techno|synthwave/i, '电音'],
+  [/city\s*pop|citypop|迪斯科|disco|放克|funk|复古/i, '复古'],
+  [/爵士|jazz/i, '爵士'],
+  [/蓝调|blues|r&b|rnb|灵魂|soul/i, '蓝调'],
+  [/lo-?fi|低保真/i, 'Lo-Fi'],
+  [/日系|j-?pop|jpop/i, '日系'],
+  [/韩语|韩系|k-?pop|kpop/i, '韩流'],
+  [/欧美/i, '欧美'],
+  [/粤语|港风/i, '港风'],
+  [/器乐|纯音|纯音乐|instrumental|原声|\bost\b/i, '器乐'],
+  [/专注|自习|学习|写代码|coding|study|focus/i, '专注'],
+  [/治愈|healing/i, '治愈'],
+  [/呐喊|宣泄|发泄|嘶吼/i, '呐喊'],
+  [/燃系|热血|硬核|狂躁|躁动/i, '燃系'],
+  [/夜驾|兜风|开车|公路|通勤|\bdrive\b/i, '夜驾'],
+  [/微醺|小酌|微醉|喝酒/i, '微醺'],
+  [/留白|安静|静心|宁静|\bpeace\b|\bzen\b/i, '留白'],
+  [/emo|情绪|忧郁|伤感/i, '情绪'],
+  [/迷幻|梦幻|shoegaze|dream/i, '迷幻'],
+  [/独立|indie/i, '独立'],
+  [/深夜|午夜|凌晨|night|midnight/i, '深夜'],
+];
+
 function roundPct(count, total) {
   if (!total) return 0;
   return Math.round((count / total) * 1000) / 10;
@@ -970,12 +1137,623 @@ function parseDistillResponse(rawText, profile, user) {
   };
 }
 
+function cloneQuadCorner(corner, key) {
+  const base = DEFAULT_MOOD_QUADS[key];
+  const src = corner && typeof corner === 'object' ? corner : {};
+  const label = typeof src.label === 'string' && src.label.trim() ? src.label.trim() : base.label;
+  const title = typeof src.title === 'string' && src.title.trim() ? src.title.trim() : base.title;
+  const hint = typeof src.hint === 'string' && src.hint.trim() ? src.hint.trim() : base.hint;
+  const directionText =
+    typeof src.directionText === 'string' && src.directionText.trim()
+      ? src.directionText.trim()
+      : base.directionText;
+  const playlists = Array.isArray(src.playlists)
+    ? [...new Set(src.playlists.map((p) => String(p || '').trim()).filter(Boolean))]
+    : [];
+  const artists = Array.isArray(src.artists)
+    ? [...new Set(src.artists.map((a) => String(a || '').trim()).filter(Boolean))]
+    : [];
+
+  return {
+    key: base.key,
+    quadrant: base.quadrant,
+    label,
+    title,
+    hint,
+    playlists,
+    artists,
+    directionText,
+  };
+}
+
+function normalizeMoodQuads(raw) {
+  const root = raw && typeof raw === 'object' ? raw : null;
+  const quadSource = root && root.quads && typeof root.quads === 'object' ? root.quads : root;
+
+  const tl = cloneQuadCorner(quadSource?.tl, 'tl');
+  const tr = cloneQuadCorner(quadSource?.tr, 'tr');
+  const bl = cloneQuadCorner(quadSource?.bl, 'bl');
+  const br = cloneQuadCorner(quadSource?.br, 'br');
+
+  const inferredPersonalized =
+    typeof root?.personalized === 'boolean'
+      ? root.personalized
+      : [tl, tr, bl, br].some((q) => q.playlists.length > 0 || q.artists.length > 0);
+
+  return {
+    version: Number(root?.version) || 1,
+    derivedAt: root?.derivedAt ?? null,
+    sourcePlaylistsCount: Number(root?.sourcePlaylistsCount) || 0,
+    personalized: inferredPersonalized,
+    tl,
+    tr,
+    bl,
+    br,
+  };
+}
+
+function countPatternHits(text, patterns) {
+  if (!text) return 0;
+  let hits = 0;
+  for (const re of patterns) {
+    const globalRe = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+    const matches = text.match(globalRe);
+    if (matches) hits += matches.length;
+  }
+  return hits;
+}
+
+function scoreTextForQuadrants(text) {
+  const scores = { tl: 0, tr: 0, bl: 0, br: 0 };
+  if (!text) return scores;
+  for (const q of QUAD_KEYS) {
+    const coreHits = countPatternHits(text, QUAD_CUES[q].moodCore);
+    const strongHits = countPatternHits(text, QUAD_CUES[q].strong);
+    const mediumHits = countPatternHits(text, QUAD_CUES[q].medium);
+    // Diminishing returns prevent keyword-stuffed collected playlist titles from overpowering concise titles
+    const coreVal = coreHits > 0 ? 5.2 + Math.min(1.5, (coreHits - 1) * 0.75) : 0;
+    const strongVal = strongHits > 0 ? 3.8 + Math.min(1.4, (strongHits - 1) * 0.7) : 0;
+    const mediumVal = mediumHits > 0 ? 1.8 + Math.min(0.8, (mediumHits - 1) * 0.4) : 0;
+    scores[q] = Math.min(7.8, coreVal + strongVal * (coreHits > 0 ? 0.45 : 1) + mediumVal * 0.65);
+  }
+  return scores;
+}
+
+function scoreSongForQuadrants(song, { includePopTiebreaker = false } = {}) {
+  const scores = { tl: 0, tr: 0, bl: 0, br: 0 };
+  if (!song) return scores;
+  const name = String(song.name || '');
+  const artist = String(song.artist || '');
+  const album = String(song.album || '');
+  const combined = `${name} ${artist} ${album}`;
+
+  const textScores = scoreTextForQuadrants(combined);
+  for (const q of QUAD_KEYS) {
+    scores[q] += textScores[q] * 0.32;
+  }
+
+  const lang = classifyLanguage(song);
+  if (lang === 'instrumental') {
+    scores.br += 2.6;
+  } else if (lang === 'japanese') {
+    scores.tr += 0.9;
+  } else if (lang === 'korean') {
+    scores.tr += 0.7;
+  }
+
+  if (/\b(remix|club|dance|ver\.?|tv\s*size|opening|ending)\b/i.test(name)) {
+    scores.tr += 1.4;
+  }
+  if (/\b(live|freestyle|cypher|pt\.\d)\b|现场/i.test(name)) {
+    scores.tl += 1.2;
+  }
+  if (/\b(acoustic|unplugged|piano|lullaby|prelude|nocturne|sonata)\b|钢琴|吉他|木吉他|纯音乐/i.test(combined)) {
+    scores.br += 1.8;
+  }
+  if (/\b(night|midnight|rain|moon|blue|slow|dream|jazz|lofi|lo-fi|chill|wine)\b|夜|雨|月|梦|酒|醉|蓝调|爵士/i.test(combined)) {
+    scores.bl += 1.4;
+  }
+
+  if (includePopTiebreaker && typeof song.pop === 'number' && Number.isFinite(song.pop)) {
+    if (song.pop >= 85) scores.tr += 0.35;
+    else if (song.pop > 0 && song.pop <= 35) scores.br += 0.25;
+  }
+
+  return scores;
+}
+
+function cleanPlaylistLabelText(name) {
+  return String(name || '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    .replace(/[「」『』【】\[\]()（）<>《》|｜·•\\\/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function deriveCornerLabel(primaryName, qKey, usedLabels) {
+  const fallback = DEFAULT_MOOD_QUADS[qKey].label;
+  if (!primaryName) return fallback;
+
+  const rawTrimmed = String(primaryName).trim();
+  const cleaned = cleanPlaylistLabelText(rawTrimmed);
+  let chosen = '';
+
+  for (const [re, label] of EXACT_LABEL_MAP) {
+    if (re.test(rawTrimmed) || re.test(cleaned)) {
+      chosen = label;
+      break;
+    }
+  }
+
+  if (!chosen) {
+    for (const [re, label] of KEYWORD_LABEL_MAP) {
+      if (re.test(rawTrimmed) || re.test(cleaned)) {
+        chosen = label;
+        break;
+      }
+    }
+  }
+
+  if (!chosen && cleaned) {
+    const compactCjk = cleaned.replace(/\s+/g, '');
+    if (/^[\u4E00-\u9FFF]{2,4}$/.test(compactCjk)) {
+      chosen = compactCjk;
+    } else if (/^[A-Za-z0-9-]{2,5}$/.test(cleaned)) {
+      chosen = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+    }
+  }
+
+  if (!chosen) chosen = fallback;
+  if (usedLabels.has(chosen)) {
+    chosen = usedLabels.has(fallback) ? chosen : fallback;
+  }
+  usedLabels.add(chosen);
+  return chosen;
+}
+
+function buildCornerTitle(label, primaryName, qKey) {
+  const defaultSub = QUAD_SUBTITLES[qKey] || '';
+  if (!primaryName) return `${label} · ${defaultSub}`;
+
+  const cleaned = cleanPlaylistLabelText(primaryName).replace(/\s+/g, ' ').trim();
+  const compactCjk = cleaned.replace(/\s+/g, '');
+
+  if (
+    !cleaned ||
+    cleaned.toLowerCase() === label.toLowerCase() ||
+    compactCjk === label ||
+    /^[A-Za-z0-9\s\-_&/.]+$/.test(cleaned) ||
+    compactCjk.length > 8
+  ) {
+    return `${label} · ${defaultSub}`;
+  }
+
+  if (/^[\u4E00-\u9FFF]{2}$/.test(compactCjk)) {
+    const prefix = QUAD_TWO_CHAR_PREFIX[qKey] || '';
+    const sub = prefix && !compactCjk.startsWith(prefix) ? `${prefix}${compactCjk}` : compactCjk;
+    return `${label} · ${sub}`;
+  }
+
+  if (/^[\u4E00-\u9FFF]{3,6}$/.test(compactCjk)) {
+    return `${label} · ${compactCjk}`;
+  }
+
+  return `${label} · ${defaultSub}`;
+}
+
+function deriveMoodQuadsFromLibrary({ playlists = [], songs = [], user = null } = {}) {
+  const classifiedPlaylists = classifyPlaylists(playlists, user);
+
+  // Deduplicate songs while preserving multi-playlist membership
+  const dedupMap = new Map();
+  for (const raw of Array.isArray(songs) ? songs : []) {
+    if (!raw || (!raw.name && raw.id == null)) continue;
+    const key = raw.id != null ? `id:${raw.id}` : `na:${raw.name}::${raw.artist || ''}`;
+    const pls = getSongPlaylists(raw);
+    const existing = dedupMap.get(key);
+    if (!existing) {
+      dedupMap.set(key, {
+        ...raw,
+        fromPlaylist: raw.fromPlaylist || pls[0] || '',
+        fromPlaylists: [...new Set(pls)],
+      });
+    } else {
+      for (const plName of pls) {
+        if (!existing.fromPlaylists.includes(plName)) {
+          existing.fromPlaylists.push(plName);
+        }
+      }
+    }
+  }
+  const uniqueSongs = Array.from(dedupMap.values());
+
+  if (!uniqueSongs.length && !classifiedPlaylists.length) {
+    return normalizeMoodQuads(null);
+  }
+
+  // Index songs by playlist name
+  const songsByPlaylist = new Map();
+  for (const s of uniqueSongs) {
+    for (const plName of getSongPlaylists(s)) {
+      if (!songsByPlaylist.has(plName)) songsByPlaylist.set(plName, []);
+      songsByPlaylist.get(plName).push(s);
+    }
+  }
+
+  // Combine explicit playlists with any playlist names referenced only inside songs
+  const knownNames = new Set(classifiedPlaylists.map((p) => p.name));
+  const combinedPlaylists = [...classifiedPlaylists];
+  for (const [plName, plSongs] of songsByPlaylist.entries()) {
+    if (!knownNames.has(plName)) {
+      knownNames.add(plName);
+      combinedPlaylists.push({
+        id: null,
+        name: plName,
+        trackCount: plSongs.length,
+        isLiked: LIKED_PLAYLIST_NAME_RE.test(plName),
+        isUserCreated: true,
+      });
+    }
+  }
+
+  // Build candidate corner playlists (exclude non-music and broad liked pools)
+  const candidates = [];
+  for (const pl of combinedPlaylists) {
+    const name = String(pl?.name || '').trim();
+    if (!name) continue;
+    if (NON_MUSIC_PLAYLIST_RE.test(name) || EXTRA_NON_MUSIC_RE.test(name)) continue;
+    if (pl.isLiked || LIKED_PLAYLIST_NAME_RE.test(name)) continue;
+
+    const plSongs = songsByPlaylist.get(name) || [];
+    if (!plSongs.length && !(pl.trackCount > 0)) continue;
+
+    const nameScores = scoreTextForQuadrants(name);
+    const tagsText = Array.isArray(pl.tags) ? pl.tags.join(' ') : String(pl.tags || '');
+    const descText = String(pl.description || '');
+    const tagScores = scoreTextForQuadrants(tagsText);
+    const descScores = scoreTextForQuadrants(descText);
+
+    const songScoreSum = { tl: 0, tr: 0, bl: 0, br: 0 };
+    let validArtistTracks = 0;
+    for (const s of plSongs) {
+      if (splitArtists(s.artist).length > 0) validArtistTracks++;
+      const ss = scoreSongForQuadrants(s);
+      for (const q of QUAD_KEYS) songScoreSum[q] += ss[q];
+    }
+
+    const isUserCreated = Boolean(pl.isUserCreated);
+    const isLowSignalNoise = !isUserCreated && LOW_SIGNAL_NOISE_RE.test(name);
+    const ownerMult = isUserCreated ? 3.2 : 1.0;
+    const noisePenalty = isLowSignalNoise ? 0.2 : 1.0;
+    // Reward playlists with a meaningful number of known-artist tracks while keeping small test fixtures viable
+    const trackRichness =
+      validArtistTracks >= 6
+        ? 1.18 + Math.min(0.28, Math.log2(validArtistTracks) * 0.05)
+        : validArtistTracks >= 4
+          ? 1.05
+          : validArtistTracks >= 2
+            ? 0.88
+            : plSongs.length > 0
+              ? 0.72
+              : 0.5;
+    const cleanLen = cleanPlaylistLabelText(name).length;
+    const conciseBonus = cleanLen >= 2 && cleanLen <= 6 ? 1.5 : 0;
+
+    const rawMetaScores = { tl: 0, tr: 0, bl: 0, br: 0 };
+    for (const q of QUAD_KEYS) {
+      rawMetaScores[q] = nameScores[q] * 1.35 + tagScores[q] * 0.8 + descScores[q] * 0.35;
+    }
+
+    const scores = { tl: 0, tr: 0, bl: 0, br: 0 };
+    for (const q of QUAD_KEYS) {
+      const avgSongScore = plSongs.length ? Math.min(1.8, songScoreSum[q] / plSongs.length) : 0;
+      const otherMaxMeta = Math.max(
+        ...QUAD_KEYS.filter((k) => k !== q).map((k) => rawMetaScores[k])
+      );
+      const exclusivityBonus = rawMetaScores[q] > 0 && otherMaxMeta === 0 ? 1.4 : 0;
+      const directMeta =
+        rawMetaScores[q] +
+        (nameScores[q] > 0 ? conciseBonus : 0) +
+        exclusivityBonus;
+      // Only allow song-level cues to qualify a playlist if meaningful (>= 0.45)
+      const songComponent = directMeta > 0 ? avgSongScore * 0.45 : avgSongScore >= 0.45 ? avgSongScore : 0;
+      const rawScore = directMeta + songComponent;
+      scores[q] = rawScore > 0 ? rawScore * ownerMult * trackRichness * noisePenalty : 0;
+    }
+
+    candidates.push({
+      name,
+      isUserCreated,
+      isLowSignalNoise,
+      songs: plSongs,
+      validArtistTracks,
+      scores,
+      directMetaScores: {
+        tl: nameScores.tl + tagScores.tl,
+        tr: nameScores.tr + tagScores.tr,
+        bl: nameScores.bl + tagScores.bl,
+        br: nameScores.br + tagScores.br,
+      },
+    });
+  }
+
+  // Exact globally optimal non-overlapping primary playlist assignment across top 6 per quadrant
+  const topPerQuad = {};
+  for (const q of QUAD_KEYS) {
+    topPerQuad[q] = candidates
+      .filter((c) => c.scores[q] > 0 && !c.isLowSignalNoise)
+      .sort((a, b) => {
+        const aOwnDirect = a.isUserCreated && a.directMetaScores[q] > 0 ? 1 : 0;
+        const bOwnDirect = b.isUserCreated && b.directMetaScores[q] > 0 ? 1 : 0;
+        if (bOwnDirect !== aOwnDirect) return bOwnDirect - aOwnDirect;
+        const aDirect = a.directMetaScores[q] > 0 ? 1 : 0;
+        const bDirect = b.directMetaScores[q] > 0 ? 1 : 0;
+        if (bDirect !== aDirect) return bDirect - aDirect;
+        return b.scores[q] - a.scores[q] || b.validArtistTracks - a.validArtistTracks;
+      })
+      .slice(0, 6);
+    topPerQuad[q].push(null); // Allow leaving a quadrant unassigned if no distinct candidate fits
+  }
+
+  let bestComboScore = -1;
+  let bestPrimary = { tl: null, tr: null, bl: null, br: null };
+
+  const searchPrimary = (idx, chosen, usedNames, totalScore, matchedCount) => {
+    if (idx === QUAD_KEYS.length) {
+      // Slightly reward covering more quadrants so no corner is needlessly starved
+      const effective = totalScore + matchedCount * 2.5;
+      if (effective > bestComboScore) {
+        bestComboScore = effective;
+        bestPrimary = { ...chosen };
+      }
+      return;
+    }
+    const q = QUAD_KEYS[idx];
+    for (const cand of topPerQuad[q]) {
+      if (cand && usedNames.has(cand.name)) continue;
+      if (cand) usedNames.add(cand.name);
+      chosen[q] = cand;
+      const ownDirectBonus = cand && cand.isUserCreated && cand.directMetaScores[q] > 0 ? 8.0 : 0;
+      const directBonus = cand && cand.directMetaScores[q] > 0 ? 2.5 : 0;
+      const addScore = cand ? cand.scores[q] + ownDirectBonus + directBonus : 0;
+      searchPrimary(idx + 1, chosen, usedNames, totalScore + addScore, matchedCount + (cand ? 1 : 0));
+      if (cand) usedNames.delete(cand.name);
+    }
+  };
+  searchPrimary(0, {}, new Set(), 0, 0);
+
+  // Assign up to 3 additional non-overlapping secondary playlists per quadrant (max 4 total)
+  const quadPlaylists = { tl: [], tr: [], bl: [], br: [] };
+  const assignedPlaylistNames = new Set();
+
+  for (const q of QUAD_KEYS) {
+    if (bestPrimary[q]) {
+      quadPlaylists[q].push(bestPrimary[q]);
+      assignedPlaylistNames.add(bestPrimary[q].name);
+    }
+  }
+
+  const remainingCandidates = candidates
+    .filter((c) => !assignedPlaylistNames.has(c.name) && !c.isLowSignalNoise)
+    .map((c) => {
+      let bestQ = null;
+      let bestVal = 0;
+      for (const q of QUAD_KEYS) {
+        if (c.scores[q] > bestVal) {
+          bestVal = c.scores[q];
+          bestQ = q;
+        }
+      }
+      return { cand: c, bestQ, bestVal };
+    })
+    .filter((item) => item.bestQ && item.bestVal >= 1.2)
+    .sort((a, b) => {
+      if (b.cand.isUserCreated !== a.cand.isUserCreated) {
+        return b.cand.isUserCreated ? 1 : -1;
+      }
+      return b.bestVal - a.bestVal;
+    });
+
+  for (const { cand, bestQ } of remainingCandidates) {
+    if (quadPlaylists[bestQ].length < 4) {
+      // Skip collected playlists when this quadrant already has 3+ user-created playlists
+      const ownCount = quadPlaylists[bestQ].filter((p) => p.isUserCreated).length;
+      if (!cand.isUserCreated && ownCount >= 3) continue;
+      quadPlaylists[bestQ].push(cand);
+      assignedPlaylistNames.add(cand.name);
+    }
+  }
+
+  // Fallback song-level clustering for quadrants with no matched playlists/songs (e.g. users with only Liked Songs)
+  const musicSongs = uniqueSongs.filter((s) => {
+    const pls = getSongPlaylists(s);
+    return !pls.length || pls.some((p) => !NON_MUSIC_PLAYLIST_RE.test(p) && !EXTRA_NON_MUSIC_RE.test(p));
+  });
+  const fallbackSongsByQuad = { tl: [], tr: [], bl: [], br: [] };
+  const needsSongFallback = QUAD_KEYS.some((q) => {
+    const cnt = quadPlaylists[q].reduce((acc, c) => acc + c.validArtistTracks, 0);
+    return cnt < 2;
+  });
+
+  if (needsSongFallback && musicSongs.length) {
+    const assignedSongIds = new Set();
+    for (const q of QUAD_KEYS) {
+      for (const c of quadPlaylists[q]) {
+        for (const s of c.songs) {
+          if (s.id != null) assignedSongIds.add(s.id);
+        }
+      }
+    }
+
+    const poolSongs = musicSongs.filter((s) => s.id == null || !assignedSongIds.has(s.id));
+    const scoredPool = (poolSongs.length ? poolSongs : musicSongs).map((s) => {
+      const sc = scoreSongForQuadrants(s, { includePopTiebreaker: true });
+      let bestQ = null;
+      let bestVal = 0;
+      for (const q of QUAD_KEYS) {
+        if (sc[q] > bestVal) {
+          bestVal = sc[q];
+          bestQ = q;
+        }
+      }
+      return { song: s, scores: sc, bestQ, bestVal };
+    });
+
+    for (const item of scoredPool) {
+      if (item.bestQ && item.bestVal > 0) {
+        fallbackSongsByQuad[item.bestQ].push(item.song);
+      }
+    }
+
+    // If some quadrant still has 0 songs (e.g., all generic pop songs in 1 Liked playlist),
+    // deterministically distribute remaining distinct-artist songs across uncovered quadrants
+    const uncoveredQuads = QUAD_KEYS.filter(
+      (q) =>
+        quadPlaylists[q].reduce((acc, c) => acc + c.validArtistTracks, 0) === 0 &&
+        fallbackSongsByQuad[q].length === 0
+    );
+    if (uncoveredQuads.length) {
+      const unassigned = scoredPool
+        .filter((item) => !item.bestQ || item.bestVal === 0)
+        .map((item) => item.song);
+      const source = unassigned.length ? unassigned : musicSongs;
+      source.forEach((song, idx) => {
+        const targetQ = uncoveredQuads[idx % uncoveredQuads.length];
+        fallbackSongsByQuad[targetQ].push(song);
+      });
+    }
+  }
+
+  // Build final 4 corners
+  const usedLabels = new Set();
+  const usedHintArtists = new Set();
+  const quads = {};
+  let hasAnyPersonalizedData = false;
+
+  for (const q of QUAD_KEYS) {
+    const matchedPls = quadPlaylists[q];
+    const primary = matchedPls[0] || null;
+    const artistWeights = new Map();
+
+    matchedPls.forEach((cand, idx) => {
+      const tierWeight =
+        idx === 0
+          ? cand.isUserCreated
+            ? 3.8
+            : 1.6
+          : cand.isUserCreated
+            ? 1.5
+            : 0.55;
+      // Count per-artist frequency within this playlist using diminishing log weight
+      // so one huge single-artist or collected playlist never drowns out the primary scene playlist
+      const perPlFreq = new Map();
+      for (const s of cand.songs) {
+        for (const artistName of splitArtists(s.artist)) {
+          perPlFreq.set(artistName, (perPlFreq.get(artistName) || 0) + 1);
+        }
+      }
+      for (const [artistName, count] of perPlFreq.entries()) {
+        const damped = 1 + Math.log2(count);
+        artistWeights.set(artistName, (artistWeights.get(artistName) || 0) + damped * tierWeight);
+      }
+    });
+
+    if (artistWeights.size < 4 && fallbackSongsByQuad[q].length) {
+      const fbFreq = new Map();
+      for (const s of fallbackSongsByQuad[q]) {
+        for (const artistName of splitArtists(s.artist)) {
+          fbFreq.set(artistName, (fbFreq.get(artistName) || 0) + 1);
+        }
+      }
+      for (const [artistName, count] of fbFreq.entries()) {
+        const damped = 1 + Math.log2(count);
+        artistWeights.set(artistName, (artistWeights.get(artistName) || 0) + damped * 0.75);
+      }
+    }
+
+    const sortedArtists = Array.from(artistWeights.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([name]) => name);
+
+    const topArtists = sortedArtists.slice(0, 8);
+    const playlistNames = matchedPls.map((c) => c.name).slice(0, 4);
+
+    if (playlistNames.length > 0 || topArtists.length > 0) {
+      hasAnyPersonalizedData = true;
+    }
+
+    const label = deriveCornerLabel(primary?.name || '', q, usedLabels);
+    const title = buildCornerTitle(label, primary?.name || '', q);
+
+    // Choose up to 3 hint artists, gently preferring distinct artists across corners when plenty exist
+    let hintArtists = topArtists.slice(0, 3);
+    if (topArtists.length >= 4) {
+      const fresh = topArtists.filter((a) => !usedHintArtists.has(a));
+      if (fresh.length >= 2) {
+        hintArtists = [...fresh, ...topArtists.filter((a) => !fresh.includes(a))].slice(0, 3);
+      }
+    }
+    for (const a of hintArtists) usedHintArtists.add(a);
+
+    let hint;
+    if (hintArtists.length >= 2) {
+      hint = hintArtists.join(' / ');
+    } else if (hintArtists.length === 1 && playlistNames.length) {
+      hint = `${playlistNames[0]} / ${hintArtists[0]}`;
+    } else if (hintArtists.length === 1) {
+      hint = hintArtists[0];
+    } else if (playlistNames.length) {
+      hint = playlistNames.slice(0, 3).join(' / ');
+    } else {
+      hint = DEFAULT_MOOD_QUADS[q].hint;
+    }
+
+    const baseDir = DEFAULT_MOOD_QUADS[q].directionText;
+    const dirClauses = [];
+    if (playlistNames.length) {
+      dirClauses.push(
+        `参考歌单：${playlistNames
+          .slice(0, 3)
+          .map((p) => (p.startsWith('「') && p.endsWith('」') ? p : `「${p}」`))
+          .join('')}`
+      );
+    }
+    if (topArtists.length) {
+      dirClauses.push(`代表艺人：${topArtists.slice(0, 4).join('、')}`);
+    }
+    const directionText = dirClauses.length ? `${baseDir}（${dirClauses.join('；')}）` : baseDir;
+
+    quads[q] = {
+      key: q,
+      quadrant: DEFAULT_MOOD_QUADS[q].quadrant,
+      label,
+      title,
+      hint,
+      playlists: playlistNames,
+      artists: topArtists,
+      directionText,
+    };
+  }
+
+  return {
+    version: 1,
+    derivedAt: Date.now(),
+    sourcePlaylistsCount: candidates.length,
+    personalized: hasAnyPersonalizedData,
+    tl: quads.tl,
+    tr: quads.tr,
+    bl: quads.bl,
+    br: quads.br,
+  };
+}
+
 async function distillDeepTaste({ user, playlists = [], songs = [], callAgy }) {
   if (typeof callAgy !== 'function') {
     throw new Error('distillDeepTaste requires a callAgy function');
   }
 
   const profile = buildLibraryProfile(playlists, songs, { user });
+  const moodQuads = deriveMoodQuadsFromLibrary({ playlists, songs, user });
   const prompt = buildDistillPrompt({ user, profile });
   const raw = await callAgy(prompt, { effort: 'low', timeoutMs: 180000 });
   const { taste, routines, moodRules } = parseDistillResponse(raw, profile, user);
@@ -984,11 +1762,15 @@ async function distillDeepTaste({ user, playlists = [], songs = [], callAgy }) {
     taste,
     routines,
     moodRules,
+    moodQuads,
     profile,
   };
 }
 
 module.exports = {
+  DEFAULT_MOOD_QUADS,
+  normalizeMoodQuads,
+  deriveMoodQuadsFromLibrary,
   buildLibraryProfile,
   distillDeepTaste,
 };

@@ -1,25 +1,22 @@
 /**
- * ChrisFM Hyperstudio ASCII Hardware Visual Modules:
- * 1. DotMatrixCoverEngine: 10-level monochrome ASCII character-matrix album artwork
- *    (full 28x18 desktop grid + compact 9x6 mini grid), real measured beat-energy lift,
- *    subtle 1.2s shimmer, and a restrained 4s amber scanline while the host speaks.
- * 2. WaveformScrubber: razor-sharp vertical stacked 2px ASCII micro-block meter in
- *    Chalk / Ghost / Warm Amber (zero teal fill), 30s tick ruler, playhead with 5px cap,
- *    bracketed [MM:SS] preview tooltip, and -15s dashed outro marker (duration > 15s only).
- * 3. MoodXYPad: monospace `·` character field with faint ─│┼ center axes, Compass Gold
- *    edge ticks strictly inside the safe central band, amber (+)/[╬] reticle with 6-point
- *    fading character trail, and rectangular 500ms press-and-hold charge perimeter.
+ * ChrisFM Dark Obsidian Hardware Visual Modules:
+ * 1. DotMatrixCoverEngine: Cached 4-mode high-res ASCII album cover renderer
+ *    ('braille' 88x88 Floyd-Steinberg default | 'hyper' 44x36 scan-dash |
+ *     'subblock' 46x46 quantized blocks | 'ascii60' 52x32 edge-guided ASCII)
+ *    with optional ~52% desaturated film tint, unified compact Mini renderer,
+ *    and < 1% all-day CPU offscreen bitmap caching (0 rAF when idle/paused/hidden).
+ * 2. WaveformScrubber: Dark Obsidian stacked 2px horizontal micro-block scrubber
+ *    with >= 2 slice floor on both played & unplayed bars, Chalk/Ghost/Amber palette,
+ *    gap-snapped 1px playhead + 5x4 top cap, [MM:SS] preview tooltip, -15s outro cue,
+ *    30s bottom ticks, pointerup-only onSeek(sec), 6px cue snap, and keyboard nav.
+ * 3. MoodXYPad & describeMoodCoordClient: Dynamic per-user 4-corner mood quads
+ *    with universal open-source fallbacks, 17x5 Maple Mono grid, hairline center axes,
+ *    warm-amber :/+ ripple around (+) pill, outer amber edge ticks strictly clear of
+ *    corner badges, drag trail, 500ms press-and-hold charge, and inline retry pill.
  */
 (function (globalScope) {
   function clamp(val, min, max) {
     return Math.max(min, Math.min(max, val));
-  }
-
-  function fmtTimeShort(sec) {
-    if (!Number.isFinite(sec) || sec < 0) return '0:00';
-    const m = Math.floor(sec / 60);
-    const s = Math.floor(sec % 60);
-    return `${m}:${String(s).padStart(2, '0')}`;
   }
 
   function fmtTimeBracket(sec) {
@@ -62,60 +59,124 @@
     }
   }
 
-  function cellHash(seed, x, y) {
-    let h = ((seed * 374761393) ^ (x * 668265263) ^ (y * 2147483647)) >>> 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
-    return (h ^ (h >>> 16)) / 4294967295;
+  function isElementVisible(el) {
+    if (!el) return false;
+    if (typeof el.getClientRects === 'function') {
+      return el.getClientRects().length > 0;
+    }
+    return true;
   }
 
-  // Hyperstudio Obsidian Console (Dark) & Archival Blueprint (Light) palette tokens.
-  const PALETTE = {
-    dark: {
-      human: [229, 154, 60],       // --human #e59a3c
-      humanBright: [242, 183, 101], // --human-ink #f2b765
-      text: [243, 243, 243],       // --text #f3f3f3 Chalk
-      muted: [156, 156, 156],      // --text-meta #9c9c9c
-      ghost: [71, 71, 71],         // --ghost #474747
-      unplayed: [92, 92, 92],      // #5c5c5c (>= 3.1:1 on #101010)
-      compass: [111, 103, 89],     // --compass #6f6759
-      lineStrong: [59, 61, 69],    // --line-strong #3b3d45
-      screenBg: '#0b0b0b',
-      cursor: '#f3f3f3',
-      bubbleBg: 'rgba(16, 16, 16, 0.96)',
-      bubbleBorder: '#3b3d45',
-      bubbleText: '#f3f3f3',
-      pillBg: 'rgba(16, 16, 16, 0.96)',
+  // Pure Dark Obsidian palette tokens matching locked design reference.
+  const DARK_PALETTE = {
+    human: [229, 154, 60],        // --human #e59a3c
+    humanBright: [242, 183, 101], // --human-ink #f2b765
+    text: [243, 243, 243],        // --text #f3f3f3 Chalk
+    muted: [158, 158, 158],       // --text-muted #9e9e9e
+    dim: [118, 118, 118],         // --text-dim #767676
+    ghost: [74, 74, 74],          // --ghost #4a4a4a
+    unplayed: [92, 92, 92],       // #5c5c5c
+    compass: [123, 114, 99],      // --compass #7b7263
+    axisLine: [71, 71, 71],       // rgba(71,71,71,0.72)
+    screenBg: '#0b0b0b',
+    cursor: '#f3f3f3',
+    bubbleBg: 'rgba(14, 14, 14, 0.96)',
+    bubbleBorder: 'rgba(255, 255, 255, 0.22)',
+    bubbleText: '#f3f3f3',
+    pillBg: 'rgba(14, 14, 14, 0.96)',
+  };
+
+  function paletteFor() {
+    return DARK_PALETTE;
+  }
+
+  const MONO_FONT = '"Maple Mono CN", "Geist Mono", "JetBrainsMonoNL NF", Consolas, monospace';
+  const BRAILLE_FONT = '"Segoe UI Symbol", "Maple Mono CN", Consolas, monospace';
+  const CJK_FONT = '"Maple Mono CN", "Microsoft YaHei", "PingFang SC", sans-serif';
+
+  // Universal open-source 4-corner fallback quads (zero personal artist/playlist hardcoding)
+  const DEFAULT_MOOD_QUADS = {
+    tl: {
+      key: 'tl',
+      quadrant: 'surge',
+      label: '呐喊',
+      title: '呐喊 · 高能宣泄',
+      hint: '高张力摇滚 / 现场失真 / 释放节拍',
+      playlists: [],
+      artists: [],
     },
-    light: {
-      human: [184, 97, 15],        // --human #b8610f
-      humanBright: [148, 75, 8],   // --human-ink #944b08
-      text: [18, 18, 18],          // --text #121212 Ink
-      muted: [94, 91, 84],         // --text-meta #5e5b54
-      ghost: [185, 181, 169],      // --ghost #b9b5a9
-      unplayed: [142, 138, 128],   // #8e8a80 (>= 3.2:1 on #f6f5f0)
-      compass: [133, 122, 101],    // --compass #857a65
-      lineStrong: [159, 155, 143], // --line-strong #9f9b8f
-      screenBg: '#eeece5',
-      cursor: '#121212',
-      bubbleBg: 'rgba(246, 245, 240, 0.96)',
-      bubbleBorder: '#9f9b8f',
-      bubbleText: '#121212',
-      pillBg: 'rgba(246, 245, 240, 0.96)',
+    tr: {
+      key: 'tr',
+      quadrant: 'drive',
+      label: '夜驾',
+      title: '夜驾 · 都会律动',
+      hint: '明快推进 / 复古律动 / 霓虹兜风',
+      playlists: [],
+      artists: [],
+    },
+    bl: {
+      key: 'bl',
+      quadrant: 'tipsy',
+      label: '微醺',
+      title: '微醺 · 深夜慢拍',
+      hint: '暖色氛围 / 慵懒迷幻 / 深夜独处',
+      playlists: [],
+      artists: [],
+    },
+    br: {
+      key: 'br',
+      quadrant: 'zen',
+      label: '留白',
+      title: '留白 · 清透专注',
+      hint: '器乐心流 / 轻柔人声 / 安静留白',
+      playlists: [],
+      artists: [],
     },
   };
 
-  function paletteFor(theme) {
-    return theme === 'light' ? PALETTE.light : PALETTE.dark;
+  const CORNER_TO_QUADRANT = {
+    tl: 'surge',
+    tr: 'drive',
+    bl: 'tipsy',
+    br: 'zen',
+  };
+
+  function normalizeQuadEntry(cornerKey, candidate) {
+    const fallback = DEFAULT_MOOD_QUADS[cornerKey];
+    const src = candidate && typeof candidate === 'object' ? candidate : {};
+    const label = String(src.label || '').trim() || fallback.label;
+    const title = String(src.title || '').trim() || fallback.title;
+    const hint = String(src.hint || src.shortHint || '').trim() || fallback.hint;
+    const playlists = Array.isArray(src.playlists)
+      ? src.playlists.map((p) => String(p || '').trim()).filter(Boolean)
+      : [];
+    const artists = Array.isArray(src.artists)
+      ? src.artists.map((a) => String(a || '').trim()).filter(Boolean)
+      : [];
+    return {
+      key: cornerKey,
+      quadrant: CORNER_TO_QUADRANT[cornerKey],
+      label,
+      title,
+      hint,
+      playlists,
+      artists,
+    };
   }
 
-  const CJK_FONT = '"Microsoft YaHei", "PingFang SC", sans-serif';
-  // Pure monospace stack (no CJK fallback inside mono so ASCII glyphs keep exact cell widths).
-  const MONO_FONT = '"JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace';
+  function normalizeMoodQuads(raw) {
+    const src = raw && typeof raw === 'object' ? (raw.quads && typeof raw.quads === 'object' ? raw.quads : raw) : {};
+    return {
+      tl: normalizeQuadEntry('tl', src.tl || src.surge),
+      tr: normalizeQuadEntry('tr', src.tr || src.drive),
+      bl: normalizeQuadEntry('bl', src.bl || src.tipsy),
+      br: normalizeQuadEntry('br', src.br || src.zen),
+    };
+  }
 
   // Shared 2D Mood Coordinate Metadata (aligned with server/brain.js describeMoodCoord)
-  // Quadrants: top-left surge 暗涌宣泄, top-right drive 律动夜驾,
-  //            bottom-left tipsy 深夜微醺, bottom-right zen 清透留白.
-  function describeMoodCoordClient(x = 0, y = 0) {
+  // Quadrants: tl surge, tr drive, bl tipsy, br zen.
+  function describeMoodCoordClient(x = 0, y = 0, moodQuads = null) {
     const cx = Number.isFinite(Number(x)) ? clamp(Number(x), -1, 1) : 0;
     const cy = Number.isFinite(Number(y)) ? clamp(Number(y), -1, 1) : 0;
     const dist = Math.hypot(cx, cy);
@@ -128,85 +189,251 @@
     };
 
     if (dist < 0.22) {
-      return { ...base, quadrant: 'center', title: '此刻平衡', shortHint: '顺应时段与天气' };
+      return {
+        ...base,
+        key: 'center',
+        quadrant: 'center',
+        label: '平衡',
+        title: '此刻平衡',
+        hint: '顺应时段与天气',
+        shortHint: '顺应时段与天气',
+        playlists: [],
+        artists: [],
+      };
     }
-    if (cx <= 0 && cy >= 0) {
-      return { ...base, quadrant: 'surge', title: '暗涌宣泄', shortHint: '呐喊 / 大酌 · 草东与失真' };
-    }
-    if (cx > 0 && cy >= 0) {
-      return { ...base, quadrant: 'drive', title: '律动夜驾', shortHint: 'drive / rap · City Pop 节拍' };
-    }
-    if (cx <= 0 && cy < 0) {
-      return { ...base, quadrant: 'tipsy', title: '深夜微醺', shortHint: '小酌 / 情绪 · 落日飞车' };
-    }
-    return { ...base, quadrant: 'zen', title: '清透留白', shortHint: 'peace / Rose · 专注器乐' };
+
+    const quads = normalizeMoodQuads(moodQuads);
+    let cornerKey = 'br';
+    if (cx <= 0 && cy >= 0) cornerKey = 'tl';
+    else if (cx > 0 && cy >= 0) cornerKey = 'tr';
+    else if (cx <= 0 && cy < 0) cornerKey = 'bl';
+
+    const quad = quads[cornerKey];
+    return {
+      ...base,
+      key: cornerKey,
+      quadrant: quad.quadrant,
+      label: quad.label,
+      title: quad.title,
+      hint: quad.hint,
+      shortHint: quad.hint,
+      playlists: quad.playlists.slice(),
+      artists: quad.artists.slice(),
+    };
   }
 
   // =========================================================================
-  // 1. Monochrome ASCII Character-Matrix Album Cover Engine
+  // 1. High-Res Cached 4-Mode ASCII Album Cover Engine
   // =========================================================================
-  const BEAT_STALE_MS = 400;
-  const ASCII_RAMP_FULL = ' .:-=+*#%@';
-  const ASCII_RAMP_COMPACT = ' ·:+#';
-  const COVER_COLS_FULL = 28;
-  const COVER_ROWS_FULL = 18;
-  const COVER_COLS_MINI = 6;
-  const COVER_ROWS_MINI = 5;
-  const SHIMMER_PERIOD_MS = 1200;
-  const SHIMMER_ACTIVE_MS = 220;
-  const SCANLINE_PERIOD_MS = 4000;
-  const COVER_IDLE_FRAME_MS = 42; // ~24fps cap when only shimmer or scanline runs
+  const VALID_COVER_STYLES = new Set(['braille', 'hyper', 'subblock', 'ascii60']);
+  const BRAILLE_BITS = [
+    [0x01, 0x08],
+    [0x02, 0x10],
+    [0x04, 0x20],
+    [0x40, 0x80],
+  ];
+  const ASCII60_RAMP = ' .:-=+*#%@';
+  const COVER_BEAT_MIN_ENERGY = 0.08;
+  const COVER_BEAT_MIN_DELTA = 0.035;
+  const COVER_BEAT_THROTTLE_MS = 55; // ~18fps max on active beats
+  const COVER_HOVER_THROTTLE_MS = 50; // ~20fps max on mouse hover
+  const SAMPLE_CACHE_MAX = 24;
+
+  function normalizeCoverStyle(style) {
+    const clean = String(style || '').trim().toLowerCase();
+    return VALID_COVER_STYLES.has(clean) ? clean : 'braille';
+  }
+
+  function blendFilmTint(r, g, b, mix, alpha, filmTint) {
+    const a = clamp(alpha, 0, 1).toFixed(2);
+    if (!filmTint) return `rgba(243,243,243,${a})`;
+    const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+    const tr = gray + (r - gray) * 0.85;
+    const tg = gray + (g - gray) * 0.85;
+    const tb = gray + (b - gray) * 0.85;
+    const rr = Math.round(243 * (1 - mix) + tr * mix);
+    const gg = Math.round(243 * (1 - mix) + tg * mix);
+    const bb = Math.round(243 * (1 - mix) + tb * mix);
+    return `rgba(${rr},${gg},${bb},${a})`;
+  }
+
+  /**
+   * Sculptural Braille ink color on #0e0e0e/#0b0b0b:
+   * Anchors clean #d8d8d4..#f3f3f3 luminance highlights with crisp 0.58..0.98 alpha
+   * and preserves hue/film warmth on dark-toned artwork without dragging ink into mud.
+   * `chromaBoost` (>1 for compact 36x36 Mini thumbnails) compensates for 8-pixel spatial averaging.
+   */
+  function blendBrailleInk(r, g, b, lum01, mix, filmTint, chromaBoost = 1) {
+    const lum = clamp(lum01, 0, 1);
+    const alpha = clamp(0.58 + lum * 0.4, 0.58, 0.98).toFixed(2);
+    const baseR = 216 + lum * 27;
+    const baseG = 216 + lum * 27;
+    const baseB = 212 + lum * 31;
+    if (!filmTint) {
+      return `rgba(${Math.round(baseR)},${Math.round(baseG)},${Math.round(baseB)},${alpha})`;
+    }
+    const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+    const floorLum = 186 + lum * 46;
+    const targetLum = Math.max(gray, floorLum);
+    const gain = gray > 8 ? Math.min(2.2, targetLum / gray) : 1;
+    const chromaFactor = 0.75 * chromaBoost * gain;
+    const lr = clamp(targetLum + (r - gray) * chromaFactor, 0, 255);
+    const lg = clamp(targetLum + (g - gray) * chromaFactor, 0, 255);
+    const lb = clamp(targetLum + (b - gray) * chromaFactor, 0, 255);
+    const rr = Math.round(baseR * (1 - mix) + lr * mix);
+    const gg = Math.round(baseG * (1 - mix) + lg * mix);
+    const bb = Math.round(baseB * (1 - mix) + lb * mix);
+    return `rgba(${rr},${gg},${bb},${alpha})`;
+  }
+
+  /**
+   * Compact 12x12 obsidian halftone ink for 36x36 / <=48px Mini cover thumbnail:
+   * Keeps crisp silhouette contrast + gentle pastel film tint on #0e0e0e.
+   */
+  function blendMiniHalftoneInk(r, g, b, lum01, filmTint) {
+    const lum = clamp(lum01, 0, 1);
+    const alpha = clamp(0.18 + lum * 0.8, 0.18, 0.98).toFixed(2);
+    const baseR = 216 + lum * 27;
+    const baseG = 216 + lum * 27;
+    const baseB = 212 + lum * 31;
+    if (!filmTint) {
+      return `rgba(${Math.round(baseR)},${Math.round(baseG)},${Math.round(baseB)},${alpha})`;
+    }
+    const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+    const floorLum = 172 + lum * 62;
+    const targetLum = Math.max(gray, floorLum);
+    const gain = gray > 8 ? Math.min(2.1, targetLum / gray) : 1;
+    const lr = clamp(targetLum + (r - gray) * 0.95 * gain, 0, 255);
+    const lg = clamp(targetLum + (g - gray) * 0.95 * gain, 0, 255);
+    const lb = clamp(targetLum + (b - gray) * 0.95 * gain, 0, 255);
+    const mix = 0.58;
+    const rr = Math.round(baseR * (1 - mix) + lr * mix);
+    const gg = Math.round(baseG * (1 - mix) + lg * mix);
+    const bb = Math.round(baseB * (1 - mix) + lb * mix);
+    return `rgba(${rr},${gg},${bb},${alpha})`;
+  }
+
+  /**
+   * Prepare Floyd-Steinberg input luminance buffer with per-cover adaptive gamma,
+   * contour boost, and an ultra-dark sculptural coverage floor (~24-35% lit coverage
+   * for ultra-dark covers like rawMeanLum < 0.14 without washing out true black shadows
+   * or blowing out normal/bright artwork).
+   */
+  function prepareBrailleBuffer(s, buf, hasBeat, beat) {
+    const n = s.w * s.h;
+    const darkSignal = Math.min(s.meanLum, s.rawMeanLum !== undefined ? s.rawMeanLum : s.meanLum);
+    const darkness = clamp((0.28 - darkSignal) / 0.2, 0, 1);
+    const gamma = clamp(0.76 + s.meanLum * 0.22 - darkness * 0.16, 0.6, 0.94);
+    const edgeBoost = 0.08 + darkness * 0.1;
+    const threshold = clamp(0.4 + Math.max(0, s.meanLum - 0.38) * 0.12 - darkness * 0.06, 0.34, 0.44);
+
+    let sumBuf = 0;
+    let maxBuf = 0;
+    let nonBlackCount = 0;
+    for (let i = 0; i < n; i++) {
+      const baseL = s.lum[i];
+      let v = baseL > 0 ? Math.pow(baseL, gamma) : 0;
+      if (s.edgeMag[i] > 0.12) v = Math.min(1, v + s.edgeMag[i] * edgeBoost);
+      if (hasBeat && v > 0.52) v = Math.min(1, v + beat * 0.09);
+      buf[i] = v;
+      sumBuf += v;
+      if (v > maxBuf) maxBuf = v;
+      if (v > 0.025) nonBlackCount++;
+    }
+
+    // Ultra-dark sculptural floor: lift non-black tonal midtones so Floyd-Steinberg dot coverage
+    // stays crisp (~25-34%) while keeping pure black background pixels (<= 0.025) deep obsidian.
+    const meanBuf = sumBuf / Math.max(1, n);
+    let effectiveGamma = gamma;
+    if (meanBuf < 0.27 && maxBuf > 0.08 && nonBlackCount > n * 0.06) {
+      const targetMean = 0.3;
+      const extraGamma = clamp(Math.log(targetMean) / Math.log(Math.max(0.05, meanBuf)), 0.4, 0.92);
+      effectiveGamma = gamma * extraGamma;
+      for (let i = 0; i < n; i++) {
+        const v = buf[i];
+        if (v > 0.025) {
+          let lifted = Math.pow(v, extraGamma);
+          if (s.edgeMag[i] > 0.1) lifted = Math.min(1, lifted + s.edgeMag[i] * 0.1);
+          buf[i] = lifted;
+        }
+      }
+    }
+
+    return { gamma: effectiveGamma, threshold };
+  }
+
+  function createOffscreenCanvas(pixelW, pixelH) {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(pixelW));
+    c.height = Math.max(1, Math.round(pixelH));
+    return c;
+  }
 
   class DotMatrixCoverEngine {
-    constructor(canvas, miniCanvas = null) {
-      this.canvas = canvas;
+    constructor(canvas, miniCanvas = null, opts = {}) {
+      this.canvas = canvas || null;
       this.ctx = canvas ? canvas.getContext('2d') : null;
-      this.miniCanvas = miniCanvas;
+      this.miniCanvas = miniCanvas || null;
       this.miniCtx = miniCanvas ? miniCanvas.getContext('2d') : null;
 
-      this.grid = COVER_COLS_FULL;
-      this.cols = COVER_COLS_FULL;
-      this.rows = COVER_ROWS_FULL;
-      this.miniCols = COVER_COLS_MINI;
-      this.miniRows = COVER_ROWS_MINI;
-      this.miniGrid = COVER_COLS_MINI;
-
-      this.cells = null; // [{ lum }] (cols * rows)
-      this.miniCells = null; // [{ lum }] (miniCols * miniRows)
+      this.coverStyle = normalizeCoverStyle(opts.coverStyle || 'braille');
+      this.filmTint = opts.filmTint !== undefined ? Boolean(opts.filmTint) : true;
       this.coverUrl = '';
       this.loadSeq = 0;
+      this._img = null;
+
+      // Bounded LRU cache of sampled { w, h, lum, edgeMag, edgeAng, r, g, b }
+      this._sampleCache = new Map();
+      // Reusable typed buffers for Floyd-Steinberg Braille dither (zero per-frame GC churn)
+      this._brailleBuf = new Float32Array(88 * 88);
+      this._brailleDots = new Uint8Array(88 * 88);
+      this._miniBrailleBuf = new Float32Array(24 * 24);
+      this._miniBrailleDots = new Uint8Array(24 * 24);
+
+      // Cached static calm offscreen bitmaps (0 CPU when calm/idle/paused)
+      this._staticCanvas = null;
+      this._staticKey = '';
+      this._mainDrawnKey = '';
+      this._miniStaticCanvas = null;
+      this._miniStaticKey = '';
+      this._miniDrawnKey = '';
 
       this.theme = 'dark';
       this.playing = false;
-      this.speaking = false;
+      this.speaking = false; // retained for API compat; intentionally no-op on cover art
       this.beatEnergy = 0;
       this.beatTs = 0;
+      this._lastRenderedBeat = 0;
+      this._lastDrawTs = -1000;
+      this._lastHoverDrawTs = -1000;
       this.reducedMotion = detectReducedMotion();
 
       this.pointer = { x: -1, y: -1, active: false, smoothAlpha: 0 };
-      this.smoothBeat = 0;
       this.rafId = null;
       this.lastTs = 0;
-      this.lastDrawTs = 0;
-      this.width = 132;
-      this.height = 132;
-      this.miniSize = 34;
+      this.width = 176;
+      this.height = 176;
+      this.miniSize = 36;
       this.dpr = 1;
       this.destroyed = false;
 
-      this._onFrame = this._onFrame.bind(this);
+      this._onHoverFrame = this._onHoverFrame.bind(this);
       this._onVisibility = this._onVisibility.bind(this);
       this._onPointerMove = (e) => {
+        if (!this.canvas || this.destroyed || this.reducedMotion) return;
         const rect = this.canvas.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
         this.pointer.x = clamp((e.clientX - rect.left) / rect.width, 0, 1);
         this.pointer.y = clamp((e.clientY - rect.top) / rect.height, 0, 1);
         this.pointer.active = true;
-        this._ensureLoop();
+        this._ensureHoverLoop();
       };
       this._onPointerLeave = () => {
         this.pointer.active = false;
-        this._ensureLoop();
+        if (!this.destroyed && !this.reducedMotion && this.pointer.smoothAlpha > 0.015) {
+          this._ensureHoverLoop();
+        }
       };
 
       if (this.canvas) {
@@ -218,8 +445,18 @@
       }
       if (typeof ResizeObserver !== 'undefined' && this.canvas) {
         this._ro = new ResizeObserver(() => {
-          this.resize();
-          this._refresh();
+          const changed = this.resize();
+          const mainStale =
+            this.canvas &&
+            isElementVisible(this.canvas) &&
+            this._mainDrawnKey !== this._makeStaticKey(this.width, this.height, this.width <= 48 || this.height <= 48);
+          const miniStale =
+            this.miniCanvas &&
+            isElementVisible(this.miniCanvas) &&
+            this._miniDrawnKey !== this._makeStaticKey(this.miniSize, this.miniSize, true);
+          if (changed || mainStale || miniStale) {
+            this.renderOnce(nowMs());
+          }
         });
         this._ro.observe(this.canvas);
         if (this.miniCanvas) this._ro.observe(this.miniCanvas);
@@ -231,88 +468,189 @@
 
     resize() {
       const dpr = getDpr();
-      if (this.canvas && this.ctx) {
-        const rect = typeof this.canvas.getBoundingClientRect === 'function'
-          ? this.canvas.getBoundingClientRect()
-          : { width: this.canvas.width, height: this.canvas.height };
-        const rawW = rect.width || this.canvas.clientWidth || this.canvas.width || 132;
-        const rawH = rect.height || this.canvas.clientHeight || this.canvas.height || 132;
+      let changed = false;
+
+      if (this.canvas && this.ctx && isElementVisible(this.canvas)) {
+        const rect =
+          typeof this.canvas.getBoundingClientRect === 'function'
+            ? this.canvas.getBoundingClientRect()
+            : { width: this.canvas.width, height: this.canvas.height };
+        const rawW = rect.width || this.canvas.clientWidth || (this.canvas.width ? this.canvas.width / dpr : 0) || 176;
+        const rawH = rect.height || this.canvas.clientHeight || (this.canvas.height ? this.canvas.height / dpr : 0) || 176;
         const w = Math.max(24, Math.round(rawW));
         const h = Math.max(24, Math.round(rawH));
-        if (w !== this.width || h !== this.height || dpr !== this.dpr) {
+        const pxW = Math.round(w * dpr);
+        const pxH = Math.round(h * dpr);
+        if (w !== this.width || h !== this.height || dpr !== this.dpr || this.canvas.width !== pxW || this.canvas.height !== pxH) {
           this.width = w;
           this.height = h;
           this.dpr = dpr;
-          this.canvas.width = Math.round(w * dpr);
-          this.canvas.height = Math.round(h * dpr);
+          this.canvas.width = pxW;
+          this.canvas.height = pxH;
           this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          this._staticKey = '';
+          changed = true;
         }
       }
-      if (this.miniCanvas && this.miniCtx) {
-        const mRect = typeof this.miniCanvas.getBoundingClientRect === 'function'
-          ? this.miniCanvas.getBoundingClientRect()
-          : { width: this.miniCanvas.width, height: this.miniCanvas.height };
-        const side = Math.max(24, Math.round(mRect.width || this.miniCanvas.clientWidth || 34));
-        if (side !== this.miniSize || this.miniCanvas.width !== Math.round(side * dpr)) {
+
+      if (this.miniCanvas && this.miniCtx && isElementVisible(this.miniCanvas)) {
+        const mRect =
+          typeof this.miniCanvas.getBoundingClientRect === 'function'
+            ? this.miniCanvas.getBoundingClientRect()
+            : { width: this.miniCanvas.width, height: this.miniCanvas.height };
+        const rawSide =
+          mRect.width || this.miniCanvas.clientWidth || (this.miniCanvas.width ? this.miniCanvas.width / dpr : 0) || 36;
+        const side = Math.max(24, Math.round(rawSide));
+        const pxSide = Math.round(side * dpr);
+        if (side !== this.miniSize || this.miniCanvas.width !== pxSide || this.miniCanvas.height !== pxSide) {
           this.miniSize = side;
-          this.miniCanvas.width = Math.round(side * dpr);
-          this.miniCanvas.height = Math.round(side * dpr);
+          this.miniCanvas.width = pxSide;
+          this.miniCanvas.height = pxSide;
           this.miniCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          this._miniStaticKey = '';
+          changed = true;
         }
       }
+
+      return changed;
     }
 
-    setState({ theme, playing, speaking, beatEnergy, reducedMotion } = {}) {
-      if (theme !== undefined) this.theme = theme === 'light' ? 'light' : 'dark';
-      if (playing !== undefined) this.playing = Boolean(playing);
-      if (speaking !== undefined) this.speaking = Boolean(speaking);
-      if (reducedMotion !== undefined) this.reducedMotion = Boolean(reducedMotion);
-      if (beatEnergy !== undefined) this._storeBeat(beatEnergy);
-      this._refresh();
-    }
-
-    setTheme(theme) {
-      this.setState({ theme });
-    }
-
-    setPlaying(bool) {
-      this.setState({ playing: bool });
-    }
-
-    setSpeaking(bool) {
-      this.speaking = Boolean(bool);
-      this._refresh();
-    }
-
-    setReducedMotion(bool) {
-      this.reducedMotion = Boolean(bool);
-      if (this.reducedMotion && this.rafId) {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
+    setCoverStyle(style) {
+      const next = normalizeCoverStyle(style);
+      if (next === this.coverStyle) return;
+      this.coverStyle = next;
+      this._invalidateStatic();
       this.renderOnce(nowMs());
     }
 
-    /** Real measured low-frequency energy 0..1 (from ChrisAudioGraph.getMusicEnergy()). */
-    setBeatEnergy(val) {
-      if (!this._storeBeat(val)) return;
-      if (!this.reducedMotion && this.beatEnergy > 0.01 && this._needsAnimation()) {
-        this._ensureLoop();
+    setFilmTint(bool) {
+      const next = Boolean(bool);
+      if (next === this.filmTint) return;
+      this.filmTint = next;
+      this._invalidateStatic();
+      this.renderOnce(nowMs());
+    }
+
+    setState({ theme, playing, speaking, beatEnergy, reducedMotion, coverStyle, filmTint, coverTint } = {}) {
+      let needStaticRedraw = false;
+      if (theme !== undefined) this.theme = 'dark';
+      if (coverStyle !== undefined) {
+        const nextStyle = normalizeCoverStyle(coverStyle);
+        if (nextStyle !== this.coverStyle) {
+          this.coverStyle = nextStyle;
+          needStaticRedraw = true;
+        }
+      }
+      const nextTintRaw = filmTint !== undefined ? filmTint : coverTint;
+      if (nextTintRaw !== undefined) {
+        const nextTint = Boolean(nextTintRaw);
+        if (nextTint !== this.filmTint) {
+          this.filmTint = nextTint;
+          needStaticRedraw = true;
+        }
+      }
+      if (speaking !== undefined) {
+        // Explicitly a visual no-op on cover art (no orange scanline/wash).
+        this.speaking = Boolean(speaking);
+      }
+      if (reducedMotion !== undefined) {
+        this.reducedMotion = Boolean(reducedMotion);
+        if (this.reducedMotion) {
+          this._stopHoverLoop();
+          this.pointer.smoothAlpha = 0;
+          this._lastRenderedBeat = 0;
+          needStaticRedraw = true;
+        }
+      }
+      if (playing !== undefined) {
+        const nextPlaying = Boolean(playing);
+        if (nextPlaying !== this.playing) {
+          this.playing = nextPlaying;
+          if (!this.playing && this._lastRenderedBeat > 0) {
+            this._lastRenderedBeat = 0;
+            this._blitStaticMain();
+          }
+        }
+      }
+      if (needStaticRedraw) {
+        this._invalidateStatic();
+        this.renderOnce(nowMs());
+      }
+      if (beatEnergy !== undefined) {
+        this.setBeatEnergy(beatEnergy);
       }
     }
 
-    _storeBeat(val) {
-      const n = Number(val);
-      if (!Number.isFinite(n)) return false;
-      this.beatEnergy = clamp(n, 0, 1);
-      this.beatTs = nowMs();
-      return true;
+    setTheme() {
+      // Pure Dark Obsidian: light mode removed.
+      this.theme = 'dark';
     }
 
-    _liveBeat(ts) {
-      if (!this.playing || this.reducedMotion || this.beatEnergy <= 0.01) return 0;
-      if (ts - this.beatTs > BEAT_STALE_MS) return 0;
-      return this.beatEnergy;
+    setPlaying(bool) {
+      const next = Boolean(bool);
+      if (next === this.playing) return;
+      this.playing = next;
+      if (!this.playing) {
+        this.beatEnergy = 0;
+        if (this._lastRenderedBeat > 0) {
+          this._lastRenderedBeat = 0;
+          this._blitStaticMain();
+        }
+      }
+    }
+
+    setSpeaking(bool) {
+      // Compatibility no-op: no scanline sweep and no orange speaking border/wash.
+      this.speaking = Boolean(bool);
+    }
+
+    setReducedMotion(bool) {
+      const next = Boolean(bool);
+      if (next === this.reducedMotion) return;
+      this.reducedMotion = next;
+      if (this.reducedMotion) {
+        this._stopHoverLoop();
+        this.pointer.smoothAlpha = 0;
+        this._lastRenderedBeat = 0;
+        this.renderOnce(nowMs());
+      }
+    }
+
+    /**
+     * Real measured low-frequency beat energy 0..1 (from ChrisAudioGraph.getMusicEnergy()).
+     * Event-driven & strictly throttled (~18fps max, delta > 0.035, beat > 0.08) with 0 rAF.
+     */
+    setBeatEnergy(val) {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return;
+      const now = nowMs();
+      this.beatEnergy = clamp(n, 0, 1);
+      this.beatTs = now;
+
+      if (this.destroyed || this.reducedMotion || isDocHidden() || !this._img) return;
+      if (!this.canvas || !this.ctx || !isElementVisible(this.canvas)) return;
+      if (this.width <= 48 || this.height <= 48) return; // compact mini canvas stays static cached
+
+      // If hover loop is actively running, hover loop renders with latest beatEnergy.
+      if (this.pointer.active || this.pointer.smoothAlpha > 0.015) return;
+
+      const effBeat = this.playing && this.beatEnergy > COVER_BEAT_MIN_ENERGY ? this.beatEnergy : 0;
+
+      if (effBeat > COVER_BEAT_MIN_ENERGY) {
+        if (
+          Math.abs(effBeat - this._lastRenderedBeat) > COVER_BEAT_MIN_DELTA &&
+          now - this._lastDrawTs >= COVER_BEAT_THROTTLE_MS
+        ) {
+          this._lastDrawTs = now;
+          this._lastRenderedBeat = effBeat;
+          this._renderMainDynamic(effBeat, false);
+        }
+      } else if (this._lastRenderedBeat > 0 && now - this._lastDrawTs >= COVER_BEAT_THROTTLE_MS) {
+        // Calm passage: O(1) blit of pre-rendered static bitmap (zero Floyd-Steinberg).
+        this._lastDrawTs = now;
+        this._lastRenderedBeat = 0;
+        this._blitStaticMain();
+      }
     }
 
     setImage(url) {
@@ -321,47 +659,45 @@
 
     setCoverUrl(url) {
       const clean = String(url || '').trim();
-      if (clean === this.coverUrl && this.cells) return;
+      if (clean === this.coverUrl && this._img) return;
       this.coverUrl = clean;
       const mySeq = ++this.loadSeq;
 
       if (!clean) {
-        this.cells = null;
-        this.miniCells = null;
-        this._refresh();
+        this._img = null;
+        this._invalidateStatic();
+        this.renderOnce(nowMs());
         return;
       }
 
       const src = /^https?:\/\//i.test(clean) ? `/api/cover?url=${encodeURIComponent(clean)}` : clean;
+      if (typeof Image === 'undefined') {
+        this._img = null;
+        this._invalidateStatic();
+        this.renderOnce(nowMs());
+        return;
+      }
 
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
         if (mySeq !== this.loadSeq || this.destroyed) return;
-        try {
-          this.cells = this._sampleImage(img, this.cols, this.rows);
-          this.miniCells = this._sampleImage(img, this.miniCols, this.miniRows);
-        } catch {
-          this.cells = null;
-          this.miniCells = null;
-        }
-        this._refresh();
+        this._img = img;
+        this._invalidateStatic();
+        this.renderOnce(nowMs());
       };
       img.onerror = () => {
         if (mySeq !== this.loadSeq || this.destroyed) return;
-        this.cells = null;
-        this.miniCells = null;
-        this._refresh();
+        this._img = null;
+        this._invalidateStatic();
+        this.renderOnce(nowMs());
       };
       img.src = src;
     }
 
     destroy() {
       this.destroyed = true;
-      if (this.rafId) {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
+      this._stopHoverLoop();
       if (this.canvas) {
         this.canvas.removeEventListener('pointermove', this._onPointerMove);
         this.canvas.removeEventListener('pointerleave', this._onPointerLeave);
@@ -373,322 +709,642 @@
         this._ro.disconnect();
         this._ro = null;
       }
+      this._sampleCache.clear();
+      this._staticCanvas = null;
+      this._miniStaticCanvas = null;
+      this._img = null;
     }
 
-    /**
-     * Aspect-ratio calibrated monochrome luminance sampler (cols x rows, ~0.62 cell ratio).
-     * Applies 2..98% percentile stretch, local contrast normalization, and a gentle S-curve.
-     */
-    _sampleImage(img, cols, rows) {
-      const off = document.createElement('canvas');
-      off.width = cols;
-      off.height = rows;
-      const octx = off.getContext('2d', { willReadFrequently: true });
-      octx.imageSmoothingEnabled = true;
-
-      // Center-crop square source into aspect-calibrated cols x rows character grid.
-      const iw = img.naturalWidth || img.width || cols;
-      const ih = img.naturalHeight || img.height || rows;
-      const side = Math.min(iw, ih);
-      octx.drawImage(img, (iw - side) / 2, (ih - side) / 2, side, side, 0, 0, cols, rows);
-
-      const data = octx.getImageData(0, 0, cols, rows).data;
-      const n = cols * rows;
-      const raw = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        raw[i] = (0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2]) / 255;
-      }
-
-      // 1) Percentile stretch (2%..98%) so dark/bright covers use the full ASCII ramp.
-      const sorted = Array.from(raw).sort((a, b) => a - b);
-      const lo = sorted[Math.floor(n * 0.02)];
-      const hi = sorted[Math.min(n - 1, Math.floor(n * 0.98))];
-      const span = Math.max(0.18, hi - lo);
-      const floor = (lo + hi) / 2 - span / 2;
-      const norm = new Float32Array(n);
-      for (let i = 0; i < n; i++) norm[i] = clamp((raw[i] - floor) / span, 0, 1);
-
-      // 2) Local contrast boost preserves crisp silhouettes and editorial contours.
-      const rx = cols >= 16 ? 2 : 1;
-      const ry = rows >= 12 ? 2 : 1;
-      const out = new Array(n);
-      for (let y = 0; y < rows; y++) {
-        for (let x = 0; x < cols; x++) {
-          let sum = 0;
-          let count = 0;
-          for (let oy = -ry; oy <= ry; oy++) {
-            const yy = y + oy;
-            if (yy < 0 || yy >= rows) continue;
-            for (let ox = -rx; ox <= rx; ox++) {
-              const xx = x + ox;
-              if (xx < 0 || xx >= cols) continue;
-              sum += norm[yy * cols + xx];
-              count++;
-            }
-          }
-          const i = y * cols + x;
-          const v = clamp(norm[i] + 0.58 * (norm[i] - sum / count), 0, 1);
-          // 3) Gentle S-curve for readable ASCII halftone contrast.
-          const lum = clamp(v * v * (3 - 2 * v) * 0.58 + v * 0.42, 0, 1);
-          out[i] = { lum };
-        }
-      }
-      return out;
-    }
-
-    _isVisible() {
-      const check = (el) => el && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0);
-      return Boolean(check(this.canvas) || check(this.miniCanvas));
-    }
-
-    _needsAnimation() {
-      if (this.destroyed || isDocHidden() || !this._isVisible() || this.reducedMotion) return false;
-      if (this.pointer.active || this.pointer.smoothAlpha > 0.015) return true;
-      if (this.smoothBeat > 0.004 || this._liveBeat(nowMs()) > 0) return true;
-      if (this.speaking && this.width > 48) return true;
-      if (this.playing && this.cells) return true;
-      return false;
-    }
-
-    _refresh() {
-      if (this._needsAnimation()) {
-        this._ensureLoop();
-      } else {
-        if (this.rafId) {
-          cancelAnimationFrame(this.rafId);
-          this.rafId = null;
-        }
-        this.renderOnce(nowMs());
-      }
+    _invalidateStatic() {
+      this._staticKey = '';
+      this._mainDrawnKey = '';
+      this._miniStaticKey = '';
+      this._miniDrawnKey = '';
+      this._lastRenderedBeat = 0;
     }
 
     _onVisibility() {
       if (isDocHidden()) {
-        if (this.rafId) {
-          cancelAnimationFrame(this.rafId);
-          this.rafId = null;
-        }
-      } else {
-        this._refresh();
+        this._stopHoverLoop();
+      } else if (this.pointer.active && !this.reducedMotion) {
+        this._ensureHoverLoop();
       }
     }
 
-    _ensureLoop() {
-      if (this.rafId || this.destroyed || this.reducedMotion) return;
+    _ensureHoverLoop() {
+      if (this.rafId || this.destroyed || this.reducedMotion || isDocHidden()) return;
+      if (!this.canvas || !isElementVisible(this.canvas)) return;
       this.lastTs = nowMs();
-      this.rafId = requestAnimationFrame(this._onFrame);
+      this.rafId = requestAnimationFrame(this._onHoverFrame);
     }
 
-    _onFrame(ts) {
+    _stopHoverLoop() {
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    }
+
+    _onHoverFrame(ts) {
       this.rafId = null;
       if (this.destroyed || isDocHidden() || this.reducedMotion) return;
+      if (!this.canvas || !isElementVisible(this.canvas)) return;
 
-      const highFreq =
-        this.pointer.active ||
-        this.pointer.smoothAlpha > 0.015 ||
-        this.smoothBeat > 0.004 ||
-        this._liveBeat(ts) > 0;
-
-      if (highFreq || ts - this.lastDrawTs >= COVER_IDLE_FRAME_MS) {
-        const dt = Math.min(0.05, Math.max(0.001, (ts - this.lastTs) / 1000));
+      const elapsed = ts - this._lastHoverDrawTs;
+      if (elapsed >= COVER_HOVER_THROTTLE_MS) {
+        const dt = Math.min(0.08, Math.max(0.001, (ts - this.lastTs) / 1000));
         this.lastTs = ts;
-        this.lastDrawTs = ts;
+        this._lastHoverDrawTs = ts;
+        this._lastDrawTs = ts;
 
         const targetAlpha = this.pointer.active ? 1 : 0;
-        this.pointer.smoothAlpha += (targetAlpha - this.pointer.smoothAlpha) * Math.min(1, dt * 10);
+        this.pointer.smoothAlpha += (targetAlpha - this.pointer.smoothAlpha) * Math.min(1, dt * 12);
+        if (!this.pointer.active && this.pointer.smoothAlpha <= 0.015) {
+          this.pointer.smoothAlpha = 0;
+          this._lastRenderedBeat = 0;
+          this._blitStaticMain();
+          return;
+        }
 
-        const targetBeat = this._liveBeat(ts);
-        const rate = targetBeat > this.smoothBeat ? 18 : 5;
-        this.smoothBeat += (targetBeat - this.smoothBeat) * Math.min(1, dt * rate);
-        if (this.smoothBeat < 0.002) this.smoothBeat = 0;
-
-        this.renderOnce(ts);
+        const effBeat = this.playing && this.beatEnergy > COVER_BEAT_MIN_ENERGY ? this.beatEnergy : 0;
+        this._lastRenderedBeat = effBeat;
+        this._renderMainDynamic(effBeat, true);
       }
 
-      if (this._needsAnimation()) {
-        this.rafId = requestAnimationFrame(this._onFrame);
+      if (this.pointer.active || this.pointer.smoothAlpha > 0.015) {
+        this.rafId = requestAnimationFrame(this._onHoverFrame);
       }
+    }
+
+    /**
+     * Sample & cache `{ w, h, lum, edgeMag, edgeAng, r, g, b }` per `(coverUrl, w, h)`
+     * using square center-crop, min-max contrast stretch, 3x3 unsharp mask, and Sobel edges.
+     */
+    _getSampled(sw, sh) {
+      if (!this._img) return null;
+      const cacheKey = `${this.coverUrl}|${sw}x${sh}`;
+      const hit = this._sampleCache.get(cacheKey);
+      if (hit) return hit;
+
+      const off = createOffscreenCanvas(sw, sh);
+      if (!off) return null;
+      const octx = off.getContext('2d', { willReadFrequently: true });
+      if (!octx) return null;
+      octx.imageSmoothingEnabled = true;
+
+      const iw = this._img.naturalWidth || this._img.width || sw;
+      const ih = this._img.naturalHeight || this._img.height || sh;
+      const side = Math.min(iw, ih);
+      try {
+        octx.drawImage(this._img, (iw - side) / 2, (ih - side) / 2, side, side, 0, 0, sw, sh);
+      } catch {
+        return null;
+      }
+
+      let data;
+      try {
+        data = octx.getImageData(0, 0, sw, sh).data;
+      } catch {
+        return null;
+      }
+
+      const n = sw * sh;
+      const lum = new Float32Array(n);
+      const rArr = new Uint8Array(n);
+      const gArr = new Uint8Array(n);
+      const bArr = new Uint8Array(n);
+      const hist = new Uint32Array(256);
+      let sumRaw = 0;
+
+      for (let i = 0; i < n; i++) {
+        const r = data[i * 4];
+        const g = data[i * 4 + 1];
+        const b = data[i * 4 + 2];
+        rArr[i] = r;
+        gArr[i] = g;
+        bArr[i] = b;
+        const l = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        lum[i] = l;
+        sumRaw += l;
+        hist[Math.min(255, Math.max(0, Math.round(l * 255)))]++;
+      }
+      const rawMeanLum = sumRaw / Math.max(1, n);
+
+      // 2%..94% percentile contrast stretch so ultra-dark covers with small bright text retain full midtone range
+      const loTarget = Math.floor(n * 0.02);
+      const hiTarget = Math.min(n - 1, Math.floor(n * 0.94));
+      let acc = 0;
+      let pLo = 0;
+      let pHi = 1;
+      let gotLo = false;
+      for (let b = 0; b < 256; b++) {
+        acc += hist[b];
+        if (!gotLo && acc >= loTarget) {
+          pLo = b / 255;
+          gotLo = true;
+        }
+        if (acc >= hiTarget) {
+          pHi = b / 255;
+          break;
+        }
+      }
+
+      const span = Math.max(0.1, pHi - pLo);
+      const st = new Float32Array(n);
+      let sumSt = 0;
+      for (let i = 0; i < n; i++) {
+        const v = clamp((lum[i] - pLo) / span, 0, 1);
+        st[i] = v;
+        sumSt += v;
+      }
+      const meanLum = sumSt / Math.max(1, n);
+
+      const sharp = new Float32Array(n);
+      const edgeMag = new Float32Array(n);
+      const edgeAng = new Float32Array(n);
+      for (let y = 0; y < sh; y++) {
+        const ym = y > 0 ? y - 1 : 0;
+        const yp = y + 1 < sh ? y + 1 : sh - 1;
+        const rowM = ym * sw;
+        const row0 = y * sw;
+        const rowP = yp * sw;
+        for (let x = 0; x < sw; x++) {
+          const i = row0 + x;
+          const xm = x > 0 ? x - 1 : 0;
+          const xp = x + 1 < sw ? x + 1 : sw - 1;
+          const blur =
+            (st[rowM + xm] +
+              st[rowM + x] +
+              st[rowM + xp] +
+              st[row0 + xm] +
+              st[i] * 2 +
+              st[row0 + xp] +
+              st[rowP + xm] +
+              st[rowP + x] +
+              st[rowP + xp]) /
+            10;
+          sharp[i] = clamp(st[i] + (st[i] - blur) * 0.95, 0, 1);
+
+          const gx =
+            st[rowM + xp] +
+            2 * st[row0 + xp] +
+            st[rowP + xp] -
+            (st[rowM + xm] + 2 * st[row0 + xm] + st[rowP + xm]);
+          const gy =
+            st[rowP + xm] +
+            2 * st[rowP + x] +
+            st[rowP + xp] -
+            (st[rowM + xm] + 2 * st[rowM + x] + st[rowM + xp]);
+          edgeMag[i] = Math.min(1, Math.hypot(gx, gy) * 0.65);
+          edgeAng[i] = Math.atan2(gy, gx);
+        }
+      }
+
+      const sampled = { w: sw, h: sh, lum: sharp, edgeMag, edgeAng, r: rArr, g: gArr, b: bArr, meanLum, rawMeanLum };
+      if (this._sampleCache.size >= SAMPLE_CACHE_MAX) {
+        const oldestKey = this._sampleCache.keys().next().value;
+        if (oldestKey !== undefined) this._sampleCache.delete(oldestKey);
+      }
+      this._sampleCache.set(cacheKey, sampled);
+      return sampled;
+    }
+
+    _makeStaticKey(w, h, isMini) {
+      return `${this.coverUrl}|${this._img ? '1' : '0'}|${this.coverStyle}|${this.filmTint ? '1' : '0'}|${w}x${h}@${this.dpr}|${isMini ? 'm' : 'f'}`;
+    }
+
+    _ensureStaticMain() {
+      const w = this.width;
+      const h = this.height;
+      const isCompact = w <= 48 || h <= 48;
+      const key = this._makeStaticKey(w, h, isCompact);
+      if (this._staticCanvas && this._staticKey === key) return true;
+
+      const pxW = Math.round(w * this.dpr);
+      const pxH = Math.round(h * this.dpr);
+      if (!this._staticCanvas) {
+        this._staticCanvas = createOffscreenCanvas(pxW, pxH);
+      } else if (this._staticCanvas.width !== pxW || this._staticCanvas.height !== pxH) {
+        this._staticCanvas.width = pxW;
+        this._staticCanvas.height = pxH;
+      }
+      if (!this._staticCanvas) return false;
+
+      const octx = this._staticCanvas.getContext('2d');
+      if (!octx) return false;
+      octx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+
+      if (isCompact) {
+        this._drawCompactCover(octx, w, h);
+      } else {
+        this._drawFullCover(octx, w, h, 0, false);
+      }
+      this._staticKey = key;
+      return true;
+    }
+
+    _blitStaticMain() {
+      if (!this.ctx || !this.canvas || !isElementVisible(this.canvas)) return;
+      const w = this.width;
+      const h = this.height;
+      const dpr = this.dpr;
+      const pxW = Math.round(w * dpr);
+      const pxH = Math.round(h * dpr);
+      if (this.canvas.width !== pxW || this.canvas.height !== pxH) {
+        this.canvas.width = pxW;
+        this.canvas.height = pxH;
+      }
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (this._ensureStaticMain() && this._staticCanvas) {
+        this.ctx.clearRect(0, 0, w, h);
+        this.ctx.drawImage(this._staticCanvas, 0, 0, w, h);
+      } else {
+        const isCompact = w <= 48 || h <= 48;
+        if (isCompact) this._drawCompactCover(this.ctx, w, h);
+        else this._drawFullCover(this.ctx, w, h, 0, false);
+      }
+      this._mainDrawnKey = this._makeStaticKey(w, h, w <= 48 || h <= 48);
+    }
+
+    _renderMainDynamic(beat, withPointer) {
+      if (!this.ctx || !this.canvas || !isElementVisible(this.canvas)) return;
+      this._drawFullCover(this.ctx, this.width, this.height, beat, withPointer);
+    }
+
+    _blitStaticMini() {
+      if (!this.miniCtx || !this.miniCanvas) return;
+      const dpr = getDpr();
+      if (dpr !== this.dpr) {
+        this.dpr = dpr;
+        this._miniStaticKey = '';
+        this._miniDrawnKey = '';
+      }
+      if (isElementVisible(this.miniCanvas)) {
+        const mRect =
+          typeof this.miniCanvas.getBoundingClientRect === 'function'
+            ? this.miniCanvas.getBoundingClientRect()
+            : { width: this.miniCanvas.width, height: this.miniCanvas.height };
+        const rawSide = mRect.width || this.miniCanvas.clientWidth || this.miniSize || 36;
+        const measured = Math.max(24, Math.round(rawSide));
+        if (measured !== this.miniSize) this.miniSize = measured;
+      }
+      const side = this.miniSize;
+      const pxSide = Math.round(side * dpr);
+      if (this.miniCanvas.width !== pxSide || this.miniCanvas.height !== pxSide) {
+        this.miniCanvas.width = pxSide;
+        this.miniCanvas.height = pxSide;
+      }
+      this.miniCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const key = this._makeStaticKey(side, side, true);
+      if (!this._miniStaticCanvas || this._miniStaticKey !== key) {
+        if (!this._miniStaticCanvas) {
+          this._miniStaticCanvas = createOffscreenCanvas(pxSide, pxSide);
+        } else if (this._miniStaticCanvas.width !== pxSide || this._miniStaticCanvas.height !== pxSide) {
+          this._miniStaticCanvas.width = pxSide;
+          this._miniStaticCanvas.height = pxSide;
+        }
+        if (this._miniStaticCanvas) {
+          const octx = this._miniStaticCanvas.getContext('2d');
+          if (octx) {
+            octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            this._drawCompactCover(octx, side, side);
+            this._miniStaticKey = key;
+          }
+        }
+      }
+
+      if (this._miniStaticCanvas && this._miniStaticKey === key) {
+        this.miniCtx.clearRect(0, 0, side, side);
+        this.miniCtx.drawImage(this._miniStaticCanvas, 0, 0, side, side);
+      } else {
+        this._drawCompactCover(this.miniCtx, side, side);
+      }
+      this._miniDrawnKey = key;
     }
 
     renderOnce(ts = nowMs()) {
-      if (this.ctx) {
+      this._lastDrawTs = ts;
+      if (this.ctx && this.canvas && isElementVisible(this.canvas)) {
+        const hasPointer = !this.reducedMotion && (this.pointer.active || this.pointer.smoothAlpha > 0.015);
+        const effBeat =
+          !this.reducedMotion && this.playing && this.beatEnergy > COVER_BEAT_MIN_ENERGY ? this.beatEnergy : 0;
         const isCompact = this.width <= 48 || this.height <= 48;
-        this._drawAsciiMatrix(
-          this.ctx,
-          this.width,
-          this.height,
-          isCompact ? this.miniCols : this.cols,
-          isCompact ? this.miniRows : this.rows,
-          isCompact ? this.miniCells : this.cells,
-          ts,
-          !isCompact
-        );
+
+        if (!isCompact && this._img && (hasPointer || effBeat > COVER_BEAT_MIN_ENERGY)) {
+          this._lastRenderedBeat = effBeat;
+          this._drawFullCover(this.ctx, this.width, this.height, effBeat, hasPointer);
+        } else {
+          this._lastRenderedBeat = 0;
+          this._blitStaticMain();
+        }
       }
-      if (this.miniCtx) {
-        this._drawAsciiMatrix(
-          this.miniCtx,
-          this.miniSize,
-          this.miniSize,
-          this.miniCols,
-          this.miniRows,
-          this.miniCells,
-          ts,
-          false
-        );
+
+      // Always keep the 36x36 Mini canvas in sync with the active cover (144 blocks once per track load,
+      // 0 rAF afterwards) so entering Mini mode never displays a stale previous track thumbnail.
+      if (this.miniCtx && this.miniCanvas) {
+        this._blitStaticMini();
       }
     }
 
-    _drawAsciiMatrix(ctx, w, h, cols, rows, cells, ts, isFull) {
-      const isLight = this.theme === 'light';
-      const pal = paletteFor(this.theme);
-      const ramp = isFull ? ASCII_RAMP_FULL : ASCII_RAMP_COMPACT;
-      const rampMax = ramp.length - 1;
-
+    _drawNoSignal(ctx, w, h, isFull) {
+      const pal = DARK_PALETTE;
       ctx.clearRect(0, 0, w, h);
-
-      // Clear inner corner `+` registration marks cleanly on Desktop (>=80px: 10px) and Mini (<=48px: 4px).
-      const pad = w >= 80 && h >= 80 ? 10 : w <= 48 || h <= 48 ? 4 : 6;
+      const pad = isFull ? 8 : 3;
       const innerW = Math.max(8, w - pad * 2);
       const innerH = Math.max(8, h - pad * 2);
-      const cellW = innerW / cols;
-      const cellH = innerH / rows;
-      const fontSize = isFull
-        ? clamp(Math.floor(cellH * 1.05 * 2) / 2, 5.5, 8.5)
-        : 6;
+      const cols = isFull ? 20 : 6;
+      const rows = isFull ? 14 : 6;
+      const cw = innerW / cols;
+      const ch = innerH / rows;
 
-      ctx.font = `400 ${fontSize}px ${MONO_FONT}`;
+      ctx.font = `400 ${isFull ? 8 : 6}px ${MONO_FONT}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
+      ctx.fillStyle = rgba(pal.ghost, 0.46);
+      for (let gy = 0; gy < rows; gy++) {
+        const cy = pad + (gy + 0.5) * ch;
+        for (let gx = 0; gx < cols; gx++) {
+          ctx.fillText('·', pad + (gx + 0.5) * cw, cy);
+        }
+      }
 
-      // Empty / no-cover state: crisp `·` grid + centered `[ NO SIGNAL ]`
-      if (!cells) {
-        ctx.fillStyle = rgba(pal.ghost, isLight ? 0.44 : 0.46);
-        for (let gy = 0; gy < rows; gy++) {
-          const cy = pad + (gy + 0.5) * cellH;
-          for (let gx = 0; gx < cols; gx++) {
-            const cx = pad + (gx + 0.5) * cellW;
-            ctx.fillText('·', cx, cy);
-          }
-        }
-        if (isFull) {
-          const label = '[ NO SIGNAL ]';
-          ctx.font = `400 9.5px ${MONO_FONT}`;
-          const tw = ctx.measureText(label).width + 10;
-          const th = 16;
-          ctx.fillStyle = pal.screenBg;
-          ctx.fillRect(Math.round((w - tw) / 2), Math.round((h - th) / 2), Math.round(tw), th);
-          ctx.fillStyle = rgba(pal.muted, 0.9);
-          ctx.fillText(label, w / 2, h / 2 + 0.5);
-        } else {
-          ctx.fillStyle = rgba(pal.compass, 0.9);
-          ctx.fillText('+', w / 2, h / 2 + 0.5);
-        }
-        ctx.textAlign = 'start';
+      if (isFull) {
+        const label = '[ NO SIGNAL ]';
+        ctx.font = `400 9.5px ${MONO_FONT}`;
+        const tw = ctx.measureText(label).width + 12;
+        const th = 16;
+        ctx.fillStyle = pal.screenBg;
+        ctx.fillRect(Math.round((w - tw) / 2), Math.round((h - th) / 2), Math.round(tw), th);
+        ctx.fillStyle = rgba(pal.muted, 0.9);
+        ctx.fillText(label, w / 2, h / 2 + 0.5);
+      } else {
+        ctx.fillStyle = rgba(pal.compass, 0.9);
+        ctx.fillText('+', w / 2, h / 2 + 0.5);
+      }
+      ctx.textAlign = 'start';
+    }
+
+    /**
+     * Compact Mini renderer (width <= 48, e.g. 36x36 / 40x40):
+     * Crisp 12x12 obsidian halftone pixel-block matrix (3x3px cells, ~2.2px luminous squares
+     * on #0e0e0e, 2%-94% contrast stretch + ultra-dark silhouette lift + gentle film tint)
+     * so small thumbnails stay razor-sharp and immediately recognizable.
+     */
+    _drawCompactCover(ctx, w, h) {
+      if (!this._img) {
+        this._drawNoSignal(ctx, w, h, false);
         return;
       }
 
-      const beat = this.reducedMotion ? 0 : this.smoothBeat;
-      const hasPointer = isFull && !this.reducedMotion && this.pointer.smoothAlpha > 0.015;
-      const px = this.pointer.x;
-      const py = this.pointer.y;
-
-      // Subtle 1.2s ~3% signal shimmer tick (only while playing & not reduced-motion)
-      const shimmerTick = Math.floor(ts / SHIMMER_PERIOD_MS);
-      const shimmerActive =
-        !this.reducedMotion && this.playing && (ts % SHIMMER_PERIOD_MS) < SHIMMER_ACTIVE_MS;
-
-      // Speaking 4s Warm Amber horizontal scanline (single row only, never full-frame wash)
-      let scanRow = -1;
-      if (isFull && this.speaking && !this.reducedMotion) {
-        const phase = (ts % SCANLINE_PERIOD_MS) / SCANLINE_PERIOD_MS;
-        const tri = phase < 0.5 ? phase * 2 : (1 - phase) * 2;
-        scanRow = Math.min(rows - 1, Math.floor(tri * rows));
+      ctx.clearRect(0, 0, w, h);
+      const cols = 12;
+      const rows = 12;
+      const s = this._getSampled(cols, rows);
+      if (!s) {
+        this._drawNoSignal(ctx, w, h, false);
+        return;
       }
 
-      // Three crisp monochrome luminance opacity tiers (Light archival ink 0.38..0.94 matches Dark contrast parity)
-      const tierLow = rgba(pal.text, 0.38);
-      const tierMid = rgba(pal.text, 0.68);
-      const tierHi = rgba(pal.text, isLight ? 0.94 : 1.0);
-      const ghostInk = rgba(pal.ghost, isLight ? 0.28 : 0.32);
+      // Apply shadow-preserving adaptive lift so ultra-dark covers stay crisp at 36x36
+      const darkSignal = Math.min(s.meanLum, s.rawMeanLum !== undefined ? s.rawMeanLum : s.meanLum);
+      const darkness = clamp((0.28 - darkSignal) / 0.2, 0, 1);
+      const gamma = clamp(0.8 + s.meanLum * 0.2 - darkness * 0.18, 0.62, 0.96);
 
-      for (let gy = 0; gy < rows; gy++) {
-        const cy = pad + (gy + 0.5) * cellH;
-        const ny = (gy + 0.5) / rows;
-        const isScanRow = gy === scanRow;
+      const cellW = w / cols;
+      const cellH = h / rows;
+      const sqW = Math.max(1.8, Math.round(cellW * 0.733 * 10) / 10); // 2.2px on 3x3px cell at 36x36
+      const sqH = Math.max(1.8, Math.round(cellH * 0.733 * 10) / 10);
+      const ox = (cellW - sqW) / 2;
+      const oy = (cellH - sqH) / 2;
 
-        for (let gx = 0; gx < cols; gx++) {
-          const cx = pad + (gx + 0.5) * cellW;
-          const nx = (gx + 0.5) / cols;
-          const c = cells[gy * cols + gx];
-          const lum = c ? c.lum : 0;
-
-          // Clip pure bright paper highlights in Light Mode so archival paper stays clean.
-          if (isLight && lum > 0.90) {
-            if (isScanRow) {
-              ctx.fillStyle = rgba(pal.human, 0.34);
-              ctx.fillText('·', cx, cy);
-            }
-            continue;
-          }
-
-          // Dark: bright pixel -> dense glyph. Light: crisp archival ink parity (gamma 1.02).
-          let density = isLight ? Math.pow(clamp(1 - lum, 0, 1), 1.02) : lum;
-
-          if (hasPointer) {
-            const distP = Math.hypot(nx - px, ny - py);
-            if (distP < 0.28) {
-              const falloff = Math.cos((distP / 0.28) * (Math.PI / 2));
-              density = clamp(density + falloff * falloff * 0.22 * this.pointer.smoothAlpha, 0, 1);
-            }
-          }
-
-          let level = Math.round(density * rampMax);
-
-          // Real beat energy lifts only the brightest ~10% cells by 1 glyph step (zero jitter when silent)
-          if (beat > 0.08 && density >= 0.78 && level < rampMax) {
-            level = Math.min(rampMax, level + (beat > 0.22 ? 1 : 0));
-          }
-
-          // Subtle 1.2s ~3% signal shimmer (+/- 1 glyph step)
-          if (shimmerActive && level > 0) {
-            const rnd = cellHash(shimmerTick, gx, gy);
-            if (rnd < 0.03) {
-              level = clamp(level + (rnd < 0.015 ? 1 : -1), 1, rampMax);
-            }
-          }
-
-          const glyph = ramp[level];
-          if (glyph === ' ') {
-            if (!isLight || isScanRow) {
-              ctx.fillStyle = isScanRow ? rgba(pal.human, 0.36) : ghostInk;
-              ctx.fillText('·', cx, cy);
-            }
-            continue;
-          }
-
-          if (isScanRow) {
-            ctx.fillStyle = rgba(density >= 0.65 ? pal.humanBright : pal.human, isLight ? 0.92 : density >= 0.4 ? 0.92 : 0.58);
-          } else if (density >= 0.72) {
-            ctx.fillStyle = tierHi;
-          } else if (density >= 0.38) {
-            ctx.fillStyle = tierMid;
-          } else {
-            ctx.fillStyle = tierLow;
-          }
-          ctx.fillText(glyph, cx, cy);
+      for (let y = 0; y < rows; y++) {
+        const py = y * cellH + oy;
+        for (let x = 0; x < cols; x++) {
+          const i = y * cols + x;
+          const r = s.r[i];
+          const g = s.g[i];
+          const b = s.b[i];
+          const rawL = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          // Blend 75% stretched luminance + 25% true pixel brightness so dark-bottom water / bright-top sky
+          // covers retain faithful top-to-bottom brightness hierarchy AND color signature.
+          const baseL = clamp(s.lum[i] * 0.75 + rawL * 0.25, 0, 1);
+          if (baseL < 0.04) continue;
+          let lifted = Math.pow(baseL, gamma);
+          if (s.edgeMag[i] > 0.16) lifted = Math.min(1, lifted + s.edgeMag[i] * 0.08);
+          if (lifted < 0.07) continue;
+          ctx.fillStyle = blendMiniHalftoneInk(r, g, b, lifted, this.filmTint);
+          ctx.fillRect(x * cellW + ox, py, sqW, sqH);
         }
       }
+    }
 
-      ctx.textAlign = 'start';
+    _drawFullCover(ctx, w, h, beat, withPointer) {
+      if (!this._img) {
+        this._drawNoSignal(ctx, w, h, true);
+        return;
+      }
+
+      ctx.clearRect(0, 0, w, h);
+      const pad = 6;
+      const innerW = Math.max(16, w - pad * 2);
+      const innerH = Math.max(16, h - pad * 2);
+      const hasBeat = !this.reducedMotion && this.playing && beat > COVER_BEAT_MIN_ENERGY;
+      const hasPtr = Boolean(withPointer && !this.reducedMotion && this.pointer.smoothAlpha > 0.015);
+      const ptrX = this.pointer.x * w;
+      const ptrY = this.pointer.y * h;
+      const ptrAlpha = this.pointer.smoothAlpha;
+      const ptrScale = Math.min(w, h) / 176;
+
+      if (this.coverStyle === 'braille') {
+        const sw = 88;
+        const sh = 88;
+        const s = this._getSampled(sw, sh);
+        if (!s) {
+          this._drawNoSignal(ctx, w, h, true);
+          return;
+        }
+        const buf = this._brailleBuf;
+        const dots = this._brailleDots;
+        const { gamma, threshold } = prepareBrailleBuffer(s, buf, hasBeat, beat);
+        for (let y = 0; y < sh; y++) {
+          for (let x = 0; x < sw; x++) {
+            const idx = y * sw + x;
+            const ov = buf[idx];
+            const nv = ov >= threshold ? 1 : 0;
+            dots[idx] = nv;
+            const err = ov - nv;
+            if (x + 1 < sw) buf[idx + 1] += err * 0.4375;
+            if (y + 1 < sh) {
+              if (x > 0) buf[idx + sw - 1] += err * 0.1875;
+              buf[idx + sw] += err * 0.3125;
+              if (x + 1 < sw) buf[idx + sw + 1] += err * 0.0625;
+            }
+          }
+        }
+        const cols = 44;
+        const rows = 22;
+        const cw = innerW / cols;
+        const ch = innerH / rows;
+        const radius = 26 * ptrScale;
+        ctx.font = `400 ${Math.max(5, Math.round(ch * 0.96))}px ${BRAILLE_FONT}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        for (let cy = 0; cy < rows; cy++) {
+          const pxY = pad + (cy + 0.5) * ch;
+          for (let cx = 0; cx < cols; cx++) {
+            let mask = 0;
+            let rS = 0;
+            let gS = 0;
+            let bS = 0;
+            let lS = 0;
+            for (let dy = 0; dy < 4; dy++) {
+              const rowOff = (cy * 4 + dy) * sw + cx * 2;
+              for (let dx = 0; dx < 2; dx++) {
+                const pi = rowOff + dx;
+                if (dots[pi]) mask |= BRAILLE_BITS[dy][dx];
+                rS += s.r[pi];
+                gS += s.g[pi];
+                bS += s.b[pi];
+                lS += s.lum[pi];
+              }
+            }
+            const pxX = pad + (cx + 0.5) * cw;
+            if (hasPtr && ptrAlpha > 0.25 && Math.hypot(pxX - ptrX, pxY - ptrY) < radius * ptrAlpha) {
+              mask |= 0x18;
+            }
+            if (!mask) continue;
+            const liftedLum = lS > 0 ? Math.pow(lS / 8, gamma) : 0;
+            ctx.fillStyle = blendBrailleInk(rS / 8, gS / 8, bS / 8, liftedLum, 0.52, this.filmTint);
+            ctx.fillText(String.fromCharCode(0x2800 + mask), pxX, pxY);
+          }
+        }
+        ctx.textAlign = 'start';
+      } else if (this.coverStyle === 'hyper') {
+        const cols = 44;
+        const rows = 36;
+        const s = this._getSampled(cols, rows);
+        if (!s) {
+          this._drawNoSignal(ctx, w, h, true);
+          return;
+        }
+        const cw = innerW / cols;
+        const ch = innerH / rows;
+        const radius = 28 * ptrScale;
+        for (let y = 0; y < rows; y++) {
+          const pxY = pad + (y + 0.5) * ch;
+          for (let x = 0; x < cols; x++) {
+            const i = y * cols + x;
+            let l = Math.min(1, s.lum[i] + s.edgeMag[i] * 0.25 + (hasBeat && s.lum[i] > 0.6 ? beat * 0.1 : 0));
+            const pxX = pad + (x + 0.5) * cw;
+            if (hasPtr) {
+              const d = Math.hypot(pxX - ptrX, pxY - ptrY);
+              if (d < radius) l = Math.min(1, l + (1 - d / radius) * 0.35 * ptrAlpha);
+            }
+            if (l < 0.14) continue;
+            const bw = Math.max(1.2, (cw - 0.5) * Math.min(1, l * 1.15));
+            const bh = l > 0.72 ? Math.max(2.1, ch * 0.46) : Math.max(1.2, ch * 0.3);
+            ctx.fillStyle = blendFilmTint(
+              s.r[i],
+              s.g[i],
+              s.b[i],
+              0.45,
+              Math.min(0.98, 0.32 + l * 0.68),
+              this.filmTint
+            );
+            ctx.fillRect(pxX - bw / 2, pxY - bh / 2, bw, bh);
+          }
+        }
+      } else if (this.coverStyle === 'subblock') {
+        const cols = 46;
+        const rows = 46;
+        const s = this._getSampled(cols, rows);
+        if (!s) {
+          this._drawNoSignal(ctx, w, h, true);
+          return;
+        }
+        const cw = innerW / cols;
+        const ch = innerH / rows;
+        const radius = 26 * ptrScale;
+        for (let y = 0; y < rows; y++) {
+          const pxY = pad + (y + 0.5) * ch;
+          for (let x = 0; x < cols; x++) {
+            const i = y * cols + x;
+            let l = Math.min(1, s.lum[i] + (hasBeat && s.lum[i] > 0.65 ? beat * 0.08 : 0));
+            if (hasPtr) {
+              const pxX = pad + (x + 0.5) * cw;
+              const d = Math.hypot(pxX - ptrX, pxY - ptrY);
+              if (d < radius) l = Math.min(1, l + (1 - d / radius) * 0.28 * ptrAlpha);
+            }
+            const q = Math.round(l * 6) / 6;
+            if (q < 0.1) continue;
+            ctx.fillStyle = blendFilmTint(
+              s.r[i],
+              s.g[i],
+              s.b[i],
+              0.62,
+              Math.min(0.96, 0.18 + q * 0.78),
+              this.filmTint
+            );
+            ctx.fillRect(pad + x * cw + 0.3, pad + y * ch + 0.3, Math.max(1, cw - 0.6), Math.max(1, ch - 0.6));
+          }
+        }
+      } else {
+        // 'ascii60': 52x32 edge-guided sharpened ASCII
+        const cols = 52;
+        const rows = 32;
+        const s = this._getSampled(cols, rows);
+        if (!s) {
+          this._drawNoSignal(ctx, w, h, true);
+          return;
+        }
+        const cw = innerW / cols;
+        const ch = innerH / rows;
+        const radius = 26 * ptrScale;
+        const fontSize = clamp(Math.round(ch * 1.08 * 2) / 2, 4.5, 6.5);
+        ctx.font = `400 ${fontSize}px ${MONO_FONT}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        for (let y = 0; y < rows; y++) {
+          const pxY = pad + (y + 0.5) * ch;
+          for (let x = 0; x < cols; x++) {
+            const i = y * cols + x;
+            let l = Math.min(1, s.lum[i] + (hasBeat && s.lum[i] > 0.62 ? beat * 0.12 : 0));
+            const pxX = pad + (x + 0.5) * cw;
+            if (hasPtr) {
+              const d = Math.hypot(pxX - ptrX, pxY - ptrY);
+              if (d < radius) l = Math.min(1, l + (1 - d / radius) * 0.3 * ptrAlpha);
+            }
+            let glyph = ASCII60_RAMP[Math.min(ASCII60_RAMP.length - 1, Math.round(l * (ASCII60_RAMP.length - 1)))];
+            if (s.edgeMag[i] > 0.42 && l > 0.22) {
+              const deg = ((s.edgeAng[i] * 180) / Math.PI + 180) % 180;
+              glyph = deg < 22 || deg >= 158 ? '|' : deg < 68 ? '/' : deg < 112 ? '_' : '\\';
+            }
+            if (glyph === ' ') continue;
+            ctx.fillStyle = blendFilmTint(
+              s.r[i],
+              s.g[i],
+              s.b[i],
+              0.52,
+              Math.min(0.98, 0.35 + l * 0.65),
+              this.filmTint
+            );
+            ctx.fillText(glyph, pxX, pxY);
+          }
+        }
+        ctx.textAlign = 'start';
+      }
     }
   }
 
   // =========================================================================
-  // 2. ASCII Stacked Micro-Block Waveform Scrubber with -15s Outro Ruler
+  // 2. Dark Obsidian Stacked 2px Micro-Block Waveform Scrubber
   // =========================================================================
   const CUE_LABEL_TEXT = '主播串场 · 尾奏';
   const CUE_LABEL_NUM = '15秒';
-  const CALM_BAR_AMP = 0.26;
+  const CALM_BAR_AMP = 0.28;
   const OUTRO_MIN_AMP = 0.35;
   const SNAP_PX = 6;
   const KEY_SEEK_SEC = 5;
@@ -710,7 +1366,7 @@
       this.onSeek = typeof opts.onSeek === 'function' ? opts.onSeek : null;
       this.onScrubPreview = typeof opts.onScrubPreview === 'function' ? opts.onScrubPreview : null;
 
-      this.barCount = 68;
+      this.barCount = 54;
       this.trackKey = 'idle';
       this._allocMeasured();
 
@@ -736,8 +1392,8 @@
       this.lastPulseTs = 0;
       this.destroyed = false;
 
-      this.width = 400;
-      this.height = 42;
+      this.width = 420;
+      this.height = 28;
       this.dpr = 1;
 
       this._onPulseFrame = this._onPulseFrame.bind(this);
@@ -772,8 +1428,8 @@
     resize() {
       if (!this.canvas || !this.ctx) return;
       const rect = this.canvas.getBoundingClientRect();
-      const w = Math.max(120, Math.round(rect.width || this.canvas.clientWidth || 400));
-      const h = Math.max(36, Math.round(rect.height || this.canvas.clientHeight || 42));
+      const w = Math.max(120, Math.round(rect.width || this.canvas.clientWidth || 420));
+      const h = Math.max(22, Math.round(rect.height || this.canvas.clientHeight || 28));
       const dpr = getDpr();
       if (w !== this.width || h !== this.height || dpr !== this.dpr) {
         this.width = w;
@@ -823,7 +1479,7 @@
       const peak = this.measuredPeak[i];
       if (peak < 0 || !this.measuredCount[i]) return -1;
       const avg = this.measuredSum[i] / this.measuredCount[i];
-      return clamp(0.14 + (0.6 * peak + 0.4 * avg) * 0.86, 0.14, 1);
+      return clamp(0.18 + (0.6 * peak + 0.4 * avg) * 0.82, 0.18, 1);
     }
 
     setCueState(state) {
@@ -849,7 +1505,7 @@
       if (patch.duration !== undefined) this.duration = Math.max(0, Number(patch.duration) || 0);
       if (patch.playing !== undefined) this.playing = Boolean(patch.playing);
       if (patch.speaking !== undefined) this.speaking = Boolean(patch.speaking);
-      if (patch.theme !== undefined) this.theme = patch.theme === 'light' ? 'light' : 'dark';
+      if (patch.theme !== undefined) this.theme = 'dark';
       if (patch.autoDj !== undefined) this.autoDj = Boolean(patch.autoDj);
       if (patch.outroLeadSec !== undefined) this.outroLeadSec = Math.max(5, Number(patch.outroLeadSec) || 15);
       if (patch.hostName !== undefined) this.hostName = String(patch.hostName || '');
@@ -1003,7 +1659,7 @@
         this.render();
       });
 
-      // ArrowUp / ArrowDown are intentionally left to the global volume shortcuts.
+      // ArrowUp / ArrowDown are left to global volume shortcuts.
       c.addEventListener('keydown', (e) => {
         if (!this.duration || !this.onSeek) return;
         let target = null;
@@ -1021,11 +1677,13 @@
     _syncPulse() {
       const need =
         !this.destroyed &&
+        this.playing &&
         this._cueVisible() &&
         this.cueState === 'pending' &&
         !isDocHidden() &&
+        !detectReducedMotion() &&
         this.canvas &&
-        (typeof this.canvas.getClientRects !== 'function' || this.canvas.getClientRects().length > 0);
+        isElementVisible(this.canvas);
       if (need && !this.pulseRaf) {
         this.pulseRaf = requestAnimationFrame(this._onPulseFrame);
       } else if (!need && this.pulseRaf) {
@@ -1036,7 +1694,7 @@
 
     _onPulseFrame(ts) {
       this.pulseRaf = null;
-      if (ts - this.lastPulseTs >= 42) {
+      if (ts - this.lastPulseTs >= 55) {
         this.lastPulseTs = ts;
         this.render(ts);
       }
@@ -1049,18 +1707,16 @@
       this.lastRenderTs = ts;
       const w = this.width;
       const h = this.height;
-      const pal = paletteFor(this.theme);
+      const pal = paletteFor();
 
       ctx.clearRect(0, 0, w, h);
 
-      const railH = 12;
-      const waveTop = railH + 2;
-      // Lift bottom 30s tick ruler 3px higher inside the canvas so it clears `+ 04 QUEUE` cleanly.
-      const rulerH = 8;
-      const waveBottom = h - rulerH - 1;
+      const compact = h <= 32;
+      const waveTop = compact ? 7 : 13;
+      const waveBottom = h - (compact ? 4 : 8);
       const waveH = Math.max(12, waveBottom - waveTop);
       const unitPitch = BLOCK_H + BLOCK_GAP;
-      const maxBlocks = Math.max(4, Math.floor(waveH / unitPitch));
+      const maxBlocks = Math.max(4, Math.floor((waveH + 1) / unitPitch));
 
       const progress = this.duration > 0 ? clamp(this.currentTime / this.duration, 0, 1) : 0;
       const playX = progress * w;
@@ -1072,24 +1728,21 @@
       const outroX = Math.round(outroRatio * w) + 0.5;
 
       const pendingPulse = 0.5 + 0.5 * Math.sin((ts / 1400) * Math.PI * 2);
-      // Light mode uses #944b08 (CR >= 5.8:1 on #f6f5f0); Dark mode uses #e59a3c (CR ~8.5:1 on #101010).
-      const cueRgb = this.theme === 'light' ? pal.humanBright : pal.human;
-      const cueAlpha = cueState === 'ready' ? 1 : isSilent ? 0.92 : 0.88 + 0.12 * pendingPulse;
+      const cueRgb = pal.human; // #e59a3c
+      const cueAlpha = cueState === 'ready' ? 1 : isSilent ? 0.82 : 0.84 + 0.16 * pendingPulse;
 
-      const playedInk = rgba(pal.text, 0.94);
-      // High-visibility unplayed bars: #5c5c5c dark (>= 3.1:1) / #8e8a80 light (>= 3.2:1).
-      const unplayedInk = rgba(pal.unplayed, 1);
+      const playedInk = rgba(pal.text, 0.96); // Chalk #f3f3f3
+      const unplayedInk = rgba(pal.unplayed, 1); // #5c5c5c
       const hoverPreviewInk = rgba(pal.muted, 0.8);
-      const outroUnplayedInk = isSilent ? unplayedInk : rgba(cueRgb, this.theme === 'light' ? 0.52 : 0.42);
+      const outroUnplayedInk = isSilent ? rgba(cueRgb, 0.36) : rgba(cueRgb, 0.48);
 
       const hoverTarget = this.hoverRatio;
       const previewLo = hoverTarget !== null ? Math.min(progress, hoverTarget) : -1;
       const previewHi = hoverTarget !== null ? Math.max(progress, hoverTarget) : -1;
 
-      // Adaptive column count on narrow canvases (< 300px) so every bar stays >= 3.5px wide (crisp `==` dashes).
       const cols = w < 300 ? Math.max(36, Math.min(this.barCount, Math.floor(w / 5))) : this.barCount;
       const step = w / cols;
-      const barW = Math.max(3.5, Math.floor((step - 1.5) * 2) / 2);
+      const barW = Math.max(2, Math.floor((step - 1.5) * 2) / 2);
       const playedCols = this.duration > 0 ? clamp(Math.round(progress * cols), 0, cols) : 0;
 
       for (let i = 0; i < cols; i++) {
@@ -1110,7 +1763,7 @@
           amp = Math.max(amp, OUTRO_MIN_AMP);
         }
 
-        // Identical >= 2 stacked 2px slice floor (`==`) for BOTH played and unplayed bars (zero playhead dip).
+        // Strict >= 2 stacked 2px horizontal slice floor on BOTH played & unplayed bars
         const blocks = clamp(Math.round(amp * maxBlocks), 2, maxBlocks);
         let fill;
         if (played) {
@@ -1129,10 +1782,10 @@
         }
       }
 
-      // Whisper-subtle 30s tick ruler along the bottom baseline (`╵····╵`)
-      this._drawTickRuler(ctx, w, h, pal);
+      // 30s bottom ticks along subtle baseline
+      this._drawTickRuler(ctx, w, h, compact, pal);
 
-      // -15s outro zone (ONLY when duration > 15): 1px baseline + dashed `┊` + `-15s` top tag
+      // -15s outro marker (ONLY when duration > 15)
       let cueLabelShown = false;
       if (showCue) {
         const baseY = Math.round(waveBottom + 0.5) + 0.5;
@@ -1143,13 +1796,12 @@
         ctx.lineTo(w, baseY);
         ctx.stroke();
 
-        // Dashed vertical `┊` cue line
         ctx.save();
         ctx.strokeStyle = rgba(cueRgb, cueAlpha);
         ctx.lineWidth = 1;
         if (typeof ctx.setLineDash === 'function') ctx.setLineDash([2, 2]);
         ctx.beginPath();
-        ctx.moveTo(outroX, 11);
+        ctx.moveTo(outroX, compact ? 9 : 11);
         ctx.lineTo(outroX, baseY);
         ctx.stroke();
         ctx.restore();
@@ -1159,20 +1811,19 @@
         cueLabelShown = !this.dragging && (nearCue || (this.focused && this.hoverRatio === null));
 
         if (cueLabelShown) {
-          this._drawCueLabel(ctx, w, outroX, pal, cueRgb);
+          this._drawCueLabel(ctx, w, outroX, compact, pal, cueRgb);
         } else {
-          // Compact `-15s` mono engineering marker above the dashed cue line
-          ctx.font = `400 9.5px ${MONO_FONT}`;
+          ctx.font = `400 ${compact ? 8.5 : 9.5}px ${MONO_FONT}`;
           const tag = `-${Math.round(this.outroLeadSec)}s`;
           const tw = ctx.measureText(tag).width;
           const tx = clamp(outroX - tw / 2, 2, w - tw - 2);
           ctx.fillStyle = rgba(cueRgb, cueAlpha);
           ctx.textBaseline = 'middle';
-          ctx.fillText(tag, tx, 6);
+          ctx.fillText(tag, tx, compact ? 4.5 : 6);
         }
       }
 
-      // Hover / drag ghost line + bracketed `[MM:SS]` tooltip below bars (mutually exclusive with cue label)
+      // Hover / drag ghost line + bracketed [MM:SS] tooltip
       if (this.hoverRatio !== null && !cueLabelShown) {
         const hx = Math.round(this.hoverRatio * w) + 0.5;
         ctx.strokeStyle = rgba(pal.text, this.dragging ? 0.78 : 0.38);
@@ -1184,10 +1835,10 @@
 
         if (this.duration > 0) {
           const previewText = fmtTimeBracket(this.hoverRatio * this.duration);
-          ctx.font = `400 9.5px ${MONO_FONT}`;
+          ctx.font = `400 9px ${MONO_FONT}`;
           const tw = Math.ceil(ctx.measureText(previewText).width + 8);
           const bx = clamp(Math.round(hx - tw / 2), 1, w - tw - 1);
-          const byTop = h - 13;
+          const byTop = Math.max(1, h - 13);
           ctx.fillStyle = pal.bubbleBg;
           roundRectPath(ctx, bx, byTop, tw, 12, 2);
           ctx.fill();
@@ -1200,42 +1851,41 @@
         }
       }
 
-      // Razor-sharp 1px Chalk playhead + 5px square top cap, snapped to column gap boundary so it never slices a bar.
+      // Gap-snapped 1px Chalk playhead with 5x4 top cap
       if (this.duration > 0 || this.playing) {
         const snappedX = this.duration > 0 ? playedCols * step : playX;
         const cx = Math.round(clamp(snappedX, 2, w - 3));
         const flashing = ts < this.flashUntil;
         ctx.fillStyle = pal.cursor;
-        ctx.fillRect(cx, waveTop - 2, flashing ? 2 : 1, waveBottom - waveTop + 3);
-        const cap = flashing ? 6 : 5;
-        ctx.fillRect(cx - Math.floor(cap / 2), waveTop - 4, cap, cap);
+        ctx.fillRect(cx, waveTop - 1, flashing ? 2 : 1, waveBottom - waveTop + 2);
+        const capW = flashing ? 6 : 5;
+        const capH = flashing ? 5 : 4;
+        ctx.fillRect(cx - Math.floor(capW / 2), Math.max(1, waveTop - 3), capW, capH);
       }
     }
 
-    _drawTickRuler(ctx, w, h, pal) {
-      // Lifted 3px higher inside the canvas so the 30s ruler never crowds the `+ 04 QUEUE` seam below.
-      const y = h - 5;
-      ctx.fillStyle = rgba(pal.ghost, 0.58);
-      // Subtle dotted baseline
+    _drawTickRuler(ctx, w, h, compact, pal) {
+      const y = h - (compact ? 2 : 5);
+      ctx.fillStyle = rgba(pal.ghost, 0.55);
       const dotSpacing = 8;
       for (let x = 4; x < w - 2; x += dotSpacing) {
         ctx.fillRect(x, y, 1, 1);
       }
-      // 30s major ticks (`╵`) when track duration is known
       if (this.duration >= 30) {
-        ctx.fillStyle = rgba(pal.compass, 0.78);
+        ctx.fillStyle = rgba(pal.compass, 0.8);
         for (let sec = 30; sec < this.duration; sec += 30) {
           const tx = Math.round((sec / this.duration) * w);
           if (tx > 2 && tx < w - 2) {
-            ctx.fillRect(tx, y - 2, 1, 3);
+            ctx.fillRect(tx, y - (compact ? 1 : 2), 1, compact ? 2 : 3);
           }
         }
       }
     }
 
-    _drawCueLabel(ctx, w, outroX, pal, cueRgb) {
-      const cjkFont = `400 11px ${CJK_FONT}`;
-      const monoFont = `400 11px ${MONO_FONT}`;
+    _drawCueLabel(ctx, w, outroX, compact, pal, cueRgb) {
+      const sz = compact ? 9.5 : 11;
+      const cjkFont = `400 ${sz}px ${CJK_FONT}`;
+      const monoFont = `400 ${sz}px ${MONO_FONT}`;
       ctx.font = cjkFont;
       const textW = ctx.measureText(CUE_LABEL_TEXT).width;
       ctx.font = monoFont;
@@ -1247,34 +1897,24 @@
       ctx.textBaseline = 'middle';
       ctx.fillStyle = rgba(cueRgb, 1);
       ctx.font = cjkFont;
-      ctx.fillText(CUE_LABEL_TEXT, tx, 6.5);
+      ctx.fillText(CUE_LABEL_TEXT, tx, compact ? 5 : 6.5);
       ctx.font = monoFont;
-      ctx.fillText(CUE_LABEL_NUM, tx + textW + 2, 6.5);
+      ctx.fillText(CUE_LABEL_NUM, tx + textW + 2, compact ? 5 : 6.5);
     }
   }
 
   // =========================================================================
-  // 3. ASCII Character-Matrix Emotional Coordinate Pad (XY Touchpad)
+  // 3. Dark Obsidian Dynamic Emotional Coordinate Pad (XY Touchpad)
   // =========================================================================
-  const MOOD_GLOW_RADIUS = 0.28;
   const MOOD_KEY_STEP = 0.25;
   const HOLD_COMMIT_MS = 500;
   const HOLD_VISIBLE_MS = 120;
   const HOLD_MOVE_TOLERANCE_PX = 6;
   const DBLCLICK_GRACE_MS = 280;
-  const MOOD_TICK_PX = 12;
   const TRAIL_MAX_POINTS = 6;
   const TRAIL_FADE_MS = 600;
   const TRAIL_GLYPHS = ['+', '*', ':', '·', '·', '·'];
   const DEFAULT_ERROR_TEXT = '没调上 · 点此重试';
-
-  // Quadrants share unified Warm Amber; subtle density differentiation only (zero emerald).
-  const QUADRANT_DOT_STYLE = {
-    surge: { dense: true, sparse: false },
-    drive: { dense: false, sparse: false },
-    tipsy: { dense: false, sparse: false },
-    zen: { dense: false, sparse: true },
-  };
 
   class MoodXYPad {
     constructor(canvas, opts = {}) {
@@ -1283,6 +1923,7 @@
       const preview = opts.onPreview || opts.onChange;
       this.onPreview = typeof preview === 'function' ? preview : null;
       this.onCommit = typeof opts.onCommit === 'function' ? opts.onCommit : null;
+      this.moodQuads = normalizeMoodQuads(opts.moodQuads || null);
 
       this.x = 0; // [-1, 1] left=-1, right=+1
       this.y = 0; // [-1, 1] bottom=-1, top=+1
@@ -1303,8 +1944,8 @@
       this.trail = []; // [{ x, y, ts }] up to 6 recent drag points
       this.destroyed = false;
 
-      this.width = 280;
-      this.height = 112;
+      this.width = 312;
+      this.height = 106;
       this.dpr = 1;
       this.rafId = null;
 
@@ -1341,8 +1982,8 @@
     resize() {
       if (!this.canvas || !this.ctx) return;
       const rect = this.canvas.getBoundingClientRect();
-      const w = Math.max(120, Math.round(rect.width || this.canvas.clientWidth || 280));
-      const h = Math.max(76, Math.round(rect.height || this.canvas.clientHeight || 112));
+      const w = Math.max(120, Math.round(rect.width || this.canvas.clientWidth || 312));
+      const h = Math.max(76, Math.round(rect.height || this.canvas.clientHeight || 106));
       const dpr = getDpr();
       if (w !== this.width || h !== this.height || dpr !== this.dpr) {
         this.width = w;
@@ -1354,8 +1995,13 @@
       }
     }
 
-    setTheme(theme) {
-      this.theme = theme === 'light' ? 'light' : 'dark';
+    setMoodQuads(moodQuads) {
+      this.moodQuads = normalizeMoodQuads(moodQuads);
+      this.renderOnce(nowMs());
+    }
+
+    setTheme() {
+      this.theme = 'dark';
       this.renderOnce(nowMs());
     }
 
@@ -1402,11 +2048,11 @@
     }
 
     getMood() {
-      return describeMoodCoordClient(this.x, this.y);
+      return describeMoodCoordClient(this.x, this.y, this.moodQuads);
     }
 
     _emitPreview() {
-      if (this.onPreview) this.onPreview(describeMoodCoordClient(this.x, this.y));
+      if (this.onPreview) this.onPreview(describeMoodCoordClient(this.x, this.y, this.moodQuads));
     }
 
     _commit(mode) {
@@ -1414,7 +2060,7 @@
       this.dirty = false;
       this.error = null;
       if (this.canvas) this.canvas.style.cursor = '';
-      const mood = describeMoodCoordClient(this.x, this.y);
+      const mood = describeMoodCoordClient(this.x, this.y, this.moodQuads);
       if (this.onCommit) this.onCommit({ ...mood, mode: mode === 'now' ? 'now' : 'next' });
       this.renderOnce(nowMs());
     }
@@ -1452,23 +2098,31 @@
     }
 
     _layout(w = this.width, h = this.height) {
-      // Reserve clean outer label gutters and tighten tickY <= 7px on compact heights (<= 116px)
-      // so the bottom tick keeps >= 5px clear air above the `[ 深夜微醺 ]` badge on Mobile.
-      const compactH = h <= 116;
-      const labelGutter = compactH ? 25 : 23;
-      const maxTickY = compactH ? 7 : MOOD_TICK_PX;
-      const maxPadY = Math.max(labelGutter + 4, Math.floor((h - 32) / 2));
-      const desiredTick = Math.min(maxTickY, Math.max(4, Math.floor((h - labelGutter * 2 - 34) / 2)));
-      const padY = Math.max(labelGutter + 4, Math.min(maxPadY, labelGutter + desiredTick));
-      const padX = Math.min(26, Math.max(16, Math.round(w * 0.08)));
+      // Quadrant badges live cleanly outside .mood-pad-frame, so the entire canvas is a true
+      // linear coordinate plane with zero corner-badge collision or projection distortion.
+      const padX = 15;
+      const padY = 10;
+      const gridPadX = 14;
+      const gridPadY = 10;
       return {
-        labelGutter,
         padX,
         padY,
-        tickX: Math.min(MOOD_TICK_PX, Math.max(6, padX - 4)),
-        tickY: Math.min(maxTickY, Math.max(4, padY - labelGutter)),
         innerW: Math.max(40, w - padX * 2),
-        innerH: Math.max(30, h - padY * 2),
+        innerH: Math.max(28, h - padY * 2),
+        gridPadX,
+        gridPadY,
+        gridW: Math.max(40, w - gridPadX * 2),
+        gridH: Math.max(24, h - gridPadY * 2),
+      };
+    }
+
+    /**
+     * Keep visual (+) reticle (24x14) cleanly inside the canvas border with zero corner clipping.
+     */
+    _placeReticleAvoidingCorners(rawX, rawY, w, h) {
+      return {
+        x: clamp(rawX, 14, Math.max(14, w - 14)),
+        y: clamp(rawY, 9, Math.max(9, h - 9)),
       };
     }
 
@@ -1647,7 +2301,7 @@
           return;
         }
         if (!moved) return;
-        // Arrow keys only preview; nothing is committed until Enter or blur.
+        // Arrow keys preview only; commit happens on Enter / Shift+Enter / blur.
         e.preventDefault();
         e.stopPropagation();
         this.x = Math.round(this.x * 100) / 100;
@@ -1669,7 +2323,6 @@
       this.dispX += (this.x - this.dispX) * 0.26;
       this.dispY += (this.y - this.dispY) * 0.26;
 
-      // Prune expired drag trail points (> 600ms after release)
       if (this.trail.length) {
         const now = nowMs();
         this.trail = this.trail.filter((pt) => now - pt.ts < TRAIL_FADE_MS);
@@ -1723,28 +2376,28 @@
       if (!ctx) return;
       const w = this.width;
       const h = this.height;
-      const pal = paletteFor(this.theme);
+      const pal = paletteFor();
       const human = pal.human;
       ctx.clearRect(0, 0, w, h);
 
-      const { labelGutter, padX, padY, tickX, tickY, innerW, innerH } = this._layout(w, h);
-      const cols = Math.max(11, Math.round(innerW / 13));
-      const rows = Math.max(5, Math.round(innerH / 12));
-
-      const puckPx = padX + ((this.dispX + 1) / 2) * innerW;
-      const puckPy = padY + ((1 - this.dispY) / 2) * innerH;
+      const { padX, padY, innerW, innerH, gridPadX, gridPadY, gridW, gridH } = this._layout(w, h);
+      const rawPuckX = padX + ((this.dispX + 1) / 2) * innerW;
+      const rawPuckY = padY + ((1 - this.dispY) / 2) * innerH;
+      const placed = this._placeReticleAvoidingCorners(rawPuckX, rawPuckY, w, h);
+      const puckPx = placed.x;
+      const puckPy = placed.y;
       const busyPulse = this.busy ? 0.5 + 0.5 * Math.sin(ts * 0.009) : 0;
 
-      // 1) Crisp `─` / `│` center axes (raised #969288 on warm Light paper) + `┼` center origin glyph
-      const midX = Math.round(padX + innerW / 2) + 0.5;
-      const midY = Math.round(padY + innerH / 2) + 0.5;
-      ctx.strokeStyle = this.theme === 'light' ? 'rgba(150, 146, 136, 0.85)' : rgba(pal.lineStrong, 0.52);
+      // 1) Center hairline axes (rgba(71,71,71,0.72)) across symmetric grid box
+      const midX = Math.round(gridPadX + gridW / 2) + 0.5;
+      const midY = Math.round(gridPadY + gridH / 2) + 0.5;
+      ctx.strokeStyle = 'rgba(71, 71, 71, 0.72)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(padX, midY);
-      ctx.lineTo(w - padX, midY);
-      ctx.moveTo(midX, padY);
-      ctx.lineTo(midX, h - padY);
+      ctx.moveTo(gridPadX, midY);
+      ctx.lineTo(w - gridPadX, midY);
+      ctx.moveTo(midX, gridPadY);
+      ctx.lineTo(midX, h - gridPadY);
       ctx.stroke();
 
       let hoverPx = null;
@@ -1754,126 +2407,93 @@
         hoverPy = padY + ((1 - this.hover.y) / 2) * innerH;
       }
 
-      // 2) Monospace ASCII character grid (`·` distant -> `:` Compass Gold -> `+`/`*` Warm Amber)
-      ctx.font = `400 10px ${MONO_FONT}`;
+      // 2) Crisp 17x5 Maple Mono `·` grid with strictly isotropic Euclidean pixel-distance
+      // warm-amber `:` / `+` ripple around (+) (zero anisotropic aspect warp between X and Y).
+      const cols = 17;
+      const rows = 5;
+      ctx.font = `400 9px ${MONO_FONT}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
       for (let r = 0; r < rows; r++) {
-        const qy = 1 - (r / (rows - 1)) * 2;
-        const dy = padY + (r / (rows - 1)) * innerH;
+        const gy = gridPadY + (r / (rows - 1)) * gridH;
         for (let c = 0; c < cols; c++) {
-          const qx = (c / (cols - 1)) * 2 - 1;
-          const dx = padX + (c / (cols - 1)) * innerW;
+          const gx = gridPadX + (c / (cols - 1)) * gridW;
+          if (Math.abs(gx - puckPx) < 18 && Math.abs(gy - puckPy) < 12) continue;
+          const dPx = Math.hypot(gx - puckPx, gy - puckPy);
 
-          // Skip immediate reticle footprint so `(+)` / `[╬]` reads razor-sharp
-          if (Math.abs(dx - puckPx) < 11 && Math.abs(dy - puckPy) < 7) continue;
-
-          // Axis-normalized distance: true proportional ellipse, zero vertical banding.
-          const d = Math.hypot((dx - puckPx) / innerW, (dy - puckPy) / innerH);
-          let proximity = clamp(1 - d / MOOD_GLOW_RADIUS, 0, 1);
-          proximity *= proximity;
-
-          const quadrant = qx <= 0 ? (qy >= 0 ? 'surge' : 'tipsy') : qy >= 0 ? 'drive' : 'zen';
-          const style = QUADRANT_DOT_STYLE[quadrant];
-          if (style.sparse && proximity <= 0.06 && (r + c) % 2 === 1) continue;
-
-          let hoverBoost = 0;
-          if (hoverPx !== null) {
-            const dH = Math.hypot(dx - hoverPx, dy - hoverPy);
-            if (dH < 32) hoverBoost = (1 - dH / 32) * 0.35;
-          }
-
-          let glyph = '·';
-          const isLight = this.theme === 'light';
-          // Light mode ripple uses crisp #9a4e08 (alpha 0.58..0.95) for archival paper parity with Dark mode.
-          const lightRippleRgb = [154, 78, 8];
-          if (proximity > 0.45) {
-            glyph = style.dense ? '#' : '*';
-            ctx.fillStyle = isLight
-              ? rgba(lightRippleRgb, clamp(0.84 + proximity * 0.11 + busyPulse * 0.05, 0.84, 0.95))
-              : rgba(human, clamp(0.5 + proximity * 0.45 + busyPulse * 0.12, 0.5, 0.96));
-          } else if (proximity > 0.18) {
-            glyph = '+';
-            ctx.fillStyle = isLight
-              ? rgba(lightRippleRgb, clamp(0.70 + proximity * 0.25, 0.70, 0.92))
-              : rgba(human, clamp(0.28 + proximity * 0.65, 0.28, 0.85));
-          } else if (proximity > 0.05) {
-            glyph = ':';
-            ctx.fillStyle = isLight
-              ? rgba(lightRippleRgb, clamp(0.58 + proximity * 0.32 + hoverBoost * 0.15, 0.58, 0.86))
-              : rgba(pal.compass, clamp(0.42 + proximity * 0.8 + hoverBoost * 0.3, 0.4, 0.85));
+          if (dPx <= 28) {
+            const alpha = clamp(0.84 + busyPulse * 0.14, 0.8, 0.98);
+            ctx.fillStyle = rgba(human, alpha);
+            ctx.fillText('+', gx, gy);
+          } else if (dPx <= 48) {
+            ctx.fillStyle = rgba(human, 0.78);
+            ctx.fillText(':', gx, gy);
           } else {
-            ctx.fillStyle = rgba(pal.ghost, clamp(0.55 + hoverBoost * 0.4, 0.5, 0.92));
+            let hoverBoost = 0;
+            if (hoverPx !== null) {
+              const dH = Math.hypot(gx - hoverPx, gy - hoverPy);
+              if (dH < 28) hoverBoost = (1 - dH / 28) * 0.35;
+            }
+            ctx.fillStyle =
+              hoverBoost > 0.04
+                ? rgba(pal.compass, clamp(0.55 + hoverBoost * 0.4, 0.55, 0.9))
+                : 'rgba(92, 92, 92, 0.58)';
+            ctx.fillText('·', gx, gy);
           }
-          ctx.fillText(glyph, dx, dy);
         }
       }
 
-      // Origin `┼` glyph
-      if (Math.abs(midX - puckPx) > 10 || Math.abs(midY - puckPy) > 7) {
-        ctx.fillStyle = rgba(pal.compass, 0.72);
-        ctx.fillText('┼', midX, midY);
-      }
-
-      // 3) Active Warm Amber outer edge ticks tracking puck position (strictly inside y ∈ [labelGutter, h - labelGutter])
-      // Note: No grey vertical end-caps (`├`/`┤`) on horizontal axis tips, so amber projection ticks never collide into a `┴` tangle.
-      const tx = Math.round(puckPx) + 0.5;
-      const ty = Math.round(puckPy) + 0.5;
-      const topStart = Math.max(labelGutter, padY - 1 - tickY);
-      const topEnd = Math.max(topStart, padY - 1);
-      const botStart = Math.min(h - labelGutter, h - padY + 1);
-      const botEnd = Math.min(h - labelGutter, h - padY + 1 + tickY);
-
-      if (Math.abs(tx - midX) > 6) {
-        ctx.font = `400 9px ${MONO_FONT}`;
-        ctx.fillStyle = rgba(pal.compass, 0.72);
-        const topTickGlyphY = Math.max(labelGutter + 3, padY - 5);
-        const botTickGlyphY = Math.min(h - labelGutter - 3, h - padY + 5);
-        ctx.fillText('┬', midX, topTickGlyphY);
-        ctx.fillText('┴', midX, botTickGlyphY);
-      }
-
-      ctx.strokeStyle = rgba(human, 0.88);
+      // 3) Strictly symmetric 4-edge outer amber axis ticks tracking exact (puckPx, puckPy)
+      // across the entire [-1, +1] coordinate plane (zero corner badges inside the canvas).
+      const tickX = Math.round(clamp(puckPx, 8, Math.max(8, w - 8))) + 0.5;
+      const tickY = Math.round(clamp(puckPy, 6, Math.max(6, h - 6))) + 0.5;
+      const topTickBlocked = puckPy - 7 <= 5;
+      const botTickBlocked = puckPy + 7 >= h - 5;
+      ctx.strokeStyle = '#e59a3c';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      if (topEnd > topStart) {
-        ctx.moveTo(tx, topStart);
-        ctx.lineTo(tx, topEnd);
+      ctx.moveTo(1, tickY);
+      ctx.lineTo(5, tickY);
+      ctx.moveTo(w - 5, tickY);
+      ctx.lineTo(w - 1, tickY);
+      if (!topTickBlocked) {
+        ctx.moveTo(tickX, 1);
+        ctx.lineTo(tickX, 5);
       }
-      if (botEnd > botStart) {
-        ctx.moveTo(tx, botStart);
-        ctx.lineTo(tx, botEnd);
+      if (!botTickBlocked) {
+        ctx.moveTo(tickX, h - 5);
+        ctx.lineTo(tickX, h - 1);
       }
-      ctx.moveTo(Math.max(2, padX - 1 - tickX), ty);
-      ctx.lineTo(padX - 1, ty);
-      ctx.moveTo(w - padX + 1, ty);
-      ctx.lineTo(Math.min(w - 2, w - padX + 1 + tickX), ty);
       ctx.stroke();
 
       // 4) 6-point fading character trail (`+ * : · · ·`) during drag & 600ms after release
       if (this.trail.length) {
         const now = nowMs();
-        ctx.font = `400 10px ${MONO_FONT}`;
+        ctx.font = `400 9.5px ${MONO_FONT}`;
         for (let i = 0; i < this.trail.length; i++) {
           const pt = this.trail[i];
           const age = now - pt.ts;
           if (age >= TRAIL_FADE_MS) continue;
           const fade = (1 - age / TRAIL_FADE_MS) * (1 - i / (TRAIL_MAX_POINTS + 1));
-          const pxTrail = padX + ((pt.x + 1) / 2) * innerW;
-          const pyTrail = padY + ((1 - pt.y) / 2) * innerH;
-          if (Math.abs(pxTrail - puckPx) < 9 && Math.abs(pyTrail - puckPy) < 6) continue;
+          const trPlaced = this._placeReticleAvoidingCorners(
+            padX + ((pt.x + 1) / 2) * innerW,
+            padY + ((1 - pt.y) / 2) * innerH,
+            w,
+            h
+          );
+          if (Math.abs(trPlaced.x - puckPx) < 18 && Math.abs(trPlaced.y - puckPy) < 12) continue;
           ctx.fillStyle = rgba(human, clamp(fade * 0.85, 0.08, 0.85));
-          ctx.fillText(TRAIL_GLYPHS[i] || '·', pxTrail, pyTrail);
+          ctx.fillText(TRAIL_GLYPHS[i] || '·', trPlaced.x, trPlaced.y);
         }
       }
 
-      // 5) Busy expanding rectangular hairline frame (no circular rings)
+      // 5) Busy expanding rectangular hairline frame
       if (this.busy) {
         const ringProg = (ts * 0.0014) % 1;
         const bw = 20 + ringProg * 22;
         const bh = 14 + ringProg * 14;
-        ctx.strokeStyle = rgba(human, (1 - ringProg) * 0.7);
+        ctx.strokeStyle = rgba(human, (1 - ringProg) * 0.72);
         ctx.lineWidth = 1;
         ctx.strokeRect(
           Math.round(puckPx - bw / 2) + 0.5,
@@ -1904,12 +2524,16 @@
         );
       }
 
-      // 7) Crisp Warm Amber `(+)` / `[╬]` ASCII reticle with soft solid backing
-      const puckRgb = this.theme === 'light' ? human : pal.humanBright;
-      ctx.fillStyle = rgba(human, this.theme === 'light' ? 0.13 : 0.16);
-      ctx.fillRect(Math.round(puckPx - 11), Math.round(puckPy - 6.5), 22, 13);
-      ctx.font = `500 10.5px ${MONO_FONT}`;
-      ctx.fillStyle = rgba(puckRgb, 1);
+      // 7) Brightened draggable warm-amber (+) reticle (#f8c97d + crisp hairline ring; [╬] while dragging)
+      const rx = Math.round(puckPx - 12);
+      const ry = Math.round(puckPy - 7);
+      ctx.fillStyle = this.dragging ? 'rgba(248, 201, 125, 0.26)' : 'rgba(242, 183, 101, 0.20)';
+      ctx.fillRect(rx, ry, 24, 14);
+      ctx.strokeStyle = this.dragging ? 'rgba(248, 201, 125, 0.96)' : 'rgba(248, 201, 125, 0.78)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(rx + 0.5, ry + 0.5, 23, 13);
+      ctx.font = `500 10px ${MONO_FONT}`;
+      ctx.fillStyle = this.dragging ? '#ffe0a3' : '#f8c97d';
       ctx.fillText(this.dragging ? '[╬]' : '(+)', puckPx, puckPy + 0.5);
 
       ctx.textAlign = 'start';
@@ -1922,7 +2546,7 @@
         return;
       }
       const text = this.error.message || DEFAULT_ERROR_TEXT;
-      ctx.font = `400 11px ${CJK_FONT}`;
+      ctx.font = `400 10.5px ${CJK_FONT}`;
       const pw = Math.min(w - 8, ctx.measureText(text).width + 18);
       const ph = 20;
       const px = Math.round((w - pw) / 2) + 0.5;
@@ -1944,6 +2568,8 @@
   }
 
   const exportsObj = {
+    DEFAULT_MOOD_QUADS,
+    normalizeMoodQuads,
     describeMoodCoordClient,
     DotMatrixCoverEngine,
     WaveformScrubber,
