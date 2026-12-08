@@ -6,9 +6,9 @@
  *    with optional ~52% desaturated film tint, unified compact Mini renderer,
  *    and < 1% all-day CPU offscreen bitmap caching (0 rAF when idle/paused/hidden).
  * 2. WaveformScrubber: Dark Obsidian stacked 2px horizontal micro-block scrubber
- *    with >= 2 slice floor on both played & unplayed bars, Chalk/Ghost/Amber palette,
- *    gap-snapped 1px playhead + 5x4 top cap, [MM:SS] preview tooltip, -15s outro cue,
- *    30s bottom ticks, pointerup-only onSeek(sec), 6px cue snap, and keyboard nav.
+ *    with >= 2 slice floor on both played & unplayed bars, pure monochrome Chalk/Ghost palette,
+ *    gap-snapped 1px playhead + 5x4 top cap, [MM:SS] preview tooltip, 30s bottom ticks,
+ *    pointerup-only onSeek(sec), and keyboard nav.
  * 3. MoodXYPad & describeMoodCoordClient: Dynamic per-user 4-corner mood quads
  *    with universal open-source fallbacks, 17x5 Maple Mono grid, hairline center axes,
  *    warm-amber :/+ ripple around (+) pill, outer amber edge ticks strictly clear of
@@ -1342,22 +1342,11 @@
   // =========================================================================
   // 2. Dark Obsidian Stacked 2px Micro-Block Waveform Scrubber
   // =========================================================================
-  const CUE_LABEL_TEXT = '主播串场 · 尾奏';
-  const CUE_LABEL_NUM = '15秒';
   const CALM_BAR_AMP = 0.28;
-  const OUTRO_MIN_AMP = 0.35;
-  const SNAP_PX = 6;
   const KEY_SEEK_SEC = 5;
   const FLASH_MS = 150;
   const BLOCK_H = 2;
   const BLOCK_GAP = 1;
-
-  function normalizeCueState(state) {
-    const s = String(state || '').toLowerCase();
-    if (s === 'ready') return 'ready';
-    if (s === 'silent' || s === 'silence') return 'silent';
-    return 'pending';
-  }
 
   class WaveformScrubber {
     constructor(canvas, opts = {}) {
@@ -1375,11 +1364,6 @@
       this.playing = false;
       this.speaking = false;
       this.theme = 'dark';
-      this.autoDj = true;
-      this.cueOff = false;
-      this.cueState = 'pending'; // 'ready' | 'pending' | 'silent'
-      this.outroLeadSec = 15;
-      this.hostName = '';
 
       this.hoverRatio = null;
       this.dragRatio = null;
@@ -1388,35 +1372,25 @@
       this.flashUntil = 0;
       this.flashTimer = null;
       this.lastRenderTs = 0;
-      this.pulseRaf = null;
-      this.lastPulseTs = 0;
       this.destroyed = false;
 
       this.width = 420;
       this.height = 28;
       this.dpr = 1;
 
-      this._onPulseFrame = this._onPulseFrame.bind(this);
-      this._onVisibility = () => this._syncPulse();
-
       if (this.canvas) {
         this._bindPointer();
-      }
-      if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', this._onVisibility);
       }
       if (typeof ResizeObserver !== 'undefined' && this.canvas) {
         this._ro = new ResizeObserver(() => {
           this.resize();
           this.render();
-          this._syncPulse();
         });
         this._ro.observe(this.canvas);
       }
 
       this.resize();
       this.render();
-      this._syncPulse();
     }
 
     _allocMeasured() {
@@ -1482,23 +1456,9 @@
       return clamp(0.18 + (0.6 * peak + 0.4 * avg) * 0.82, 0.18, 1);
     }
 
-    setCueState(state) {
-      this.cueState = normalizeCueState(state);
-      this.render();
-      this._syncPulse();
-    }
+    setCueState() {}
 
-    /** Backward-compatible alias of setCueState ('silence' / 'off' also accepted). */
-    setOutroState(state) {
-      if (String(state) === 'off') {
-        this.cueOff = true;
-        this.render();
-        this._syncPulse();
-        return;
-      }
-      this.cueOff = false;
-      this.setCueState(state);
-    }
+    setOutroState() {}
 
     setState(patch = {}) {
       if (patch.currentTime !== undefined) this.currentTime = Math.max(0, Number(patch.currentTime) || 0);
@@ -1506,43 +1466,12 @@
       if (patch.playing !== undefined) this.playing = Boolean(patch.playing);
       if (patch.speaking !== undefined) this.speaking = Boolean(patch.speaking);
       if (patch.theme !== undefined) this.theme = 'dark';
-      if (patch.autoDj !== undefined) this.autoDj = Boolean(patch.autoDj);
-      if (patch.outroLeadSec !== undefined) this.outroLeadSec = Math.max(5, Number(patch.outroLeadSec) || 15);
-      if (patch.hostName !== undefined) this.hostName = String(patch.hostName || '');
-      if (patch.bridgeState !== undefined) {
-        this.cueOff = String(patch.bridgeState) === 'off';
-        if (!this.cueOff) this.cueState = normalizeCueState(patch.bridgeState);
-      }
-      if (patch.cueState !== undefined) this.cueState = normalizeCueState(patch.cueState);
 
       if (this.canvas) {
         const pct = this.duration > 0 ? Math.round((this.currentTime / this.duration) * 100) : 0;
         this.canvas.setAttribute('aria-valuenow', String(pct));
       }
       this.render();
-      this._syncPulse();
-    }
-
-    _cueVisible() {
-      const lead = Math.max(15, this.outroLeadSec || 15);
-      return this.autoDj && !this.cueOff && this.duration > lead;
-    }
-
-    _hasKnownDur() {
-      const lead = Math.max(15, this.outroLeadSec || 15);
-      return this.duration > lead;
-    }
-
-    _outroRatio() {
-      return this._hasKnownDur()
-        ? clamp((this.duration - this.outroLeadSec) / this.duration, 0.55, 0.96)
-        : 0.86;
-    }
-
-    _snapRatio(ratio) {
-      if (!this._cueVisible() || !this._hasKnownDur()) return ratio;
-      const cueRatio = this._outroRatio();
-      return Math.abs(ratio - cueRatio) * this.width <= SNAP_PX ? cueRatio : ratio;
     }
 
     _ratioFromEvent(e) {
@@ -1567,16 +1496,9 @@
 
     destroy() {
       this.destroyed = true;
-      if (this.pulseRaf) {
-        cancelAnimationFrame(this.pulseRaf);
-        this.pulseRaf = null;
-      }
       if (this.flashTimer) {
         clearTimeout(this.flashTimer);
         this.flashTimer = null;
-      }
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', this._onVisibility);
       }
       if (this._ro) {
         this._ro.disconnect();
@@ -1592,7 +1514,7 @@
         try {
           c.setPointerCapture(e.pointerId);
         } catch {}
-        this.dragRatio = this._snapRatio(this._ratioFromEvent(e));
+        this.dragRatio = this._ratioFromEvent(e);
         this.hoverRatio = this.dragRatio;
         if (this.onScrubPreview && this.duration > 0) {
           this.onScrubPreview(this.dragRatio * this.duration, { dragging: true });
@@ -1604,7 +1526,7 @@
         const ratio = this._ratioFromEvent(e);
         if (this.dragging) {
           // Ghost line + time bubble only: the real seek waits for pointerup.
-          this.dragRatio = this._snapRatio(ratio);
+          this.dragRatio = ratio;
           this.hoverRatio = this.dragRatio;
         } else {
           this.hoverRatio = ratio;
@@ -1674,33 +1596,6 @@
       });
     }
 
-    _syncPulse() {
-      const need =
-        !this.destroyed &&
-        this.playing &&
-        this._cueVisible() &&
-        this.cueState === 'pending' &&
-        !isDocHidden() &&
-        !detectReducedMotion() &&
-        this.canvas &&
-        isElementVisible(this.canvas);
-      if (need && !this.pulseRaf) {
-        this.pulseRaf = requestAnimationFrame(this._onPulseFrame);
-      } else if (!need && this.pulseRaf) {
-        cancelAnimationFrame(this.pulseRaf);
-        this.pulseRaf = null;
-      }
-    }
-
-    _onPulseFrame(ts) {
-      this.pulseRaf = null;
-      if (ts - this.lastPulseTs >= 55) {
-        this.lastPulseTs = ts;
-        this.render(ts);
-      }
-      this._syncPulse();
-    }
-
     render(ts = nowMs()) {
       const ctx = this.ctx;
       if (!ctx) return;
@@ -1712,29 +1607,17 @@
       ctx.clearRect(0, 0, w, h);
 
       const compact = h <= 32;
-      const waveTop = compact ? 7 : 13;
       const waveBottom = h - (compact ? 4 : 8);
-      const waveH = Math.max(12, waveBottom - waveTop);
       const unitPitch = BLOCK_H + BLOCK_GAP;
-      const maxBlocks = Math.max(4, Math.floor((waveH + 1) / unitPitch));
+      // Sleek, compact symmetric envelope: 2 base slices (5px) up to 3 subtle reactive slices (8px)
+      const maxBlocks = 3;
+      const waveTop = waveBottom - maxBlocks * unitPitch;
 
       const progress = this.duration > 0 ? clamp(this.currentTime / this.duration, 0, 1) : 0;
-      const playX = progress * w;
-
-      const showCue = this._cueVisible();
-      const cueState = this.cueState;
-      const isSilent = cueState === 'silent';
-      const outroRatio = this._outroRatio();
-      const outroX = Math.round(outroRatio * w) + 0.5;
-
-      const pendingPulse = 0.5 + 0.5 * Math.sin((ts / 1400) * Math.PI * 2);
-      const cueRgb = pal.human; // #e59a3c
-      const cueAlpha = cueState === 'ready' ? 1 : isSilent ? 0.82 : 0.84 + 0.16 * pendingPulse;
 
       const playedInk = rgba(pal.text, 0.96); // Chalk #f3f3f3
       const unplayedInk = rgba(pal.unplayed, 1); // #5c5c5c
       const hoverPreviewInk = rgba(pal.muted, 0.8);
-      const outroUnplayedInk = isSilent ? rgba(cueRgb, 0.36) : rgba(cueRgb, 0.48);
 
       const hoverTarget = this.hoverRatio;
       const previewLo = hoverTarget !== null ? Math.min(progress, hoverTarget) : -1;
@@ -1745,11 +1628,15 @@
       const barW = Math.max(2, Math.floor((step - 1.5) * 2) / 2);
       const playedCols = this.duration > 0 ? clamp(Math.round(progress * cols), 0, cols) : 0;
 
+      const snappedX = this.duration > 0 ? playedCols * step : 1;
+      const cx = Math.round(clamp(snappedX, 1, w - 3));
+
       for (let i = 0; i < cols; i++) {
         const bx = i * step + (step - barW) / 2;
+        // Preserve a crisp 2px breathing gap on both sides of the fixed playhead cursor
+        if (bx + barW > cx - 2 && bx < cx + 4) continue;
         const ratio = (i + 0.5) / cols;
         const played = this.duration > 0 && i < playedCols;
-        const inOutro = showCue && ratio >= outroRatio;
         const inHoverPreview =
           hoverTarget !== null && !played && this.duration > 0 && ratio >= previewLo && ratio <= previewHi;
 
@@ -1758,73 +1645,20 @@
           const bucketIdx = Math.min(this.barCount - 1, Math.floor(ratio * this.barCount));
           const measured = this._measuredAmp(bucketIdx);
           if (measured >= 0) amp = measured;
-          else if (inOutro) amp = Math.max(amp, OUTRO_MIN_AMP);
-        } else if (inOutro) {
-          amp = Math.max(amp, OUTRO_MIN_AMP);
         }
 
-        // Strict >= 2 stacked 2px horizontal slice floor on BOTH played & unplayed bars
-        const blocks = clamp(Math.round(amp * maxBlocks), 2, maxBlocks);
-        let fill;
-        if (played) {
-          fill = inOutro && !isSilent ? rgba(cueRgb, 0.96) : playedInk;
-        } else if (inHoverPreview) {
-          fill = inOutro && !isSilent ? rgba(cueRgb, 0.68) : hoverPreviewInk;
-        } else {
-          fill = inOutro ? outroUnplayedInk : unplayedInk;
-        }
+        const blocks = played ? clamp(Math.round(2 + amp * (maxBlocks - 2)), 2, maxBlocks) : 2;
+        const fill = played ? playedInk : inHoverPreview ? hoverPreviewInk : unplayedInk;
 
         ctx.fillStyle = fill;
         for (let b = 0; b < blocks; b++) {
           const by = waveBottom - (b + 1) * unitPitch + BLOCK_GAP;
-          if (by < waveTop) break;
           ctx.fillRect(bx, by, barW, BLOCK_H);
         }
       }
 
-      // 30s bottom ticks along subtle baseline
-      this._drawTickRuler(ctx, w, h, compact, pal);
-
-      // -15s outro marker (ONLY when duration > 15)
-      let cueLabelShown = false;
-      if (showCue) {
-        const baseY = Math.round(waveBottom + 0.5) + 0.5;
-        ctx.strokeStyle = rgba(cueRgb, isSilent ? 0.5 : 0.85);
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(outroX, baseY);
-        ctx.lineTo(w, baseY);
-        ctx.stroke();
-
-        ctx.save();
-        ctx.strokeStyle = rgba(cueRgb, cueAlpha);
-        ctx.lineWidth = 1;
-        if (typeof ctx.setLineDash === 'function') ctx.setLineDash([2, 2]);
-        ctx.beginPath();
-        ctx.moveTo(outroX, compact ? 9 : 11);
-        ctx.lineTo(outroX, baseY);
-        ctx.stroke();
-        ctx.restore();
-
-        const nearCue =
-          this.hoverRatio !== null && !this.dragging && Math.abs(this.hoverRatio * w - outroX) <= 14;
-        cueLabelShown = !this.dragging && (nearCue || (this.focused && this.hoverRatio === null));
-
-        if (cueLabelShown) {
-          this._drawCueLabel(ctx, w, outroX, compact, pal, cueRgb);
-        } else {
-          ctx.font = `400 ${compact ? 8.5 : 9.5}px ${MONO_FONT}`;
-          const tag = `-${Math.round(this.outroLeadSec)}s`;
-          const tw = ctx.measureText(tag).width;
-          const tx = clamp(outroX - tw / 2, 2, w - tw - 2);
-          ctx.fillStyle = rgba(cueRgb, cueAlpha);
-          ctx.textBaseline = 'middle';
-          ctx.fillText(tag, tx, compact ? 4.5 : 6);
-        }
-      }
-
       // Hover / drag ghost line + bracketed [MM:SS] tooltip
-      if (this.hoverRatio !== null && !cueLabelShown) {
+      if (this.hoverRatio !== null) {
         const hx = Math.round(this.hoverRatio * w) + 0.5;
         ctx.strokeStyle = rgba(pal.text, this.dragging ? 0.78 : 0.38);
         ctx.lineWidth = 1;
@@ -1838,7 +1672,7 @@
           ctx.font = `400 9px ${MONO_FONT}`;
           const tw = Math.ceil(ctx.measureText(previewText).width + 8);
           const bx = clamp(Math.round(hx - tw / 2), 1, w - tw - 1);
-          const byTop = Math.max(1, h - 13);
+          const byTop = Math.max(1, waveTop - 13);
           ctx.fillStyle = pal.bubbleBg;
           roundRectPath(ctx, bx, byTop, tw, 12, 2);
           ctx.fill();
@@ -1851,55 +1685,15 @@
         }
       }
 
-      // Gap-snapped 1px Chalk playhead with 5x4 top cap
-      if (this.duration > 0 || this.playing) {
-        const snappedX = this.duration > 0 ? playedCols * step : playX;
-        const cx = Math.round(clamp(snappedX, 2, w - 3));
+      // Fixed-height (9px) vertically centered monochrome Chalk playhead cursor (zero height jitter, visible at 00:00)
+      {
         const flashing = ts < this.flashUntil;
+        const baseTrackMidY = waveBottom - 2.5;
+        const cursorH = 9;
+        const cursorTop = Math.round(baseTrackMidY - cursorH / 2);
         ctx.fillStyle = pal.cursor;
-        ctx.fillRect(cx, waveTop - 1, flashing ? 2 : 1, waveBottom - waveTop + 2);
-        const capW = flashing ? 6 : 5;
-        const capH = flashing ? 5 : 4;
-        ctx.fillRect(cx - Math.floor(capW / 2), Math.max(1, waveTop - 3), capW, capH);
+        ctx.fillRect(cx, cursorTop, flashing ? 3 : 2, cursorH);
       }
-    }
-
-    _drawTickRuler(ctx, w, h, compact, pal) {
-      const y = h - (compact ? 2 : 5);
-      ctx.fillStyle = rgba(pal.ghost, 0.55);
-      const dotSpacing = 8;
-      for (let x = 4; x < w - 2; x += dotSpacing) {
-        ctx.fillRect(x, y, 1, 1);
-      }
-      if (this.duration >= 30) {
-        ctx.fillStyle = rgba(pal.compass, 0.8);
-        for (let sec = 30; sec < this.duration; sec += 30) {
-          const tx = Math.round((sec / this.duration) * w);
-          if (tx > 2 && tx < w - 2) {
-            ctx.fillRect(tx, y - (compact ? 1 : 2), 1, compact ? 2 : 3);
-          }
-        }
-      }
-    }
-
-    _drawCueLabel(ctx, w, outroX, compact, pal, cueRgb) {
-      const sz = compact ? 9.5 : 11;
-      const cjkFont = `400 ${sz}px ${CJK_FONT}`;
-      const monoFont = `400 ${sz}px ${MONO_FONT}`;
-      ctx.font = cjkFont;
-      const textW = ctx.measureText(CUE_LABEL_TEXT).width;
-      ctx.font = monoFont;
-      const numW = ctx.measureText(CUE_LABEL_NUM).width;
-      const totalW = textW + 2 + numW;
-      const alignRight = outroX + 8 + totalW > w - 2;
-      const tx = alignRight ? Math.max(2, outroX - 8 - totalW) : outroX + 8;
-
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = rgba(cueRgb, 1);
-      ctx.font = cjkFont;
-      ctx.fillText(CUE_LABEL_TEXT, tx, compact ? 5 : 6.5);
-      ctx.font = monoFont;
-      ctx.fillText(CUE_LABEL_NUM, tx + textW + 2, compact ? 5 : 6.5);
     }
   }
 

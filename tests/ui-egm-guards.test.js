@@ -834,6 +834,66 @@ async function runEgmGuards() {
     );
   });
 
+  // WEATHER-MOTION-01: WeatherFxEngine animates smoothly (never frozen by OS reduced-motion when enabled) & WaveformScrubber omits yellow outro cue
+  await test('WEATHER-MOTION-01: WeatherFxEngine animates fog/rain smoothly when enabled & WaveformScrubber has no yellow outro cue', () => {
+    const WeatherFxEngine = require(path.join(ROOT, 'public/weather-fx.js'));
+    const noopCtx = {
+      setTransform() {},
+      clearRect() {},
+      fillText() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      rect() {},
+      roundRect() {},
+      fill() {},
+    };
+    const fakeCanvas = {
+      width: 540,
+      height: 690,
+      clientWidth: 540,
+      clientHeight: 690,
+      getContext: () => noopCtx,
+      getBoundingClientRect: () => ({ width: 540, height: 690 }),
+    };
+    const prevRaf = global.requestAnimationFrame;
+    const prevCancel = global.cancelAnimationFrame;
+    let rafCount = 0;
+    global.requestAnimationFrame = () => ++rafCount;
+    global.cancelAnimationFrame = () => {};
+    try {
+      const fx = new WeatherFxEngine(fakeCanvas);
+      fx.setWeather('fog');
+      fx.setReducedMotion(true);
+      assert.strictEqual(
+        fx._shouldAnimate(),
+        true,
+        'WeatherFxEngine must keep animating when explicitly enabled even if OS reduced-motion is set'
+      );
+      assert.ok(fx.particles.length >= 10, 'Fog mode must seed visible drifting mist ribbons');
+      const startXs = fx.particles.map((p) => p.x);
+      for (let i = 1; i <= 15; i++) {
+        fx._drawFrame(0.05, i * 50);
+      }
+      const movedCount = fx.particles.filter((p, idx) => Math.abs(p.x - startXs[idx]) >= 6).length;
+      assert.ok(
+        movedCount >= Math.floor(fx.particles.length * 0.8),
+        `Expected >= 80% of fog ribbons to drift steadily, only ${movedCount}/${fx.particles.length} moved`
+      );
+      fx.setWeather('off');
+      assert.strictEqual(fx._shouldAnimate(), false, 'WeatherFxEngine must stop animating when set to off');
+      fx.destroy();
+    } finally {
+      global.requestAnimationFrame = prevRaf;
+      global.cancelAnimationFrame = prevCancel;
+    }
+
+    assert.ok(
+      !/主播串场|OUTRO_MIN_AMP|_drawCueLabel|outroUnplayedInk/.test(hardwareWidgetsJs),
+      'WaveformScrubber must not render the removed yellow outro cue marker'
+    );
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }

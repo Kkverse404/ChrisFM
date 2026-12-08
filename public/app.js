@@ -331,38 +331,8 @@ const moodPad =
       })
     : null;
 
-function getCurrentBridgeStatus() {
-  if (appState.settings.autoDj === false) {
-    return { bridgeState: 'off', hostName: '' };
-  }
-  const curTrack = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
-  const nextTrack =
-    appState.currentIndex >= 0 && appState.currentIndex + 1 < appState.queue.length
-      ? appState.queue[appState.currentIndex + 1]
-      : null;
-  if (!curTrack || !nextTrack) {
-    return { bridgeState: 'pending', hostName: '' };
-  }
-  const key = `${curTrack.id}->${nextTrack.id}`;
-  const bridge = appState.bridges[key];
-  if (!bridge) {
-    return { bridgeState: 'pending', hostName: '' };
-  }
-  const isSilence =
-    bridge.segmentType === 'silence' ||
-    (!(bridge.parts && bridge.parts.length) && !String(bridge.say || '').trim());
-  if (isSilence) {
-    return { bridgeState: 'silence', hostName: '' };
-  }
-  return { bridgeState: 'ready', hostName: bridge.hostName || '' };
-}
-
-const CUE_STATE_BY_BRIDGE = { ready: 'ready', pending: 'pending', silence: 'silent', off: 'silent' };
-
 function syncWaveformUI() {
   if (!waveformScrubber) return;
-  const { bridgeState, hostName } = getCurrentBridgeStatus();
-  waveformScrubber.setCueState?.(CUE_STATE_BY_BRIDGE[bridgeState] || 'pending');
   const musicPlaying = !musicAudio.paused && !musicAudio.ended && Boolean(musicAudio.src);
   waveformScrubber.setState({
     currentTime: Number.isFinite(musicAudio.currentTime) ? musicAudio.currentTime : 0,
@@ -370,10 +340,6 @@ function syncWaveformUI() {
     playing: musicPlaying,
     speaking: isAnyVoicePlaying(),
     theme: 'dark',
-    autoDj: appState.settings.autoDj !== false,
-    outroLeadSec: SEGUE_LEAD_S,
-    bridgeState,
-    hostName,
   });
 }
 
@@ -1751,20 +1717,10 @@ function syncWeatherGeometry() {
     .filter((y) => y > 20);
   weatherFx.setSeamYs?.(seamYs);
 
-  const maskPad = 8;
+  const maskPad = 3;
   const maskTargets = [
     $('heroLyricsList'),
     appState.settings.heroLayout === 'center' ? $('heroCenterBar') : null,
-    chassisEl.querySelector('.clock-bay'),
-    $('asciiBoxClock'),
-    $('moodPadStage'),
-    chassisEl.querySelector('.mood-pad-bay .bay-head'),
-    $('moodPadCaption'),
-    chassisEl.querySelector('.deck-row'),
-    chassisEl.querySelector('.scrub-row'),
-    $('queueStripBtn'),
-    isQueueDrawerOpen() ? $('queueDrawer') : null,
-    chassisEl.querySelector('.live-strip-header'),
     $('liveStripTicker'),
     appState.historyOpen ? $('chatMessages') : null,
   ];
@@ -1795,7 +1751,6 @@ function syncWeatherFx() {
   const intensity = clampWeatherIntensity(appState.settings.weatherIntensity);
   appState.settings.weatherIntensity = intensity;
 
-  weatherFx.setReducedMotion?.(prefersReducedMotion());
   weatherFx.setIntensity?.(intensity);
   weatherFx.setEnabled?.(!isOff);
   weatherFx.setPaused?.(appState.isMini || isOff);

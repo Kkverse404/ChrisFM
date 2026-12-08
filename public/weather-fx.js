@@ -16,10 +16,10 @@
  * - off / none -> 'off'
  *
  * Performance & legibility guards:
- * - Capped at 30fps (33ms interval); 0 rAF when off, paused, hidden, 0x0, or reduced-motion.
- * - Renders 1 calm static frame under prefers-reduced-motion.
- * - Soft `destination-out` alpha attenuation (~0.58) over `softMaskRects` (lyrics & DJ ticker)
- *   plus legacy `maskRect` support so text stays razor-legible.
+ * - Capped at 30fps (33ms interval); 0 rAF when off, paused, hidden, or 0x0.
+ * - Explicit user Weather FX setting always animates smoothly (even on Windows systems with OS animation effects off).
+ * - Soft `destination-out` alpha attenuation (~0.55) over dense reading surfaces (`softMaskRects`)
+ *   plus legacy `maskRect` support so text stays razor-legible while ambient weather glides freely.
  */
 (function (globalScope) {
   const VALID_KINDS = new Set([
@@ -36,11 +36,11 @@
   ]);
 
   const FOG_RIBBONS = [
-    '░░░░░░░░░░',
-    '· · ░░░ · ·',
-    '~~~  ---  ~~~',
-    '··· ▒▒▒ ···',
-    '--- ··· ---',
+    '· · ~ ~ · ·',
+    '~ ~   - -   ~ ~',
+    '·  ·  ~  ·  ·',
+    '- - · · - -',
+    '· ~ ~ ~ ·',
   ];
 
   // Pure Dark Obsidian Chalk ink (#f3f3f3) & Maple Mono CN stack
@@ -51,12 +51,10 @@
   const FRAME_INTERVAL_MS = 33;
   const SPLASH_TTL_MS = 240;
   const MAX_SPLASHES = 18;
-  // Multi-ring feathered destination-out veil: cumulative interior erase = 1 - 0.78*0.66*0.50*0.31 = 0.920 (exact 0.92!)
+  // Ultra-light feathered veil (~0.32 max) strictly on dense prose so ambient weather stays uniform across all 5 console bands
   const SOFT_MASK_RINGS = [
-    { expand: 8, radius: 10, alpha: 0.22 },
-    { expand: 5, radius: 8, alpha: 0.34 },
-    { expand: 2, radius: 5, alpha: 0.5 },
-    { expand: 0, radius: 3, alpha: 0.69 },
+    { expand: 4, radius: 6, alpha: 0.14 },
+    { expand: 0, radius: 3, alpha: 0.2 },
   ];
 
   function roundRectPath(ctx, x, y, w, h, r) {
@@ -283,11 +281,8 @@
       this.softMaskRects = [];
       this.maskRect = null; // legacy single mask rect support
 
-      this._motionMq =
-        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-          ? window.matchMedia('(prefers-reduced-motion: reduce)')
-          : null;
-      this.reducedMotion = Boolean(this._motionMq && this._motionMq.matches);
+      this._motionMq = null;
+      this.reducedMotion = false;
 
       this.width = 0;
       this.height = 0;
@@ -489,6 +484,9 @@
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       if (this.renderMode !== 'off') {
         this._rebuildScene();
+        if (this._canDraw()) {
+          this._drawFrame(0, nowMs());
+        }
       }
     }
 
@@ -537,13 +535,13 @@
     }
 
     _shouldAnimate() {
-      if (!this._canDraw() || this.reducedMotion) return false;
+      if (!this._canDraw()) return false;
       if (isDocHidden()) return false;
       return true;
     }
 
     _renderStaticIfNeeded() {
-      if (this.reducedMotion && this._canDraw()) {
+      if (!this.rafId && this._canDraw()) {
         if (!this.particles.length) this._rebuildScene();
         this._drawFrame(0, nowMs());
       }
@@ -554,15 +552,14 @@
         this._stopLoop();
         if (!this.enabled || this.renderMode === 'off') {
           this._clear();
-        } else if (this.reducedMotion && this._canDraw()) {
-          if (!this.particles.length) this._rebuildScene();
-          this._drawFrame(0, nowMs());
         }
         return;
       }
       if (!this.particles.length) this._rebuildScene();
       if (!this.rafId) {
-        this.lastDrawTs = nowMs();
+        const now = nowMs();
+        this._drawFrame(0, now);
+        this.lastDrawTs = now;
         this.rafId = requestAnimationFrame(this._onFrame);
       }
     }
@@ -598,12 +595,12 @@
       const mult = this._intensityCountMult() * areaScale;
       const isStorm = this.fxKind === 'storm';
 
-      let baseCount = 22;
-      if (this.renderMode === 'snow') baseCount = 56;
-      else if (this.renderMode === 'rain') baseCount = isStorm ? 74 : 64;
-      else if (this.renderMode === 'sleet') baseCount = 64;
+      let baseCount = 28;
+      if (this.renderMode === 'snow') baseCount = 58;
+      else if (this.renderMode === 'rain') baseCount = isStorm ? 76 : 64;
+      else if (this.renderMode === 'sleet') baseCount = 66;
 
-      const count = Math.max(6, Math.round(baseCount * mult));
+      const count = Math.max(8, Math.round(baseCount * mult));
       const fpsBase = 30;
 
       for (let i = 0; i < count; i++) {
@@ -619,7 +616,7 @@
             vx: -(0.9 + depth * 1.4) * fpsBase * stormBoost,
             vy: (4.5 + depth * 6.5) * fpsBase * stormBoost,
             ch: depth > 0.62 ? '/' : depth > 0.3 ? '│' : '·',
-            a: 0.06 + depth * 0.095,
+            a: 0.11 + depth * 0.15,
             sz: depth > 0.65 ? 12 : depth > 0.3 ? 10 : 8.5,
           });
         } else if (this.renderMode === 'snow') {
@@ -629,10 +626,10 @@
             depth,
             isSnow: true,
             vx: (Math.random() - 0.5) * 0.4 * fpsBase,
-            vy: (0.55 + depth * 1.35) * fpsBase,
+            vy: (0.6 + depth * 1.45) * fpsBase,
             phase: Math.random() * Math.PI * 2,
             ch: depth > 0.72 ? '*' : depth > 0.42 ? '+' : depth > 0.2 ? '·' : '.',
-            a: 0.14 + depth * 0.24,
+            a: 0.16 + depth * 0.24,
             sz: depth > 0.72 ? 12.5 : depth > 0.4 ? 10 : 8.5,
           });
         } else if (this.renderMode === 'sleet') {
@@ -647,24 +644,27 @@
             vy: (isSnow ? 0.9 + depth * 1.1 : 4.8 + depth * 5.8) * fpsBase,
             phase: Math.random() * Math.PI * 2,
             ch: isSnow ? (depth > 0.55 ? '*' : '·') : depth > 0.5 ? '/' : '│',
-            a: isSnow ? 0.14 + depth * 0.22 : 0.06 + depth * 0.09,
+            a: isSnow ? 0.16 + depth * 0.22 : 0.11 + depth * 0.14,
             sz: depth > 0.6 ? 11.5 : 9.5,
           });
         } else {
-          // 'fog' — 流雾地带: dual-direction slow drifting ASCII mist ribbons
+          // 'fog' — 流雾地带: cohesive subtle dual-direction gliding ASCII mist strands (uniform RGB ~32-42 across all bands)
+          const dir = i % 2 === 0 ? 1 : -1;
           this.particles.push({
             x: Math.random() * w,
-            y: 28 + Math.random() * Math.max(40, h - 56),
+            y: 26 + ((i + 0.5) / count) * Math.max(40, h - 52) + rand(-10, 10),
+            baseY: 0,
             depth,
             isSnow: false,
             isFog: true,
             phase: Math.random() * Math.PI * 2,
-            vx: (depth > 0.5 ? 1 : -1) * (0.18 + depth * 0.34) * fpsBase,
+            vx: dir * (22 + depth * 34),
             vy: 0,
             ch: FOG_RIBBONS[i % FOG_RIBBONS.length],
-            a: 0.11 + depth * 0.18,
-            sz: 9.5 + Math.round(depth * 2.5),
+            a: 0.085 + depth * 0.055,
+            sz: 9.5 + Math.round(depth * 1.5),
           });
+          this.particles[this.particles.length - 1].baseY = this.particles[this.particles.length - 1].y;
         }
       }
     }
@@ -698,10 +698,10 @@
       const alphaScale = this._intensityAlphaScale();
       const canSplash =
         dt > 0 &&
-        !this.reducedMotion &&
         (this.renderMode === 'rain' || this.renderMode === 'sleet') &&
         this.seamYs.length > 0;
       const seams = this.seamYs;
+      const speedScale = this.reducedMotion ? 0.72 : 1;
 
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -712,12 +712,18 @@
         const prevY = p.y;
 
         if (dt > 0) {
-          const sway =
-            p.phase !== undefined
-              ? Math.sin(ts * 0.0014 + p.phase) * (0.35 + p.depth * 0.35) * 30
-              : 0;
-          p.x += (p.vx + sway) * dt;
-          p.y += p.vy * dt;
+          const stepDt = dt * speedScale;
+          if (p.isFog) {
+            p.x += p.vx * stepDt;
+            p.y = p.baseY + Math.sin(ts * 0.001 + p.phase) * (2.5 + p.depth * 3);
+          } else {
+            const sway =
+              p.isSnow && p.phase !== undefined
+                ? Math.sin(ts * 0.0014 + p.phase) * (0.35 + p.depth * 0.35) * 30
+                : 0;
+            p.x += (p.vx + sway) * stepDt;
+            p.y += p.vy * stepDt;
+          }
 
           // Subtle micro-splash when foreground rain crosses a horizontal section seam
           if (canSplash && !p.isSnow && p.depth > 0.55 && Math.random() < 0.18) {
@@ -748,10 +754,10 @@
           }
         }
 
-        // Ultra-restrained rain/storm streaks strictly 0.06..0.18 behind UI text while keeping silky fog ribbons clearly visible
+        // Uniform subtle ambient contrast across all console sections (~RGB 30-44 on #0e0e0e)
         const finalA = p.isRainStreak
-          ? clamp(p.a * alphaScale, 0.06, 0.18)
-          : Math.min(p.isFog ? 0.42 : 0.38, p.a * alphaScale);
+          ? clamp(p.a * alphaScale, 0.08, 0.16)
+          : Math.min(p.isFog ? 0.15 : 0.24, p.a * alphaScale);
         if (p.sz !== lastFontSize) {
           ctx.font = `400 ${p.sz}px ${MONO_FONT}`;
           lastFontSize = p.sz;
@@ -768,8 +774,8 @@
           const s = this.seamSplashes[i];
           const age = ts - s.born;
           if (age > SPLASH_TTL_MS) continue;
-          const a = (1 - age / SPLASH_TTL_MS) * 0.15 * alphaScale;
-          ctx.fillStyle = `rgba(${CHALK_RGB}, ${Math.min(0.16, a).toFixed(3)})`;
+          const a = (1 - age / SPLASH_TTL_MS) * 0.24 * alphaScale;
+          ctx.fillStyle = `rgba(${CHALK_RGB}, ${Math.min(0.26, a).toFixed(3)})`;
           ctx.fillText(s.ch, s.x, s.y);
           alive.push(s);
         }
