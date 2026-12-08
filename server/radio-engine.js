@@ -1,8 +1,9 @@
 // ChrisFM Live Radio Engine:
 // - SSE event hub (bridge-ready, weather-update, hourly-check, prewarm-ready)
 // - Active host rotation tracking
-// - Background opening set pre-warm cache (25-min TTL)
-// - Background 15s outro bridge pre-synthesis cache
+// - Short-term cross-host handover state, 45-min weather cooldown, quiet window & sleep timer guards
+// - Background opening set pre-warm cache (25-min TTL) with permanent blocklist hard filtering
+// - Sequential draft-aware background bridge pre-synthesis cache
 // - Top-of-hour (:00) atmosphere & weather check scheduler
 
 const state = require('./state');
@@ -13,10 +14,14 @@ const rotation = require('./rotation');
 const selection = require('./selection');
 const candidates = require('./candidates');
 const autoDrift = require('./auto-drift');
+const memory = require('./memory');
 
 const PREWARM_TTL_MS = 25 * 60 * 1000;
 const WEATHER_MEM_TTL_MS = 10 * 60 * 1000;
+const WEATHER_COOLDOWN_MS = 45 * 60 * 1000;
 const MAX_BRIDGE_CACHE = 60;
+const MAX_RECENT_TOPICS = 6;
+const MAX_RECENT_SKIPS = 10;
 const SSE_HEARTBEAT_MS = 25 * 1000;
 
 const sseClients = new Set();
@@ -32,6 +37,20 @@ let cachedWeatherKey = '';
 let cachedWeatherTs = 0;
 let lastManualTuneAt = 0;
 
+// --- Short-Term Cross-Host Handover, Cooldown, Quiet Window & Sleep Timer State ---
+let lastWeatherMentionAt = 0;
+let lastWeatherSummary = null;
+let recentTopics = [];
+let recentSkips = [];
+let quietUntilTs = 0;
+let sleepTimerState = {
+  active: false,
+  mode: null,
+  deadlineTs: null,
+  songsLeft: null,
+  stopped: false,
+};
+
 let pacingState = {
   consecutiveSilentTracks: 0,
   consecutiveSpokenTracks: 0,
@@ -44,6 +63,9 @@ let hourlyTimer = null;
 let prewarmTimer = null;
 let lastHourlyKey = '';
 let hourlyInFlight = false;
+
+const WEATHER_MENTION_RE =
+  /(?:下雨|小雨|中雨|大雨|暴雨|阵雨|雷雨|停雨|雨停|毛毛雨|雨点|雨水|降雨|下雪|降雪|小雪|大雪|雪花|雾气|大雾|起雾|薄雾|雾霾|阴天|阴沉|多云|放晴|转晴|晴天|晴夜|气温|温度|微风|晚风|大风|寒风|湿冷|闷热|降温|回暖|窗外的雨|窗外.*雪|窗外.*风|天气|\b(?:rain|raining|rainy|drizzle|storm|thunder|snow|snowing|fog|foggy|mist|overcast|cloudy|sunny|clear\s+sky|windy|chilly|degrees|weather|rainfall)\b)/i;
 
 function getWeatherModule() {
   try {
@@ -59,6 +81,296 @@ function getAudioCacheModule() {
   } catch {
     return null;
   }
+}
+
+function getStationsModule() {
+  try {
+    return require('./stations');
+  } catch {
+    return null;
+  }
+}
+
+function getDiscoveryModule() {
+  try {
+    return require('./discovery');
+  } catch {
+    return null;
+  }
+}
+
+// --- Weather Mention Detection & 45-Minute Cooldown ---
+function detectWeatherMentionInText(text) {
+  const cleaned = String(text || '')
+    .replace(/《[^》]*》/g, ' ')
+    .replace(/「[^」]*」/g, ' ')
+    .trim();
+  if (!cleaned) return false;
+  return WEATHER_MENTION_RE.test(cleaned);
+}
+
+function classifyRainGroup(skycon = '', fxKind = '', label = '') {
+  const sky = String(skycon || '').trim().toUpperCase();
+  const fx = String(fxKind || '').trim().toLowerCase();
+  const lbl = String(label || '').trim().toLowerCase();
+
+  if (sky.includes('STORM_RAIN') || fx === 'storm' || /暴雨|雷暴|storm/.test(lbl)) return 'storm';
+  if (sky.includes('HEAVY_RAIN') || /大雨|heavy\s*rain/.test(lbl)) return 'heavy_rain';
+  if (sky.includes('RAIN') || fx === 'rain' || /小雨|中雨|阵雨|下雨|雨|rain|drizzle/.test(lbl)) return 'rain';
+  if (sky.includes('SLEET') || fx === 'sleet' || /雨夹雪|sleet/.test(lbl)) return 'sleet';
+  if (sky.includes('SNOW') || fx === 'snow' || /雪|snow/.test(lbl)) return 'snow';
+  if (sky.includes('FOG') || sky.includes('HAZE') || sky.includes('DUST') || sky.includes('SAND') || fx === 'fog' || /雾|霾|fog|haze/.test(lbl)) {
+    return 'fog';
+  }
+  if (sky.includes('WIND') || fx === 'wind' || /大风|狂风|wind/.test(lbl)) return 'wind';
+  if (sky.includes('CLOUDY') || fx === 'cloudy' || /多云|阴|cloudy|overcast/.test(lbl)) return 'cloudy';
+  if (sky.includes('CLEAR') || fx === 'clear_day' || fx === 'clear_night' || /晴|clear|sunny/.test(lbl)) return 'clear';
+  return '';
+}
+
+function extractRainHintState(text) {
+  const s = String(text || '').trim().toLowerCase();
+  if (!s) return '';
+  if (/雨.*停|停雨|转晴|放晴|ease\s+up|stop\s+raining|clear\s+up/.test(s)) return 'rain_stopping';
+  if (/即将.*雨|预计.*雨|转雨|开始.*雨|分钟后.*雨|小时后.*雨|rain\s+(?:soon|expected|starting)/.test(s)) {
+    return 'rain_starting';
+  }
+  if (/持续.*雨|有雨|降雨|rain/.test(s)) return 'rain_continuing';
+  return '';
+}
+
+function extractWeatherFingerprint(input) {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    const brief = input.trim().slice(0, 120);
+    return {
+      skycon: '',
+      fxKind: '',
+      skyconLabel: '',
+      rainGroup: classifyRainGroup('', '', brief),
+      rainHint: extractRainHintState(brief),
+      brief,
+    };
+  }
+  if (typeof input === 'object') {
+    const w = input.weather && typeof input.weather === 'object' ? input.weather : input;
+    const skycon = String(w.skycon || '').trim().toUpperCase();
+    const fxKind = String(w.fxKind || '').trim().toLowerCase();
+    const skyconLabel = String(w.skyconLabel || w.label || '').trim();
+    const hourlyRainHint = String(w.hourlyRainHint || '').trim();
+    const brief = String(input.summary || w.radioBrief || w.brief || `${skyconLabel} ${hourlyRainHint}`).trim().slice(0, 120);
+    return {
+      skycon,
+      fxKind,
+      skyconLabel,
+      rainGroup: classifyRainGroup(skycon, fxKind, `${skyconLabel} ${brief}`),
+      rainHint: extractRainHintState(`${hourlyRainHint} ${brief}`),
+      brief,
+    };
+  }
+  return null;
+}
+
+function hasMaterialWeatherShift(prevSummary, currentWeather) {
+  if (!currentWeather) return false;
+  const prevFp = extractWeatherFingerprint(prevSummary);
+  const currFp = extractWeatherFingerprint(currentWeather);
+  if (!prevFp || !currFp) return false;
+
+  if (prevFp.rainGroup && currFp.rainGroup && prevFp.rainGroup !== currFp.rainGroup) {
+    return true;
+  }
+
+  // Distinct rain/snow intensity shift (e.g., LIGHT_RAIN -> STORM_RAIN / HEAVY_RAIN)
+  if (prevFp.skycon && currFp.skycon && prevFp.skycon !== currFp.skycon) {
+    const prevBase = prevFp.skycon.replace(/_(?:DAY|NIGHT)$/, '');
+    const currBase = currFp.skycon.replace(/_(?:DAY|NIGHT)$/, '');
+    if (prevBase !== currBase && /(?:RAIN|SNOW|STORM|FOG|HAZE|WIND)/.test(`${prevBase} ${currBase}`)) {
+      return true;
+    }
+  }
+
+  // Material hourly rain forecast transition (e.g., dry -> rain starting, or rain -> rain stopping)
+  if (currFp.rainHint && currFp.rainHint !== prevFp.rainHint) {
+    return true;
+  }
+
+  return false;
+}
+
+function recordWeatherMention(summary, ts = Date.now()) {
+  lastWeatherMentionAt = Number.isFinite(Number(ts)) ? Number(ts) : Date.now();
+  lastWeatherSummary = extractWeatherFingerprint(summary || cachedWeather);
+  return {
+    lastWeatherMentionAt,
+    lastWeatherSummary: lastWeatherSummary ? { ...lastWeatherSummary } : null,
+  };
+}
+
+function shouldSuppressWeather(currentWeather = null, now = Date.now()) {
+  if (!lastWeatherMentionAt) return false;
+  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  if (nowTs - lastWeatherMentionAt >= WEATHER_COOLDOWN_MS) return false;
+  if (currentWeather && hasMaterialWeatherShift(lastWeatherSummary, currentWeather)) {
+    return false;
+  }
+  return true;
+}
+
+function recordTopic(topic) {
+  const clean = String(topic || '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 80);
+  if (!clean) return [...recentTopics];
+  if (recentTopics.length && recentTopics[recentTopics.length - 1] === clean) {
+    return [...recentTopics];
+  }
+  recentTopics.push(clean);
+  if (recentTopics.length > MAX_RECENT_TOPICS) {
+    recentTopics = recentTopics.slice(-MAX_RECENT_TOPICS);
+  }
+  return [...recentTopics];
+}
+
+function recordManualSkip(entry) {
+  if (!entry || typeof entry !== 'object') return recentSkips.map((s) => ({ ...s }));
+  const item = {
+    trackId: String(entry.trackId ?? entry.id ?? '').trim(),
+    name: String(entry.name || '').trim(),
+    artist: String(entry.artist || '').trim(),
+    elapsedSec: Math.max(0, Math.round(Number(entry.elapsedSec) || 0)),
+    ts: Number.isFinite(Number(entry.ts)) ? Number(entry.ts) : Date.now(),
+  };
+  if (!item.trackId && !item.name) return recentSkips.map((s) => ({ ...s }));
+  recentSkips.push(item);
+  if (recentSkips.length > MAX_RECENT_SKIPS) {
+    recentSkips = recentSkips.slice(-MAX_RECENT_SKIPS);
+  }
+  return recentSkips.map((s) => ({ ...s }));
+}
+
+function setQuietWindow(minutes, now = Date.now()) {
+  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const num = Number(minutes);
+  if (!Number.isFinite(num) || num <= 0) {
+    quietUntilTs = 0;
+    return 0;
+  }
+  const clamped = Math.max(1, Math.min(480, Math.round(num)));
+  quietUntilTs = nowTs + clamped * 60 * 1000;
+  return quietUntilTs;
+}
+
+function isQuietActive(settings = null, now = Date.now()) {
+  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const s = settings || state.getSettings();
+  if (s && s.talkFrequency === 'silent') return true;
+  if (quietUntilTs > 0) {
+    if (nowTs < quietUntilTs) return true;
+    quietUntilTs = 0;
+  }
+  return false;
+}
+
+function setSleepTimerState(patch = {}) {
+  if (!patch || typeof patch !== 'object') {
+    return { ...sleepTimerState };
+  }
+  if (patch.mode === 'cancel' || (patch.active === false && patch.stopped !== true && !patch.preserveStopped)) {
+    sleepTimerState = {
+      active: false,
+      mode: null,
+      deadlineTs: null,
+      songsLeft: null,
+      stopped: Boolean(patch.stopped),
+    };
+    return { ...sleepTimerState };
+  }
+
+  const next = { ...sleepTimerState };
+  if (patch.active !== undefined) next.active = Boolean(patch.active);
+  if (patch.mode !== undefined) next.mode = patch.mode ? String(patch.mode) : null;
+  if (patch.deadlineTs !== undefined) {
+    next.deadlineTs =
+      patch.deadlineTs === null || patch.deadlineTs === ''
+        ? null
+        : Number.isFinite(Number(patch.deadlineTs))
+          ? Number(patch.deadlineTs)
+          : next.deadlineTs;
+  }
+  if (patch.songsLeft !== undefined) {
+    next.songsLeft =
+      patch.songsLeft === null || patch.songsLeft === ''
+        ? null
+        : Number.isFinite(Number(patch.songsLeft))
+          ? Math.max(0, Math.floor(Number(patch.songsLeft)))
+          : next.songsLeft;
+  }
+  if (patch.stopped !== undefined) next.stopped = Boolean(patch.stopped);
+  sleepTimerState = next;
+  return { ...sleepTimerState };
+}
+
+function isSleepStopped(now = Date.now()) {
+  if (sleepTimerState.stopped) return true;
+  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  if (
+    sleepTimerState.active &&
+    sleepTimerState.deadlineTs !== null &&
+    Number.isFinite(Number(sleepTimerState.deadlineTs)) &&
+    Number(sleepTimerState.deadlineTs) > 0 &&
+    nowTs >= Number(sleepTimerState.deadlineTs)
+  ) {
+    return true;
+  }
+  if (
+    sleepTimerState.active &&
+    sleepTimerState.mode === 'songs' &&
+    sleepTimerState.songsLeft !== null &&
+    Number.isFinite(Number(sleepTimerState.songsLeft)) &&
+    Number(sleepTimerState.songsLeft) <= 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getShortTermContext(currentWeather = null, settings = null, now = Date.now()) {
+  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const quietActive = isQuietActive(settings, nowTs);
+  return {
+    lastWeatherMentionAt,
+    lastWeatherSummary: lastWeatherSummary ? { ...lastWeatherSummary } : null,
+    suppressWeather: shouldSuppressWeather(currentWeather, nowTs),
+    recentTopics: [...recentTopics],
+    recentSkips: recentSkips.map((s) => ({ ...s })),
+    quietUntilTs: quietUntilTs > nowTs ? quietUntilTs : 0,
+    quietActive,
+    sleepTimerState: { ...sleepTimerState },
+    sleepStopped: isSleepStopped(nowTs),
+  };
+}
+
+function resetShortTermState() {
+  lastWeatherMentionAt = 0;
+  lastWeatherSummary = null;
+  recentTopics = [];
+  recentSkips = [];
+  quietUntilTs = 0;
+  sleepTimerState = {
+    active: false,
+    mode: null,
+    deadlineTs: null,
+    songsLeft: null,
+    stopped: false,
+  };
+}
+
+function invalidateForBlocklist() {
+  invalidatePrewarm();
+  clearBridges();
 }
 
 // --- SSE Hub ---
@@ -316,7 +628,7 @@ function isBackgroundAllowed() {
 }
 
 async function prewarmOpeningSet({ force = false } = {}) {
-  if (!force && !isBackgroundAllowed()) return null;
+  if (!force && (!isBackgroundAllowed() || isSleepStopped())) return null;
 
   const settings = state.getSettings();
   const songs = state.getSongs();
@@ -350,44 +662,97 @@ async function prewarmOpeningSet({ force = false } = {}) {
     const weather = await fetchWeatherSafe(settings, { timeoutMs: 4500 });
     const recentPlays = state.getPlays();
     const playStats = state.getPlayStats();
+    const blocklist = memory.getBlocklist(state);
     const rotationCtx = rotation.buildRotationContext({
       plays: recentPlays,
       stats: playStats,
       librarySize: songs.length,
     });
-    const moodQuads = state.getMoodQuads();
-    const mood = brain.describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, moodQuads);
+
+    const stationsMod = getStationsModule();
+    const stationsData = stationsMod ? stationsMod.getEffectiveStations({ stateApi: state }) : null;
+    const activeStationId =
+      stationsMod && stationsMod.isValidStationId(settings.activeStationId)
+        ? settings.activeStationId
+        : 'now';
+    const station = stationsMod ? stationsMod.findStationById(stationsData, activeStationId) : null;
+    const playlists = state.getPlaylists();
+
+    let discoveryPool = [];
+    const needDiscovery = activeStationId === 'fresh' || (settings.discoveryMode || 'balanced') !== 'library_only';
+    if (needDiscovery) {
+      const discoveryMod = getDiscoveryModule();
+      if (discoveryMod && typeof discoveryMod.getDiscoveryPool === 'function') {
+        try {
+          const disc = await discoveryMod.getDiscoveryPool({
+            stationId: activeStationId,
+            station,
+            stations: stationsData,
+            songs,
+            playlists,
+            plays: recentPlays,
+            stateApi: state,
+          });
+          discoveryPool = memory.filterBlockedTracks(disc?.tracks || [], blocklist);
+        } catch {
+          discoveryPool = [];
+        }
+      }
+    }
+
+    // Never prewarm 'fresh' when outside-library discovery pool is empty
+    if (activeStationId === 'fresh' && discoveryPool.length === 0) {
+      return null;
+    }
+
     const candidateSet = candidates.buildCandidateSet({
       songs,
-      mood,
-      moodQuads,
+      activeStationId,
+      station,
+      stations: stationsData,
+      playlists,
+      plays: recentPlays,
+      trackTags: typeof state.getTrackTags === 'function' ? state.getTrackTags() : null,
+      timeContext: time,
+      weather,
       rotationCtx,
+      discoveryPool,
       discoveryMode: settings.discoveryMode || 'balanced',
+      blocklist,
     });
 
     const ai = await brain.openStation({
       host,
       weather,
+      station,
       taste,
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
-      moodQuads,
       songs,
       settings,
       recentPlays,
       recentMessages: state.getMessages(),
       candidateText: candidateSet.text,
+      discoveryPool,
     });
 
     const sel = await selection.resolveSelection({
       rawTracks: ai.tracks || [],
       candidateSet,
       songs,
+      plays: recentPlays,
+      activeStationId,
+      station,
       rotationCtx,
       discoveryMode: settings.discoveryMode || 'balanced',
+      discoveryPool,
+      blocklist,
       targetCount: 4,
     });
-    const tracks = sel.tracks;
+    const tracks = memory.filterBlockedTracks(sel.tracks || [], blocklist);
+    if (!tracks.length) {
+      return null;
+    }
     const parts = await tts.synthesizeParts(
       ai.parts && ai.parts.length ? ai.parts : ai.say,
       host.id,
@@ -435,10 +800,11 @@ async function prewarmOpeningSet({ force = false } = {}) {
 }
 
 function schedulePrewarm(delayMs = 8000) {
-  if (!isBackgroundAllowed()) return;
+  if (!isBackgroundAllowed() || isSleepStopped()) return;
   if (prewarmTimer) clearTimeout(prewarmTimer);
   prewarmTimer = setTimeout(() => {
     prewarmTimer = null;
+    if (isSleepStopped()) return;
     prewarmOpeningSet().catch(() => {});
   }, delayMs);
   if (typeof prewarmTimer.unref === 'function') prewarmTimer.unref();
@@ -458,21 +824,35 @@ function consumePrewarmed({ djLanguage = 'zh', pinnedHost = '', slotId = '' } = 
 
   prewarmCache.delete(key);
 
-  // Re-filter prewarmed tracks against fresh cooldown (discard stale set if < 2 tracks survive)
+  const originalTracks = Array.isArray(entry.tracks) ? entry.tracks : [];
+  const blocklist = memory.getBlocklist(state);
+
+  // Hard permanent blocklist & non-empty gate: empty or fully-blocked prewarm sets NEVER survive
+  const unblockedTracks = memory.filterBlockedTracks(originalTracks, blocklist);
+  if (unblockedTracks.length === 0) {
+    schedulePrewarm(4000);
+    return null;
+  }
+  if (originalTracks.length >= 2 && unblockedTracks.length < 2) {
+    schedulePrewarm(4000);
+    return null;
+  }
+
+  // Re-filter surviving unblocked tracks against fresh cooldown (discard stale set if < 2 survive)
   const songs = state.getSongs();
   const rotationCtx = rotation.buildRotationContext({
     plays: state.getPlays(),
     stats: state.getPlayStats(),
     librarySize: songs.length,
   });
-  const freshTracks = (entry.tracks || []).filter(
+  const freshTracks = unblockedTracks.filter(
     (t) => t && !rotation.isBlocked(rotationCtx, t) && rotation.artistFactor(rotationCtx, t) > 0
   );
-  if ((entry.tracks || []).length >= 2 && freshTracks.length < 2) {
+  if (originalTracks.length >= 2 && freshTracks.length < 2) {
     schedulePrewarm(4000);
     return null;
   }
-  entry.tracks = freshTracks.length ? freshTracks : entry.tracks;
+  entry.tracks = freshTracks.length ? freshTracks : unblockedTracks;
 
   lastHostId = entry.host.id;
   schedulePrewarm(10000);
@@ -499,7 +879,7 @@ function invalidatePrewarm() {
   prewarmCache.clear();
 }
 
-// --- Background Bridge Pre-Synthesis (15s Outro Segue) ---
+// --- Background Bridge Pre-Synthesis (Sequential & Draft-Aware) ---
 function bridgeKey(prevId, nextId) {
   return `${prevId}->${nextId}`;
 }
@@ -560,12 +940,39 @@ async function generateAndStoreSingleBridge({
   weather,
   seedHostId = '',
   pacing = null,
+  draftContext = null,
+  callModel = undefined,
 }) {
+  const s = settings || state.getSettings();
   const key = bridgeKey(prevTrack.id, nextTrack.id);
+
+  // Silent / quiet window: never synthesize spoken background bridges
+  if (isQuietActive(s)) {
+    const quietHost = getActiveHost(s);
+    return {
+      key,
+      prevId: prevTrack.id,
+      nextId: nextTrack.id,
+      hostId: quietHost.id,
+      hostName: quietHost.name,
+      segmentType: 'silence',
+      segmentTitle: '',
+      segueStyle: 'tail',
+      kind: 'bridge',
+      parts: [],
+      say: '',
+      ttsUrl: '',
+      voice: '',
+      mentionedWeather: false,
+      createdAt: Date.now(),
+    };
+  }
+
   const effectivePacing = pacing || getPacingState();
-  const mustSpeak = Boolean(
-    effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 1
-  );
+  const lessMode = s.talkFrequency === 'less';
+  const mustSpeak = lessMode
+    ? Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 3)
+    : Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 1);
 
   if (bridgeCache.has(key)) {
     const existing = bridgeCache.get(key);
@@ -584,7 +991,6 @@ async function generateAndStoreSingleBridge({
   }
 
   const work = (async () => {
-    const s = settings || state.getSettings();
     const time = brain.getTimeContext();
     // Pick future bridge host without mutating global lastHostId (current on-air host)
     const host = hosts.pickHost({
@@ -594,6 +1000,18 @@ async function generateAndStoreSingleBridge({
       slot: time.slotId,
     });
     const liveWeather = weather || getCachedWeather(s);
+    const mergedDraftContext = draftContext
+      ? {
+          suppressWeather: Boolean(draftContext.suppressWeather || shouldSuppressWeather(liveWeather)),
+          recentTopics: Array.isArray(draftContext.recentTopics) ? [...draftContext.recentTopics] : [...recentTopics],
+          earlierDrafts: Array.isArray(draftContext.earlierDrafts) ? [...draftContext.earlierDrafts] : [],
+        }
+      : {
+          suppressWeather: shouldSuppressWeather(liveWeather),
+          recentTopics: [...recentTopics],
+          earlierDrafts: [],
+        };
+
     const ai = await brain.generateBridge({
       prevTrack,
       nextTrack,
@@ -605,6 +1023,8 @@ async function generateAndStoreSingleBridge({
       settings: s,
       recentMessages: state.getMessages(),
       pacing: effectivePacing,
+      draftContext: mergedDraftContext,
+      ...(typeof callModel === 'function' ? { callModel } : {}),
     });
 
     let parts = [];
@@ -619,6 +1039,9 @@ async function generateAndStoreSingleBridge({
       );
     }
 
+    const spokenSay = ai.say || '';
+    const mentionedWeather = ai.segmentType !== 'silence' && detectWeatherMentionInText(spokenSay);
+
     const bridge = {
       key,
       prevId: prevTrack.id,
@@ -630,9 +1053,10 @@ async function generateAndStoreSingleBridge({
       segueStyle: ai.segueStyle || (nextTrack?.isDiscovery ? 'intro' : 'cross'),
       kind: 'bridge',
       parts,
-      say: ai.say || '',
+      say: spokenSay,
       ttsUrl: parts[0]?.ttsUrl || '',
       voice: parts[0]?.voice || host.label,
+      mentionedWeather,
       createdAt: Date.now(),
     };
 
@@ -649,12 +1073,103 @@ async function generateAndStoreSingleBridge({
   }
 }
 
+async function generateBridgeBatch({
+  pairs = [],
+  settings = null,
+  weather = null,
+  seedHostId = '',
+  initialPacing = null,
+  callModel = undefined,
+} = {}) {
+  const s = settings || state.getSettings();
+  if (!Array.isArray(pairs) || !pairs.length) return [];
+  if (isQuietActive(s) || isSleepStopped()) return [];
+
+  const liveWeather = weather || getCachedWeather(s);
+  let chainHostId = seedHostId || getLastHostId();
+  let chainPacing = initialPacing ? { ...initialPacing } : getPacingState();
+  let batchSuppressWeather = shouldSuppressWeather(liveWeather);
+  const batchTopics = [...recentTopics];
+  const earlierDrafts = [];
+  const results = [];
+
+  for (const pair of pairs) {
+    if (!pair?.prevTrack?.id || !pair?.nextTrack?.id) continue;
+    if (isQuietActive(s) || isSleepStopped()) break;
+    try {
+      const effectivePairPacing = pair.pacing || { ...chainPacing };
+      const bridge = await generateAndStoreSingleBridge({
+        prevTrack: pair.prevTrack,
+        nextTrack: pair.nextTrack,
+        settings: s,
+        weather: liveWeather,
+        seedHostId: chainHostId,
+        pacing: effectivePairPacing,
+        draftContext: {
+          suppressWeather: batchSuppressWeather,
+          recentTopics: batchTopics.slice(-MAX_RECENT_TOPICS),
+          earlierDrafts: earlierDrafts.slice(-4),
+        },
+        callModel,
+      });
+
+      results.push(bridge);
+      if (bridge?.hostId) chainHostId = bridge.hostId;
+
+      const spoke =
+        bridge &&
+        bridge.segmentType !== 'silence' &&
+        Boolean((bridge.parts && bridge.parts.length) || String(bridge.say || '').trim());
+
+      if (spoke) {
+        if (bridge.mentionedWeather || detectWeatherMentionInText(bridge.say)) {
+          batchSuppressWeather = true;
+        }
+        const topicLabel = String(bridge.segmentTitle || bridge.say || '').trim().slice(0, 60);
+        if (topicLabel) {
+          batchTopics.push(topicLabel);
+        }
+        earlierDrafts.push({
+          key: bridge.key,
+          segmentTitle: bridge.segmentTitle || '',
+          snippet: String(bridge.say || '').trim().slice(0, 80),
+          mentionedWeather: Boolean(bridge.mentionedWeather),
+        });
+        chainPacing = {
+          ...chainPacing,
+          consecutiveSilentTracks: 0,
+          consecutiveSpokenTracks: chainPacing.consecutiveSpokenTracks + 1,
+          lastSegmentType: bridge.segmentType || 'bridge',
+          lastSpokenLen: String(bridge.say || '').length,
+        };
+      } else {
+        chainPacing = {
+          ...chainPacing,
+          consecutiveSilentTracks: chainPacing.consecutiveSilentTracks + 1,
+          consecutiveSpokenTracks: 0,
+          lastSegmentType: 'silence',
+          lastSpokenLen: 0,
+        };
+      }
+    } catch {
+      // Non-fatal background bridge failure
+    }
+  }
+
+  return results;
+}
+
 function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, weather = null } = {}) {
   const s = settings || state.getSettings();
   const ready = {};
   const pendingPairs = [];
 
   if (!Array.isArray(tracks) || tracks.length < 2) {
+    return { ready, pending: [] };
+  }
+
+  // Quiet / silent mode or sleep-stopped: skip all background bridge pre-generation
+  if (isQuietActive(s) || isSleepStopped()) {
     return { ready, pending: [] };
   }
 
@@ -678,7 +1193,7 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
       const cachedSilent =
         cached.segmentType === 'silence' ||
         (!(cached.parts && cached.parts.length) && !String(cached.say || '').trim());
-      if (cachedSilent && simPacing.consecutiveSilentTracks >= 1) {
+      if (cachedSilent && simPacing.consecutiveSilentTracks >= 1 && s.talkFrequency !== 'less') {
         bridgeCache.delete(key);
         if (s.autoDj !== false) {
           pendingPairs.push({ key, prevTrack, nextTrack, pacing: { ...simPacing, forceSpeak: true } });
@@ -700,48 +1215,14 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
   }
 
   if (pendingPairs.length && isBackgroundAllowed()) {
-    // Run sequentially in background with simulated chain pacing + host rotation (never mutating global lastHostId/pacingState)
-    (async () => {
-      let chainHostId = getLastHostId();
-      let chainPacing = { ...simPacing };
-      for (const pair of pendingPairs) {
-        try {
-          const effectivePairPacing = pair.pacing || { ...chainPacing };
-          const bridge = await generateAndStoreSingleBridge({
-            prevTrack: pair.prevTrack,
-            nextTrack: pair.nextTrack,
-            settings: s,
-            weather,
-            seedHostId: chainHostId,
-            pacing: effectivePairPacing,
-          });
-          if (bridge?.hostId) chainHostId = bridge.hostId;
-          const spoke =
-            bridge &&
-            bridge.segmentType !== 'silence' &&
-            Boolean((bridge.parts && bridge.parts.length) || String(bridge.say || '').trim());
-          if (spoke) {
-            chainPacing = {
-              ...chainPacing,
-              consecutiveSilentTracks: 0,
-              consecutiveSpokenTracks: chainPacing.consecutiveSpokenTracks + 1,
-              lastSegmentType: bridge.segmentType || 'bridge',
-              lastSpokenLen: String(bridge.say || '').length,
-            };
-          } else {
-            chainPacing = {
-              ...chainPacing,
-              consecutiveSilentTracks: chainPacing.consecutiveSilentTracks + 1,
-              consecutiveSpokenTracks: 0,
-              lastSegmentType: 'silence',
-              lastSpokenLen: 0,
-            };
-          }
-        } catch {
-          // Non-fatal background bridge failure
-        }
-      }
-    })();
+    // Sequential draft-aware batch generation so queued bridges never repeat weather or topics
+    generateBridgeBatch({
+      pairs: pendingPairs,
+      settings: s,
+      weather,
+      seedHostId: getLastHostId(),
+      initialPacing: simPacing,
+    }).catch(() => {});
   }
 
   return {
@@ -753,14 +1234,21 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
 // --- Hourly Atmosphere Check (:00) ---
 async function runHourlyCheck({ force = false } = {}) {
   if (hourlyInFlight) return null;
+
+  const settings = state.getSettings();
+  if (isSleepStopped() || isQuietActive(settings)) return null;
   if (!force && !sseClients.size) return null;
 
   hourlyInFlight = true;
   try {
-    const settings = state.getSettings();
     const weather = await fetchWeatherSafe(settings, { forceRefresh: true, timeoutMs: 6000 });
     if (weather) {
       emitEvent('weather-update', weather);
+    }
+
+    // Re-check sleep/quiet guards after async weather fetch
+    if (isSleepStopped() || isQuietActive(state.getSettings())) {
+      return null;
     }
 
     const time = brain.getTimeContext();
@@ -779,8 +1267,6 @@ async function runHourlyCheck({ force = false } = {}) {
       recentPlays,
     });
 
-    const tracks = [];
-
     let parts = [];
     if (ai.segmentType !== 'silence' && ((ai.parts && ai.parts.length) || ai.say)) {
       parts = await tts.synthesizeParts(
@@ -793,6 +1279,7 @@ async function runHourlyCheck({ force = false } = {}) {
       );
     }
 
+    const tracks = [];
     const djMsg =
       ai.segmentType === 'silence' && !tracks.length
         ? null
@@ -819,6 +1306,10 @@ async function runHourlyCheck({ force = false } = {}) {
         segmentType: djMsg.segmentType || 'station_id',
         textLength: djMsg.say.length,
       });
+      if (detectWeatherMentionInText(djMsg.say)) {
+        recordWeatherMention(weather || djMsg.say);
+      }
+      recordTopic(djMsg.segmentTitle || djMsg.say.slice(0, 48));
     }
 
     const payload = {
@@ -847,12 +1338,14 @@ function startBackgroundLoops() {
 
   if (!hourlyTimer) {
     hourlyTimer = setInterval(() => {
+      if (isSleepStopped()) return;
+
       const now = new Date();
       // Check 24h daily plan slot handover every 30s (lazy require avoids circular dependency)
       try {
         const planService = require('./plan-service');
         const featureService = require('./feature-service');
-        if (sseClients.size) {
+        if (sseClients.size && !isSleepStopped(now.getTime())) {
           planService
             .handoverTick({
               now: now.getTime(),
@@ -874,6 +1367,7 @@ function startBackgroundLoops() {
       const key = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${now.getHours()}`;
       if (lastHourlyKey === key) return;
       if (!sseClients.size) return;
+      if (isSleepStopped(now.getTime()) || isQuietActive(state.getSettings(), now.getTime())) return;
       lastHourlyKey = key;
       runHourlyCheck().catch(() => {});
     }, 30 * 1000);
@@ -881,7 +1375,9 @@ function startBackgroundLoops() {
   }
 
   // Quietly pre-warm opening set shortly after startup if library is ready
-  schedulePrewarm(4500);
+  if (!isSleepStopped()) {
+    schedulePrewarm(4500);
+  }
 }
 
 function stopBackgroundLoops() {
@@ -906,6 +1402,9 @@ function stopBackgroundLoops() {
 
 module.exports = {
   PREWARM_TTL_MS,
+  WEATHER_COOLDOWN_MS,
+  MAX_RECENT_TOPICS,
+  MAX_RECENT_SKIPS,
   addSseClient,
   emitEvent,
   getClientCount,
@@ -920,6 +1419,18 @@ module.exports = {
   getPacingState,
   recordPacingOutcome,
   resetPacingState,
+  detectWeatherMentionInText,
+  recordWeatherMention,
+  shouldSuppressWeather,
+  recordTopic,
+  recordManualSkip,
+  setQuietWindow,
+  isQuietActive,
+  setSleepTimerState,
+  isSleepStopped,
+  getShortTermContext,
+  resetShortTermState,
+  invalidateForBlocklist,
   getWeatherModule,
   getAudioCacheModule,
   getCachedWeather,
@@ -932,6 +1443,7 @@ module.exports = {
   getPrewarmStatus,
   invalidatePrewarm,
   prepareBridgesForQueue,
+  generateBridgeBatch,
   generateAndStoreSingleBridge,
   storeBridge,
   deleteBridge,

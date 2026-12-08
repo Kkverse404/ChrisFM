@@ -16,14 +16,13 @@ function makeRng(seed = 1) {
 function makeSongs(count = 240) {
   const list = [];
   for (let i = 1; i <= count; i++) {
-    const group = i % 4;
-    const pl = group === 0 ? '深夜微醺' : group === 1 ? '摇滚现场' : group === 2 ? '午后清流' : '都会夜驾';
     list.push({
       id: i,
       name: `Track ${i}`,
       artist: `Artist ${Math.ceil(i / 4)}`,
       album: `Album ${i}`,
-      fromPlaylists: [pl],
+      fromPlaylists: ['我喜欢的音乐'],
+      isLiked: true,
     });
   }
   return list;
@@ -37,7 +36,7 @@ async function run() {
     console.log(`  [PASS] ${name}`);
   }
 
-  console.log('Running candidates test suite (C1-C4)...');
+  console.log('Running candidates test suite (C1-C5)...');
 
   // C1: No blocked songs, max 2 per artist, unique refs
   await test('C1: excludes blocked songs, caps max 2 tracks per artist, and assigns unique refs', () => {
@@ -47,6 +46,7 @@ async function run() {
 
     const set = candidates.buildCandidateSet({
       songs,
+      activeStationId: 'now',
       rotationCtx: ctx,
       discoveryPool: [],
       discoveryMode: 'library_only',
@@ -73,38 +73,51 @@ async function run() {
   await test('C2: two different RNG seeds produce different candidate order / first line', () => {
     const songs = makeSongs(200);
     const ctx = rotation.buildRotationContext({ plays: [], queueIds: [], stats: {}, librarySize: songs.length });
-    const a = candidates.buildCandidateSet({ songs, rotationCtx: ctx, discoveryMode: 'library_only', rng: makeRng(11) });
-    const b = candidates.buildCandidateSet({ songs, rotationCtx: ctx, discoveryMode: 'library_only', rng: makeRng(999) });
+    const a = candidates.buildCandidateSet({ songs, activeStationId: 'now', rotationCtx: ctx, discoveryMode: 'library_only', rng: makeRng(11) });
+    const b = candidates.buildCandidateSet({ songs, activeStationId: 'now', rotationCtx: ctx, discoveryMode: 'library_only', rng: makeRng(999) });
     const firstA = a.text.split('\n').find((l) => l.startsWith('L01'));
     const firstB = b.text.split('\n').find((l) => l.startsWith('L01'));
     assert.ok(firstA && firstB);
     assert.notStrictEqual(firstA, firstB, 'Different RNG seeds should produce different first candidate lines');
   });
 
-  // C3: With a mood quadrant, matching tracks account for ~72% of library lane
-  await test('C3: active mood quadrant fills roughly 72% of library lane with mood-matched songs', () => {
+  // C3: Active personal station (s1..s5) fills ~82% of library lane with station-bound tracks
+  await test('C3: active personal station fills roughly 82% of library lane with station-bound tracks', () => {
     const songs = makeSongs(320);
     const ctx = rotation.buildRotationContext({ plays: [], queueIds: [], stats: {}, librarySize: songs.length });
-    const mood = {
-      quadrant: 'tipsy',
-      playlists: ['深夜微醺'],
-      artists: [],
+    const boundIds = songs.filter((s) => s.id % 3 === 0).map((s) => s.id);
+    const boundSet = new Set(boundIds);
+    const station = {
+      id: 's2',
+      freq: '94.8',
+      name: '微醺',
+      kind: 'personal',
+      energy: 0.38,
+      clusterStyle: 'jazz_soul',
+      trackIds: boundIds,
+      topArtists: [],
+      genres: ['爵士'],
+      sourceDesc: '红心蒸馏',
     };
     const set = candidates.buildCandidateSet({
       songs,
-      mood,
+      activeStationId: 's2',
+      station,
       rotationCtx: ctx,
       discoveryMode: 'library_only',
       limits: { library: 70 },
       rng: makeRng(77),
     });
-    const matched = set.library.filter((e) => (e.track.fromPlaylists || []).includes('深夜微醺')).length;
+    const matched = set.library.filter((e) => boundSet.has(e.track.id)).length;
     const ratio = matched / set.library.length;
-    assert.ok(ratio >= 0.65 && ratio <= 0.80, `Expected ~72% mood match ratio, got ${(ratio * 100).toFixed(1)}% (${matched}/${set.library.length})`);
+    assert.ok(
+      ratio >= 0.75 && ratio <= 0.88,
+      `Expected ~82% station-bound match ratio, got ${(ratio * 100).toFixed(1)}% (${matched}/${set.library.length})`
+    );
   });
 
-  // C4: library_only omits discovery lane; explore includes up to 30 discovery candidates
-  await test('C4: library_only has 0 discovery candidates; explore includes 30 discovery candidates', () => {
+  // C4: library_only omits discovery lane on 'now'; explore includes up to 30 discovery candidates
+  await test('C4: library_only has 0 discovery candidates on now; explore includes 30 discovery candidates', () => {
     const songs = makeSongs(120);
     const discoveryPool = Array.from({ length: 45 }, (_, i) => ({
       id: 9000 + i,
@@ -117,6 +130,7 @@ async function run() {
 
     const onlyLib = candidates.buildCandidateSet({
       songs,
+      activeStationId: 'now',
       rotationCtx: ctx,
       discoveryPool,
       discoveryMode: 'library_only',
@@ -127,6 +141,7 @@ async function run() {
 
     const explore = candidates.buildCandidateSet({
       songs,
+      activeStationId: 'now',
       rotationCtx: ctx,
       discoveryPool,
       discoveryMode: 'explore',
@@ -134,6 +149,40 @@ async function run() {
     });
     assert.strictEqual(explore.discovery.length, 30);
     assert.ok(explore.text.includes('N01') && explore.text.includes('N30'));
+  });
+
+  // C5: 108.0 fresh station forces libraryLimit=0 and strictly excludes library & played tracks
+  await test('C5: activeStationId fresh forces library=0 and 100% outside-library unplayed discovery', () => {
+    const songs = makeSongs(40);
+    const plays = [{ id: 9001, name: 'Played Disc', artist: 'Old Disc', ts: Date.now() - 86400000 }];
+    const ctx = rotation.buildRotationContext({ plays, stats: { '9002': { c: 2, t: Date.now() - 10000 } }, librarySize: songs.length });
+    const discoveryPool = [
+      { id: 1, name: 'Track 1', artist: 'Artist 1', isDiscovery: true }, // in library
+      { id: 9001, name: 'Played Disc', artist: 'Old Disc', isDiscovery: true }, // in plays
+      { id: 9002, name: 'Stats Played', artist: 'Old Disc 2', isDiscovery: true }, // in play stats
+      ...Array.from({ length: 15 }, (_, i) => ({
+        id: 9100 + i,
+        name: `Pure Fresh ${i}`,
+        artist: `Fresh Artist ${i}`,
+        isDiscovery: true,
+        discoverySource: 'similar',
+      })),
+    ];
+
+    const freshSet = candidates.buildCandidateSet({
+      songs,
+      plays,
+      activeStationId: 'fresh',
+      rotationCtx: ctx,
+      discoveryPool,
+      discoveryMode: 'library_only',
+      rng: makeRng(9),
+    });
+
+    assert.strictEqual(freshSet.library.length, 0);
+    assert.strictEqual(freshSet.discovery.length, 15);
+    assert.ok(!freshSet.text.includes('L01'));
+    assert.ok(freshSet.discovery.every((e) => e.track.id >= 9100));
   });
 
   console.log(`\nAll ${passed} candidates tests passed!`);

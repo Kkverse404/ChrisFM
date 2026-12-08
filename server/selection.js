@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 server/rotation.js 冷却、server/audio-cache.js 可播性与替补、server/netease.js 检索与候选集 candidateSet
+ * [INPUT]: 依赖 server/rotation.js 冷却、server/audio-cache.js 可播性与替补、server/netease.js 检索、server/stations.js 站点模型与候选集 candidateSet
  * [OUTPUT]: 提供 computeDiscoveryQuota / isExplicitlyRequested / normalizeOutputTrack / resolveSelection
- * [POS]: 全站 6 个出歌接口唯一收口入口，统一完成 ref 解析、冷却校验、单批同歌手去重、新歌配额保底与分池替补
+ * [POS]: 全站出歌接口唯一收口入口，统一完成 ref 解析、冷却/永久拉黑硬拦截、108.0 新声 100% 排除红心/曲库/已播、单批同歌手去重与分池替补
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -9,10 +9,14 @@ const state = require('./state');
 const netease = require('./netease');
 const rotation = require('./rotation');
 const audioCache = require('./audio-cache');
+const stations = require('./stations');
+const candidates = require('./candidates');
+const memory = require('./memory');
 
-function computeDiscoveryQuota(targetCount, discoveryMode = 'balanced') {
+function computeDiscoveryQuota(targetCount, discoveryMode = 'balanced', activeStationId = 'now') {
   const count = Math.max(0, Math.floor(Number(targetCount) || 0));
   if (!count) return 0;
+  if (String(activeStationId || '').trim().toLowerCase() === 'fresh') return count;
   const mode = String(discoveryMode || 'balanced').trim().toLowerCase();
   if (mode === 'library_only') return 0;
   if (mode === 'explore') return Math.max(1, Math.round(count * 0.6));
@@ -88,13 +92,33 @@ function rebuildArtistSet(tracks, skipIndex = -1) {
   return s;
 }
 
+function collectPlayedIdSet(ctx, plays = []) {
+  const set = new Set();
+  if (ctx?.blockedIds instanceof Set) {
+    for (const id of ctx.blockedIds) set.add(String(id));
+  }
+  if (ctx?.stats && typeof ctx.stats === 'object') {
+    for (const [id, rec] of Object.entries(ctx.stats)) {
+      if (rec && Number(rec.c) > 0) set.add(String(id));
+    }
+  }
+  for (const p of Array.isArray(plays) ? plays : []) {
+    if (p && p.id !== undefined && p.id !== null) set.add(String(p.id));
+  }
+  return set;
+}
+
 async function resolveSelection({
   rawTracks = [],
   candidateSet = null,
   songs = null,
+  plays = null,
+  activeStationId = '',
+  station = null,
   rotationCtx = null,
   discoveryMode = 'balanced',
   discoveryPool = [],
+  blocklist = null,
   targetCount = 4,
   explicitText = '',
   bypassCooldown = false,
@@ -104,17 +128,49 @@ async function resolveSelection({
   rng = Math.random,
   preload = true,
 } = {}) {
-  const localSongs = Array.isArray(songs) ? songs : state.getSongs();
-  const mode = String(discoveryMode || 'balanced').trim().toLowerCase();
-  const discPool = Array.isArray(discoveryPool) ? discoveryPool : [];
-  const localIdSet = new Set(localSongs.map((s) => String(s?.id)).filter(Boolean));
+  const allLocalSongs = Array.isArray(songs) ? songs : state.getSongs();
+  const effectiveStationId = String(activeStationId || station?.id || candidateSet?.stationId || 'now').trim().toLowerCase();
+  const isFresh = effectiveStationId === 'fresh';
+  const mode = isFresh ? 'fresh' : String(discoveryMode || 'balanced').trim().toLowerCase();
+
+  const effectiveBlocklist =
+    blocklist && typeof blocklist === 'object' ? blocklist : memory.getBlocklist();
+  const localSongs = memory.filterBlockedTracks(allLocalSongs, effectiveBlocklist);
+  const localIdSet = new Set(allLocalSongs.map((s) => String(s?.id)).filter(Boolean));
+  const localNameArtistSet = new Set(
+    allLocalSongs.map((s) => candidates.normTitleArtistKey(s)).filter(Boolean)
+  );
+
   const ctx =
     rotationCtx ||
     rotation.buildRotationContext({
-      plays: [],
+      plays: Array.isArray(plays) ? plays : [],
       stats: {},
-      librarySize: localSongs.length,
+      librarySize: allLocalSongs.length,
     });
+  const allPlayedIds = isFresh ? collectPlayedIdSet(ctx, plays) : new Set();
+
+  const rawDiscPool = Array.isArray(discoveryPool) ? discoveryPool : [];
+  const discPool = memory.filterBlockedTracks(rawDiscPool, effectiveBlocklist).filter((t) => {
+    if (!t || t.id === undefined || t.id === null) return false;
+    if (isFresh) {
+      const idStr = String(t.id);
+      if (localIdSet.has(idStr) || allPlayedIds.has(idStr)) return false;
+      const naKey = candidates.normTitleArtistKey(t);
+      if (naKey && localNameArtistSet.has(naKey)) return false;
+    }
+    return true;
+  });
+
+  // For s1..s5 stations, prefer substituting from station-bound tracks before falling back to full library
+  const stationBoundIds =
+    !isFresh && station && station.kind === 'personal' && Array.isArray(station.trackIds) && station.trackIds.length
+      ? new Set(station.trackIds.map(String))
+      : null;
+  const stationLocalSongs = stationBoundIds
+    ? localSongs.filter((s) => stationBoundIds.has(String(s.id)))
+    : [];
+
   const refMap = candidateSet?.byRef instanceof Map ? candidateSet.byRef : null;
 
   const desiredCount = Math.max(
@@ -129,6 +185,42 @@ async function resolveSelection({
   const isCoolingViolation = (track, explicit) => {
     if (bypassCooldown || explicit) return false;
     return rotation.isBlocked(ctx, track) || rotation.artistFactor(ctx, track) <= 0;
+  };
+
+  const violatesFresh = (track, isDisc) => {
+    if (!isFresh) return false;
+    if (!isDisc) return true;
+    const idStr = String(track.id);
+    if (localIdSet.has(idStr) || allPlayedIds.has(idStr)) return true;
+    const naKey = candidates.normTitleArtistKey(track);
+    if (naKey && localNameArtistSet.has(naKey)) return true;
+    return false;
+  };
+
+  const pickLibSubstitute = async ({ blocked, artistGuard, contextSong = null }) => {
+    if (stationLocalSongs.length > 0) {
+      const stSub = await audioCache.pickPlayableSubstitute({
+        localSongs: stationLocalSongs,
+        blockedIds: blocked,
+        blockedArtists: artistGuard,
+        contextSong,
+        rotationCtx: ctx,
+        pool: 'library',
+        rng,
+        isPlayableFn,
+      });
+      if (stSub) return stSub;
+    }
+    return await audioCache.pickPlayableSubstitute({
+      localSongs,
+      blockedIds: blocked,
+      blockedArtists: artistGuard,
+      contextSong,
+      rotationCtx: ctx,
+      pool: 'library',
+      rng,
+      isPlayableFn,
+    });
   };
 
   const resolveRawItem = async (item) => {
@@ -147,9 +239,13 @@ async function resolveSelection({
     const rawId = item?.id !== undefined && item?.id !== null ? String(item.id).trim() : '';
 
     if (rawId) {
-      const localById = localSongs.find((s) => String(s.id) === rawId);
-      if (localById) return { track: localById, isDiscovery: false, discoverySource: '' };
-      const discById = discPool.find((s) => String(s.id) === rawId);
+      if (!isFresh) {
+        const localById = allLocalSongs.find((s) => String(s.id) === rawId);
+        if (localById) return { track: localById, isDiscovery: false, discoverySource: '' };
+      } else if (localIdSet.has(rawId)) {
+        return { track: { id: rawId, name: qName, artist: qArtist }, isDiscovery: false, discoverySource: '' };
+      }
+      const discById = rawDiscPool.find((s) => String(s.id) === rawId);
       if (discById) {
         return {
           track: discById,
@@ -170,9 +266,11 @@ async function resolveSelection({
     }
 
     if (qName) {
-      const localMatch = audioCache.findLocalMatch(qName, qArtist, localSongs, new Set());
-      if (localMatch) return { track: localMatch, isDiscovery: false, discoverySource: '' };
-      const discMatch = audioCache.findLocalMatch(qName, qArtist, discPool, new Set());
+      if (!isFresh) {
+        const localMatch = audioCache.findLocalMatch(qName, qArtist, allLocalSongs, new Set());
+        if (localMatch) return { track: localMatch, isDiscovery: false, discoverySource: '' };
+      }
+      const discMatch = audioCache.findLocalMatch(qName, qArtist, rawDiscPool, new Set());
       if (discMatch) {
         return {
           track: discMatch,
@@ -211,23 +309,25 @@ async function resolveSelection({
   for (const item of itemsToProcess) {
     const refCode = item?.ref ? String(item.ref).trim().toUpperCase() : '';
     const requestedDiscovery =
-      mode !== 'library_only' && (refCode.startsWith('N') || Boolean(item?.isDiscovery));
+      mode !== 'library_only' && (refCode.startsWith('N') || Boolean(item?.isDiscovery) || isFresh);
     const hit = await resolveRawItem(item);
     const cand = hit?.track || null;
     const explicit = isExplicitlyRequested(cand || item, explicitText);
 
-    let isDisc = Boolean(hit?.isDiscovery || requestedDiscovery);
+    let isDisc = isFresh ? Boolean(hit?.isDiscovery) : Boolean(hit?.isDiscovery || requestedDiscovery);
     let chosen = null;
     let substituted = false;
 
     if (cand && cand.id !== undefined && cand.id !== null) {
       const idStr = String(cand.id);
+      const banned = memory.isTrackBlocked(cand, effectiveBlocklist);
       const rejectByMode = mode === 'library_only' && isDisc && !explicit;
+      const rejectByFresh = violatesFresh(cand, isDisc);
       const dupId = usedIds.has(idStr);
       const dupArtist = !allowDuplicateArtists && artistsCollide(usedArtists, cand);
       const cooled = isCoolingViolation(cand, explicit);
 
-      if (!rejectByMode && !dupId && !dupArtist && !cooled) {
+      if (!banned && !rejectByMode && !rejectByFresh && !dupId && !dupArtist && !cooled) {
         if (await isPlayableFn(cand)) {
           chosen = cand;
         }
@@ -238,8 +338,8 @@ async function resolveSelection({
       const blocked = new Set(usedIds);
       const artistGuard = allowDuplicateArtists ? null : usedArtists;
 
-      if (isDisc && mode !== 'library_only') {
-        // S3: Unplayable discovery track must substitute from discovery pool first
+      if (isFresh) {
+        // 108.0 新声: STRICTLY substitute from outside-library unplayed discovery pool only (NEVER library)
         const discSub = await audioCache.pickPlayableSubstitute({
           candidatePool: discPool,
           blockedIds: blocked,
@@ -254,18 +354,25 @@ async function resolveSelection({
           isDisc = true;
           substituted = true;
         } else {
-          // S4: Discovery pool exhausted -> fall back to library and flag shortfall
           shortfall = true;
-          const libSub = await audioCache.pickPlayableSubstitute({
-            localSongs,
-            blockedIds: blocked,
-            blockedArtists: artistGuard,
-            contextSong: cand,
-            rotationCtx: ctx,
-            pool: 'library',
-            rng,
-            isPlayableFn,
-          });
+        }
+      } else if (isDisc && mode !== 'library_only') {
+        const discSub = await audioCache.pickPlayableSubstitute({
+          candidatePool: discPool,
+          blockedIds: blocked,
+          blockedArtists: artistGuard,
+          rotationCtx: ctx,
+          pool: 'discovery',
+          rng,
+          isPlayableFn,
+        });
+        if (discSub) {
+          chosen = discSub;
+          isDisc = true;
+          substituted = true;
+        } else {
+          shortfall = true;
+          const libSub = await pickLibSubstitute({ blocked, artistGuard, contextSong: cand });
           if (libSub) {
             chosen = libSub;
             isDisc = false;
@@ -273,16 +380,7 @@ async function resolveSelection({
           }
         }
       } else {
-        const libSub = await audioCache.pickPlayableSubstitute({
-          localSongs,
-          blockedIds: blocked,
-          blockedArtists: artistGuard,
-          contextSong: cand,
-          rotationCtx: ctx,
-          pool: 'library',
-          rng,
-          isPlayableFn,
-        });
+        const libSub = await pickLibSubstitute({ blocked, artistGuard, contextSong: cand });
         if (libSub) {
           chosen = libSub;
           isDisc = false;
@@ -305,39 +403,48 @@ async function resolveSelection({
     }
   }
 
-  // Top up to desiredCount from library if model returned fewer tracks than requested
+  // Top up to desiredCount
   while (resolved.length < desiredCount) {
     const artistGuard = allowDuplicateArtists ? null : usedArtists;
-    const sub = await audioCache.pickPlayableSubstitute({
-      localSongs,
-      blockedIds: usedIds,
-      blockedArtists: artistGuard,
-      rotationCtx: ctx,
-      pool: 'library',
-      rng,
-      isPlayableFn,
-    });
-    if (!sub) break;
-    usedIds.add(String(sub.id));
-    if (!allowDuplicateArtists) addArtistsToSet(usedArtists, sub);
-    resolved.push(normalizeOutputTrack(sub, { substituted: true, isDiscovery: false }));
+    if (isFresh) {
+      const discSub = await audioCache.pickPlayableSubstitute({
+        candidatePool: discPool,
+        blockedIds: usedIds,
+        blockedArtists: artistGuard,
+        rotationCtx: ctx,
+        pool: 'discovery',
+        rng,
+        isPlayableFn,
+      });
+      if (!discSub) {
+        shortfall = true;
+        break;
+      }
+      usedIds.add(String(discSub.id));
+      if (!allowDuplicateArtists) addArtistsToSet(usedArtists, discSub);
+      resolved.push(
+        normalizeOutputTrack(discSub, {
+          substituted: true,
+          isDiscovery: true,
+          discoverySource: discSub.discoverySource || 'similar',
+        })
+      );
+    } else {
+      const sub = await pickLibSubstitute({ blocked: usedIds, artistGuard });
+      if (!sub) break;
+      usedIds.add(String(sub.id));
+      if (!allowDuplicateArtists) addArtistsToSet(usedArtists, sub);
+      resolved.push(normalizeOutputTrack(sub, { substituted: true, isDiscovery: false }));
+    }
   }
 
   // Enforce library_only mode strictly (unless explicitly named by user)
-  if (mode === 'library_only') {
+  if (!isFresh && mode === 'library_only') {
     for (let i = 0; i < resolved.length; i++) {
       if (!resolved[i].isDiscovery) continue;
       if (isExplicitlyRequested(resolved[i], explicitText)) continue;
       const artistGuard = allowDuplicateArtists ? null : rebuildArtistSet(resolved, i);
-      const libSub = await audioCache.pickPlayableSubstitute({
-        localSongs,
-        blockedIds: usedIds,
-        blockedArtists: artistGuard,
-        rotationCtx: ctx,
-        pool: 'library',
-        rng,
-        isPlayableFn,
-      });
+      const libSub = await pickLibSubstitute({ blocked: usedIds, artistGuard });
       if (libSub) {
         usedIds.add(String(libSub.id));
         resolved[i] = normalizeOutputTrack(libSub, { substituted: true, isDiscovery: false });
@@ -346,10 +453,10 @@ async function resolveSelection({
   }
 
   // Enforce discovery quota (from back to index 1, preserving slot 0 for DJ cold-open intro)
-  const required = computeDiscoveryQuota(resolved.length || desiredCount, mode);
+  const required = computeDiscoveryQuota(isFresh ? desiredCount : resolved.length || desiredCount, mode, effectiveStationId);
   let delivered = resolved.filter((t) => t.isDiscovery).length;
 
-  if (required > 0 && delivered < required) {
+  if (!isFresh && required > 0 && delivered < required) {
     for (let i = resolved.length - 1; i >= 1 && delivered < required; i--) {
       if (resolved[i].isDiscovery) continue;
       if (isExplicitlyRequested(resolved[i], explicitText)) continue;
@@ -380,6 +487,8 @@ async function resolveSelection({
     if (delivered < required) {
       shortfall = true;
     }
+  } else if (isFresh && delivered < required) {
+    shortfall = true;
   }
 
   if (preload && resolved.length) {

@@ -337,6 +337,12 @@ function pickDiverseTracks(tracks, maxCount) {
   return chosen;
 }
 
+function unwrapTrackTags(trackTags) {
+  if (!trackTags || typeof trackTags !== 'object') return null;
+  if (trackTags.tracks && typeof trackTags.tracks === 'object') return trackTags.tracks;
+  return trackTags;
+}
+
 function buildStratifiedSample({
   uniqueSongs,
   classifiedPlaylists,
@@ -345,6 +351,7 @@ function buildStratifiedSample({
   topArtists,
   topOwnArtists,
   userPlaylistNames,
+  trackTagsMap = null,
 }) {
   const target = Math.min(TARGET_SAMPLE_SIZE, uniqueSongs.length);
   const picked = [];
@@ -353,6 +360,10 @@ function buildStratifiedSample({
   const tryAdd = (song, stratum) => {
     if (!song || picked.length >= target || pickedIds.has(song.id)) return false;
     pickedIds.add(song.id);
+    const tag = trackTagsMap ? trackTagsMap[String(song.id)] || trackTagsMap[song.id] || null : null;
+    const genres = Array.isArray(tag?.genres) ? tag.genres.filter(Boolean).slice(0, 3) : [];
+    const bpm = Number.isFinite(Number(tag?.bpm)) && Number(tag.bpm) > 0 ? Math.round(Number(tag.bpm)) : null;
+    const artistBrief = typeof tag?.artistBrief === 'string' ? tag.artistBrief.replace(/\s+/g, ' ').trim() : '';
     picked.push({
       id: song.id,
       name: song.name,
@@ -363,6 +374,9 @@ function buildStratifiedSample({
       pop: typeof song.pop === 'number' ? song.pop : null,
       year: getSongYear(song),
       stratum,
+      ...(genres.length ? { genres } : {}),
+      ...(bpm !== null ? { bpm } : {}),
+      ...(artistBrief ? { artistBrief } : {}),
     });
     return true;
   };
@@ -758,6 +772,34 @@ function buildLibraryProfile(playlists = [], songs = [], options = {}) {
     }),
   };
 
+  // 5b. Real genre & BPM statistics from track-tags.json when available
+  const trackTagsMap = unwrapTrackTags(options?.trackTags);
+  const genreCounts = new Map();
+  let taggedCount = 0;
+  if (trackTagsMap) {
+    for (const s of uniqueSongs) {
+      const tag = trackTagsMap[String(s.id)] || trackTagsMap[s.id];
+      if (!tag) continue;
+      const gList = Array.isArray(tag.genres) ? tag.genres.filter(Boolean) : [];
+      if (gList.length || (Number.isFinite(Number(tag.bpm)) && Number(tag.bpm) > 0) || tag.artistBrief) {
+        taggedCount++;
+      }
+      for (const g of gList) {
+        const clean = String(g).trim();
+        if (clean) genreCounts.set(clean, (genreCounts.get(clean) || 0) + 1);
+      }
+    }
+  }
+  const topGenres = Array.from(genreCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 12)
+    .map(([genre, count]) => ({ genre, count, pct: roundPct(count, taggedCount || totalSongs) }));
+  const genreDistribution = {
+    available: taggedCount > 0 && topGenres.length > 0,
+    taggedCount,
+    topGenres,
+  };
+
   // 6. Stratified representative sample (~260 songs)
   const representativeSample = buildStratifiedSample({
     uniqueSongs,
@@ -767,6 +809,7 @@ function buildLibraryProfile(playlists = [], songs = [], options = {}) {
     topArtists,
     topOwnArtists,
     userPlaylistNames,
+    trackTagsMap,
   });
 
   return {
@@ -784,6 +827,7 @@ function buildLibraryProfile(playlists = [], songs = [], options = {}) {
     languageDistribution,
     popularityDistribution,
     eraDistribution,
+    genreDistribution,
     representativeSample,
   };
 }
@@ -850,6 +894,15 @@ function buildDistillPrompt({ user, profile }) {
     .map((a) => `${a.name}(${a.songCount}首/${a.playlistCount}单)`)
     .join('、');
 
+  const genreDist = profile.genreDistribution;
+  const genreLine =
+    genreDist && genreDist.available && genreDist.topGenres.length
+      ? `\n- 单曲实测曲风（已建档 ${genreDist.taggedCount} 首）：${genreDist.topGenres
+          .slice(0, 10)
+          .map((g) => `${g.genre} ${g.count}首(${g.pct}%)`)
+          .join(' / ')}`
+      : '';
+
   const headerSection = `你是一位极具审美洞察力与唱片知识储备的资深私人电台策展人（参考高端独立电台与 Claudio-FM 的用户画像架构）。
 请基于下面这位听众的完整网易云曲库统计与分层抽样，为他的私人 AI 电台蒸馏出三份高度个性化、有血有肉的 Markdown 档案，并以严格合法 JSON 返回。
 
@@ -865,7 +918,7 @@ function buildDistillPrompt({ user, profile }) {
 - 红心歌单：${profile.likedPlaylist ? `${profile.likedPlaylist.name}（总计 ${profile.likedPlaylist.trackCount} 首，已同步 ${profile.likedPlaylist.syncedTrackCount} 首）` : '未识别'}
 - 语种与器乐估算：${langLine}
 - 主流度 / 深挖度分布：${popLine}
-- 发行年代分布：${eraLine}
+- 发行年代分布：${eraLine}${genreLine}
 
 【自建场景/情绪歌单基因（最高权重）】
 ${sceneLines}
@@ -894,11 +947,25 @@ ${collectedNonMusicLines ? `非音乐/学习类收藏（勿当音乐品味）：
   const remainingBudget = Math.max(2500, MAX_PROMPT_CHARS - baseOverhead);
 
   const sampleLines = [];
+  const seenBriefArtists = new Set();
   let sampleChars = 0;
   for (const s of profile.representativeSample) {
     const tag = s.fromPlaylist ? ` [${s.fromPlaylist}]` : '';
     const yr = s.year ? ` (${s.year})` : '';
-    const line = `${s.name} - ${s.artist}${yr}${tag}`;
+    const metaParts = [];
+    if (Array.isArray(s.genres) && s.genres.length) {
+      metaParts.push(s.genres.slice(0, 2).join('/'));
+    }
+    if (Number.isFinite(Number(s.bpm)) && Number(s.bpm) > 0) {
+      metaParts.push(`${Math.round(Number(s.bpm))}BPM`);
+    }
+    const primaryArtist = splitArtists(s.artist)[0] || '';
+    if (s.artistBrief && (!primaryArtist || !seenBriefArtists.has(primaryArtist))) {
+      if (primaryArtist) seenBriefArtists.add(primaryArtist);
+      metaParts.push(s.artistBrief.slice(0, 36));
+    }
+    const extraMeta = metaParts.length ? ` | ${metaParts.join(' · ')}` : '';
+    const line = `${s.name} - ${s.artist}${yr}${tag}${extraMeta}`;
     if (sampleChars + line.length + 1 > remainingBudget) break;
     sampleLines.push(line);
     sampleChars += line.length + 1;
@@ -1747,12 +1814,12 @@ function deriveMoodQuadsFromLibrary({ playlists = [], songs = [], user = null } 
   };
 }
 
-async function distillDeepTaste({ user, playlists = [], songs = [], callAgy }) {
+async function distillDeepTaste({ user, playlists = [], songs = [], trackTags = null, callAgy }) {
   if (typeof callAgy !== 'function') {
     throw new Error('distillDeepTaste requires a callAgy function');
   }
 
-  const profile = buildLibraryProfile(playlists, songs, { user });
+  const profile = buildLibraryProfile(playlists, songs, { user, trackTags });
   const moodQuads = deriveMoodQuadsFromLibrary({ playlists, songs, user });
   const prompt = buildDistillPrompt({ user, profile });
   const raw = await callAgy(prompt, { effort: 'low', timeoutMs: 180000 });

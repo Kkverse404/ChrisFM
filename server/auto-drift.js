@@ -1,40 +1,19 @@
 /**
- * [INPUT]: 依赖当前情绪坐标 moodCoord、启用开关、专题状态、上次手动操作时间与本地小时
- * [OUTPUT]: 提供 DRIFT_RING / QUAD_CENTERS / getQuadForCoord / getAdjacentQuads / stepDrift / createDriftTracker
- * [POS]: 相邻象限分步慢漂跨频纯函数与运行时跟踪器（绝不对角硬跳、23:00–07:00 避开呐喊、手动调频后礼让 20 分钟或 3 首）
+ * [INPUT]: 依赖当前频点 activeStationId（s1..s5）、启用开关、专题状态、上次手动调频时间与本地小时
+ * [OUTPUT]: 提供 DRIFT_STATIONS / HIGH_ENERGY_STATION / MANUAL_COURTESY_MS / MANUAL_COURTESY_SONGS / MAX_STEP_DELTA / isLateNightHour / isDriftableStation / getAdjacentStations / stepDrift / createDriftTracker / defaultTracker
+ * [POS]: 1D 线性频点慢漂漫游纯函数与运行时跟踪器（s1..s5 每次最多 ±1 站、23:00–07:00 避开高能站 s5、手动调频后礼让 20 分钟或 3 首）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
-const DRIFT_RING = ['bl', 'br', 'tr', 'tl'];
-
-const QUAD_CENTERS = {
-  bl: { x: -0.62, y: -0.38 },
-  br: { x: 0.62, y: -0.38 },
-  tr: { x: 0.62, y: 0.42 },
-  tl: { x: -0.62, y: 0.42 },
-};
+const DRIFT_STATIONS = ['s1', 's2', 's3', 's4', 's5'];
+const HIGH_ENERGY_STATION = 's5';
 
 const MANUAL_COURTESY_MS = 20 * 60 * 1000;
 const MANUAL_COURTESY_SONGS = 3;
-const MAX_STEP_DISPLACEMENT = 0.42;
-const STEP_FRACTION = 0.34;
-const ARRIVAL_EPSILON = 0.14;
+const MAX_STEP_DELTA = 1;
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
-}
-
-function round2(v) {
-  return Math.round(v * 100) / 100;
-}
-
-function getQuadForCoord(x = 0, y = 0) {
-  const cx = Number(x) || 0;
-  const cy = Number(y) || 0;
-  if (cx <= 0 && cy >= 0) return 'tl';
-  if (cx > 0 && cy >= 0) return 'tr';
-  if (cx <= 0 && cy < 0) return 'bl';
-  return 'br';
 }
 
 function isLateNightHour(dateOrTs = Date.now()) {
@@ -43,39 +22,44 @@ function isLateNightHour(dateOrTs = Date.now()) {
   return h >= 23 || h < 7;
 }
 
-function getAdjacentQuads(quadKey, { avoidSurge = false } = {}) {
-  const idx = DRIFT_RING.indexOf(quadKey);
-  if (idx === -1) return avoidSurge ? ['bl', 'br'] : ['bl', 'br', 'tr', 'tl'];
-  const cw = DRIFT_RING[(idx + 1) % DRIFT_RING.length];
-  const ccw = DRIFT_RING[(idx + DRIFT_RING.length - 1) % DRIFT_RING.length];
-  const list = [cw, ccw].filter((q) => !(avoidSurge && q === 'tl'));
-  return list.length ? list : ['br'];
+function isDriftableStation(stationId) {
+  return DRIFT_STATIONS.includes(String(stationId || '').trim());
 }
 
-function pickNextTargetQuad(currentQuad, prevQuad, { avoidSurge = false, rng = Math.random } = {}) {
-  const neighbors = getAdjacentQuads(currentQuad, { avoidSurge });
-  const preferred = neighbors.filter((q) => q !== prevQuad);
+/**
+ * Returns immediately adjacent 1D stations (max +/- 1 step along s1..s5).
+ * When avoidHighEnergy is true (23:00-07:00), s5 is excluded as a destination.
+ */
+function getAdjacentStations(stationId, { avoidHighEnergy = false, stations = DRIFT_STATIONS } = {}) {
+  const list = Array.isArray(stations) && stations.length ? stations : DRIFT_STATIONS;
+  const idx = list.indexOf(String(stationId || '').trim());
+  if (idx === -1) return [];
+
+  const neighbors = [];
+  if (idx - 1 >= 0) neighbors.push(list[idx - 1]);
+  if (idx + 1 < list.length) neighbors.push(list[idx + 1]);
+
+  if (avoidHighEnergy) {
+    return neighbors.filter((id) => id !== HIGH_ENERGY_STATION);
+  }
+  return neighbors;
+}
+
+function pickNextAdjacentStation(currentStationId, prevStationId, { avoidHighEnergy = false, rng = Math.random } = {}) {
+  const neighbors = getAdjacentStations(currentStationId, { avoidHighEnergy });
+  if (!neighbors.length) return currentStationId;
+
+  const preferred = neighbors.filter((id) => id !== prevStationId);
   const pool = preferred.length ? preferred : neighbors;
   const idx = Math.floor(clamp(Number(rng()), 0, 0.999999) * pool.length);
   return pool[idx] || pool[0];
 }
 
-function makeTargetCoord(quadKey, rng = Math.random) {
-  const base = QUAD_CENTERS[quadKey] || QUAD_CENTERS.bl;
-  const jitterX = (Number(rng()) - 0.5) * 0.18;
-  const jitterY = (Number(rng()) - 0.5) * 0.16;
-  return {
-    quad: quadKey,
-    x: round2(clamp(base.x + jitterX, -0.92, 0.92)),
-    y: round2(clamp(base.y + jitterY, -0.92, 0.92)),
-  };
-}
-
 /**
- * Pure single-step drift computation (called once per song transition / refill).
+ * Pure single-step 1D station drift computation (called once per refill cycle).
  */
 function stepDrift({
-  coord = { x: 0, y: 0 },
+  stationId = 'now',
   driftState = {},
   enabled = true,
   featureActive = false,
@@ -83,11 +67,10 @@ function stepDrift({
   now = Date.now(),
   rng = Math.random,
 } = {}) {
-  const curX = round2(clamp(Number(coord?.x) || 0, -1, 1));
-  const curY = round2(clamp(Number(coord?.y) || 0, -1, 1));
+  const currentId = String(stationId || 'now').trim();
   const st = {
-    target: driftState?.target ? { ...driftState.target } : null,
-    prevQuad: driftState?.prevQuad || null,
+    prevStationId: driftState?.prevStationId || null,
+    direction: Number.isFinite(Number(driftState?.direction)) ? Number(driftState.direction) : 0,
     dwellLeft: Number.isFinite(Number(driftState?.dwellLeft)) ? Number(driftState.dwellLeft) : 0,
     manualSongsLeft: Number.isFinite(Number(driftState?.manualSongsLeft))
       ? Number(driftState.manualSongsLeft)
@@ -95,104 +78,84 @@ function stepDrift({
   };
 
   if (!enabled) {
-    return { drifted: false, reason: 'disabled', coord: { x: curX, y: curY }, driftState: st };
+    return { drifted: false, reason: 'disabled', stationId: currentId, stepDelta: 0, driftState: st };
   }
   if (featureActive) {
-    return { drifted: false, reason: 'feature_active', coord: { x: curX, y: curY }, driftState: st };
+    return { drifted: false, reason: 'feature_active', stationId: currentId, stepDelta: 0, driftState: st };
   }
+  if (!isDriftableStation(currentId)) {
+    return { drifted: false, reason: 'anchor_station', stationId: currentId, stepDelta: 0, driftState: st };
+  }
+
+  // Manual courtesy: yield for 20 minutes OR 3 tracks after manual tune
   if (lastManualTuneAt && now - Number(lastManualTuneAt) < MANUAL_COURTESY_MS) {
     if (st.manualSongsLeft > 0) st.manualSongsLeft -= 1;
-    return { drifted: false, reason: 'manual_courtesy_time', coord: { x: curX, y: curY }, driftState: st };
+    return {
+      drifted: false,
+      reason: 'manual_courtesy_time',
+      stationId: currentId,
+      stepDelta: 0,
+      driftState: st,
+    };
   }
   if (st.manualSongsLeft > 0) {
     st.manualSongsLeft -= 1;
-    return { drifted: false, reason: 'manual_courtesy_songs', coord: { x: curX, y: curY }, driftState: st };
+    return {
+      drifted: false,
+      reason: 'manual_courtesy_songs',
+      stationId: currentId,
+      stepDelta: 0,
+      driftState: st,
+    };
   }
 
-  const avoidSurge = isLateNightHour(now);
-  const currentQuad = getQuadForCoord(curX, curY);
+  const avoidHighEnergy = isLateNightHour(now);
 
-  // Dwell 1-2 tracks after reaching target quadrant
-  if (st.dwellLeft > 0) {
+  // If already parked on s5 when late night starts, gently step down to s4 without extra dwell
+  if (st.dwellLeft > 0 && !(avoidHighEnergy && currentId === HIGH_ENERGY_STATION)) {
     st.dwellLeft -= 1;
     return {
       drifted: false,
       reason: 'dwelling',
-      coord: { x: curX, y: curY },
-      targetQuad: st.target?.quad || currentQuad,
+      stationId: currentId,
+      stepDelta: 0,
       driftState: st,
     };
   }
 
-  // Pick a valid adjacent target if none exists, if target is late-night tl, or if non-adjacent
-  const validNeighbors = getAdjacentQuads(currentQuad, { avoidSurge });
-  const targetInvalid =
-    !st.target ||
-    (avoidSurge && st.target.quad === 'tl') ||
-    (st.target.quad !== currentQuad && !validNeighbors.includes(st.target.quad));
-
-  if (targetInvalid) {
-    const nextQuad = pickNextTargetQuad(currentQuad, st.prevQuad, { avoidSurge, rng });
-    st.prevQuad = currentQuad;
-    st.target = makeTargetCoord(nextQuad, rng);
-  }
-
-  const dx = st.target.x - curX;
-  const dy = st.target.y - curY;
-  const dist = Math.hypot(dx, dy);
-
-  if (dist <= ARRIVAL_EPSILON) {
-    const nextQuad = pickNextTargetQuad(st.target.quad, st.prevQuad, { avoidSurge, rng });
-    st.prevQuad = st.target.quad;
-    st.target = makeTargetCoord(nextQuad, rng);
-    st.dwellLeft = Number(rng()) < 0.5 ? 1 : 2;
+  const nextStationId = pickNextAdjacentStation(currentId, st.prevStationId, { avoidHighEnergy, rng });
+  if (!nextStationId || nextStationId === currentId) {
     return {
       drifted: false,
-      reason: 'arrived_dwell',
-      coord: { x: curX, y: curY },
-      targetQuad: st.target.quad,
+      reason: 'no_neighbor',
+      stationId: currentId,
+      stepDelta: 0,
       driftState: st,
     };
   }
 
-  // Compute gentle step (1/3 of remaining distance, capped at MAX_STEP_DISPLACEMENT so 3-4 steps cross cleanly)
-  let stepDx = dx * STEP_FRACTION;
-  let stepDy = dy * STEP_FRACTION;
-  const rawStep = Math.hypot(stepDx, stepDy);
-  const minProgress = Math.min(dist, 0.24);
-  if (rawStep < minProgress && dist > 0) {
-    const scale = minProgress / rawStep;
-    stepDx *= scale;
-    stepDy *= scale;
-  }
-  const scaledLen = Math.hypot(stepDx, stepDy);
-  if (scaledLen > MAX_STEP_DISPLACEMENT) {
-    const cap = MAX_STEP_DISPLACEMENT / scaledLen;
-    stepDx *= cap;
-    stepDy *= cap;
-  }
+  const fromIdx = DRIFT_STATIONS.indexOf(currentId);
+  const toIdx = DRIFT_STATIONS.indexOf(nextStationId);
+  const stepDelta = toIdx - fromIdx;
 
-  const nextX = round2(clamp(curX + stepDx, -0.95, 0.95));
-  const nextY = round2(clamp(curY + stepDy, -0.95, 0.95));
-  const remainingAfter = Math.hypot(st.target.x - nextX, st.target.y - nextY);
-  if (remainingAfter <= ARRIVAL_EPSILON) {
-    st.dwellLeft = Number(rng()) < 0.5 ? 1 : 2;
-  }
+  st.prevStationId = currentId;
+  st.direction = stepDelta;
+  st.dwellLeft = Number(rng()) < 0.5 ? 1 : 2;
 
   return {
     drifted: true,
     reason: 'stepped',
-    coord: { x: nextX, y: nextY },
-    displacement: round2(Math.hypot(nextX - curX, nextY - curY)),
-    targetQuad: st.target.quad,
+    fromStationId: currentId,
+    stationId: nextStationId,
+    stepDelta,
     driftState: st,
   };
 }
 
 function createDriftTracker() {
   let driftState = {
-    target: null,
-    prevQuad: null,
+    prevStationId: null,
+    direction: 0,
     dwellLeft: 0,
     manualSongsLeft: 0,
   };
@@ -200,15 +163,15 @@ function createDriftTracker() {
   return {
     notifyManualTune() {
       driftState = {
-        target: null,
-        prevQuad: null,
+        prevStationId: null,
+        direction: 0,
         dwellLeft: 0,
         manualSongsLeft: MANUAL_COURTESY_SONGS,
       };
     },
-    step({ coord, enabled, featureActive, lastManualTuneAt, now = Date.now(), rng = Math.random }) {
+    step({ stationId, enabled, featureActive, lastManualTuneAt, now = Date.now(), rng = Math.random } = {}) {
       const res = stepDrift({
-        coord,
+        stationId,
         driftState,
         enabled,
         featureActive,
@@ -223,7 +186,12 @@ function createDriftTracker() {
       return { ...driftState };
     },
     reset() {
-      driftState = { target: null, prevQuad: null, dwellLeft: 0, manualSongsLeft: 0 };
+      driftState = {
+        prevStationId: null,
+        direction: 0,
+        dwellLeft: 0,
+        manualSongsLeft: 0,
+      };
     },
   };
 }
@@ -231,14 +199,14 @@ function createDriftTracker() {
 const defaultTracker = createDriftTracker();
 
 module.exports = {
-  DRIFT_RING,
-  QUAD_CENTERS,
+  DRIFT_STATIONS,
+  HIGH_ENERGY_STATION,
   MANUAL_COURTESY_MS,
   MANUAL_COURTESY_SONGS,
-  MAX_STEP_DISPLACEMENT,
-  getQuadForCoord,
+  MAX_STEP_DELTA,
   isLateNightHour,
-  getAdjacentQuads,
+  isDriftableStation,
+  getAdjacentStations,
   stepDrift,
   createDriftTracker,
   defaultTracker,

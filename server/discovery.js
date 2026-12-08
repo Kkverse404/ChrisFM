@@ -1,24 +1,26 @@
 /**
- * [INPUT]: 依赖 server/netease.js 相似/日推/漫游接口、server/rotation.js 冷却与加权抽样、server/candidates.js 象限匹配与 server/state.js 日缓存
- * [OUTPUT]: 提供 getDiscoveryPool / clearDiscoveryCaches
- * [POS]: 歌单外三路新歌拓展池（情绪相似 60% + 每日推荐 30% + 私人漫游 10%），带分池缓存与公共过滤
+ * [INPUT]: 依赖 server/netease.js 相似/日推/漫游接口、server/rotation.js 冷却与加权抽样、server/stations.js 站点模型与 server/state.js 日缓存
+ * [OUTPUT]: 提供 STATION_SIMI_TTL_MS / FM_TTL_MS / FRESH_MIN_REMAINING / TARGET_POOL_SIZE / normTitleArtistKey / getDiscoveryPool / clearDiscoveryCaches
+ * [POS]: 歌单外三路新歌拓展池（频点相似 60% + 每日推荐 30% + 私人漫游 10%），按 stationId 缓存并支持 108.0 新声红心种子动态轮换
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
 const state = require('./state');
 const netease = require('./netease');
 const rotation = require('./rotation');
-const candidates = require('./candidates');
+const stations = require('./stations');
 
-const MOOD_SIMI_TTL_MS = 30 * 60 * 1000;
-const MOOD_SIMI_MAX = 40;
+const STATION_SIMI_TTL_MS = 30 * 60 * 1000;
+const STATION_SIMI_MAX = 48;
 const FM_TTL_MS = 20 * 60 * 1000;
 const FM_MAX = 12;
+const FRESH_MIN_REMAINING = 12;
 const MIN_DURATION_MS = 60 * 1000;
 const TARGET_POOL_SIZE = 36;
 const API_CONCURRENCY = 2;
 
-const moodSimilarCache = new Map(); // moodKey -> { ts, tracks }
+const stationSimilarCache = new Map(); // stationId -> { ts, tracks }
+const freshUsedSeedIds = new Set();
 let fmCache = { ts: 0, tracks: [] };
 
 function localDateKey(ts = Date.now()) {
@@ -55,27 +57,117 @@ async function runWithConcurrency(items, concurrency, workerFn) {
   return results;
 }
 
-function selectSeeds({ mood, songs, plays, rotationCtx, rng }) {
+function resolveStationsArray(stationsArg) {
+  if (Array.isArray(stationsArg)) return stationsArg;
+  if (Array.isArray(stationsArg?.stations)) return stationsArg.stations;
+  return [];
+}
+
+function selectSeeds({
+  stationId = 'now',
+  station = null,
+  stations: stationsArg = null,
+  playlists = [],
+  songs = [],
+  plays = [],
+  rotationCtx = null,
+  excludeSeedIds = null,
+  rng = Math.random,
+}) {
   const songList = Array.isArray(songs) ? songs : [];
   if (!songList.length) return [];
 
-  let pool = [];
-  if (mood && mood.quadrant && mood.quadrant !== 'center') {
-    const { matched } = candidates.filterMoodMatchedSongs(songList, mood);
-    pool = matched.length >= 3 ? matched : matched.length > 0 ? matched : songList;
-  } else {
-    const byId = new Map(songList.map((s) => [String(s.id), s]));
-    const recentMatched = [];
-    const seen = new Set();
-    for (const p of (plays || []).slice(-50).reverse()) {
-      const hit = byId.get(String(p?.id));
-      if (hit && !seen.has(String(hit.id))) {
-        seen.add(String(hit.id));
-        recentMatched.push(hit);
+  const stationsList = resolveStationsArray(stationsArg);
+  const stationObj = station || stationsList.find((s) => s && s.id === stationId) || null;
+
+  // 1. Personal station (s1..s5): draw seeds directly from station-bound tracks
+  if (stationId !== 'now' && stationId !== 'fresh' && stationObj?.trackIds?.length) {
+    const boundIds = new Set(stationObj.trackIds.map(String));
+    const boundSongs = songList.filter((s) => boundIds.has(String(s.id)));
+    const pool = boundSongs.length ? boundSongs : songList;
+    return rotation.weightedSample(
+      pool,
+      Math.min(3, pool.length),
+      (s) => Math.max(0.2, rotation.weightOf(s, rotationCtx)),
+      rng
+    );
+  }
+
+  // 2. 108.0 新声 ('fresh'): dynamic liked-seed rotation across distinct personal clusters
+  if (stationId === 'fresh') {
+    const liked = stations.getLikedSongs(songList, playlists);
+    const likedPool = liked.length ? liked : songList;
+    const excluded = excludeSeedIds instanceof Set ? excludeSeedIds : new Set();
+
+    let available = likedPool.filter((s) => !excluded.has(String(s.id)));
+    if (available.length < 3 && excluded.size > 0) {
+      excluded.clear();
+      available = likedPool;
+    }
+
+    const picked = [];
+    const pickedIds = new Set();
+    const usedArtists = new Set();
+    const byId = new Map(available.map((s) => [String(s.id), s]));
+
+    // Prefer drawing 1 seed per distinct personal cluster for wide aesthetic coverage
+    const personalClusters = rotation.shuffle(
+      stationsList.filter((st) => st && st.kind === 'personal' && Array.isArray(st.trackIds) && st.trackIds.length),
+      rng
+    );
+    for (const cluster of personalClusters) {
+      if (picked.length >= 3) break;
+      const clusterAvail = cluster.trackIds
+        .map((id) => byId.get(String(id)))
+        .filter((s) => s && !pickedIds.has(String(s.id)));
+      if (!clusterAvail.length) continue;
+      const [chosen] = rotation.weightedSample(
+        clusterAvail,
+        1,
+        (s) => Math.max(0.25, ((Number(s.pop) || 50) / 50) * rotation.weightOf(s, rotationCtx)),
+        rng
+      );
+      if (chosen) {
+        picked.push(chosen);
+        pickedIds.add(String(chosen.id));
+        const primary = rotation.splitArtists(chosen.artist)[0];
+        if (primary) usedArtists.add(primary);
       }
     }
-    pool = recentMatched.length >= 3 ? recentMatched : songList;
+
+    // Fill remaining seed slots from available liked pool with artist diversity
+    if (picked.length < Math.min(3, available.length)) {
+      const rest = available.filter((s) => {
+        if (pickedIds.has(String(s.id))) return false;
+        const primary = rotation.splitArtists(s.artist)[0];
+        return !primary || !usedArtists.has(primary);
+      });
+      const fillSource = rest.length ? rest : available.filter((s) => !pickedIds.has(String(s.id)));
+      const extra = rotation.weightedSample(
+        fillSource,
+        Math.min(3 - picked.length, fillSource.length),
+        (s) => Math.max(0.25, ((Number(s.pop) || 50) / 50) * rotation.weightOf(s, rotationCtx)),
+        rng
+      );
+      picked.push(...extra);
+    }
+
+    return picked;
   }
+
+  // 3. 88.5 此刻 ('now'): prefer recent plays matching library, else liked / full songs
+  const byId = new Map(songList.map((s) => [String(s.id), s]));
+  const recentMatched = [];
+  const seen = new Set();
+  for (const p of (plays || []).slice(-50).reverse()) {
+    const hit = byId.get(String(p?.id));
+    if (hit && !seen.has(String(hit.id))) {
+      seen.add(String(hit.id));
+      recentMatched.push(hit);
+    }
+  }
+  const liked = stations.getLikedSongs(songList, playlists);
+  const pool = recentMatched.length >= 3 ? recentMatched : liked.length >= 3 ? liked : songList;
 
   return rotation.weightedSample(
     pool,
@@ -104,16 +196,47 @@ async function enrichSeedArtistIds(seeds, api) {
   }
 }
 
-async function fetchSimilarPool({ moodKey, mood, songs, plays, rotationCtx, api, rng, now, reasons }) {
-  const cacheKey = String(moodKey || mood?.quadrant || 'center');
-  const cached = moodSimilarCache.get(cacheKey);
-  if (cached && now - cached.ts < MOOD_SIMI_TTL_MS && Array.isArray(cached.tracks)) {
+async function fetchSimilarPool({
+  stationId,
+  station,
+  stations: stationsArg,
+  playlists,
+  songs,
+  plays,
+  rotationCtx,
+  api,
+  rng,
+  now,
+  reasons,
+  forceRefresh = false,
+  excludeSeedIds = null,
+}) {
+  const cacheKey = String(stationId || 'now');
+  const cached = stationSimilarCache.get(cacheKey);
+  if (!forceRefresh && cached && now - cached.ts < STATION_SIMI_TTL_MS && Array.isArray(cached.tracks)) {
     return cached.tracks;
   }
 
-  const seeds = await enrichSeedArtistIds(selectSeeds({ mood, songs, plays, rotationCtx, rng }), api);
-  if (!seeds.length) return [];
+  const chosenSeeds = selectSeeds({
+    stationId: cacheKey,
+    station,
+    stations: stationsArg,
+    playlists,
+    songs,
+    plays,
+    rotationCtx,
+    excludeSeedIds,
+    rng,
+  });
+  if (!chosenSeeds.length) return [];
 
+  if (excludeSeedIds instanceof Set) {
+    for (const s of chosenSeeds) {
+      if (s?.id !== undefined && s?.id !== null) excludeSeedIds.add(String(s.id));
+    }
+  }
+
+  const seeds = await enrichSeedArtistIds(chosenSeeds, api);
   const collected = [];
   const seenIds = new Set();
   const pushUnique = (list) => {
@@ -176,9 +299,14 @@ async function fetchSimilarPool({ moodKey, mood, songs, plays, rotationCtx, api,
     });
   }
 
-  const capped = collected.slice(0, MOOD_SIMI_MAX);
+  // On fresh rotation refresh, keep newly discovered tracks first and preserve older cached items up to cap
+  if (forceRefresh && cached && Array.isArray(cached.tracks)) {
+    pushUnique(cached.tracks);
+  }
+
+  const capped = collected.slice(0, STATION_SIMI_MAX);
   if (capped.length) {
-    moodSimilarCache.set(cacheKey, { ts: now, tracks: capped });
+    stationSimilarCache.set(cacheKey, { ts: now, tracks: capped });
   } else if (hadError) {
     reasons.push(`similar:${hadError}`);
   }
@@ -210,8 +338,8 @@ async function fetchDailyPool({ api, stateApi, now, reasons }) {
   }
 }
 
-async function fetchFmPool({ api, now, reasons }) {
-  if (fmCache.tracks.length && now - fmCache.ts < FM_TTL_MS) {
+async function fetchFmPool({ api, now, reasons, forceRefresh = false }) {
+  if (!forceRefresh && fmCache.tracks.length && now - fmCache.ts < FM_TTL_MS) {
     return fmCache.tracks;
   }
   if (typeof api.getPersonalFm !== 'function') return [];
@@ -241,15 +369,37 @@ async function fetchFmPool({ api, now, reasons }) {
   }
 }
 
-function filterDiscoveryTracks(list, { libraryIds, libraryNameArtists, rotationCtx, seenIds, seenKeys }) {
+function collectAllPlayedIds(rotationCtx, plays = []) {
+  const set = new Set();
+  if (rotationCtx?.blockedIds instanceof Set) {
+    for (const id of rotationCtx.blockedIds) set.add(String(id));
+  }
+  if (rotationCtx?.stats && typeof rotationCtx.stats === 'object') {
+    for (const [id, rec] of Object.entries(rotationCtx.stats)) {
+      if (rec && Number(rec.c) > 0) set.add(String(id));
+    }
+  }
+  for (const p of Array.isArray(plays) ? plays : []) {
+    if (p && p.id !== undefined && p.id !== null) set.add(String(p.id));
+  }
+  return set;
+}
+
+function filterDiscoveryTracks(
+  list,
+  { libraryIds, libraryNameArtists, allPlayedIds = null, blocklist = null, rotationCtx, seenIds, seenKeys }
+) {
   const out = [];
   for (const t of list || []) {
     if (!t || t.id === undefined || t.id === null || !t.name) continue;
     const idStr = String(t.id);
     if (libraryIds.has(idStr) || seenIds.has(idStr)) continue;
+    if (allPlayedIds && allPlayedIds.has(idStr)) continue;
 
     const naKey = normTitleArtistKey(t);
     if (naKey && (libraryNameArtists.has(naKey) || seenKeys.has(naKey))) continue;
+
+    if (stations.isBlocklistedTrack(t, blocklist)) continue;
 
     if (rotationCtx) {
       if (rotation.isBlocked(rotationCtx, t)) continue;
@@ -298,16 +448,20 @@ function mixWeightedPools(simi, daily, fm, targetTotal, rng) {
 }
 
 async function getDiscoveryPool({
-  moodKey = '',
-  mood = null,
+  stationId = '',
+  station = null,
+  stations: stationsArg = null,
+  playlists = [],
   songs = [],
   plays = [],
   rotationCtx = null,
+  blocklist = null,
   api = netease,
   stateApi = state,
   rng = Math.random,
   audioCacheApi = null,
   now = Date.now(),
+  moodKey = '',
 } = {}) {
   const reasons = [];
   const songList = Array.isArray(songs) ? songs : [];
@@ -320,21 +474,65 @@ async function getDiscoveryPool({
       now,
     });
 
+  const rawId = String(stationId || station?.id || (moodKey && moodKey !== 'center' ? moodKey : 'now')).trim();
+  const effectiveStationId = rawId || 'now';
+  const isFresh = effectiveStationId === 'fresh';
+
   const [rawSimi, rawDaily, rawFm] = await Promise.all([
-    fetchSimilarPool({ moodKey, mood, songs: songList, plays, rotationCtx: ctx, api, rng, now, reasons }),
+    fetchSimilarPool({
+      stationId: effectiveStationId,
+      station,
+      stations: stationsArg,
+      playlists,
+      songs: songList,
+      plays,
+      rotationCtx: ctx,
+      api,
+      rng,
+      now,
+      reasons,
+      excludeSeedIds: isFresh ? freshUsedSeedIds : null,
+    }),
     fetchDailyPool({ api, stateApi, now, reasons }),
     fetchFmPool({ api, now, reasons }),
   ]);
 
   const libraryIds = new Set(songList.map((s) => String(s?.id)).filter(Boolean));
   const libraryNameArtists = new Set(songList.map((s) => normTitleArtistKey(s)).filter(Boolean));
+  const allPlayedIds = isFresh ? collectAllPlayedIds(ctx, plays) : null;
   const seenIds = new Set();
   const seenKeys = new Set();
 
-  const filterOpts = { libraryIds, libraryNameArtists, rotationCtx: ctx, seenIds, seenKeys };
-  const simi = filterDiscoveryTracks(rawSimi, filterOpts);
+  const filterOpts = { libraryIds, libraryNameArtists, allPlayedIds, blocklist, rotationCtx: ctx, seenIds, seenKeys };
+  let simi = filterDiscoveryTracks(rawSimi, filterOpts);
   const daily = filterDiscoveryTracks(rawDaily, filterOpts);
-  const fm = filterDiscoveryTracks(rawFm, filterOpts);
+  let fm = filterDiscoveryTracks(rawFm, filterOpts);
+
+  // Dynamic liked-seed rotation for 108.0 新声 when remaining unplayed discovery pool < 12
+  let rotated = false;
+  if (isFresh && simi.length + daily.length + fm.length < FRESH_MIN_REMAINING && songList.length > 0) {
+    rotated = true;
+    const [extraRawSimi, extraRawFm] = await Promise.all([
+      fetchSimilarPool({
+        stationId: effectiveStationId,
+        station,
+        stations: stationsArg,
+        playlists,
+        songs: songList,
+        plays,
+        rotationCtx: ctx,
+        api,
+        rng,
+        now,
+        reasons,
+        forceRefresh: true,
+        excludeSeedIds: freshUsedSeedIds,
+      }),
+      fetchFmPool({ api, now, reasons, forceRefresh: true }),
+    ]);
+    simi = [...simi, ...filterDiscoveryTracks(extraRawSimi, filterOpts)];
+    fm = [...fm, ...filterDiscoveryTracks(extraRawFm, filterOpts)];
+  }
 
   const tracks = mixWeightedPools(simi, daily, fm, TARGET_POOL_SIZE, rng);
 
@@ -351,19 +549,23 @@ async function getDiscoveryPool({
     ).catch(() => {});
   }
 
-  return { tracks, reasons };
+  return { tracks, reasons, stationId: effectiveStationId, rotated };
 }
 
 function clearDiscoveryCaches() {
-  moodSimilarCache.clear();
+  stationSimilarCache.clear();
+  freshUsedSeedIds.clear();
   fmCache = { ts: 0, tracks: [] };
 }
 
 module.exports = {
-  MOOD_SIMI_TTL_MS,
+  STATION_SIMI_TTL_MS,
+  MOOD_SIMI_TTL_MS: STATION_SIMI_TTL_MS,
   FM_TTL_MS,
+  FRESH_MIN_REMAINING,
   TARGET_POOL_SIZE,
   normTitleArtistKey,
+  selectSeeds,
   getDiscoveryPool,
   clearDiscoveryCaches,
 };

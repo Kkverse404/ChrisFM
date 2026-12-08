@@ -12,6 +12,10 @@ const MAX_LYRIC_CACHE = 80;
 
 const LRC_TIME_RE = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
 const LRC_CREDIT_HEADER_RE = /^(作词|作曲|编曲|制作人|混音|录音|吉他|贝斯|鼓|词|曲)\s*[:：]/;
+const LYRIC_SNIPPET_CREDIT_RE =
+  /^(作词|作曲|编曲|制作人?|监制|混音|母带|录音|吉他|贝斯|鼓|键盘|和声|出品|发行|统筹|企划|弦乐|词\s*[/／]?\s*曲|词|曲|演唱|歌手|原唱|翻唱|OP|SP|Lyricist|Composer|Arranger|Producer|Mixing|Mastering|Vocals?)\s*[:：]/i;
+const RATE_LIMIT_CODES = new Set([405, 429, 503, -460, -462]);
+const CJK_GENRE_SPLIT_RE = /^([\u4e00-\u9fff/]+)-(.+)$/;
 
 function getCookie() {
   return state.getCookie();
@@ -136,6 +140,45 @@ async function fetchPlaylistTracks(pl, cookie) {
       // Preserve already fetched pages and skip inaccessible/failed page
       break;
     }
+  }
+
+  return collected;
+}
+
+async function getPlaylistTracksById(playlistId, { maxTracks = 250 } = {}) {
+  const idStr = String(playlistId ?? '').trim();
+  if (!idStr) return [];
+  const cookie = getCookie();
+  const cap = Math.max(1, Math.floor(Number(maxTracks) || 250));
+  const pageSize = Math.min(500, cap);
+  const collected = [];
+  const seenIds = new Set();
+
+  for (let offset = 0; offset < cap; offset += pageSize) {
+    const limit = Math.min(pageSize, cap - offset);
+    let trRes;
+    try {
+      trRes = await api.playlist_track_all({
+        id: idStr,
+        limit,
+        offset,
+        cookie,
+      });
+    } catch (err) {
+      if (offset === 0) throw err;
+      break;
+    }
+    const tracks = trRes.body?.songs || [];
+    if (!tracks.length) break;
+    for (const t of tracks) {
+      if (!t || t.id === undefined || t.id === null) continue;
+      const key = String(t.id);
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      collected.push(normalizeSong(t));
+      if (collected.length >= cap) break;
+    }
+    if (tracks.length < limit || collected.length >= cap) break;
   }
 
   return collected;
@@ -323,6 +366,149 @@ async function getPersonalFm() {
   const cookie = getCookie();
   const res = await api.personal_fm({ cookie });
   return (res.body?.data || []).map(normalizeSong);
+}
+
+function emptySongWikiSummary() {
+  return {
+    genres: [],
+    bpm: null,
+    tags: [],
+    language: '',
+    similarSongs: [],
+  };
+}
+
+function collectCreativeTexts(creative) {
+  const out = [];
+  for (const res of Array.isArray(creative?.resources) ? creative.resources : []) {
+    const t = String(res?.uiElement?.mainTitle?.title || '').trim();
+    if (t) out.push(t);
+  }
+  for (const tl of Array.isArray(creative?.uiElement?.textLinks) ? creative.uiElement.textLinks : []) {
+    const t = String(tl?.text || '').trim();
+    if (t) out.push(t);
+  }
+  return out;
+}
+
+function parseSongWikiSummary(body) {
+  const result = emptySongWikiSummary();
+  const blocks = body?.data?.blocks;
+  if (!Array.isArray(blocks)) return result;
+
+  const genreSet = new Set();
+  const tagSet = new Set();
+  const langParts = [];
+  const simiSeen = new Set();
+
+  for (const block of blocks) {
+    if (!block || !Array.isArray(block.creatives)) continue;
+    const isBasic =
+      block.code === 'SONG_PLAY_ABOUT_SONG_BASIC' ||
+      block.showType === 'SONG_PLAY_ABOUT_TAB_SONG_BASIC';
+    const isSimi =
+      block.code === 'SONG_PLAY_ABOUT_SIMILAR_SONG' ||
+      block.showType === 'LIST_SONG';
+
+    if (isBasic) {
+      for (const creative of block.creatives) {
+        if (!creative) continue;
+        const cType = String(creative.creativeType || '').trim();
+        const cTitle = String(creative.uiElement?.mainTitle?.title || '').trim();
+        const texts = collectCreativeTexts(creative);
+        if (!texts.length) continue;
+
+        if (cType === 'songTag' || cTitle === '曲风') {
+          for (const raw of texts) {
+            const m = raw.match(CJK_GENRE_SPLIT_RE);
+            if (m) {
+              if (m[1].trim()) genreSet.add(m[1].trim());
+              if (m[2].trim()) genreSet.add(m[2].trim());
+            } else {
+              genreSet.add(raw);
+            }
+          }
+        } else if (cType === 'songBizTag' || cTitle === '推荐标签' || cTitle === '场景' || cTitle === '情绪') {
+          for (const raw of texts) tagSet.add(raw);
+        } else if (cType === 'language' || cTitle === '语种') {
+          for (const raw of texts) {
+            if (!langParts.includes(raw)) langParts.push(raw);
+          }
+        } else if (cType === 'bpm' || cTitle.toUpperCase() === 'BPM') {
+          for (const raw of texts) {
+            const match = raw.match(/\d+(?:\.\d+)?/);
+            if (match) {
+              const num = Math.round(Number(match[0]));
+              if (Number.isFinite(num) && num >= 20 && num <= 350) {
+                result.bpm = num;
+                break;
+              }
+            }
+          }
+        }
+      }
+    } else if (isSimi) {
+      for (const creative of block.creatives) {
+        for (const res of Array.isArray(creative?.resources) ? creative.resources : []) {
+          const rid = res?.resourceId;
+          const name = String(res?.uiElement?.mainTitle?.title || '').trim();
+          if (!rid || !name) continue;
+          const idKey = String(rid);
+          if (simiSeen.has(idKey)) continue;
+          simiSeen.add(idKey);
+          const artist = (Array.isArray(res?.uiElement?.subTitles) ? res.uiElement.subTitles : [])
+            .map((st) => String(st?.title || '').trim())
+            .filter(Boolean)
+            .join(' / ');
+          const numId = Number(rid);
+          result.similarSongs.push({
+            id: Number.isFinite(numId) && numId > 0 ? numId : idKey,
+            name,
+            artist,
+          });
+        }
+      }
+    }
+  }
+
+  result.genres = Array.from(genreSet);
+  result.tags = Array.from(tagSet);
+  result.language = langParts.join('/');
+  return result;
+}
+
+async function getSongWikiSummary(songId, { throwOnRateLimit = false } = {}) {
+  const idStr = String(songId ?? '').trim();
+  if (!idStr) return emptySongWikiSummary();
+  const cookie = getCookie();
+  try {
+    const res = await api.song_wiki_summary({ id: idStr, cookie });
+    const body = res?.body || {};
+    if (RATE_LIMIT_CODES.has(Number(body.code))) {
+      if (throwOnRateLimit) {
+        const err = new Error(`NetEase song_wiki_summary rate-limited (code=${body.code})`);
+        err.isRateLimit = true;
+        err.code = body.code;
+        throw err;
+      }
+      return emptySongWikiSummary();
+    }
+    return parseSongWikiSummary(body);
+  } catch (err) {
+    if (throwOnRateLimit) {
+      const status = Number(err?.status || err?.body?.code || err?.code);
+      const msg = String(err?.message || '');
+      if (
+        err?.isRateLimit ||
+        RATE_LIMIT_CODES.has(status) ||
+        /timeout|ETIMEDOUT|ECONNRESET|ECONNABORTED|429|405|503|rate.?limit|频繁|风控/i.test(msg)
+      ) {
+        err.isRateLimit = true;
+        throw err;
+      }
+    }
+    return emptySongWikiSummary();
+  }
 }
 
 async function getArtistDesc(id) {
@@ -528,12 +714,41 @@ async function getSongLyric(id) {
   }
 }
 
+async function getLyricSnippet(songId, maxChars = 180) {
+  const parsed = maxChars === undefined ? 180 : Number(maxChars);
+  const limit = Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 180;
+  if (limit <= 0) return '';
+  const lyric = await getSongLyric(songId);
+  if (!lyric || lyric.instrumental || !Array.isArray(lyric.lines) || !lyric.lines.length) {
+    return '';
+  }
+
+  const parts = [];
+  let charCount = 0;
+  for (const line of lyric.lines) {
+    const cleaned = String(line?.text || '')
+      .replace(LRC_TIME_RE, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) continue;
+    if (LYRIC_SNIPPET_CREDIT_RE.test(cleaned)) continue;
+    if (/纯音乐|请欣赏/.test(cleaned)) continue;
+    parts.push(cleaned);
+    charCount += cleaned.length + 3;
+    if (charCount >= limit + 40) break;
+  }
+
+  if (!parts.length) return '';
+  return parts.join(' / ').slice(0, limit).trim();
+}
+
 module.exports = {
   NON_MUSIC_PLAYLIST_RE,
   createQrLogin,
   checkQrLogin,
   fetchLoginStatus,
   syncUserLibrary,
+  getPlaylistTracksById,
   searchSongs,
   getSongUrl,
   isTrialOrUnavailable,
@@ -543,12 +758,15 @@ module.exports = {
   getArtistTopSongs,
   getRecommendSongs,
   getPersonalFm,
+  getSongWikiSummary,
+  parseSongWikiSummary,
   getArtistDesc,
   getArtistAlbums,
   getAlbum,
   searchAlbums,
   searchArtists,
   getSongLyric,
+  getLyricSnippet,
   parseLrc,
   normalizeSong,
 };

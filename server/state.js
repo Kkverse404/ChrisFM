@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const hosts = require('./hosts');
 
 const DATA_DIR = process.env.CHRISFM_DATA_DIR
@@ -26,10 +27,18 @@ const FILES = {
   playStats: path.join(DATA_DIR, 'play-stats.json'),
   discoveryDaily: path.join(DATA_DIR, 'discovery-daily.json'),
   artistBios: path.join(DATA_DIR, 'artist-bios.json'),
+  trackTags: path.join(DATA_DIR, 'track-tags.json'),
+  stations: path.join(DATA_DIR, 'stations.json'),
+  enrichProgress: path.join(DATA_DIR, 'enrich-progress.json'),
+  memory: path.join(DATA_DIR, 'memory.json'),
+  blocklist: path.join(DATA_DIR, 'blocklist.json'),
 };
 
 const PLAY_HISTORY_LIMIT = 500;
 const VALID_DISCOVERY_MODES = new Set(['library_only', 'balanced', 'explore']);
+const VALID_ACCENT_COLORS = new Set(['vermilion', 'cobalt', 'titanium']);
+const VALID_FONT_FAMILIES = new Set(['fusion', 'unifont', 'maple']);
+const VALID_TALK_FREQUENCIES = new Set(['normal', 'less', 'silent']);
 
 const VALID_WEATHER_FX = new Set([
   'auto',
@@ -70,7 +79,10 @@ const DEFAULT_SETTINGS = {
   djVolume: 92,
   customSpeaker: '',
   theme: 'dark',
-  moodCoord: { x: 0, y: 0 },
+  activeStationId: 'now',
+  accentColor: 'vermilion',
+  fontFamily: 'fusion',
+  talkFrequency: 'normal',
   discoveryMode: 'balanced',
   autoDriftEnabled: true,
   exitOnClose: false,
@@ -106,9 +118,46 @@ function readJson(file, fallback) {
   }
 }
 
+let atomicWriteSeq = 0;
+
+function writeJsonAtomic(filePath, data) {
+  const target = path.resolve(filePath);
+  const dir = path.dirname(target);
+  fs.mkdirSync(dir, { recursive: true });
+  atomicWriteSeq = (atomicWriteSeq + 1) % 1000000;
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmpPath = path.join(dir, `.${path.basename(target)}.${process.pid}.${Date.now()}.${atomicWriteSeq}.${nonce}.tmp`);
+  const payload = JSON.stringify(data, null, 2);
+
+  try {
+    fs.writeFileSync(tmpPath, payload, 'utf8');
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        fs.renameSync(tmpPath, target);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err && (err.code === 'EPERM' || err.code === 'EACCES') && attempt < 2) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Best-effort cleanup of temp file
+    }
+    throw err;
+  }
+}
+
 function writeJson(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+  writeJsonAtomic(file, data);
 }
 
 function readText(file, fallback = '') {
@@ -132,15 +181,6 @@ function normalizeCoord(value) {
   if (value === undefined || value === null || value === '') return null;
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
-}
-
-function normalizeMoodCoord(raw) {
-  if (!raw || typeof raw !== 'object') return { x: 0, y: 0 };
-  const rx = Number(raw.x);
-  const ry = Number(raw.y);
-  const x = Number.isFinite(rx) ? Math.max(-1, Math.min(1, Math.round(rx * 100) / 100)) : 0;
-  const y = Number.isFinite(ry) ? Math.max(-1, Math.min(1, Math.round(ry * 100) / 100)) : 0;
-  return { x, y };
 }
 
 function normalizeSettings(raw = {}) {
@@ -188,6 +228,23 @@ function normalizeSettings(raw = {}) {
     ? discoveryRaw
     : DEFAULT_SETTINGS.discoveryMode;
 
+  const activeStationId =
+    typeof raw.activeStationId === 'string' && raw.activeStationId.trim()
+      ? raw.activeStationId.trim()
+      : DEFAULT_SETTINGS.activeStationId;
+
+  const accentRaw =
+    typeof raw.accentColor === 'string' ? raw.accentColor.trim().toLowerCase() : DEFAULT_SETTINGS.accentColor;
+  const accentColor = VALID_ACCENT_COLORS.has(accentRaw) ? accentRaw : DEFAULT_SETTINGS.accentColor;
+
+  const fontRaw =
+    typeof raw.fontFamily === 'string' ? raw.fontFamily.trim().toLowerCase() : DEFAULT_SETTINGS.fontFamily;
+  const fontFamily = VALID_FONT_FAMILIES.has(fontRaw) ? fontRaw : DEFAULT_SETTINGS.fontFamily;
+
+  const talkRaw =
+    typeof raw.talkFrequency === 'string' ? raw.talkFrequency.trim().toLowerCase() : DEFAULT_SETTINGS.talkFrequency;
+  const talkFrequency = VALID_TALK_FREQUENCIES.has(talkRaw) ? talkRaw : DEFAULT_SETTINGS.talkFrequency;
+
   const rawWeatherIntensity =
     raw.weatherIntensity !== undefined && raw.weatherIntensity !== null && raw.weatherIntensity !== ''
       ? Number(raw.weatherIntensity)
@@ -231,7 +288,10 @@ function normalizeSettings(raw = {}) {
     djVolume: clampVolume(raw.djVolume, DEFAULT_SETTINGS.djVolume),
     customSpeaker,
     theme: raw.theme === 'light' ? 'light' : 'dark',
-    moodCoord: normalizeMoodCoord(raw.moodCoord),
+    activeStationId,
+    accentColor,
+    fontFamily,
+    talkFrequency,
     discoveryMode,
     autoDriftEnabled:
       raw.autoDriftEnabled !== undefined
@@ -280,9 +340,13 @@ module.exports = {
   FILES,
   PLAY_HISTORY_LIMIT,
   VALID_DISCOVERY_MODES,
+  VALID_ACCENT_COLORS,
+  VALID_FONT_FAMILIES,
+  VALID_TALK_FREQUENCIES,
   DEFAULT_SETTINGS,
   DEFAULT_ROUTINES,
   DEFAULT_MOOD_RULES,
+  writeJsonAtomic,
   normalizeSettings,
 
   getCookie: () => readText(FILES.cookie, '').trim(),
@@ -357,6 +421,57 @@ module.exports = {
 
   getArtistBios: () => readJson(FILES.artistBios, { version: 1, artists: {} }),
   setArtistBios: (data) => writeJson(FILES.artistBios, data),
+
+  getTrackTags: () => {
+    const raw = readJson(FILES.trackTags, null);
+    if (raw && typeof raw === 'object' && raw.tracks && typeof raw.tracks === 'object') {
+      return { ...raw, version: Number(raw.version) || 1, tracks: raw.tracks };
+    }
+    return { version: 1, tracks: {} };
+  },
+  saveTrackTags: (data) => writeJsonAtomic(FILES.trackTags, data),
+
+  getStations: () => readJson(FILES.stations, null),
+  saveStations: (data) => writeJsonAtomic(FILES.stations, data),
+
+  getEnrichProgress: () => {
+    const raw = readJson(FILES.enrichProgress, null);
+    if (raw && typeof raw === 'object') {
+      return {
+        ...raw,
+        version: Number(raw.version) || 1,
+        status: typeof raw.status === 'string' ? raw.status : 'idle',
+        total: Number(raw.total) || 0,
+        done: Number(raw.done) || 0,
+        failedIds: raw.failedIds && typeof raw.failedIds === 'object' ? raw.failedIds : {},
+        updatedAt: Number(raw.updatedAt) || 0,
+      };
+    }
+    return { version: 1, status: 'idle', total: 0, done: 0, failedIds: {}, updatedAt: 0 };
+  },
+  saveEnrichProgress: (data) => writeJsonAtomic(FILES.enrichProgress, data),
+
+  getMemory: () => {
+    const raw = readJson(FILES.memory, null);
+    if (raw && typeof raw === 'object' && Array.isArray(raw.items)) {
+      return { version: Number(raw.version) || 1, items: raw.items };
+    }
+    return { version: 1, items: [] };
+  },
+  saveMemory: (data) => writeJsonAtomic(FILES.memory, data),
+
+  getBlocklist: () => {
+    const raw = readJson(FILES.blocklist, null);
+    if (raw && typeof raw === 'object') {
+      return {
+        version: Number(raw.version) || 1,
+        trackIds: Array.isArray(raw.trackIds) ? raw.trackIds : [],
+        artists: Array.isArray(raw.artists) ? raw.artists : [],
+      };
+    }
+    return { version: 1, trackIds: [], artists: [] };
+  },
+  saveBlocklist: (data) => writeJsonAtomic(FILES.blocklist, data),
 
   getSettings: () => {
     const raw = readJson(FILES.settings, {});

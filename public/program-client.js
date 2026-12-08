@@ -134,6 +134,7 @@
 
   function applyFeatureStartResponse(data, { replaceCurrent = true } = {}) {
     if (!data || data.aborted) return;
+    app.clearSleepStop?.({ syncServer: true });
     hideSeriesOptions();
     if (data.feature) {
       setActiveFeature(data.feature);
@@ -535,6 +536,7 @@
 
     es.addEventListener('slot-handover', (ev) => {
       try {
+        if (app.isSleepStopped?.()) return;
         const data = JSON.parse(ev.data);
         if (!data) return;
         if (data.host) app.setActiveHost?.(data.host);
@@ -557,11 +559,11 @@
       } catch {}
     });
 
-    es.addEventListener('mood-drifted', (ev) => {
+    es.addEventListener('station-drifted', (ev) => {
       try {
         const data = JSON.parse(ev.data);
-        if (!data || !Number.isFinite(Number(data.x)) || !Number.isFinite(Number(data.y))) return;
-        app.applyMoodDrift?.(data);
+        if (!data || !data.stationId) return;
+        app.applyStationDrift?.(data);
       } catch {}
     });
 

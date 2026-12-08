@@ -5,13 +5,27 @@ contextBridge.exposeInMainWorld('chrisDesktop', {
   minimize: () => ipcRenderer.invoke('win:minimize'),
   close: () => ipcRenderer.invoke('win:close'),
   togglePin: () => ipcRenderer.invoke('win:toggle-pin'),
+  setWindowMode: (mode) => ipcRenderer.invoke('win:set-mode', mode),
+  getWindowMode: () => ipcRenderer.invoke('win:get-mode'),
   setMiniMode: (enabled) => ipcRenderer.invoke('win:set-mini', Boolean(enabled)),
   setExitOnClose: (enabled) => ipcRenderer.invoke('win:set-exit-on-close', Boolean(enabled)),
+  onWindowModeChanged: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = (_e, mode) => cb(mode);
+    ipcRenderer.on('window-mode-changed', listener);
+    return () => ipcRenderer.removeListener('window-mode-changed', listener);
+  },
   onMiniModeChanged: (cb) => {
     if (typeof cb !== 'function') return () => {};
     const listener = (_e, enabled) => cb(Boolean(enabled));
     ipcRenderer.on('mini-mode-changed', listener);
     return () => ipcRenderer.removeListener('mini-mode-changed', listener);
+  },
+  onPowerResume: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('power-resume', listener);
+    return () => ipcRenderer.removeListener('power-resume', listener);
   },
   onMediaKey: (cb) => {
     if (typeof cb !== 'function') return () => {};

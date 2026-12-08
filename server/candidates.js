@@ -1,16 +1,18 @@
 /**
- * [INPUT]: 依赖 server/rotation.js 的冷却与加权抽样、server/distill.js 的四象限归一化、曲库 songs 与新歌池 discoveryPool
- * [OUTPUT]: 提供 playlistMatchesTarget / filterMoodMatchedSongs / buildCandidateSet
- * [POS]: 选曲候选名单唯一构造器，替换原固定步长抽样，输出带编号 ref（Lxx/Nxx）的双栏洗牌候选表
+ * [INPUT]: 依赖 server/rotation.js 冷却与加权抽样、server/stations.js 七站模型、曲库 songs/playlists、trackTags 与新歌池 discoveryPool
+ * [OUTPUT]: 提供 DEFAULT_LIBRARY_LIMIT / STATION_MATCH_RATIO / FRESH_DISCOVERY_LIMIT / MAX_PER_ARTIST / normTitleArtistKey / filterStationMatchedSongs / computeTimeWeatherMultiplier / buildCandidateSet
+ * [POS]: 1D 七站选曲候选名单唯一构造器（88.5 此刻时段天气加权 / s1..s5 82% 频点绑定 / 108.0 新声 100% 歌单外零重复）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
 const rotation = require('./rotation');
-const distill = require('./distill');
 const netease = require('./netease');
+const stations = require('./stations');
+const memory = require('./memory');
 
 const DEFAULT_LIBRARY_LIMIT = 70;
-const MOOD_MATCH_RATIO = 0.72;
+const STATION_MATCH_RATIO = 0.82;
+const FRESH_DISCOVERY_LIMIT = 36;
 const MAX_PER_ARTIST = 2;
 const MAX_CANDIDATE_TEXT_CHARS = 14000;
 
@@ -28,90 +30,131 @@ function isNonMusicSong(song) {
   return false;
 }
 
-function playlistMatchesTarget(playlistName, lowerTargets) {
-  const lp = String(playlistName || '').trim().toLowerCase();
-  if (!lp) return false;
-  return (lowerTargets || []).some((t) => {
-    if (!t) return false;
-    if (lp === t) return true;
-    if (/^[a-z0-9]{1,2}$/.test(t)) return false;
-    return lp.includes(t);
-  });
+function normTitleArtistKey(track) {
+  const name = String(track?.name || '')
+    .toLowerCase()
+    .replace(/[\(\[（【][^)\]）】]*[\)\]）】]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const artist = rotation.splitArtists(track?.artist).sort().join('|');
+  if (!name) return '';
+  return `${name}::${artist}`;
 }
 
-function resolveEffectiveMood(mood, songs, moodQuads) {
-  if (!mood || mood.quadrant === 'center') return null;
-  const hasPlaylists = Array.isArray(mood.playlists) && mood.playlists.length > 0;
-  const hasArtists = Array.isArray(mood.artists) && mood.artists.length > 0;
-  if (hasPlaylists || hasArtists) return mood;
+function unwrapTrackTagsMap(trackTags) {
+  if (!trackTags || typeof trackTags !== 'object') return {};
+  if (trackTags.tracks && typeof trackTags.tracks === 'object') return trackTags.tracks;
+  return trackTags;
+}
 
-  if (Array.isArray(songs) && songs.length > 0) {
-    const derived = moodQuads
-      ? distill.normalizeMoodQuads(moodQuads)
-      : distill.deriveMoodQuadsFromLibrary({ playlists: [], songs });
-    const cornerKey =
-      mood.key ||
-      (mood.quadrant === 'surge'
-        ? 'tl'
-        : mood.quadrant === 'drive'
-          ? 'tr'
-          : mood.quadrant === 'tipsy'
-            ? 'bl'
-            : mood.quadrant === 'zen'
-              ? 'br'
-              : null);
-    if (cornerKey && derived[cornerKey]) {
-      return {
-        ...mood,
-        playlists: derived[cornerKey].playlists || [],
-        artists: derived[cornerKey].artists || [],
-      };
-    }
+function resolveTargetEnergyForNow({ timeContext = null, weather = null } = {}) {
+  const hour = Number.isFinite(Number(timeContext?.hour)) ? Number(timeContext.hour) : new Date().getHours();
+  let target = 0.50;
+  if (hour >= 22 || hour < 6) target = 0.28;
+  else if (hour < 10) target = 0.46;
+  else if (hour < 13) target = 0.36;
+  else if (hour < 18) target = 0.56;
+  else target = 0.64;
+
+  const fx = String(weather?.fxKind || weather?.skycon || weather?.skyconLabel || '').toLowerCase();
+  if (/rain|storm|fog|snow|sleet|雨|雾|雪/.test(fx)) {
+    target = Math.max(0.18, target - 0.10);
+  } else if (/clear_day|晴/.test(fx)) {
+    target = Math.min(0.82, target + 0.06);
   }
-  return mood;
+  return target;
 }
 
-function filterMoodMatchedSongs(songs, mood) {
-  if (!mood || mood.quadrant === 'center') return { matched: [], rest: songs.slice() };
-  const lowerTargets = (mood.playlists || []).map((p) => String(p || '').trim().toLowerCase()).filter(Boolean);
-  const artistTargets = new Set(
-    (mood.artists || []).map((a) => String(a || '').trim().toLowerCase()).filter(Boolean)
+function computeTimeWeatherMultiplier(song, { trackTagsMap = {}, timeContext = null, weather = null } = {}) {
+  const tag = trackTagsMap[String(song?.id)] || trackTagsMap[song?.id] || null;
+  if (!tag || !Number.isFinite(Number(tag.energy))) return 1.0;
+  const target = resolveTargetEnergyForNow({ timeContext, weather });
+  const diff = Math.abs(Number(tag.energy) - target);
+  return Math.max(0.55, Math.min(1.45, 1.42 - diff * 1.1));
+}
+
+function filterStationMatchedSongs(songs, station, trackTags = null) {
+  const list = Array.isArray(songs) ? songs : [];
+  if (!station || station.id === 'now' || station.id === 'fresh') {
+    return { bound: [], similar: [], rest: list.slice() };
+  }
+
+  const boundIdSet = new Set((station.trackIds || []).map((id) => String(id)));
+  const stationArtistSet = new Set(
+    (station.topArtists || []).map((a) => String(a || '').trim().toLowerCase()).filter(Boolean)
   );
-  if (!lowerTargets.length && !artistTargets.size) {
-    return { matched: [], rest: songs.slice() };
-  }
+  const stationGenreSet = new Set(
+    (station.genres || []).map((g) => String(g || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const stationStyle = String(station.clusterStyle || '').trim().toLowerCase();
+  const stationEnergy = Number.isFinite(Number(station.energy)) ? Number(station.energy) : null;
+  const tagsMap = unwrapTrackTagsMap(trackTags);
 
-  const matched = [];
+  const bound = [];
+  const similar = [];
   const rest = [];
-  for (const s of songs) {
-    const pls = getSongPlaylists(s);
-    const hitPl = lowerTargets.length > 0 && pls.some((pl) => playlistMatchesTarget(pl, lowerTargets));
-    if (hitPl) {
-      matched.push(s);
+
+  for (const s of list) {
+    const idStr = String(s.id);
+    if (boundIdSet.has(idStr)) {
+      bound.push(s);
       continue;
     }
-    if (artistTargets.size > 0 && s.artist) {
-      const songArtists = rotation.splitArtists(s.artist);
-      if (songArtists.some((a) => artistTargets.has(a))) {
-        matched.push(s);
-        continue;
+
+    let isSimilar = false;
+    const tag = tagsMap[idStr] || tagsMap[s.id] || null;
+    if (tag) {
+      const hint = String(tag.clusterHint || '').trim().toLowerCase();
+      if (stationStyle && hint && (hint === stationStyle || stationStyle.includes(hint) || hint.includes(stationStyle))) {
+        isSimilar = true;
+      }
+      if (!isSimilar && stationGenreSet.size > 0 && Array.isArray(tag.genres)) {
+        if (tag.genres.some((g) => stationGenreSet.has(String(g || '').trim().toLowerCase()))) {
+          isSimilar = true;
+        }
+      }
+      if (!isSimilar && stationEnergy !== null && Number.isFinite(Number(tag.energy))) {
+        if (Math.abs(Number(tag.energy) - stationEnergy) <= 0.16) {
+          isSimilar = true;
+        }
       }
     }
-    rest.push(s);
+
+    if (!isSimilar && stationArtistSet.size > 0 && s.artist) {
+      const songArtists = rotation.splitArtists(s.artist);
+      if (songArtists.some((a) => stationArtistSet.has(a))) {
+        isSimilar = true;
+      }
+    }
+
+    if (isSimilar) similar.push(s);
+    else rest.push(s);
   }
-  return { matched, rest };
+
+  return { bound, similar, rest };
 }
 
-function sampleWithArtistCap(items, targetCount, ctx, artistCounts, pickedIds, rng, maxPerArtist = MAX_PER_ARTIST) {
+function sampleWithArtistCap(
+  items,
+  targetCount,
+  ctx,
+  artistCounts,
+  pickedIds,
+  rng,
+  { maxPerArtist = MAX_PER_ARTIST, weightMultiplierFn = null } = {}
+) {
   if (!items.length || targetCount <= 0) return [];
   const eligible = items.filter((s) => s && s.id !== undefined && !pickedIds.has(String(s.id)));
   if (!eligible.length) return [];
 
-  // Rank entire eligible pool by weighted random key so artist-cap skips never starve targetCount
   const ranked = rotation.weightedSample(
     eligible,
     eligible.length,
-    (s) => Math.max(0.01, rotation.weightOf(s, ctx)),
+    (s) => {
+      const base = Math.max(0.01, rotation.weightOf(s, ctx));
+      const mult = typeof weightMultiplierFn === 'function' ? Math.max(0.1, Number(weightMultiplierFn(s)) || 1) : 1;
+      return base * mult;
+    },
     rng
   );
 
@@ -131,7 +174,13 @@ function sampleWithArtistCap(items, targetCount, ctx, artistCounts, pickedIds, r
   return chosen;
 }
 
-function resolveDiscoveryLimit(discoveryMode, limits) {
+function resolveDiscoveryLimit(discoveryMode, limits, isFresh = false) {
+  if (isFresh) {
+    if (limits && Number.isFinite(Number(limits.discovery))) {
+      return Math.max(1, Math.floor(Number(limits.discovery)));
+    }
+    return FRESH_DISCOVERY_LIMIT;
+  }
   if (discoveryMode === 'library_only') return 0;
   if (limits && Number.isFinite(Number(limits.discovery))) {
     return Math.max(0, Math.floor(Number(limits.discovery)));
@@ -144,8 +193,10 @@ function padRef(prefix, idx) {
   return `${prefix}${String(idx).padStart(2, '0')}`;
 }
 
-function formatLibraryLine(ref, track, ctx) {
-  const pl = (Array.isArray(track.fromPlaylists) && track.fromPlaylists[0]) || track.fromPlaylist || '曲库';
+function formatLibraryLine(ref, track, ctx, trackTagsMap = {}) {
+  const tag = trackTagsMap[String(track.id)] || trackTagsMap[track.id] || null;
+  const genreLabel = Array.isArray(tag?.genres) && tag.genres.length ? tag.genres.slice(0, 2).join('/') : '';
+  const pl = genreLabel || (Array.isArray(track.fromPlaylists) && track.fromPlaylists[0]) || track.fromPlaylist || '红心曲库';
   const rec = ctx?.stats?.[String(track.id)];
   const unplayedTag = !rec || !Number(rec.c) ? ' | 未播' : '';
   return `${ref} | ${track.name} - ${track.artist} | ${pl}${unplayedTag}`;
@@ -153,7 +204,7 @@ function formatLibraryLine(ref, track, ctx) {
 
 function formatDiscoveryLine(ref, track) {
   const srcMap = {
-    similar: '情绪相似',
+    similar: '频点相似',
     daily: '日推新发现',
     fm: '私人漫游',
     search: '全站检索',
@@ -162,63 +213,162 @@ function formatDiscoveryLine(ref, track) {
   return `${ref} | ${track.name} - ${track.artist} | ${tag}`;
 }
 
+function collectAllPlayedIds(rotationCtx, plays = []) {
+  const set = new Set();
+  if (rotationCtx?.blockedIds instanceof Set) {
+    for (const id of rotationCtx.blockedIds) set.add(String(id));
+  }
+  if (rotationCtx?.stats && typeof rotationCtx.stats === 'object') {
+    for (const [id, rec] of Object.entries(rotationCtx.stats)) {
+      if (rec && Number(rec.c) > 0) set.add(String(id));
+    }
+  }
+  for (const p of Array.isArray(plays) ? plays : []) {
+    if (p && p.id !== undefined && p.id !== null) set.add(String(p.id));
+  }
+  return set;
+}
+
 function buildCandidateSet({
   songs = [],
-  mood = null,
-  moodQuads = null,
+  activeStationId = 'now',
+  station = null,
+  stations: stationsArg = null,
+  playlists = [],
+  plays = [],
+  trackTags = null,
+  timeContext = null,
+  weather = null,
   rotationCtx = null,
   discoveryPool = [],
   discoveryMode = 'balanced',
+  blocklist = null,
   limits = {},
   rng = Math.random,
 } = {}) {
-  const ctx = rotationCtx || rotation.buildRotationContext({ plays: [], stats: {}, librarySize: songs.length });
-  const libLimit = Math.max(
-    0,
-    Math.floor(Number.isFinite(Number(limits.library)) ? Number(limits.library) : DEFAULT_LIBRARY_LIMIT)
-  );
-  const discLimit = resolveDiscoveryLimit(discoveryMode, limits);
+  const songList = Array.isArray(songs) ? songs : [];
+  const ctx = rotationCtx || rotation.buildRotationContext({ plays, stats: {}, librarySize: songList.length });
+  const trackTagsMap = unwrapTrackTagsMap(trackTags);
+  const effectiveBlocklist =
+    blocklist && typeof blocklist === 'object' ? blocklist : memory.getBlocklist();
 
-  // 1. Filter eligible library songs (exclude blocked IDs, hard-cooled artists, and non-music)
-  const eligibleLib = (Array.isArray(songs) ? songs : []).filter((s) => {
-    if (!s || s.id === undefined || s.id === null || !s.name) return false;
-    if (isNonMusicSong(s)) return false;
-    if (rotation.isBlocked(ctx, s)) return false;
-    if (rotation.artistFactor(ctx, s) <= 0) return false;
-    return true;
-  });
+  const rawStationId = station?.id || activeStationId || 'now';
+  const effectiveStationId = stations.isValidStationId(rawStationId) ? rawStationId.trim() : 'now';
+  const effectiveStation = station || stations.findStationById(stationsArg, effectiveStationId);
+  const isFresh = effectiveStationId === 'fresh';
+
+  const libLimit = isFresh
+    ? 0
+    : Math.max(
+        0,
+        Math.floor(Number.isFinite(Number(limits.library)) ? Number(limits.library) : DEFAULT_LIBRARY_LIMIT)
+      );
+  const discLimit = resolveDiscoveryLimit(discoveryMode, limits, isFresh);
+
+  // Full library lookup sets for strict outside-library exclusion in discovery/fresh lanes
+  const allLibraryIds = new Set(songList.map((s) => (s && s.id !== undefined && s.id !== null ? String(s.id) : '')).filter(Boolean));
+  const allLibraryNameArtists = new Set(songList.map((s) => normTitleArtistKey(s)).filter(Boolean));
 
   const artistCounts = new Map();
   const pickedIds = new Set();
-  const effectiveMood = resolveEffectiveMood(mood, eligibleLib, moodQuads);
-
   let chosenLib = [];
-  if (effectiveMood && effectiveMood.quadrant !== 'center') {
-    const { matched, rest } = filterMoodMatchedSongs(eligibleLib, effectiveMood);
-    const matchedTarget =
-      libLimit <= 4 ? Math.min(matched.length, libLimit) : Math.min(matched.length, Math.round(libLimit * MOOD_MATCH_RATIO));
-    const fromMatched = sampleWithArtistCap(matched, matchedTarget, ctx, artistCounts, pickedIds, rng);
-    const remaining = Math.max(0, libLimit - fromMatched.length);
-    const fromRest = sampleWithArtistCap(rest, remaining, ctx, artistCounts, pickedIds, rng);
-    // If rest wasn't enough, top up from leftover matched songs
-    const stillNeed = Math.max(0, libLimit - fromMatched.length - fromRest.length);
-    const extraMatched = stillNeed > 0 ? sampleWithArtistCap(matched, stillNeed, ctx, artistCounts, pickedIds, rng) : [];
-    chosenLib = [...fromMatched, ...fromRest, ...extraMatched];
-  } else {
-    chosenLib = sampleWithArtistCap(eligibleLib, libLimit, ctx, artistCounts, pickedIds, rng);
+
+  // 1. Build library lane (strictly empty when activeStationId === 'fresh')
+  if (!isFresh && libLimit > 0) {
+    const eligibleLib = songList.filter((s) => {
+      if (!s || s.id === undefined || s.id === null || !s.name) return false;
+      if (isNonMusicSong(s)) return false;
+      if (memory.isTrackBlocked(s, effectiveBlocklist)) return false;
+      if (rotation.isBlocked(ctx, s)) return false;
+      if (rotation.artistFactor(ctx, s) <= 0) return false;
+      return true;
+    });
+
+    if (effectiveStationId !== 'now' && effectiveStation && effectiveStation.kind === 'personal') {
+      // Personal distilled station (s1..s5): 82% station-bound tracks, then similar, then rest
+      const { bound, similar, rest } = filterStationMatchedSongs(eligibleLib, effectiveStation, trackTagsMap);
+      const boundTarget =
+        libLimit <= 4
+          ? Math.min(bound.length, libLimit)
+          : Math.min(bound.length, Math.round(libLimit * STATION_MATCH_RATIO));
+      const fromBound = sampleWithArtistCap(bound, boundTarget, ctx, artistCounts, pickedIds, rng);
+
+      const needAfterBound = Math.max(0, libLimit - fromBound.length);
+      const stationEnergy = Number.isFinite(Number(effectiveStation.energy)) ? Number(effectiveStation.energy) : null;
+      const similarWeightFn =
+        stationEnergy !== null
+          ? (s) => {
+              const t = trackTagsMap[String(s.id)] || trackTagsMap[s.id];
+              if (!t || !Number.isFinite(Number(t.energy))) return 1.0;
+              return Math.max(0.5, 1.35 - Math.abs(Number(t.energy) - stationEnergy));
+            }
+          : null;
+      const fromSimilar =
+        needAfterBound > 0
+          ? sampleWithArtistCap(similar, needAfterBound, ctx, artistCounts, pickedIds, rng, {
+              weightMultiplierFn: similarWeightFn,
+            })
+          : [];
+
+      const needAfterSimilar = Math.max(0, libLimit - fromBound.length - fromSimilar.length);
+      const fromRest =
+        needAfterSimilar > 0
+          ? sampleWithArtistCap(rest, needAfterSimilar, ctx, artistCounts, pickedIds, rng)
+          : [];
+
+      const stillNeed = Math.max(0, libLimit - fromBound.length - fromSimilar.length - fromRest.length);
+      const extraBound =
+        stillNeed > 0 ? sampleWithArtistCap(bound, stillNeed, ctx, artistCounts, pickedIds, rng) : [];
+
+      chosenLib = [...fromBound, ...fromSimilar, ...fromRest, ...extraBound];
+    } else {
+      // 88.5 此刻 ('now'): prioritize full liked pool weighted by time-of-day & weather
+      const likedEligible =
+        (Array.isArray(playlists) && playlists.length > 0) || eligibleLib.some((s) => s.isLiked === true)
+          ? stations.getLikedSongs(eligibleLib, playlists)
+          : [];
+      const weightMultiplierFn = (s) =>
+        computeTimeWeatherMultiplier(s, { trackTagsMap, timeContext, weather });
+
+      if (likedEligible.length > 0) {
+        const fromLiked = sampleWithArtistCap(likedEligible, libLimit, ctx, artistCounts, pickedIds, rng, {
+          weightMultiplierFn,
+        });
+        const needMore = Math.max(0, libLimit - fromLiked.length);
+        const fromOther =
+          needMore > 0
+            ? sampleWithArtistCap(eligibleLib, needMore, ctx, artistCounts, pickedIds, rng, {
+                weightMultiplierFn,
+              })
+            : [];
+        chosenLib = [...fromLiked, ...fromOther];
+      } else {
+        chosenLib = sampleWithArtistCap(eligibleLib, libLimit, ctx, artistCounts, pickedIds, rng, {
+          weightMultiplierFn,
+        });
+      }
+    }
+
+    chosenLib = rotation.shuffle(chosenLib, rng);
   }
 
-  chosenLib = rotation.shuffle(chosenLib, rng);
-
-  // 2. Build discovery lane (skipped in library_only mode)
+  // 2. Build discovery lane (100% strict outside-library & unplayed exclusion on 'fresh')
   let chosenDisc = [];
   if (discLimit > 0 && Array.isArray(discoveryPool) && discoveryPool.length > 0) {
     const discArtistCounts = new Map();
     const discPickedIds = new Set(pickedIds);
+    const allPlayedIds = isFresh ? collectAllPlayedIds(ctx, plays) : null;
+
     const eligibleDisc = discoveryPool.filter((s) => {
       if (!s || s.id === undefined || s.id === null || !s.name) return false;
-      if (discPickedIds.has(String(s.id))) return false;
+      const idStr = String(s.id);
+      if (discPickedIds.has(idStr)) return false;
+      if (allLibraryIds.has(idStr)) return false;
+      const naKey = normTitleArtistKey(s);
+      if (naKey && allLibraryNameArtists.has(naKey)) return false;
+      if (isFresh && allPlayedIds.has(idStr)) return false;
       if (isNonMusicSong(s)) return false;
+      if (memory.isTrackBlocked(s, effectiveBlocklist)) return false;
       if (rotation.isBlocked(ctx, s)) return false;
       if (rotation.artistFactor(ctx, s) <= 0) return false;
       return true;
@@ -245,13 +395,19 @@ function buildCandidateSet({
 
   // 4. Render prompt text respecting length ceiling
   const sections = [];
+  if (effectiveStation) {
+    sections.push(`## 当前频点\n${stations.describeStationForPrompt(effectiveStation, { timeContext, weather })}`);
+  }
   if (library.length) {
-    const lines = library.map(({ ref, track }) => formatLibraryLine(ref, track, ctx));
+    const lines = library.map(({ ref, track }) => formatLibraryLine(ref, track, ctx, trackTagsMap));
     sections.push(`## 私藏曲库候选（标有「未播」优先挖掘）\n${lines.join('\n')}`);
   }
   if (discovery.length) {
     const lines = discovery.map(({ ref, track }) => formatDiscoveryLine(ref, track));
-    sections.push(`## 歌单外新歌候选（N 编号 · 与听众风格相近）\n${lines.join('\n')}`);
+    const discTitle = isFresh
+      ? '## 108.0 新声 · 100% 歌单外全新发现候选（仅允许从 N 编号中选曲）'
+      : '## 歌单外新歌候选（N 编号 · 与听众风格相近）';
+    sections.push(`${discTitle}\n${lines.join('\n')}`);
   }
 
   let text = sections.join('\n\n');
@@ -260,6 +416,7 @@ function buildCandidateSet({
   }
 
   return {
+    stationId: effectiveStationId,
     library,
     discovery,
     byRef,
@@ -269,9 +426,11 @@ function buildCandidateSet({
 
 module.exports = {
   DEFAULT_LIBRARY_LIMIT,
-  MOOD_MATCH_RATIO,
+  STATION_MATCH_RATIO,
+  FRESH_DISCOVERY_LIMIT,
   MAX_PER_ARTIST,
-  playlistMatchesTarget,
-  filterMoodMatchedSongs,
+  normTitleArtistKey,
+  filterStationMatchedSongs,
+  computeTimeWeatherMultiplier,
   buildCandidateSet,
 };

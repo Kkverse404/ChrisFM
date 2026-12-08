@@ -17,6 +17,7 @@ const discovery = require('./discovery');
 const selection = require('./selection');
 const artistBio = require('./artist-bio');
 const radioEngine = require('./radio-engine');
+const memory = require('./memory');
 
 const PLAN_VERSION = 2;
 const MANUAL_COURTESY_MS = 20 * 60 * 1000;
@@ -120,34 +121,45 @@ async function buildSingleSlot({
   discoveryPool = [],
   deps = {},
 }) {
+  const stateApi = deps.stateApi || state;
   const callModel = deps.callModel || brain.callAgy;
   const neteaseApi = deps.netease || netease;
   const isPlayableFn = deps.isPlayableFn;
   const rng = deps.rng || Math.random;
+  const blocklist = deps.blocklist || memory.getBlocklist(stateApi);
+
+  const unblockedSongs = memory.filterBlockedTracks(songs, blocklist);
+  const unblockedDiscovery = memory.filterBlockedTracks(discoveryPool, blocklist);
 
   const rotationCtx = rotation.buildRotationContext({
     plays,
     stats: playStats,
     queueIds: excludeIds,
-    librarySize: songs.length,
+    librarySize: unblockedSongs.length,
   });
   const candidateSet = candidates.buildCandidateSet({
-    songs,
+    songs: unblockedSongs,
     mood: null,
     rotationCtx,
-    discoveryPool,
+    discoveryPool: unblockedDiscovery,
     discoveryMode: settings.discoveryMode || 'balanced',
+    blocklist,
     rng,
   });
 
-  const specialCandidates = slotDef.id === 'evening' ? artistBio.rankTopArtists(songs, 30) : [];
+  const specialCandidates =
+    slotDef.id === 'evening'
+      ? artistBio
+          .rankTopArtists(unblockedSongs, 30)
+          .filter((ar) => !memory.isTrackBlocked({ artist: ar }, blocklist))
+      : [];
   const raw = await brain.generatePlanSlot({
     slotDef,
     host,
     weather,
-    taste: state.getTaste(),
-    routines: extractRoutineExcerpt(state.getRoutines(), slotDef),
-    moodRules: state.getMoodRules(),
+    taste: stateApi.getTaste(),
+    routines: extractRoutineExcerpt(stateApi.getRoutines(), slotDef),
+    moodRules: stateApi.getMoodRules(),
     settings,
     dayTone,
     candidateText: candidateSet.text,
@@ -158,10 +170,11 @@ async function buildSingleSlot({
   const sel = await selection.resolveSelection({
     rawTracks: raw.tracks || [],
     candidateSet,
-    songs,
+    songs: unblockedSongs,
     rotationCtx,
     discoveryMode: settings.discoveryMode || 'balanced',
-    discoveryPool,
+    discoveryPool: unblockedDiscovery,
+    blocklist,
     targetCount: 4,
     isPlayableFn,
     searchSongsFn: neteaseApi.searchSongs,
@@ -169,8 +182,15 @@ async function buildSingleSlot({
     preload: false,
   });
 
-  const cleaned = sanitizeSlotOutput(raw, slotDef, sel.tracks);
-  const special = slotDef.id === 'evening' ? await verifySpecialProposal(raw.special, neteaseApi) : null;
+  const filteredTracks = memory.filterBlockedTracks(sel.tracks || [], blocklist);
+  const cleaned = sanitizeSlotOutput(raw, slotDef, filteredTracks);
+  let special = slotDef.id === 'evening' ? await verifySpecialProposal(raw.special, neteaseApi) : null;
+  if (special) {
+    const specialArtist = special.kind === 'artist' ? special.name : special.artist || '';
+    if (specialArtist && memory.isTrackBlocked({ artist: specialArtist }, blocklist)) {
+      special = null;
+    }
+  }
 
   return {
     id: slotDef.id,
@@ -408,9 +428,12 @@ async function listenSlot(slotId, { queueIds = [] } = {}, deps = {}) {
   const slotIdx = plan.slots.findIndex((s) => s.id === def.id);
   const slot = plan.slots[slotIdx];
   const settings = stateApi.getSettings();
-  const songs = stateApi.getSongs();
+  const blocklist = deps.blocklist || memory.getBlocklist(stateApi);
+  const songs = memory.filterBlockedTracks(stateApi.getSongs(), blocklist);
   const plays = stateApi.getPlays();
   const playStats = stateApi.getPlayStats();
+  const slotTracks = memory.filterBlockedTracks(slot.tracks || [], blocklist);
+  const discPool = memory.filterBlockedTracks(Array.isArray(deps.discoveryPool) ? deps.discoveryPool : [], blocklist);
 
   const rotationCtx = rotation.buildRotationContext({
     plays,
@@ -420,15 +443,17 @@ async function listenSlot(slotId, { queueIds = [] } = {}, deps = {}) {
   });
 
   const sel = await selection.resolveSelection({
-    rawTracks: slot.tracks || [],
+    rawTracks: slotTracks,
     songs,
     rotationCtx,
     discoveryMode: settings.discoveryMode || 'balanced',
-    discoveryPool: Array.isArray(deps.discoveryPool) ? deps.discoveryPool : [],
-    targetCount: Math.max(4, (slot.tracks || []).length),
+    discoveryPool: discPool,
+    blocklist,
+    targetCount: Math.max(4, slotTracks.length),
     isPlayableFn: deps.isPlayableFn,
     preload: deps.preload !== false,
   });
+  sel.tracks = memory.filterBlockedTracks(sel.tracks || [], blocklist);
 
   const host = hosts.getHost(slot.hostId);
   let openingParts = Array.isArray(slot.openingParts) && slot.openingParts.length ? slot.openingParts : null;
@@ -475,7 +500,8 @@ function getCurrentSlotTracks(date = new Date(), stateApi = state) {
   const targetId = pendingHandoverSlotId || schedule.slotAt(date).id;
   pendingHandoverSlotId = '';
   const slot = plan.slots.find((s) => s.id === targetId);
-  return Array.isArray(slot?.tracks) ? slot.tracks : [];
+  const blocklist = memory.getBlocklist(stateApi);
+  return memory.filterBlockedTracks(Array.isArray(slot?.tracks) ? slot.tracks : [], blocklist);
 }
 
 function getPendingHandoverSlotId() {
@@ -511,6 +537,10 @@ async function handoverTick(
   lastSeenSlotId = currentSlotDef.id;
   if (!sseClientsCount) {
     return { action: 'no_clients', slotId: currentSlotDef.id };
+  }
+
+  if (typeof radioEngine.isSleepStopped === 'function' && radioEngine.isSleepStopped(now)) {
+    return { action: 'sleep_stopped', slotId: currentSlotDef.id };
   }
 
   // Strict I7 priority: Feature > Manual tune within 20min > Slot handover

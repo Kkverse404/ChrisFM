@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖页面 #coverMatrixCanvas、#waveformCanvas、#moodPadCanvas 及曲目封面代理 /api/cover
- * [OUTPUT]: 提供 window.ChrisHardware（DotMatrixCoverEngine 锁定 100×100 Floyd-Steinberg 点阵、WaveformScrubber 纯平齐 `=` 进度条、MoodXYPad 纯净无框 `(+)` 全宽情绪盘与 describeMoodCoordClient）
- * [POS]: 暗曜石终端三大硬件 Canvas 视觉组件层，零冗余风格分支与零外部依赖
+ * [INPUT]: 依赖页面 #coverMatrixCanvas、#waveformCanvas、#tunerAsciiCanvas 及曲目封面代理 /api/cover 与实时音频能量/站点数据
+ * [OUTPUT]: 提供 window.ChrisHardware 与 module.exports（活态自然微动 100×100 点阵封面 DotMatrixCoverEngine、纯白粉笔+信号针进度条 WaveformScrubber、7 站机械滚轮调频窗 MechanicalFmTuner）
+ * [POS]: 暗曜石全 ASCII 硬件 Canvas 视觉组件层，95/5 黑白灰 + 单信号突出色，零外部依赖与零个人艺人硬编码
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 (function (globalScope) {
@@ -57,161 +57,244 @@
     return true;
   }
 
+  const SIGNAL_PRESETS = {
+    vermilion: { key: 'vermilion', hex: '#ff3b1d', rgb: [255, 59, 29] },
+    cobalt: { key: 'cobalt', hex: '#3b7cff', rgb: [59, 124, 255] },
+    titanium: { key: 'titanium', hex: '#d9ba73', rgb: [217, 186, 115] },
+  };
+
+  const FONT_PRESETS = {
+    fusion: {
+      key: 'fusion',
+      family: '"Fusion Pixel 12px", "Maple Mono CN", Consolas, monospace',
+      tunerSpec: 12,
+      tunerRuler: 12,
+      tunerLabel: 12,
+      tunerLabelSm: 12,
+      scrubSize: 12,
+      noSignalSize: 11,
+    },
+    unifont: {
+      key: 'unifont',
+      family: '"GNU Unifont", "Maple Mono CN", Consolas, monospace',
+      tunerSpec: 12,
+      tunerRuler: 13,
+      tunerLabel: 14,
+      tunerLabelSm: 13,
+      scrubSize: 13,
+      noSignalSize: 12,
+    },
+    maple: {
+      key: 'maple',
+      family: '"Maple Mono CN", "JetBrains Mono", Consolas, monospace',
+      tunerSpec: 10.5,
+      tunerRuler: 11,
+      tunerLabel: 12,
+      tunerLabelSm: 11,
+      scrubSize: 11,
+      noSignalSize: 10,
+    },
+  };
+
   const DARK_PALETTE = {
-    human: [229, 154, 60],        // --human #e59a3c
-    humanBright: [242, 183, 101], // --human-ink #f2b765
-    text: [243, 243, 243],        // --text #f3f3f3 Chalk
-    muted: [158, 158, 158],       // --text-muted #9e9e9e
-    dim: [118, 118, 118],         // --text-dim #767676
-    ghost: [74, 74, 74],          // --ghost #4a4a4a
-    unplayed: [63, 63, 63],       // #3f3f3f
-    compass: [123, 114, 99],      // --compass #7b7263
+    chalk: '#f3f3f3',
+    chalkRgb: [243, 243, 243],
+    mutedRgb: [148, 148, 148],
+    dimRgb: [110, 110, 110],
+    unplayed: '#3f3f3f',
+    preview: '#8a8a8a',
     screenBg: '#090909',
-    cursor: '#ffffff',
-    bubbleBg: 'rgba(14, 14, 14, 0.96)',
-    bubbleBorder: 'rgba(255, 255, 255, 0.22)',
+    bubbleBg: 'rgba(11, 11, 11, 0.96)',
+    bubbleBorder: 'rgba(243, 243, 243, 0.22)',
     bubbleText: '#f3f3f3',
-    pillBg: 'rgba(14, 14, 14, 0.96)',
+    pillBg: 'rgba(11, 11, 11, 0.96)',
   };
 
-  const MONO_FONT = '"Maple Mono CN", "Geist Mono", "JetBrainsMonoNL NF", Consolas, monospace';
-  const CJK_FONT = '"Maple Mono CN", "Microsoft YaHei", "PingFang SC", sans-serif';
-
-  // Universal open-source 4-corner fallback quads (zero personal artist/playlist hardcoding)
-  const DEFAULT_MOOD_QUADS = {
-    tl: {
-      key: 'tl',
-      quadrant: 'surge',
-      label: '呐喊',
-      title: '呐喊 · 高能宣泄',
-      hint: '高张力摇滚 / 现场失真 / 释放节拍',
-      playlists: [],
-      artists: [],
-    },
-    tr: {
-      key: 'tr',
-      quadrant: 'drive',
-      label: '夜驾',
-      title: '夜驾 · 都会律动',
-      hint: '明快推进 / 复古律动 / 霓虹兜风',
-      playlists: [],
-      artists: [],
-    },
-    bl: {
-      key: 'bl',
-      quadrant: 'tipsy',
-      label: '微醺',
-      title: '微醺 · 深夜慢拍',
-      hint: '暖色氛围 / 慵懒迷幻 / 深夜独处',
-      playlists: [],
-      artists: [],
-    },
-    br: {
-      key: 'br',
-      quadrant: 'zen',
-      label: '留白',
-      title: '留白 · 清透专注',
-      hint: '器乐心流 / 轻柔人声 / 安静留白',
-      playlists: [],
-      artists: [],
-    },
-  };
-
-  const CORNER_TO_QUADRANT = {
-    tl: 'surge',
-    tr: 'drive',
-    bl: 'tipsy',
-    br: 'zen',
-  };
-
-  function normalizeQuadEntry(cornerKey, candidate) {
-    const fallback = DEFAULT_MOOD_QUADS[cornerKey];
-    const src = candidate && typeof candidate === 'object' ? candidate : {};
-    const label = String(src.label || '').trim() || fallback.label;
-    const title = String(src.title || '').trim() || fallback.title;
-    const hint = String(src.hint || src.shortHint || '').trim() || fallback.hint;
-    const playlists = Array.isArray(src.playlists)
-      ? src.playlists.map((p) => String(p || '').trim()).filter(Boolean)
-      : [];
-    const artists = Array.isArray(src.artists)
-      ? src.artists.map((a) => String(a || '').trim()).filter(Boolean)
-      : [];
-    return {
-      key: cornerKey,
-      quadrant: CORNER_TO_QUADRANT[cornerKey],
-      label,
-      title,
-      hint,
-      playlists,
-      artists,
-    };
-  }
-
-  function normalizeMoodQuads(raw) {
-    const src = raw && typeof raw === 'object' ? (raw.quads && typeof raw.quads === 'object' ? raw.quads : raw) : {};
-    return {
-      tl: normalizeQuadEntry('tl', src.tl || src.surge),
-      tr: normalizeQuadEntry('tr', src.tr || src.drive),
-      bl: normalizeQuadEntry('bl', src.bl || src.tipsy),
-      br: normalizeQuadEntry('br', src.br || src.zen),
-    };
-  }
-
-  // Shared 2D Mood Coordinate Metadata (aligned with server/brain.js describeMoodCoord)
-  function describeMoodCoordClient(x = 0, y = 0, moodQuads = null) {
-    const cx = Number.isFinite(Number(x)) ? clamp(Number(x), -1, 1) : 0;
-    const cy = Number.isFinite(Number(y)) ? clamp(Number(y), -1, 1) : 0;
-    const dist = Math.hypot(cx, cy);
-    const intensity = Math.min(100, Math.round(dist * 100));
-    const base = {
-      x: Math.round(cx * 100) / 100,
-      y: Math.round(cy * 100) / 100,
-      dist,
-      intensity,
-    };
-
-    if (dist < 0.22) {
+  function parseSignalColor(input) {
+    const raw = String(input || '').trim().toLowerCase();
+    if (!raw) return null;
+    if (Object.prototype.hasOwnProperty.call(SIGNAL_PRESETS, raw)) {
+      return SIGNAL_PRESETS[raw];
+    }
+    const hex6 = /^#([0-9a-f]{6})$/i.exec(raw);
+    if (hex6) {
+      const n = parseInt(hex6[1], 16);
       return {
-        ...base,
-        key: 'center',
-        quadrant: 'center',
-        label: '平衡',
-        title: '此刻平衡',
-        hint: '顺应时段与天气',
-        shortHint: '顺应时段与天气',
-        playlists: [],
-        artists: [],
+        key: 'custom',
+        hex: `#${hex6[1]}`,
+        rgb: [(n >> 16) & 255, (n >> 8) & 255, n & 255],
       };
     }
+    const hex3 = /^#([0-9a-f]{3})$/i.exec(raw);
+    if (hex3) {
+      const s = hex3[1];
+      const r = parseInt(s[0] + s[0], 16);
+      const g = parseInt(s[1] + s[1], 16);
+      const b = parseInt(s[2] + s[2], 16);
+      return {
+        key: 'custom',
+        hex: `#${s[0]}${s[0]}${s[1]}${s[1]}${s[2]}${s[2]}`,
+        rgb: [r, g, b],
+      };
+    }
+    const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(raw);
+    if (rgbMatch) {
+      const r = clamp(Number(rgbMatch[1]) || 0, 0, 255);
+      const g = clamp(Number(rgbMatch[2]) || 0, 0, 255);
+      const b = clamp(Number(rgbMatch[3]) || 0, 0, 255);
+      const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+      return { key: 'custom', hex, rgb: [r, g, b] };
+    }
+    return null;
+  }
 
-    const quads = normalizeMoodQuads(moodQuads);
-    let cornerKey = 'br';
-    if (cx <= 0 && cy >= 0) cornerKey = 'tl';
-    else if (cx > 0 && cy >= 0) cornerKey = 'tr';
-    else if (cx <= 0 && cy < 0) cornerKey = 'bl';
+  function resolveSignalAccent(explicitColor) {
+    if (explicitColor) {
+      const parsed = parseSignalColor(explicitColor);
+      if (parsed) return parsed;
+    }
+    if (typeof document !== 'undefined' && document.documentElement) {
+      const attr = document.documentElement.getAttribute('data-accent');
+      if (attr) {
+        const fromAttr = parseSignalColor(attr);
+        if (fromAttr) return fromAttr;
+      }
+      if (typeof getComputedStyle === 'function') {
+        const cs = getComputedStyle(document.documentElement);
+        const cssSig = cs.getPropertyValue('--sig') || cs.getPropertyValue('--cfm-sig');
+        const fromCss = parseSignalColor(cssSig);
+        if (fromCss) return fromCss;
+      }
+    }
+    return SIGNAL_PRESETS.vermilion;
+  }
 
-    const quad = quads[cornerKey];
+  function resolveActiveFontPreset() {
+    if (typeof document !== 'undefined' && document.documentElement) {
+      const key = String(document.documentElement.getAttribute('data-font') || '').trim().toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(FONT_PRESETS, key)) {
+        return FONT_PRESETS[key];
+      }
+    }
+    return FONT_PRESETS.fusion;
+  }
+
+  // Universal 7-station fallback list (zero personal artist/playlist hardcoding)
+  const DEFAULT_STATIONS = [
+    {
+      id: 'now',
+      freq: '88.5',
+      name: '此刻',
+      kind: 'now',
+      strength: 0.94,
+      energy: 0.45,
+      clusterStyle: 'now',
+      sourceDesc: '全红心智能混合 · 顺应时段与天气',
+    },
+    {
+      id: 's1',
+      freq: '91.6',
+      name: '留白',
+      kind: 'personal',
+      strength: 0.82,
+      energy: 0.22,
+      clusterStyle: 'calm',
+      sourceDesc: '低能静谧聚落',
+    },
+    {
+      id: 's2',
+      freq: '94.8',
+      name: '微醺',
+      kind: 'personal',
+      strength: 0.90,
+      energy: 0.40,
+      clusterStyle: 'tipsy',
+      sourceDesc: '暖调慢拍聚落',
+    },
+    {
+      id: 's3',
+      freq: '98.2',
+      name: '律动',
+      kind: 'personal',
+      strength: 0.84,
+      energy: 0.62,
+      clusterStyle: 'groove',
+      sourceDesc: '节拍推进聚落',
+    },
+    {
+      id: 's4',
+      freq: '101.6',
+      name: '现场',
+      kind: 'personal',
+      strength: 0.88,
+      energy: 0.78,
+      clusterStyle: 'live',
+      sourceDesc: '明快张力聚落',
+    },
+    {
+      id: 's5',
+      freq: '105.0',
+      name: '呐喊',
+      kind: 'personal',
+      strength: 0.86,
+      energy: 0.94,
+      clusterStyle: 'catharsis',
+      sourceDesc: '高能释放聚落',
+    },
+    {
+      id: 'fresh',
+      freq: '108.0',
+      name: '新声',
+      kind: 'fresh',
+      strength: 0.80,
+      energy: 0.56,
+      clusterStyle: 'fresh',
+      sourceDesc: '100% 歌单外全新发现',
+    },
+  ];
+
+  function normalizeStation(raw, idx) {
+    const fallback = DEFAULT_STATIONS[idx % DEFAULT_STATIONS.length];
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const id = String(src.id || fallback.id || `s${idx}`).trim();
+    const freq = String(src.freq || fallback.freq || (88.5 + idx * 3.2).toFixed(1)).trim();
+    const name = String(src.name || fallback.name || '频点').trim();
+    const kind = String(src.kind || (id === 'now' ? 'now' : id === 'fresh' ? 'fresh' : 'personal'));
+    const energy = Number.isFinite(Number(src.energy)) ? clamp(Number(src.energy), 0, 1) : fallback.energy;
+    let strength = Number(src.strength);
+    if (!Number.isFinite(strength)) {
+      const trackCount = Array.isArray(src.trackIds) ? src.trackIds.length : 0;
+      strength = trackCount > 0 ? clamp(0.74 + Math.min(1, trackCount / 120) * 0.22, 0.74, 0.96) : fallback.strength;
+    } else {
+      strength = clamp(strength, 0.35, 1);
+    }
     return {
-      ...base,
-      key: cornerKey,
-      quadrant: quad.quadrant,
-      label: quad.label,
-      title: quad.title,
-      hint: quad.hint,
-      shortHint: quad.hint,
-      playlists: quad.playlists.slice(),
-      artists: quad.artists.slice(),
+      ...src,
+      id,
+      freq,
+      name,
+      kind,
+      energy,
+      strength,
+      clusterStyle: String(src.clusterStyle || fallback.clusterStyle || kind),
+      sourceDesc: String(src.sourceDesc || src.source || fallback.sourceDesc || ''),
     };
+  }
+
+  function normalizeStationsList(list) {
+    if (!Array.isArray(list) || list.length === 0) {
+      return DEFAULT_STATIONS.map((s, idx) => normalizeStation(s, idx));
+    }
+    return list.map((s, idx) => normalizeStation(s, idx));
   }
 
   // =========================================================================
-  // 1. Locked 100×100 Floyd-Steinberg Physical-Pixel Dot-Matrix Cover Engine
+  // 1. Living 100×100 Floyd-Steinberg Physical-Pixel Dot-Matrix Cover Engine
   // =========================================================================
   const COVER_GRID = 100;
   const COVER_DOT_FILL_RATIO = 0.62;
-  const COVER_BEAT_MIN_ENERGY = 0.08;
-  const COVER_BEAT_MIN_DELTA = 0.035;
-  const COVER_BEAT_THROTTLE_MS = 55;
+  const COVER_FRAME_INTERVAL_MS = 33; // ~30fps calm rhythm
+  const TRACK_MORPH_MS = 550;
   const SAMPLE_CACHE_MAX = 24;
 
   function createOffscreenCanvas(pixelW, pixelH) {
@@ -232,25 +315,48 @@
       this._img = null;
       this._sampleCache = new Map();
       this._ditherErr = new Float32Array(COVER_GRID * COVER_GRID);
-      this._ditherBin = new Uint8Array(COVER_GRID * COVER_GRID);
 
-      // Cached static offscreen bitmap (0 CPU when idle/paused)
+      // Cached static offscreen bitmap (0 CPU when idle/paused and settled)
       this._staticCanvas = null;
       this._staticKey = '';
       this._mainDrawnKey = '';
 
       this.playing = false;
       this.speaking = false;
+      this.suspended = false;
       this.beatEnergy = 0;
-      this._lastRenderedBeat = 0;
-      this._lastDrawTs = -1000;
+      this._smoothEnergy = 0;
+      this._playFactor = 0;
       this.reducedMotion = detectReducedMotion();
+
+      // Track-change scatter & reassemble transition (~550ms)
+      this._morphStartTs = -1;
+
+      // Smooth velocity-vector Gaussian pointer brush (ZERO circles, ZERO glow blobs)
+      this._pointer = { active: false, gx: -999, gy: -999, vx: 0, vy: 0, strength: 0 };
 
       this.width = 174;
       this.height = 174;
       this.dpr = 1;
+      this.rafId = null;
+      this._lastFrameTs = -1;
       this.destroyed = false;
 
+      this._onFrame = this._onFrame.bind(this);
+      this._onPointerMove = this._handlePointerMove.bind(this);
+      this._onPointerLeave = this._handlePointerLeave.bind(this);
+      this._onVisibility = () => {
+        if (isDocHidden()) this._stopLoop();
+        else this._syncLoop();
+      };
+
+      if (this.canvas) {
+        this.canvas.addEventListener('pointermove', this._onPointerMove);
+        this.canvas.addEventListener('pointerleave', this._onPointerLeave);
+      }
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', this._onVisibility);
+      }
       if (typeof ResizeObserver !== 'undefined' && this.canvas) {
         this._ro = new ResizeObserver(() => {
           const changed = this.resize();
@@ -261,12 +367,34 @@
           if (changed || stale) {
             this.renderOnce(nowMs());
           }
+          this._syncLoop();
         });
         this._ro.observe(this.canvas);
       }
 
       this.resize();
       this.renderOnce(nowMs());
+    }
+
+    _handlePointerMove(e) {
+      if (!this.canvas || this.reducedMotion || this.suspended) return;
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = ((e.clientX - rect.left) / rect.width) * COVER_GRID;
+      const ny = ((e.clientY - rect.top) / rect.height) * COVER_GRID;
+      if (this._pointer.active) {
+        this._pointer.vx = clamp(nx - this._pointer.gx, -8, 8);
+        this._pointer.vy = clamp(ny - this._pointer.gy, -8, 8);
+      }
+      this._pointer.gx = nx;
+      this._pointer.gy = ny;
+      this._pointer.active = true;
+      this._pointer.strength = 1;
+      this._syncLoop();
+    }
+
+    _handlePointerLeave() {
+      this._pointer.active = false;
     }
 
     resize() {
@@ -299,31 +427,55 @@
       if (patch.playing !== undefined) this.playing = Boolean(patch.playing);
       if (patch.speaking !== undefined) this.speaking = Boolean(patch.speaking);
       if (patch.reducedMotion !== undefined) this.reducedMotion = Boolean(patch.reducedMotion);
+      if (patch.suspended !== undefined) this.suspended = Boolean(patch.suspended);
       if (!this.playing) this.beatEnergy = 0;
+      this._syncLoop();
+    }
+
+    setSuspended(bool) {
+      const next = Boolean(bool);
+      if (next === this.suspended) return;
+      this.suspended = next;
+      if (this.suspended) {
+        this._stopLoop();
+      } else {
+        this._syncLoop();
+        if (!this.rafId) this.renderOnce(nowMs());
+      }
     }
 
     setReducedMotion(bool) {
       this.reducedMotion = Boolean(bool);
-      if (this.reducedMotion) this.beatEnergy = 0;
+      if (this.reducedMotion) {
+        this.beatEnergy = 0;
+        this._smoothEnergy = 0;
+        this._playFactor = 0;
+        this._morphStartTs = -1;
+        this._pointer.strength = 0;
+        this._stopLoop();
+      }
       this.renderOnce(nowMs());
+      this._syncLoop();
     }
 
     setBeatEnergy(energy01) {
       const e = this.reducedMotion || !this.playing ? 0 : clamp(Number(energy01) || 0, 0, 1);
       this.beatEnergy = e;
-      if (isDocHidden() || !this.canvas || !isElementVisible(this.canvas)) return;
-      const ts = nowMs();
-      const belowFloor = e < COVER_BEAT_MIN_ENERGY && this._lastRenderedBeat < COVER_BEAT_MIN_ENERGY;
-      if (belowFloor) return;
-      const delta = Math.abs(e - this._lastRenderedBeat);
-      if (delta < COVER_BEAT_MIN_DELTA && ts - this._lastDrawTs < 120) return;
-      if (ts - this._lastDrawTs < COVER_BEAT_THROTTLE_MS) return;
-      this.renderOnce(ts);
+      if (this.playing && !this.reducedMotion && !this.suspended && !isDocHidden()) {
+        this._syncLoop();
+      }
+    }
+
+    triggerTrackChange() {
+      if (this.reducedMotion || this.suspended || isDocHidden()) return;
+      this._morphStartTs = nowMs();
+      this._syncLoop();
     }
 
     setCoverUrl(url) {
       const clean = String(url || '').trim();
       if (clean === this.coverUrl && (this._img || !clean)) return;
+      const hadPrevious = Boolean(this.coverUrl);
       this.coverUrl = clean;
       this.loadSeq += 1;
       const mySeq = this.loadSeq;
@@ -335,9 +487,10 @@
         return;
       }
 
-      const proxied = clean.startsWith('/api/cover') || clean.startsWith('data:')
-        ? clean
-        : `/api/cover?url=${encodeURIComponent(clean)}`;
+      const proxied =
+        clean.startsWith('/api/cover') || clean.startsWith('data:')
+          ? clean
+          : `/api/cover?url=${encodeURIComponent(clean)}`;
 
       const img = new Image();
       img.crossOrigin = 'anonymous';
@@ -345,7 +498,12 @@
         if (mySeq !== this.loadSeq || this.destroyed) return;
         this._img = img;
         this._staticKey = '';
-        this.renderOnce(nowMs());
+        if (hadPrevious && !this.reducedMotion && !this.suspended && !isDocHidden()) {
+          this.triggerTrackChange();
+        } else {
+          this.renderOnce(nowMs());
+          this._syncLoop();
+        }
       };
       img.onerror = () => {
         if (mySeq !== this.loadSeq || this.destroyed) return;
@@ -356,13 +514,113 @@
       img.src = proxied;
     }
 
+    redraw() {
+      if (this.destroyed) return;
+      this._staticKey = '';
+      this._mainDrawnKey = '';
+      this.renderOnce(nowMs());
+    }
+
     destroy() {
       this.destroyed = true;
+      this._stopLoop();
+      if (this.canvas) {
+        this.canvas.removeEventListener('pointermove', this._onPointerMove);
+        this.canvas.removeEventListener('pointerleave', this._onPointerLeave);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', this._onVisibility);
+      }
       if (this._ro) {
         this._ro.disconnect();
         this._ro = null;
       }
       this._sampleCache.clear();
+    }
+
+    _getMorphRemaining(ts) {
+      if (this._morphStartTs < 0) return 0;
+      const elapsed = ts - this._morphStartTs;
+      if (elapsed >= TRACK_MORPH_MS) {
+        this._morphStartTs = -1;
+        return 0;
+      }
+      return clamp(1 - elapsed / TRACK_MORPH_MS, 0, 1);
+    }
+
+    _needsAnimation(ts = nowMs()) {
+      if (this.destroyed || this.suspended || this.reducedMotion || isDocHidden()) return false;
+      if (!this.canvas || !this.ctx || !this._img) return false;
+      if (!isElementVisible(this.canvas)) return false;
+      if (this.playing) return true;
+      if (this._playFactor > 0.008) return true;
+      if (this._getMorphRemaining(ts) > 0.004) return true;
+      if (this._pointer.strength > 0.01) return true;
+      return false;
+    }
+
+    _syncLoop() {
+      if (!this._needsAnimation()) {
+        this._stopLoop();
+        return;
+      }
+      if (!this.rafId && typeof requestAnimationFrame === 'function') {
+        this._lastFrameTs = -1;
+        this.rafId = requestAnimationFrame(this._onFrame);
+      }
+    }
+
+    _stopLoop() {
+      if (this.rafId) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    }
+
+    _onFrame(ts) {
+      this.rafId = null;
+      if (this.destroyed || this.suspended || isDocHidden()) return;
+      const now = Number.isFinite(ts) ? ts : nowMs();
+      const elapsed = this._lastFrameTs >= 0 ? now - this._lastFrameTs : COVER_FRAME_INTERVAL_MS;
+      if (elapsed >= COVER_FRAME_INTERVAL_MS - 2) {
+        const dt = clamp(elapsed / 1000, 0.008, 0.08);
+        this._lastFrameTs = now;
+        this._stepPhysics(dt);
+        this.renderOnce(now);
+      }
+      if (this._needsAnimation(now) && typeof requestAnimationFrame === 'function') {
+        this.rafId = requestAnimationFrame(this._onFrame);
+      } else if (!this.playing && !this.suspended && !isDocHidden()) {
+        // Snap cleanly to crisp cached static frame once motion settles (0% idle CPU)
+        this._playFactor = 0;
+        this._pointer.strength = 0;
+        this._pointer.vx = 0;
+        this._pointer.vy = 0;
+        this.renderOnce(now);
+      }
+    }
+
+    _stepPhysics(dt) {
+      const targetPlay = this.playing && !this.reducedMotion ? 1 : 0;
+      const playEase = 1 - Math.exp(-dt * (targetPlay ? 4.5 : 5.5));
+      this._playFactor += (targetPlay - this._playFactor) * playEase;
+      if (!this.playing && this._playFactor < 0.008) this._playFactor = 0;
+
+      const energyEase = 1 - Math.exp(-dt * 8.0);
+      const targetEnergy = this.playing ? this.beatEnergy : 0;
+      this._smoothEnergy += (targetEnergy - this._smoothEnergy) * energyEase;
+
+      // Elastic spring-back decay for pointer brush (zero static circle)
+      const velDecay = Math.pow(0.84, dt * 60);
+      const strDecay = Math.pow(this._pointer.active ? 0.88 : 0.80, dt * 60);
+      this._pointer.vx *= velDecay;
+      this._pointer.vy *= velDecay;
+      this._pointer.strength *= strDecay;
+      if (this._pointer.strength < 0.01) {
+        this._pointer.strength = 0;
+        this._pointer.vx = 0;
+        this._pointer.vy = 0;
+      }
     }
 
     _makeStaticKey(w, h) {
@@ -384,7 +642,7 @@
 
       octx.imageSmoothingEnabled = true;
       if ('imageSmoothingQuality' in octx) octx.imageSmoothingQuality = 'high';
-      octx.fillStyle = '#090909';
+      octx.fillStyle = DARK_PALETTE.screenBg;
       octx.fillRect(0, 0, W, H);
 
       // Center-crop square cover
@@ -419,7 +677,7 @@
       }
       const meanLum = rawSum / Math.max(1, n);
 
-      // Unsharp mask + adaptive gamma for crisp 100x100 silhouettes on both dark AND bright pastel covers
+      // Unsharp mask + adaptive gamma for crisp 100x100 silhouettes
       const sharp = new Float32Array(n);
       const isHighKey = meanLum > 0.5;
       const gamma = meanLum < 0.2 ? 0.72 : isHighKey ? 1.58 : 0.94;
@@ -443,17 +701,19 @@
         }
       }
 
-      // Compute Floyd-Steinberg binary dot grid once per cover (subdue high-key pastel covers so dots stay crisp & airy)
+      // Floyd-Steinberg binary error-diffusion dithering
       const err = this._ditherErr;
       err.set(sharp);
       const bin = new Uint8Array(n);
       const threshold = meanLum < 0.16 ? 0.38 : isHighKey ? 0.58 : 0.44;
+      let activeCount = 0;
       for (let y = 0; y < H; y++) {
         for (let x = 0; x < W; x++) {
           const i = y * W + x;
           const old = err[i];
           const val = old >= threshold ? 1 : 0;
           bin[i] = val;
+          activeCount += val;
           const q = old - val;
           if (x + 1 < W) err[i + 1] += (q * 7) / 16;
           if (y + 1 < H) {
@@ -464,7 +724,37 @@
         }
       }
 
-      const sampled = { W, H, bin, rgb, isHighKey };
+      // Precompute flat active-dot arrays (~3500-4500 dots, <1.5ms/frame)
+      const pxArr = new Float32Array(activeCount);
+      const pyArr = new Float32Array(activeCount);
+      const phaseArr = new Float32Array(activeCount);
+      const angArr = new Float32Array(activeCount);
+      const distArr = new Float32Array(activeCount);
+      const colArr = new Array(activeCount);
+      const chalkBase = isHighKey ? 214 : 238;
+      const pigmentMix = isHighKey ? 0.18 : 0.24;
+
+      let idx = 0;
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const i = y * W + x;
+          if (!bin[i]) continue;
+          pxArr[idx] = x;
+          pyArr[idx] = y;
+          const hash = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+          const frac = hash - Math.floor(hash);
+          phaseArr[idx] = frac * Math.PI * 2;
+          angArr[idx] = ((frac * 7.31) % 1) * Math.PI * 2;
+          distArr[idx] = Math.hypot((x - W * 0.5) / (W * 0.5), (y - H * 0.5) / (H * 0.5));
+          const mr = Math.round(chalkBase * (1 - pigmentMix) + rgb[i * 3] * pigmentMix);
+          const mg = Math.round((chalkBase - 2) * (1 - pigmentMix) + rgb[i * 3 + 1] * pigmentMix);
+          const mb = Math.round((chalkBase - 6) * (1 - pigmentMix) + rgb[i * 3 + 2] * pigmentMix);
+          colArr[idx] = `rgb(${mr},${mg},${mb})`;
+          idx += 1;
+        }
+      }
+
+      const sampled = { W, H, isHighKey, activeCount, pxArr, pyArr, phaseArr, angArr, distArr, colArr };
       if (this._sampleCache.size >= SAMPLE_CACHE_MAX) {
         const oldest = this._sampleCache.keys().next().value;
         if (oldest !== undefined) this._sampleCache.delete(oldest);
@@ -486,7 +776,8 @@
         }
       }
 
-      ctx.font = `400 ${Math.round(10 * dpr)}px ${MONO_FONT}`;
+      const fp = resolveActiveFontPreset();
+      ctx.font = `400 ${Math.round(fp.noSignalSize * dpr)}px ${fp.family}`;
       ctx.fillStyle = 'rgba(158, 158, 158, 0.72)';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -494,48 +785,106 @@
       ctx.textAlign = 'start';
     }
 
-    _paintDotMatrix(ctx, pw, ph, beat = 0) {
+    _paintStaticDotMatrix(ctx, pw, ph) {
       const s = this._getSampled100();
       if (!s) {
         this._drawNoSignal(ctx, pw, ph);
         return;
       }
-
-      const { W, H, bin, rgb, isHighKey } = s;
+      const { W, H, isHighKey, activeCount, pxArr, pyArr, colArr } = s;
       ctx.fillStyle = DARK_PALETTE.screenBg;
       ctx.fillRect(0, 0, pw, ph);
 
       const pitchX = pw / W;
       const pitchY = ph / H;
       const baseFill = isHighKey ? 0.54 : COVER_DOT_FILL_RATIO;
-      const dotScale = baseFill * (1 + beat * 0.06);
-      const dotW = Math.max(1, pitchX * dotScale);
-      const dotH = Math.max(1, pitchY * dotScale);
+      const dotW = Math.max(1, pitchX * baseFill);
+      const dotH = Math.max(1, pitchY * baseFill);
       const offX = (pitchX - dotW) * 0.5;
       const offY = (pitchY - dotH) * 0.5;
-      const chalkBase = isHighKey ? 214 : 238;
-      const pigmentMix = isHighKey ? 0.18 : 0.24;
 
-      for (let y = 0; y < H; y++) {
-        const py = y * pitchY + offY;
-        for (let x = 0; x < W; x++) {
-          const i = y * W + x;
-          if (!bin[i]) continue;
-          // Fixed subtle film-tint coloring (subdued on bright pastel covers to preserve Obsidian halftone texture)
-          const mr = Math.round(chalkBase * (1 - pigmentMix) + rgb[i * 3] * pigmentMix);
-          const mg = Math.round((chalkBase - 2) * (1 - pigmentMix) + rgb[i * 3 + 1] * pigmentMix);
-          const mb = Math.round((chalkBase - 6) * (1 - pigmentMix) + rgb[i * 3 + 2] * pigmentMix);
-          ctx.fillStyle = `rgb(${mr},${mg},${mb})`;
-          ctx.fillRect(x * pitchX + offX, py, dotW, dotH);
-        }
+      for (let k = 0; k < activeCount; k++) {
+        ctx.fillStyle = colArr[k];
+        ctx.fillRect(pxArr[k] * pitchX + offX, pyArr[k] * pitchY + offY, dotW, dotH);
       }
     }
 
-    redraw() {
-      if (this.destroyed) return;
-      this._staticKey = '';
-      this._mainDrawnKey = '';
-      this.renderOnce(nowMs());
+    _paintDynamicDotMatrix(ctx, pw, ph, ts, morphRem) {
+      const s = this._getSampled100();
+      if (!s) {
+        this._drawNoSignal(ctx, pw, ph);
+        return;
+      }
+      const { W, H, isHighKey, activeCount, pxArr, pyArr, phaseArr, angArr, colArr } = s;
+      ctx.fillStyle = DARK_PALETTE.screenBg;
+      ctx.fillRect(0, 0, pw, ph);
+
+      const t = ts * 0.001;
+      const pitchX = pw / W;
+      const pitchY = ph / H;
+      const baseFill = isHighKey ? 0.54 : COVER_DOT_FILL_RATIO;
+      const baseDotW = Math.max(1, pitchX * baseFill);
+      const baseDotH = Math.max(1, pitchY * baseFill);
+
+      // Subtle layered non-periodic melody breathing (±0.11..0.22 cells, ±6% size pulse)
+      const melodyWave =
+        (Math.sin(t * 2.1) * 0.45 + Math.sin(t * 3.7 + 1.1) * 0.35 + Math.sin(t * 1.15) * 0.2) * 0.5 + 0.5;
+      const energyMix = clamp(this._smoothEnergy * 0.65 + melodyWave * 0.35, 0, 1);
+      const sway = (0.11 + energyMix * 0.11) * this._playFactor;
+      const hasMorph = morphRem > 0.004;
+      const morphBurst = hasMorph ? morphRem * morphRem * 11.0 : 0;
+      const ptrStr = this._pointer.strength;
+      const hasPointer = ptrStr > 0.01;
+      const ptrGx = this._pointer.gx;
+      const ptrGy = this._pointer.gy;
+      const ptrVx = this._pointer.vx;
+      const ptrVy = this._pointer.vy;
+      const playFactor = this._playFactor;
+
+      for (let k = 0; k < activeCount; k++) {
+        const gx = pxArr[k];
+        const gy = pyArr[k];
+        const phs = phaseArr[k];
+
+        let dx = 0;
+        let dy = 0;
+        let scale = 1;
+
+        // 1) Melody micro-breathing while playing
+        if (playFactor > 0.004) {
+          const softWave = Math.sin(gx * 0.07 + gy * 0.05 - t * 1.65 + phs * 0.4);
+          dx = Math.cos(t * 0.95 + phs + gy * 0.06) * sway;
+          dy = Math.sin(t * 0.85 + phs + gx * 0.06) * sway;
+          scale = 1 + (softWave * 0.032 + (energyMix - 0.45) * 0.055) * playFactor;
+        }
+
+        // 2) Track-change ~550ms scatter-and-reassemble burst
+        if (hasMorph) {
+          const ang = angArr[k] + morphRem * 1.5;
+          dx += Math.cos(ang) * morphBurst;
+          dy += Math.sin(ang) * morphBurst;
+        }
+
+        // 3) Velocity-vector Gaussian pointer brush (ZERO circle, ZERO color glow)
+        if (hasPointer) {
+          const hdx = gx - ptrGx;
+          const hdy = gy - ptrGy;
+          const hdist2 = hdx * hdx + hdy * hdy;
+          if (hdist2 < 520) {
+            const gauss = Math.exp(-hdist2 / 145) * ptrStr;
+            dx += ptrVx * gauss * 0.65 + hdx * 0.055 * gauss;
+            dy += ptrVy * gauss * 0.65 + hdy * 0.055 * gauss;
+          }
+        }
+
+        const dw = Math.max(1, baseDotW * scale);
+        const dh = Math.max(1, baseDotH * scale);
+        const drawX = (gx + dx) * pitchX + (pitchX - dw) * 0.5;
+        const drawY = (gy + dy) * pitchY + (pitchY - dh) * 0.5;
+
+        ctx.fillStyle = colArr[k];
+        ctx.fillRect(drawX, drawY, dw, dh);
+      }
     }
 
     renderOnce(ts = nowMs()) {
@@ -546,14 +895,16 @@
       const ph = this.canvas.height;
       if (pw <= 0 || ph <= 0) return;
 
-      const beat = this.reducedMotion || !this.playing || this.beatEnergy < COVER_BEAT_MIN_ENERGY ? 0 : this.beatEnergy;
-      this._lastRenderedBeat = beat;
-      this._lastDrawTs = ts;
-
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
 
-      if (beat > 0) {
-        this._paintDotMatrix(this.ctx, pw, ph, beat);
+      const morphRem = this.reducedMotion ? 0 : this._getMorphRemaining(ts);
+      const isDynamic =
+        !this.reducedMotion &&
+        Boolean(this._img) &&
+        (this._playFactor > 0.008 || morphRem > 0.004 || this._pointer.strength > 0.01);
+
+      if (isDynamic) {
+        this._paintDynamicDotMatrix(this.ctx, pw, ph, ts, morphRem);
         this._mainDrawnKey = '';
         return;
       }
@@ -563,7 +914,7 @@
         this._staticCanvas = createOffscreenCanvas(pw, ph);
         if (this._staticCanvas) {
           const sctx = this._staticCanvas.getContext('2d');
-          if (sctx) this._paintDotMatrix(sctx, pw, ph, 0);
+          if (sctx) this._paintStaticDotMatrix(sctx, pw, ph);
         }
         this._staticKey = key;
       }
@@ -572,14 +923,14 @@
         this.ctx.clearRect(0, 0, pw, ph);
         this.ctx.drawImage(this._staticCanvas, 0, 0);
       } else {
-        this._paintDotMatrix(this.ctx, pw, ph, 0);
+        this._paintStaticDotMatrix(this.ctx, pw, ph);
       }
       this._mainDrawnKey = key;
     }
   }
 
   // =========================================================================
-  // 2. Pure Flat `=` ASCII Progress Scrubber (Zero Waveform Jitter, Zero Cue)
+  // 2. Pure Chalk-White `=` + Signal-Accent `◈` Progress Scrubber (Zero Cue)
   // =========================================================================
   const KEY_SEEK_SEC = 5;
   const FLASH_MS = 150;
@@ -590,13 +941,13 @@
       this.ctx = canvas ? canvas.getContext('2d') : null;
       this.onSeek = typeof opts.onSeek === 'function' ? opts.onSeek : null;
       this.onScrubPreview = typeof opts.onScrubPreview === 'function' ? opts.onScrubPreview : null;
+      this.accentColor = opts.accentColor || null;
 
       this.trackKey = 'idle';
       this.currentTime = 0;
       this.duration = 0;
       this.playing = false;
       this.speaking = false;
-      this.theme = 'dark';
 
       this.hoverRatio = null;
       this.dragRatio = null;
@@ -610,6 +961,7 @@
       this.height = 18;
       this.dpr = 1;
 
+      this._listeners = [];
       if (this.canvas) {
         this._bindPointer();
       }
@@ -641,6 +993,11 @@
       }
     }
 
+    setAccentColor(hexOrKey) {
+      this.accentColor = hexOrKey || null;
+      this.render();
+    }
+
     setTrack(track) {
       this.trackKey = track ? `${track.id || ''}:${track.name || ''}` : 'idle';
       this.render();
@@ -651,13 +1008,19 @@
       if (patch.duration !== undefined) this.duration = Math.max(0, Number(patch.duration) || 0);
       if (patch.playing !== undefined) this.playing = Boolean(patch.playing);
       if (patch.speaking !== undefined) this.speaking = Boolean(patch.speaking);
-      if (patch.theme !== undefined) this.theme = 'dark';
+      if (patch.accentColor !== undefined) this.accentColor = patch.accentColor || null;
 
       if (this.canvas) {
         const pct = this.duration > 0 ? Math.round((this.currentTime / this.duration) * 100) : 0;
         this.canvas.setAttribute('aria-valuenow', String(pct));
       }
       this.render();
+    }
+
+    redraw() {
+      if (this.destroyed) return;
+      this.resize();
+      this.render(nowMs());
     }
 
     _ratioFromEvent(e) {
@@ -680,8 +1043,17 @@
       }, FLASH_MS + 16);
     }
 
+    _on(el, evt, fn) {
+      el.addEventListener(evt, fn);
+      this._listeners.push([el, evt, fn]);
+    }
+
     destroy() {
       this.destroyed = true;
+      for (const [el, evt, fn] of this._listeners) {
+        el.removeEventListener(evt, fn);
+      }
+      this._listeners.length = 0;
       if (this.flashTimer) {
         clearTimeout(this.flashTimer);
         this.flashTimer = null;
@@ -694,7 +1066,7 @@
 
     _bindPointer() {
       const c = this.canvas;
-      c.addEventListener('pointerdown', (e) => {
+      this._on(c, 'pointerdown', (e) => {
         if (e.button !== 0) return;
         this.dragging = true;
         try {
@@ -708,7 +1080,7 @@
         this.render();
       });
 
-      c.addEventListener('pointermove', (e) => {
+      this._on(c, 'pointermove', (e) => {
         const ratio = this._ratioFromEvent(e);
         if (this.dragging) {
           this.dragRatio = ratio;
@@ -722,7 +1094,7 @@
         this.render();
       });
 
-      c.addEventListener('pointerup', (e) => {
+      this._on(c, 'pointerup', (e) => {
         if (!this.dragging) return;
         this.dragging = false;
         try {
@@ -734,7 +1106,7 @@
         else this.render();
       });
 
-      c.addEventListener('pointercancel', (e) => {
+      this._on(c, 'pointercancel', (e) => {
         this.dragging = false;
         this.dragRatio = null;
         this.hoverRatio = null;
@@ -747,7 +1119,7 @@
         this.render();
       });
 
-      c.addEventListener('pointerleave', () => {
+      this._on(c, 'pointerleave', () => {
         if (!this.dragging) {
           this.hoverRatio = null;
           if (this.onScrubPreview && this.duration > 0) {
@@ -757,16 +1129,16 @@
         }
       });
 
-      c.addEventListener('focus', () => {
+      this._on(c, 'focus', () => {
         this.focused = true;
         this.render();
       });
-      c.addEventListener('blur', () => {
+      this._on(c, 'blur', () => {
         this.focused = false;
         this.render();
       });
 
-      c.addEventListener('keydown', (e) => {
+      this._on(c, 'keydown', (e) => {
         if (!this.duration || !this.onSeek) return;
         let target = null;
         if (e.key === 'ArrowRight') target = this.currentTime + KEY_SEEK_SEC;
@@ -786,6 +1158,8 @@
       const w = this.width;
       const h = this.height;
       const pal = DARK_PALETTE;
+      const sig = resolveSignalAccent(this.accentColor);
+      const fp = resolveActiveFontPreset();
 
       ctx.clearRect(0, 0, w, h);
 
@@ -796,43 +1170,48 @@
       const hoverTarget = this.hoverRatio;
       const previewLo = hoverTarget !== null ? Math.min(prog, hoverTarget) : -1;
       const previewHi = hoverTarget !== null ? Math.max(prog, hoverTarget) : -1;
-
       const flashing = ts < this.flashUntil;
-      ctx.font = `400 11px ${MONO_FONT}`;
+
+      ctx.font = `400 ${fp.scrubSize}px ${fp.family}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
+      const midY = h * 0.5 + 0.5;
       for (let i = 0; i < count; i++) {
         const x = 4 + i * step + step * 0.5;
         if (i === headIdx) {
-          ctx.fillStyle = pal.cursor;
-          const cw = flashing ? 3 : 2;
-          ctx.fillRect(Math.round(x) - 0.5, 2, cw, Math.max(8, h - 4));
+          ctx.save();
+          ctx.fillStyle = sig.hex;
+          ctx.shadowColor = rgba(sig.rgb, flashing ? 0.95 : 0.78);
+          ctx.shadowBlur = flashing ? 12 : 8;
+          ctx.fillText('◈', x, midY);
+          ctx.restore();
         } else {
           const played = this.duration > 0 && i < headIdx;
           const ratio = i / Math.max(1, count - 1);
-          const inPreview = hoverTarget !== null && !played && this.duration > 0 && ratio >= previewLo && ratio <= previewHi;
-          ctx.fillStyle = played ? '#e8e8e8' : inPreview ? '#8a8a8a' : '#3f3f3f';
-          ctx.fillText('=', x, h * 0.5 + 0.5);
+          const inPreview =
+            hoverTarget !== null && !played && this.duration > 0 && ratio >= previewLo && ratio <= previewHi;
+          ctx.fillStyle = played ? pal.chalk : inPreview ? pal.preview : pal.unplayed;
+          ctx.fillText(played ? '=' : '-', x, midY);
         }
       }
 
-      // Subtle warm-amber hover line + [MM:SS] preview bubble
+      // Subtle monochrome/signal hover line + [MM:SS] preview bubble
       if (hoverTarget !== null) {
         const hx = Math.round(clamp(hoverTarget * w, 1, w - 2));
-        ctx.fillStyle = this.dragging ? 'rgba(242, 183, 101, 0.92)' : 'rgba(242, 183, 101, 0.72)';
+        ctx.fillStyle = this.dragging ? rgba(sig.rgb, 0.92) : 'rgba(243, 243, 243, 0.55)';
         ctx.fillRect(hx, 2, 1, Math.max(6, h - 4));
 
         if (this.duration > 0) {
           const previewText = fmtTimeBracket(hoverTarget * this.duration);
-          ctx.font = `400 9px ${MONO_FONT}`;
+          ctx.font = `400 ${Math.max(9, fp.scrubSize - 2)}px ${fp.family}`;
           const tw = Math.ceil(ctx.measureText(previewText).width + 8);
           const bx = clamp(Math.round(hx - tw / 2), 1, w - tw - 1);
           const byTop = Math.max(1, Math.round((h - 12) / 2));
           ctx.fillStyle = pal.bubbleBg;
           roundRectPath(ctx, bx, byTop, tw, 12, 2);
           ctx.fill();
-          ctx.strokeStyle = pal.bubbleBorder;
+          ctx.strokeStyle = this.dragging ? rgba(sig.rgb, 0.72) : pal.bubbleBorder;
           ctx.lineWidth = 1;
           ctx.stroke();
           ctx.fillStyle = pal.bubbleText;
@@ -846,65 +1225,65 @@
   }
 
   // =========================================================================
-  // 3. Full-Width Dynamic Emotional XY Pad — PURE (+) Cursor (Zero Outer Box!)
+  // 3. Mechanical Scrolling ASCII FM Tuner Window (Fixed Center Signal Needle)
   // =========================================================================
-  const MOOD_KEY_STEP = 0.25;
-  const HOLD_COMMIT_MS = 500;
-  const HOLD_VISIBLE_MS = 120;
-  const HOLD_MOVE_TOLERANCE_PX = 6;
-  const DBLCLICK_GRACE_MS = 280;
-  const TRAIL_MAX_POINTS = 6;
-  const TRAIL_FADE_MS = 600;
-  const TRAIL_GLYPHS = ['+', '*', ':', '·', '·', '·'];
-  const DEFAULT_ERROR_TEXT = '没调上 · 点此重试';
+  const SIGNAL_BARS = ' ▁▂▃▄▅▆▇█';
+  const TUNER_FRAME_INTERVAL_MS = 33;
+  const WHEEL_THROTTLE_MS = 110;
+  const DEFAULT_TUNER_ERROR = '没调上 · 点此重试';
 
-  class MoodXYPad {
+  class MechanicalFmTuner {
     constructor(canvas, opts = {}) {
-      this.canvas = canvas;
+      this.canvas = canvas || null;
       this.ctx = canvas ? canvas.getContext('2d') : null;
-      const preview = opts.onPreview || opts.onChange;
-      this.onPreview = typeof preview === 'function' ? preview : null;
-      this.onCommit = typeof opts.onCommit === 'function' ? opts.onCommit : null;
-      this.moodQuads = normalizeMoodQuads(opts.moodQuads || null);
 
-      this.x = 0;
-      this.y = 0;
-      this.dispX = 0;
-      this.dispY = 0;
-      this.hover = null;
+      this.onPreview = typeof opts.onPreview === 'function' ? opts.onPreview : null;
+      this.onCommit = typeof opts.onCommit === 'function' ? opts.onCommit : null;
+      this.onLockChange = typeof opts.onLockChange === 'function' ? opts.onLockChange : null;
+
+      this.stations = normalizeStationsList(opts.stations);
+      this.accentColor = opts.accentColor || null;
+      this.borderMode = opts.borderMode === 'ascii' || opts.borderMode === 'dot' ? opts.borderMode : 'box';
+
+      const initialIdx = this._findStationIndex(opts.activeStationId);
+      this.activeIdx = initialIdx >= 0 ? initialIdx : 0;
+      this._committedIdx = this.activeIdx;
+      this.scrollPos = this.activeIdx;
+      this.targetScroll = this.activeIdx;
+      this.tunerStatic = 0;
+
       this.dragging = false;
+      this._dragStartX = 0;
+      this._dragStartScroll = 0;
+      this._dragMoved = false;
+      this._dragLastX = 0;
+      this._dragLastTs = 0;
+      this._dragVelocity = 0;
+      this._lastWheelTs = -Infinity;
+
       this.busy = false;
-      this.theme = 'dark';
-      this.dirty = false;
+      this.suspended = false;
+      this.reducedMotion = detectReducedMotion();
       this.error = null;
       this.errorRect = null;
-      this.hold = null;
-      this.holdFlashUntil = 0;
-      this.holdCommitted = false;
-      this.lastRetryTs = 0;
-      this.pendingCommitTimer = null;
-      this.trail = [];
-      this.destroyed = false;
+      this._lastLocked = true;
 
-      this.width = 508;
-      this.height = 88;
+      this.width = 472;
+      this.height = 68;
       this.dpr = 1;
       this.rafId = null;
+      this._lastFrameTs = -1;
+      this.destroyed = false;
 
+      this._listeners = [];
       this._onFrame = this._onFrame.bind(this);
       this._onVisibility = () => {
-        if (isDocHidden()) {
-          if (this.rafId) {
-            cancelAnimationFrame(this.rafId);
-            this.rafId = null;
-          }
-        } else if (this.busy || this.dragging || this.hold || this.trail.length) {
-          this._ensureLoop();
-        }
+        if (isDocHidden()) this._stopLoop();
+        else this._syncLoop();
       };
 
       if (this.canvas) {
-        this._bindEvents();
+        this._bindEvents(opts.prevBtn || null, opts.nextBtn || null);
       }
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', this._onVisibility);
@@ -913,56 +1292,141 @@
         this._ro = new ResizeObserver(() => {
           this.resize();
           this.renderOnce(nowMs());
+          this._syncLoop();
         });
         this._ro.observe(this.canvas);
       }
 
       this.resize();
+      this._syncAria();
       this.renderOnce(nowMs());
+      this._syncLoop();
+    }
+
+    _on(el, evt, fn, opts) {
+      if (!el) return;
+      el.addEventListener(evt, fn, opts);
+      this._listeners.push([el, evt, fn, opts]);
+    }
+
+    _findStationIndex(idOrIdx) {
+      if (typeof idOrIdx === 'number' && Number.isInteger(idOrIdx)) {
+        if (idOrIdx >= 0 && idOrIdx < this.stations.length) return idOrIdx;
+        return -1;
+      }
+      const target = String(idOrIdx || '').trim();
+      if (!target) return -1;
+      return this.stations.findIndex((s) => s.id === target);
+    }
+
+    _stationGapPx() {
+      return clamp(Math.round(this.width * 0.23), 86, 114);
     }
 
     resize() {
-      if (!this.canvas || !this.ctx) return;
-      const rect = this.canvas.getBoundingClientRect();
-      const w = Math.max(160, Math.round(rect.width || this.canvas.clientWidth || 508));
-      const h = Math.max(72, Math.round(rect.height || this.canvas.clientHeight || 88));
+      if (!this.canvas || !this.ctx) return false;
+      const rect =
+        typeof this.canvas.getBoundingClientRect === 'function'
+          ? this.canvas.getBoundingClientRect()
+          : { width: this.canvas.width, height: this.canvas.height };
+      const w = Math.max(180, Math.round(rect.width || this.canvas.clientWidth || 472));
+      const h = Math.max(56, Math.round(rect.height || this.canvas.clientHeight || 68));
       const dpr = getDpr();
-      if (w !== this.width || h !== this.height || dpr !== this.dpr) {
+      if (w !== this.width || h !== this.height || dpr !== this.dpr || this.canvas.width !== Math.round(w * dpr) || this.canvas.height !== Math.round(h * dpr)) {
         this.width = w;
         this.height = h;
         this.dpr = dpr;
         this.canvas.width = Math.round(w * dpr);
         this.canvas.height = Math.round(h * dpr);
         this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return true;
+      }
+      return false;
+    }
+
+    _syncAria() {
+      if (!this.canvas) return;
+      const st = this.stations[this.activeIdx];
+      this.canvas.setAttribute('aria-valuemin', '0');
+      this.canvas.setAttribute('aria-valuemax', String(Math.max(0, this.stations.length - 1)));
+      this.canvas.setAttribute('aria-valuenow', String(this.activeIdx));
+      if (st) {
+        this.canvas.setAttribute('aria-valuetext', `${st.freq} MHz ${st.name}`);
       }
     }
 
-    setMoodQuads(moodQuads) {
-      this.moodQuads = normalizeMoodQuads(moodQuads);
-      this.renderOnce(nowMs());
+    getActiveStation() {
+      return this.stations[this.activeIdx] || null;
     }
 
-    setTheme() {
-      this.theme = 'dark';
+    setStations(stations, activeId) {
+      const prevId = this.getActiveStation()?.id;
+      this.stations = normalizeStationsList(stations);
+      const targetId = activeId !== undefined && activeId !== null ? activeId : prevId;
+      let idx = this._findStationIndex(targetId);
+      if (idx < 0) idx = 0;
+      this.activeIdx = idx;
+      this._committedIdx = idx;
+      this.targetScroll = idx;
+      if (Math.abs(this.scrollPos - idx) > this.stations.length) {
+        this.scrollPos = idx;
+      }
+      this.tunerStatic = Math.max(this.tunerStatic, 0.45);
+      this._syncAria();
       this.renderOnce(nowMs());
+      this._syncLoop();
+    }
+
+    setActiveStation(id, opts = {}) {
+      const idx = this._findStationIndex(id);
+      if (idx < 0) return false;
+      const silent = Boolean(opts.silent);
+      const shouldCommit = Boolean(opts.commit);
+      const changed = idx !== this._committedIdx;
+
+      this.activeIdx = idx;
+      this._committedIdx = idx;
+      this.targetScroll = idx;
+      if (silent || this.reducedMotion || typeof requestAnimationFrame !== 'function') {
+        this.scrollPos = idx;
+      } else if (changed) {
+        this.tunerStatic = 1;
+      }
+      this.error = null;
+      this._syncAria();
+
+      const st = this.stations[idx];
+      if (!silent && this.onPreview && st) {
+        this.onPreview(st, { index: idx, locked: true, dragging: false });
+      }
+      if (shouldCommit && this.onCommit && st) {
+        this.onCommit(st, { index: idx, reason: opts.reason || 'programmatic', changed });
+      }
+
+      this.renderOnce(nowMs());
+      this._syncLoop();
+      return true;
+    }
+
+    nudge(delta) {
+      const step = Number(delta) || 0;
+      if (!step || !this.stations.length) return null;
+      const nextIdx = clamp(this.activeIdx + (step > 0 ? 1 : -1), 0, this.stations.length - 1);
+      return this._selectAndCommit(nextIdx, 'nudge');
     }
 
     setBusy(bool) {
       this.busy = Boolean(bool);
-      if (this.busy) this._ensureLoop();
+      if (this.busy) this._syncLoop();
       else this.renderOnce(nowMs());
     }
 
-    setLoading(bool) {
-      this.setBusy(bool);
-    }
-
-    setError(message, onRetry) {
-      if (!message) {
+    setError(msg, onRetry) {
+      if (!msg) {
         this.error = null;
       } else {
         this.error = {
-          message: typeof message === 'string' ? message : DEFAULT_ERROR_TEXT,
+          message: typeof msg === 'string' ? msg : DEFAULT_TUNER_ERROR,
           onRetry: typeof onRetry === 'function' ? onRetry : null,
         };
       }
@@ -970,107 +1434,62 @@
       this.renderOnce(nowMs());
     }
 
-    setCoord(x, y, { silent = true } = {}) {
-      const nx = Number.isFinite(Number(x)) ? clamp(Number(x), -1, 1) : 0;
-      const ny = Number.isFinite(Number(y)) ? clamp(Number(y), -1, 1) : 0;
-      this.x = Math.round(nx * 100) / 100;
-      this.y = Math.round(ny * 100) / 100;
-      if (silent) {
-        this.dirty = false;
-        this.dispX = this.x;
-        this.dispY = this.y;
-        this.renderOnce(nowMs());
-      } else {
-        this.dirty = false;
-        this._ensureLoop();
-      }
-    }
-
-    getMood() {
-      return describeMoodCoordClient(this.x, this.y, this.moodQuads);
-    }
-
-    _emitPreview() {
-      if (this.onPreview) this.onPreview(describeMoodCoordClient(this.x, this.y, this.moodQuads));
-    }
-
-    _commit(mode) {
-      this._cancelPendingCommit();
-      this.dirty = false;
-      this.error = null;
-      if (this.canvas) this.canvas.style.cursor = '';
-      const mood = describeMoodCoordClient(this.x, this.y, this.moodQuads);
-      if (this.onCommit) this.onCommit({ ...mood, mode: mode === 'now' ? 'now' : 'next' });
+    setAccentColor(hex) {
+      this.accentColor = hex || null;
       this.renderOnce(nowMs());
     }
 
-    _scheduleNextCommit() {
-      this._cancelPendingCommit();
-      this.pendingCommitTimer = setTimeout(() => {
-        this.pendingCommitTimer = null;
-        this._commit('next');
-      }, DBLCLICK_GRACE_MS);
+    setBorderMode(mode) {
+      this.borderMode = mode === 'ascii' || mode === 'dot' ? mode : 'box';
+      this.renderOnce(nowMs());
     }
 
-    _cancelPendingCommit() {
-      if (this.pendingCommitTimer) {
-        clearTimeout(this.pendingCommitTimer);
-        this.pendingCommitTimer = null;
+    setSuspended(bool) {
+      const next = Boolean(bool);
+      if (next === this.suspended) return;
+      this.suspended = next;
+      if (this.suspended) {
+        this._stopLoop();
+      } else {
+        this._syncLoop();
+        this.renderOnce(nowMs());
       }
     }
 
-    _cancelHold() {
-      if (this.hold) {
-        clearTimeout(this.hold.timer);
-        this.hold = null;
+    redraw() {
+      if (this.destroyed) return;
+      this.resize();
+      this.renderOnce(nowMs());
+    }
+
+    _selectAndCommit(idx, reason) {
+      const clamped = clamp(idx, 0, Math.max(0, this.stations.length - 1));
+      const changed = clamped !== this._committedIdx;
+      this.activeIdx = clamped;
+      this._committedIdx = clamped;
+      this.targetScroll = clamped;
+      this.error = null;
+      if (this.canvas) this.canvas.style.cursor = '';
+      if (this.reducedMotion || typeof requestAnimationFrame !== 'function') {
+        this.scrollPos = clamped;
+      } else if (changed) {
+        this.tunerStatic = 1;
       }
-    }
-
-    _pushTrail(x, y, ts) {
-      const last = this.trail[0];
-      if (last && Math.hypot(x - last.x, y - last.y) < 0.08) return;
-      this.trail.unshift({ x, y, ts });
-      if (this.trail.length > TRAIL_MAX_POINTS) {
-        this.trail.length = TRAIL_MAX_POINTS;
+      this._syncAria();
+      const st = this.stations[clamped];
+      if (st && this.onPreview) {
+        this.onPreview(st, { index: clamped, locked: !this.dragging, dragging: false });
       }
-    }
-
-    _layout(w = this.width, h = this.height) {
-      const padX = 24;
-      const padY = 18;
-      const gridPadX = 16;
-      const gridPadY = 16;
-      return {
-        padX,
-        padY,
-        innerW: Math.max(40, w - padX * 2),
-        innerH: Math.max(24, h - padY * 2),
-        gridPadX,
-        gridPadY,
-        gridW: Math.max(40, w - gridPadX * 2),
-        gridH: Math.max(20, h - gridPadY * 2),
-      };
-    }
-
-    _placeReticleAvoidingCorners(rawX, rawY, w, h) {
-      return {
-        x: clamp(rawX, 16, Math.max(16, w - 16)),
-        y: clamp(rawY, 12, Math.max(12, h - 12)),
-      };
-    }
-
-    _coordFromEvent(e) {
-      const rect = this.canvas.getBoundingClientRect();
-      const { padX, padY } = this._layout(rect.width, rect.height);
-      const uw = Math.max(1, rect.width - padX * 2);
-      const uh = Math.max(1, rect.height - padY * 2);
-      const nx = clamp(((e.clientX - rect.left - padX) / uw) * 2 - 1, -1, 1);
-      const ny = clamp(1 - ((e.clientY - rect.top - padY) / uh) * 2, -1, 1);
-      return { x: Math.round(nx * 100) / 100, y: Math.round(ny * 100) / 100 };
+      if (st && this.onCommit) {
+        this.onCommit(st, { index: clamped, reason, changed });
+      }
+      this._syncLoop();
+      this.renderOnce(nowMs());
+      return st || null;
     }
 
     _hitErrorPill(e) {
-      if (!this.error || !this.errorRect) return false;
+      if (!this.error || !this.errorRect || !this.canvas) return false;
       const rect = this.canvas.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
@@ -1081,189 +1500,179 @@
     _retry() {
       const retry = this.error && this.error.onRetry;
       this.error = null;
-      this.lastRetryTs = nowMs();
       if (this.canvas) this.canvas.style.cursor = '';
       this.renderOnce(nowMs());
       if (retry) retry();
     }
 
-    destroy() {
-      this.destroyed = true;
-      this._cancelPendingCommit();
-      this._cancelHold();
-      if (this.rafId) {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', this._onVisibility);
-      }
-      if (this._ro) {
-        this._ro.disconnect();
-        this._ro = null;
-      }
-    }
-
-    _bindEvents() {
+    _bindEvents(prevBtn, nextBtn) {
       const c = this.canvas;
 
-      c.addEventListener('pointerdown', (e) => {
+      this._on(c, 'pointerdown', (e) => {
         if (e.button !== 0) return;
         if (this._hitErrorPill(e)) {
           e.preventDefault();
           this._retry();
           return;
         }
-        this._cancelPendingCommit();
         this.dragging = true;
+        this._dragMoved = false;
+        this._dragStartX = e.clientX;
+        this._dragStartScroll = this.scrollPos;
+        this._dragLastX = e.clientX;
+        this._dragLastTs = nowMs();
+        this._dragVelocity = 0;
         try {
           c.setPointerCapture(e.pointerId);
         } catch {}
-        const p = this._coordFromEvent(e);
-        const ts = nowMs();
-        this._pushTrail(this.x, this.y, ts);
-        this.x = p.x;
-        this.y = p.y;
-        this.dispX = p.x;
-        this.dispY = p.y;
-        this.dirty = true;
-        this._cancelHold();
-        const hold = { startTs: ts, sx: e.clientX, sy: e.clientY, timer: null };
-        hold.timer = setTimeout(() => {
-          if (this.hold !== hold || !this.dragging) return;
-          this.hold = null;
-          this.holdFlashUntil = nowMs() + 260;
-          this.holdCommitted = true;
-          this._commit('now');
-          this._ensureLoop();
-        }, HOLD_COMMIT_MS);
-        this.hold = hold;
-        this.holdCommitted = false;
-        this._ensureLoop();
-        this._emitPreview();
+        this._syncLoop();
       });
 
-      c.addEventListener('pointermove', (e) => {
+      this._on(c, 'pointermove', (e) => {
         if (this.error && !this.dragging) {
           c.style.cursor = this._hitErrorPill(e) ? 'pointer' : '';
         }
-        const p = this._coordFromEvent(e);
-        this.hover = p;
-        if (this.dragging) {
-          if (this.hold && Math.hypot(e.clientX - this.hold.sx, e.clientY - this.hold.sy) > HOLD_MOVE_TOLERANCE_PX) {
-            this._cancelHold();
-          }
-          if (p.x !== this.x || p.y !== this.y) {
-            this._pushTrail(this.x, this.y, nowMs());
-            this.x = p.x;
-            this.y = p.y;
-            this.dispX = p.x;
-            this.dispY = p.y;
-            this.dirty = true;
-            this.holdCommitted = false;
-            this._emitPreview();
+        if (!this.dragging) return;
+        const dx = e.clientX - this._dragStartX;
+        if (Math.abs(dx) > 4) this._dragMoved = true;
+
+        const now = nowMs();
+        const dt = Math.max(8, now - this._dragLastTs);
+        const gap = this._stationGapPx();
+        this._dragVelocity = -(e.clientX - this._dragLastX) / gap / (dt / 1000);
+        this._dragLastX = e.clientX;
+        this._dragLastTs = now;
+
+        const maxIdx = Math.max(0, this.stations.length - 1);
+        const nextPos = clamp(this._dragStartScroll - dx / gap, -0.25, maxIdx + 0.25);
+        this.scrollPos = nextPos;
+        this.targetScroll = nextPos;
+
+        const nearest = clamp(Math.round(nextPos), 0, maxIdx);
+        if (nearest !== this.activeIdx) {
+          this.activeIdx = nearest;
+          this.tunerStatic = Math.min(1, this.tunerStatic + 0.65);
+          this._syncAria();
+          const st = this.stations[nearest];
+          if (st && this.onPreview) {
+            this.onPreview(st, { index: nearest, locked: false, dragging: true });
           }
         }
-        this._ensureLoop();
+        this.renderOnce(now);
       });
 
-      c.addEventListener('pointerup', (e) => {
+      const finishDrag = (e) => {
         if (!this.dragging) return;
         this.dragging = false;
         try {
           c.releasePointerCapture(e.pointerId);
         } catch {}
-        this._cancelHold();
-        if (!this.holdCommitted) this._scheduleNextCommit();
-        this.holdCommitted = false;
-        if (this.trail.length) this._ensureLoop();
-        else this.renderOnce(nowMs());
-      });
-
-      c.addEventListener('pointercancel', (e) => {
-        if (!this.dragging) return;
-        this.dragging = false;
-        this._cancelHold();
-        this.holdCommitted = false;
-        try {
-          c.releasePointerCapture(e.pointerId);
-        } catch {}
-        this.renderOnce(nowMs());
-      });
-
-      c.addEventListener('pointerleave', () => {
-        this.hover = null;
-        if (!this.dragging) this.renderOnce(nowMs());
-      });
-
-      c.addEventListener('dblclick', (e) => {
-        if (this._hitErrorPill(e) || nowMs() - this.lastRetryTs < 350) return;
-        this._commit('now');
-      });
-
-      c.addEventListener('blur', () => {
-        if (this.pendingCommitTimer || this.dirty) {
-          this._commit('next');
-        }
-      });
-
-      c.addEventListener('keydown', (e) => {
-        let moved = false;
-        if (e.key === 'ArrowLeft') {
-          this.x = clamp(this.x - MOOD_KEY_STEP, -1, 1);
-          moved = true;
-        } else if (e.key === 'ArrowRight') {
-          this.x = clamp(this.x + MOOD_KEY_STEP, -1, 1);
-          moved = true;
-        } else if (e.key === 'ArrowUp') {
-          this.y = clamp(this.y + MOOD_KEY_STEP, -1, 1);
-          moved = true;
-        } else if (e.key === 'ArrowDown') {
-          this.y = clamp(this.y - MOOD_KEY_STEP, -1, 1);
-          moved = true;
-        } else if (e.key === '0' || e.key === 'Home') {
-          this.x = 0;
-          this.y = 0;
-          moved = true;
-        } else if (e.key === 'Enter') {
-          e.preventDefault();
-          e.stopPropagation();
-          this._commit(e.shiftKey ? 'now' : 'next');
+        const maxIdx = Math.max(0, this.stations.length - 1);
+        if (!this._dragMoved) {
+          // Clicking a visible station left or right of center snaps smoothly to it
+          const rect = c.getBoundingClientRect();
+          const gap = this._stationGapPx();
+          const clickWorld = this.scrollPos + (e.clientX - rect.left - rect.width / 2) / gap;
+          const targetIdx = clamp(Math.round(clickWorld), 0, maxIdx);
+          this._selectAndCommit(targetIdx, 'click');
           return;
         }
-        if (!moved) return;
+        // Subtle inertial projection on flick
+        const inertiaShift = clamp(this._dragVelocity * 0.08, -0.45, 0.45);
+        const snapped = clamp(Math.round(this.scrollPos + inertiaShift), 0, maxIdx);
+        this._selectAndCommit(snapped, 'drag');
+      };
+
+      this._on(c, 'pointerup', finishDrag);
+      this._on(c, 'pointercancel', finishDrag);
+
+      this._on(
+        c,
+        'wheel',
+        (e) => {
+          e.preventDefault();
+          const ts = nowMs();
+          if (ts - this._lastWheelTs < WHEEL_THROTTLE_MS) return;
+          this._lastWheelTs = ts;
+          const dir = (e.deltaY || e.deltaX) > 0 ? 1 : -1;
+          const target = clamp(this.activeIdx + dir, 0, Math.max(0, this.stations.length - 1));
+          this._selectAndCommit(target, 'wheel');
+        },
+        { passive: false }
+      );
+
+      this._on(c, 'keydown', (e) => {
+        const maxIdx = Math.max(0, this.stations.length - 1);
+        let target = null;
+        if (e.key === 'ArrowLeft') target = clamp(this.activeIdx - 1, 0, maxIdx);
+        else if (e.key === 'ArrowRight') target = clamp(this.activeIdx + 1, 0, maxIdx);
+        else if (e.key === 'Home') target = 0;
+        else if (e.key === 'End') target = maxIdx;
+        if (target === null) return;
         e.preventDefault();
         e.stopPropagation();
-        this.x = Math.round(this.x * 100) / 100;
-        this.y = Math.round(this.y * 100) / 100;
-        this.dirty = true;
-        this._ensureLoop();
-        this._emitPreview();
+        this._selectAndCommit(target, 'keyboard');
       });
+
+      if (prevBtn) {
+        this._on(prevBtn, 'click', () => this.nudge(-1));
+      }
+      if (nextBtn) {
+        this._on(nextBtn, 'click', () => this.nudge(1));
+      }
     }
 
-    _ensureLoop() {
-      if (this.rafId || this.destroyed || isDocHidden()) return;
-      this.rafId = requestAnimationFrame(this._onFrame);
+    _shouldRun() {
+      if (this.destroyed || this.suspended || isDocHidden()) return false;
+      if (!this.canvas || !this.ctx || !isElementVisible(this.canvas)) return false;
+      const gliding = Math.abs(this.targetScroll - this.scrollPos) > 0.002;
+      if (this.reducedMotion) {
+        return this.dragging || gliding || this.busy;
+      }
+      return true;
+    }
+
+    _syncLoop() {
+      if (!this._shouldRun()) {
+        this._stopLoop();
+        return;
+      }
+      if (!this.rafId && typeof requestAnimationFrame === 'function') {
+        this._lastFrameTs = -1;
+        this.rafId = requestAnimationFrame(this._onFrame);
+      }
+    }
+
+    _stopLoop() {
+      if (this.rafId) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
     }
 
     _onFrame(ts) {
       this.rafId = null;
-      if (this.destroyed || isDocHidden()) return;
-      this.dispX += (this.x - this.dispX) * 0.22;
-      this.dispY += (this.y - this.dispY) * 0.22;
-
-      if (this.trail.length) {
-        const now = nowMs();
-        this.trail = this.trail.filter((pt) => now - pt.ts < TRAIL_FADE_MS);
+      if (!this._shouldRun()) return;
+      const now = Number.isFinite(ts) ? ts : nowMs();
+      const elapsed = this._lastFrameTs >= 0 ? now - this._lastFrameTs : TUNER_FRAME_INTERVAL_MS;
+      if (elapsed >= TUNER_FRAME_INTERVAL_MS - 2) {
+        const dt = clamp(elapsed / 1000, 0.008, 0.08);
+        this._lastFrameTs = now;
+        if (!this.dragging) {
+          const diff = this.targetScroll - this.scrollPos;
+          const glide = 1 - Math.exp(-dt * 12);
+          this.scrollPos += diff * glide;
+          if (Math.abs(this.targetScroll - this.scrollPos) < 0.002) {
+            this.scrollPos = this.targetScroll;
+          }
+        }
+        if (this.tunerStatic > 0.01) {
+          this.tunerStatic *= Math.pow(0.86, dt * 60);
+          if (this.tunerStatic < 0.01) this.tunerStatic = 0;
+        }
+        this.renderOnce(now);
       }
-
-      this.renderOnce(ts);
-
-      const settling = Math.abs(this.x - this.dispX) > 0.004 || Math.abs(this.y - this.dispY) > 0.004;
-      const animating =
-        this.dragging || this.busy || this.hold || ts < this.holdFlashUntil || this.trail.length > 0;
-      if (settling || animating) {
+      if (this._shouldRun() && typeof requestAnimationFrame === 'function') {
         this.rafId = requestAnimationFrame(this._onFrame);
       }
     }
@@ -1273,150 +1682,189 @@
       if (!ctx) return;
       const w = this.width;
       const h = this.height;
-      const pal = DARK_PALETTE;
-      const human = pal.human;
       ctx.clearRect(0, 0, w, h);
 
-      const { padX, padY, innerW, innerH, gridPadX, gridPadY, gridW, gridH } = this._layout(w, h);
-      const rawPuckX = padX + ((this.dispX + 1) / 2) * innerW;
-      const rawPuckY = padY + ((1 - this.dispY) / 2) * innerH;
-      const placed = this._placeReticleAvoidingCorners(rawPuckX, rawPuckY, w, h);
-      const puckPx = placed.x;
-      const puckPy = placed.y;
-      const busyPulse = this.busy ? 0.5 + 0.5 * Math.sin(ts * 0.009) : 0;
+      const stations = this.stations;
+      if (!stations.length) return;
+      const maxIdx = stations.length - 1;
+      const gap = this._stationGapPx();
+      const cx = w / 2;
 
-      // Press-and-hold charge expands the surrounding warm dot ripple radius smoothly (ZERO outer rectangle box!)
-      let holdBoost = 0;
-      if (this.hold) {
-        const elapsed = nowMs() - this.hold.startTs;
-        if (elapsed > HOLD_VISIBLE_MS) {
-          holdBoost = clamp(elapsed / HOLD_COMMIT_MS, 0, 1);
+      const nearestIdx = clamp(Math.round(this.scrollPos), 0, maxIdx);
+      const lockDist = Math.abs(this.scrollPos - nearestIdx);
+      const isLocked = !this.dragging && !this.busy && lockDist < 0.08;
+      if (isLocked !== this._lastLocked) {
+        this._lastLocked = isLocked;
+        if (this.onLockChange) {
+          this.onLockChange(isLocked, stations[nearestIdx] || null);
         }
-      } else if (ts < this.holdFlashUntil) {
-        holdBoost = clamp((this.holdFlashUntil - ts) / 260, 0, 1);
       }
 
-      // 1) Subtle center crosshair axes
-      const midX = Math.round(w / 2) + 0.5;
-      const midY = Math.round(h / 2) + 0.5;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(14, midY);
-      ctx.lineTo(w - 14, midY);
-      ctx.moveTo(midX, 12);
-      ctx.lineTo(midX, h - 12);
-      ctx.stroke();
+      const sig = resolveSignalAccent(this.accentColor);
+      const fp = resolveActiveFontPreset();
+      const bMode = this.borderMode;
+      const railChar = bMode === 'box' ? '─' : bMode === 'ascii' ? '-' : '·';
+      const minorChar = bMode === 'box' ? '┴' : bMode === 'ascii' ? '+' : ':';
+      const majorChar = bMode === 'box' ? '┼' : '+';
+      const t = ts * 0.001;
 
-      let hoverPx = null;
-      let hoverPy = null;
-      if (this.hover && !this.dragging) {
-        hoverPx = padX + ((this.hover.x + 1) / 2) * innerW;
-        hoverPy = padY + ((1 - this.hover.y) / 2) * innerH;
-      }
+      const edgeFade = (px) => {
+        const margin = Math.min(64, w * 0.16);
+        if (px < margin) return Math.max(0, px / margin);
+        if (px > w - margin) return Math.max(0, (w - px) / margin);
+        return 1;
+      };
 
-      // 2) Full-width adaptive dot grid (25 cols on 540px desktop, 17 cols on narrow)
-      const cols = w > 400 ? 25 : 17;
-      const rows = 5;
-      const innerRippleR = 28 + holdBoost * 12 + busyPulse * 6;
-      const outerRippleR = 46 + holdBoost * 16 + busyPulse * 8;
-      ctx.font = `400 9px ${MONO_FONT}`;
+      const specY = Math.round(h * 0.19); // ~13 on 68px
+      const rulerY = Math.round(h * 0.485); // ~33 on 68px
+      const labelY = Math.round(h * 0.78); // ~53 on 68px
+
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
-      for (let r = 0; r < rows; r++) {
-        const gy = gridPadY + (r / (rows - 1)) * gridH;
-        for (let c = 0; c < cols; c++) {
-          const gx = gridPadX + (c / (cols - 1)) * gridW;
-          const dPx = Math.hypot(gx - puckPx, gy - puckPy);
-          if (Math.hypot((gx - puckPx) * 0.68, gy - puckPy) < 16) continue; // clean breathing room around pure (+)
+      // 1) Live ASCII Gaussian Signal-Peak Waveform
+      const specStep = 9;
+      ctx.font = `400 ${fp.tunerSpec}px ${fp.family}`;
+      for (let px = 6; px <= w - 6; px += specStep) {
+        const fade = edgeFade(px);
+        if (fade <= 0.04) continue;
+        const worldPos = this.scrollPos + (px - cx) / gap;
+        let peak = 0;
+        for (let i = 0; i < stations.length; i++) {
+          const d = worldPos - i;
+          if (Math.abs(d) > 1.2) continue;
+          const g = stations[i].strength * Math.exp(-d * d * 11.5);
+          if (g > peak) peak = g;
+        }
+        const breath = this.reducedMotion ? 0 : Math.sin(t * 2.4 + px * 0.12) * 0.08;
+        const busyNoise = this.busy ? 0.25 : 0;
+        const staticNoise =
+          (lockDist * 0.55 + this.tunerStatic * 0.35 + busyNoise) *
+          (Math.sin(px * 0.7 + t * 22) * 0.5 + 0.5);
+        const amp = clamp(peak * (0.88 + breath) + staticNoise * 0.35, 0.06, 1);
+        const barIdx = Math.min(SIGNAL_BARS.length - 1, Math.floor(amp * SIGNAL_BARS.length));
+        const ch = SIGNAL_BARS[barIdx];
+        if (ch === ' ') continue;
 
-          if (dPx < innerRippleR) {
-            const alpha = clamp(0.72 + holdBoost * 0.24 + busyPulse * 0.16, 0.72, 0.98);
-            ctx.fillStyle = rgba(pal.humanBright, alpha);
-            ctx.fillText('+', gx, gy);
-          } else if (dPx < outerRippleR) {
-            ctx.fillStyle = rgba(human, clamp(0.44 + holdBoost * 0.3, 0.44, 0.78));
-            ctx.fillText(':', gx, gy);
-          } else {
-            let hoverBoost = 0;
-            if (hoverPx !== null) {
-              const dH = Math.hypot(gx - hoverPx, gy - hoverPy);
-              if (dH < 28) hoverBoost = (1 - dH / 28) * 0.35;
-            }
-            ctx.fillStyle =
-              hoverBoost > 0.04
-                ? rgba(pal.compass, clamp(0.55 + hoverBoost * 0.4, 0.55, 0.9))
-                : 'rgba(255, 255, 255, 0.16)';
-            ctx.fillText('·', gx, gy);
-          }
+        const nearCenter = Math.abs(px - cx) < 16;
+        if (nearCenter && peak > 0.45) {
+          ctx.fillStyle = rgba(sig.rgb, (0.45 + peak * 0.52) * fade);
+        } else {
+          ctx.fillStyle = `rgba(218, 222, 226, ${((0.12 + peak * 0.36) * fade).toFixed(3)})`;
+        }
+        ctx.fillText(ch, px, specY);
+      }
+
+      // 2) Inertial Precision ASCII Tick Ruler (12 sub-ticks per station)
+      const firstSub = Math.floor((this.scrollPos - (cx + 20) / gap) * 12);
+      const lastSub = Math.ceil((this.scrollPos + (cx + 20) / gap) * 12);
+      ctx.font = `400 ${fp.tunerRuler}px ${fp.family}`;
+
+      for (let k = firstSub; k <= lastSub; k++) {
+        const worldPos = k / 12;
+        const px = cx + (worldPos - this.scrollPos) * gap;
+        const fade = edgeFade(px);
+        if (fade <= 0.04) continue;
+        if (Math.abs(px - cx) < 4.5) continue;
+
+        const isStationTick = k % 12 === 0 && worldPos >= -0.01 && worldPos <= maxIdx + 0.01;
+        const isMidTick = !isStationTick && k % 3 === 0;
+        const glyph = isStationTick ? majorChar : isMidTick ? minorChar : railChar;
+        const nearCenterBoost = Math.max(0, 1 - Math.abs(px - cx) / 56);
+        const alpha = (isStationTick ? 0.56 : isMidTick ? 0.32 : 0.22) + nearCenterBoost * 0.32;
+        ctx.fillStyle = `rgba(243, 243, 243, ${(Math.min(0.9, alpha) * fade).toFixed(3)})`;
+        ctx.fillText(glyph, px, rulerY);
+      }
+
+      // 3) Scrolling Frequency Numerals & 2-Char Distilled Station Names
+      for (let i = 0; i < stations.length; i++) {
+        const st = stations[i];
+        const px = cx + (i - this.scrollPos) * gap;
+        const fade = edgeFade(px);
+        if (fade <= 0.05) continue;
+
+        const dCenter = Math.abs(i - this.scrollPos);
+        const focused = dCenter < 0.36;
+
+        ctx.font = focused
+          ? `500 ${fp.tunerLabel}px ${fp.family}`
+          : `400 ${fp.tunerLabelSm}px ${fp.family}`;
+
+        if (focused) {
+          ctx.fillStyle = `rgba(243, 243, 243, ${(0.98 * fade).toFixed(3)})`;
+          ctx.fillText(`[ ${st.name} ]`, px, labelY);
+        } else {
+          ctx.fillStyle = `rgba(148, 148, 148, ${(0.62 * fade).toFixed(3)})`;
+          ctx.fillText(`${st.freq} ${st.name}`, px, labelY);
         }
       }
 
-      // 3) 6-point fading character trail during drag
-      if (this.trail.length) {
-        const now = nowMs();
-        ctx.font = `400 9.5px ${MONO_FONT}`;
-        for (let i = 0; i < this.trail.length; i++) {
-          const pt = this.trail[i];
-          const age = now - pt.ts;
-          if (age >= TRAIL_FADE_MS) continue;
-          const fade = (1 - age / TRAIL_FADE_MS) * (1 - i / (TRAIL_MAX_POINTS + 1));
-          const trPlaced = this._placeReticleAvoidingCorners(
-            padX + ((pt.x + 1) / 2) * innerW,
-            padY + ((1 - pt.y) / 2) * innerH,
-            w,
-            h
-          );
-          if (Math.hypot(trPlaced.x - puckPx, trPlaced.y - puckPy) < 14) continue;
-          ctx.fillStyle = rgba(human, clamp(fade * 0.82, 0.08, 0.82));
-          ctx.fillText(TRAIL_GLYPHS[i] || '·', trPlaced.x, trPlaced.y);
-        }
-      }
+      // 4) Fixed Center Signal-Colored Needle (▾ ◈ ▴)
+      ctx.save();
+      ctx.fillStyle = sig.hex;
+      ctx.shadowColor = rgba(sig.rgb, 0.85);
+      ctx.shadowBlur = 10;
+      ctx.font = `400 10px ${fp.family}`;
+      ctx.fillText('▾', cx, rulerY - 10);
+      ctx.font = `400 12px ${fp.family}`;
+      ctx.fillText('◈', cx, rulerY);
+      ctx.font = `400 9px ${fp.family}`;
+      ctx.fillText('▴', cx, rulerY + 9);
+      ctx.restore();
 
-      // 4) PURE warm-amber (+) glyph ONLY — ZERO outer filled rectangle & ZERO stroke box!
-      ctx.font = `500 11.5px ${MONO_FONT}`;
-      ctx.fillStyle = this.dragging || holdBoost > 0.15 ? '#ffe6b3' : '#f8c97d';
-      ctx.fillText('(+)', puckPx, puckPy + 0.5);
-
+      // 5) Optional Error Retry Pill
+      this._drawErrorPill(ctx, w, h, sig, fp);
       ctx.textAlign = 'start';
-      this._drawErrorPill(ctx, w, h, padY, pal);
     }
 
-    _drawErrorPill(ctx, w, h, padY, pal) {
+    _drawErrorPill(ctx, w, h, sig, fp) {
       if (!this.error) {
         this.errorRect = null;
         return;
       }
-      const text = this.error.message || DEFAULT_ERROR_TEXT;
-      ctx.font = `400 10.5px ${CJK_FONT}`;
-      const pw = Math.min(w - 8, ctx.measureText(text).width + 18);
+      const text = this.error.message || DEFAULT_TUNER_ERROR;
+      ctx.font = `400 ${fp.tunerLabelSm}px ${fp.family}`;
+      const pw = Math.min(w - 12, Math.ceil(ctx.measureText(text).width + 18));
       const ph = 20;
       const px = Math.round((w - pw) / 2) + 0.5;
-      const py = Math.round(h - padY - ph - 2) + 0.5;
+      const py = Math.round(h - ph - 3) + 0.5;
       this.errorRect = { x: px, y: py, w: pw, h: ph };
 
-      ctx.fillStyle = pal.pillBg;
+      ctx.fillStyle = DARK_PALETTE.pillBg;
       roundRectPath(ctx, px, py, pw, ph, 2);
       ctx.fill();
-      ctx.strokeStyle = rgba(pal.human, 0.8);
+      ctx.strokeStyle = rgba(sig.rgb, 0.85);
       ctx.lineWidth = 1;
       ctx.stroke();
-      ctx.fillStyle = rgba(pal.humanBright, 1);
+      ctx.fillStyle = DARK_PALETTE.chalk;
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'center';
       ctx.fillText(text, w / 2, py + ph / 2 + 0.5);
-      ctx.textAlign = 'start';
+    }
+
+    destroy() {
+      this.destroyed = true;
+      this._stopLoop();
+      for (const [el, evt, fn, opts] of this._listeners) {
+        el.removeEventListener(evt, fn, opts);
+      }
+      this._listeners.length = 0;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', this._onVisibility);
+      }
+      if (this._ro) {
+        this._ro.disconnect();
+        this._ro = null;
+      }
     }
   }
 
   const exportsObj = {
-    DEFAULT_MOOD_QUADS,
-    normalizeMoodQuads,
-    describeMoodCoordClient,
+    DEFAULT_STATIONS,
+    SIGNAL_PRESETS,
     DotMatrixCoverEngine,
     WaveformScrubber,
-    MoodXYPad,
+    MechanicalFmTuner,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

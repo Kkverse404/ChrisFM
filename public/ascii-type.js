@@ -1,23 +1,23 @@
 /**
  * ChrisFM Unified ASCII Slow-Typewriter & Voice Meter Engine (`window.ChrisAsciiType`).
  *
- * Drives all four broadcast & lyric surfaces (bottom Live Strip, Broadcast Transcript Card,
- * Mini 360x132 subtitle, and Hero Synced Lyrics) with:
+ * Drives all five broadcast & lyric surfaces (bottom Live Strip, Broadcast Transcript Card,
+ * Mini subtitle, top-docked 540x38 Slimbar single-line ticker, and Hero Synced Lyrics) with:
  * - Zero-reflow pre-layout: every character is wrapped up-front in `<span class="ascii-ch">`
  *   so line breaks and character widths are locked from frame 0 (0.0px horizontal jitter).
- * - Punctuation & script breathing weights (CJK, Latin, digits, commas, sentence stops, ellipsis).
- * - Restrained 2-frame settle decode (`░` 35ms -> `▒` 35ms -> settled) on at most 2 frontier
+ * - Natural host reading pace (~155ms/CJK char) with punctuation & script breathing weights.
+ * - Restrained 2-frame settle decode (`░` -> `▒` -> settled) on at most 2 frontier
  *   characters simultaneously, overlaid via CSS `::before` using `data-g`.
- * - `'lyric'` mode: Chalk `#f3f3f3` baseline underscore `_` while actively typing,
- *   cleanly hidden once the line completes or pauses (zero stray trailing hyphen),
- *   zero horizontal/vertical transform shift, and instant line reveal under reduced-motion.
+ * - `'lyric'` mode: clean active baseline underscore `_` while typing, hidden once complete.
+ * - `'slimbar'` mode: single-line horizontal auto-follow ticker for the 540x38 top bar.
  * - Accessible `.sr-only` text mirror updated once per `setText(text)`.
- * - Full `prefers-reduced-motion` degradation: sentence-by-sentence / instant lyric reveal,
- *   zero decode glyphs, static `_` cursor, zero scroll animations, and `[ VOICE ON ]` voice meter.
+ * - Full `prefers-reduced-motion` degradation & calm ~240ms breathing voice meter smoothing.
  */
 (function (globalScope) {
   const DEFAULT_GLYPHS = ['░', '▒'];
-  const DEFAULT_DECODE_STEP_MS = 35;
+  const DEFAULT_CJK_MS = 155;
+  const DEFAULT_TIMED_CPS = 1000 / DEFAULT_CJK_MS;
+  const DEFAULT_DECODE_STEP_MS = 42;
   const MAX_DECODING_FRONTIER = 2;
   const SENTENCE_END_RE = /[。！？.!?\n]/;
   const SOFT_PAUSE_RE = /[，、；,;：:]/;
@@ -52,9 +52,9 @@
       // Pairs like "……" or "——" total 3.8 across both glyphs; a standalone "…" weighs 3.8.
       return prevSame || nextSame ? 1.9 : 3.8;
     }
-    if (SENTENCE_END_RE.test(ch)) return 3.1;
-    if (SOFT_PAUSE_RE.test(ch)) return 2.1;
-    if (DIGIT_RE.test(ch)) return 0.6;
+    if (SENTENCE_END_RE.test(ch)) return 3.35;
+    if (SOFT_PAUSE_RE.test(ch)) return 2.3;
+    if (DIGIT_RE.test(ch)) return 0.55;
     if (LATIN_RE.test(ch)) return 0.45;
     if (CJK_RE.test(ch)) return 1.0;
     return 0.6;
@@ -126,6 +126,7 @@
   }
 
   const LYRIC_STYLE_ID = 'chris-ascii-lyric-style';
+  const SLIMBAR_STYLE_ID = 'chris-ascii-slimbar-style';
 
   function ensureLyricModeStyles() {
     if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
@@ -136,12 +137,29 @@
     style.id = LYRIC_STYLE_ID;
     style.textContent = [
       '[data-mode="lyric"] .ascii-type-inner { display: inline; transform: none !important; }',
-      '[data-mode="lyric"][data-cursor="typing"] .ascii-ch.is-head::after { content: "_"; top: auto; bottom: 0; line-height: 1; color: #f3f3f3; opacity: 0.82; }',
+      '[data-mode="lyric"][data-cursor="typing"] .ascii-ch.is-head::after { content: "_"; top: auto; bottom: 0; line-height: 1; color: var(--sig, #f3f3f3); opacity: 0.88; }',
       '[data-mode="lyric"][data-cursor="done"] .ascii-ch.is-head::after, [data-mode="lyric"][data-cursor="idle"] .ascii-ch.is-head::after, [data-mode="lyric"][data-cursor="pause"] .ascii-ch.is-head::after { content: ""; opacity: 0; display: none; }',
       '[data-mode="lyric"][data-reduced-motion="true"] .ascii-ch.is-head::after { content: ""; opacity: 0; display: none; animation: none !important; }',
     ].join('\n');
-    // Prepend before main style.css so explicit stylesheet rules for [data-mode="lyric"] win if provided,
-    // while specificity still cleanly overrides generic amber DJ cursor defaults.
+    if (document.head.firstChild) {
+      document.head.insertBefore(style, document.head.firstChild);
+    } else {
+      document.head.appendChild(style);
+    }
+  }
+
+  function ensureSlimbarModeStyles() {
+    if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
+      return;
+    }
+    if (document.getElementById(SLIMBAR_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = SLIMBAR_STYLE_ID;
+    style.textContent = [
+      '[data-mode="slimbar"] { display: block; white-space: nowrap; overflow: hidden; }',
+      '[data-mode="slimbar"] .ascii-type-inner { display: inline-block; white-space: nowrap; will-change: transform; }',
+      '[data-mode="slimbar"][data-reduced-motion="true"] .ascii-type-inner { transform: none !important; }',
+    ].join('\n');
     if (document.head.firstChild) {
       document.head.insertBefore(style, document.head.firstChild);
     } else {
@@ -153,11 +171,16 @@
     constructor(containerEl, opts = {}) {
       this.container = containerEl || null;
       this.mode =
-        opts.mode === 'card' || opts.mode === 'mini' || opts.mode === 'lyric'
+        opts.mode === 'card' ||
+        opts.mode === 'mini' ||
+        opts.mode === 'lyric' ||
+        opts.mode === 'slimbar'
           ? opts.mode
           : 'strip';
       if (this.mode === 'lyric') {
         ensureLyricModeStyles();
+      } else if (this.mode === 'slimbar') {
+        ensureSlimbarModeStyles();
       }
       this.glyphs =
         Array.isArray(opts.glyphs) && opts.glyphs.length >= 2
@@ -236,12 +259,12 @@
       ) {
         this.container.setAttribute('data-cursor', normalized);
       }
-      // Reset scroll transform when strip finishes/idles, mini idles, or in fixed-row lyric mode.
+      // Reset scroll transform when strip finishes/idles, mini/slimbar idles, or in fixed-row lyric mode.
       if (
         this._innerEl &&
         (this.mode === 'lyric' ||
           (this.mode === 'strip' && (normalized === 'done' || normalized === 'idle')) ||
-          (this.mode === 'mini' && normalized === 'idle'))
+          ((this.mode === 'mini' || this.mode === 'slimbar') && normalized === 'idle'))
       ) {
         if (this._innerEl.style.transform) {
           this._innerEl.style.transform = '';
@@ -341,9 +364,9 @@
       this._applyRevealCount(targetCount, !this.reducedMotion && this.decodeEnabled);
     }
 
-    startTimed(text, cps = 10, opts = {}) {
+    startTimed(text, cps = DEFAULT_TIMED_CPS, opts = {}) {
       if (this._destroyed) return;
-      const rate = Math.max(1, Number(cps) || 10);
+      const rate = Math.max(1, Number(cps) || DEFAULT_TIMED_CPS);
       const decode = opts.decode !== false;
       const onComplete = typeof opts.onComplete === 'function' ? opts.onComplete : null;
 
@@ -616,15 +639,18 @@
         const shiftLines = Math.max(0, lineIdx - 1);
         this._innerEl.style.transform =
           shiftLines > 0 ? `translateY(-${Math.round(shiftLines * lineH)}px)` : '';
-      } else if (this.mode === 'mini') {
-        if (this.cursorState === 'idle') {
+      } else if (this.mode === 'mini' || this.mode === 'slimbar') {
+        if (this.cursorState === 'idle' || this.reducedMotion) {
           this._innerEl.style.transform = '';
           return;
         }
         const viewW = Number(this.container.clientWidth) || 0;
         if (viewW <= 0) return;
         const headRight = (Number(head.offsetLeft) || 0) + (Number(head.offsetWidth) || 0);
-        const rightPad = Math.min(28, Math.max(16, Math.round(viewW * 0.1)));
+        const padFactor = this.mode === 'slimbar' ? 0.08 : 0.1;
+        const minPad = this.mode === 'slimbar' ? 12 : 16;
+        const maxPad = this.mode === 'slimbar' ? 24 : 28;
+        const rightPad = Math.min(maxPad, Math.max(minPad, Math.round(viewW * padFactor)));
         const shiftX = Math.max(0, Math.round(headRight - (viewW - rightPad)));
         this._innerEl.style.transform = shiftX > 0 ? `translateX(-${shiftX}px)` : '';
       }
@@ -641,11 +667,13 @@
   }
 
   // =========================================================================
-  // ASCII Voice Meter (`[||||||....]`, ~120ms exponential decay smoothing)
+  // ASCII Voice Meter (`[||||||....]` + calm ~240ms breathing waveform)
   // =========================================================================
   const METER_SLOTS = 10;
-  const METER_ATTACK_SEC = 0.035;
-  const METER_DECAY_SEC = 0.12;
+  const METER_ATTACK_SEC = 0.12;
+  const METER_DECAY_SEC = 0.24;
+  const BREATH_FRAMES = ['▁▂▃▄▂▁', '▁▃▄▅▃▁', '▂▃▅▆▄▂', '▁▃▅▄▃▁', '▁▂▄▃▂▁', '▁▂▃▂▁▁'];
+  const BREATH_STEP_MS = 240;
   let meterSmoothed = 0;
   let meterLastTs = 0;
 
@@ -656,12 +684,12 @@
     if (!isSpeaking) {
       meterSmoothed = 0;
       meterLastTs = 0;
-      return { text: '[··········]', activeCount: 0 };
+      return { text: '[··········]', activeCount: 0, waveText: '[ STANDBY ]' };
     }
 
     if (isReduced) {
       meterSmoothed = 1;
-      return { text: '[ VOICE ON ]', activeCount: METER_SLOTS };
+      return { text: '[ VOICE ON ]', activeCount: METER_SLOTS, waveText: '[ VOICE ON ]' };
     }
 
     const ts = nowMs();
@@ -673,16 +701,24 @@
     meterSmoothed += (target - meterSmoothed) * (1 - Math.exp(-dt / tau));
     if (meterSmoothed < 0.015) meterSmoothed = 0;
 
+    // Gentle ~240ms breathing modulation so voice meter feels calm & human
+    const breathPhase = Math.sin(ts / BREATH_STEP_MS) * 0.5 + 0.5;
+    const modulated = clamp(meterSmoothed * (0.86 + breathPhase * 0.14), 0, 1);
     const activeCount =
-      meterSmoothed > 0.03 ? clamp(Math.round(meterSmoothed * METER_SLOTS), 1, METER_SLOTS) : 0;
+      modulated > 0.03 ? clamp(Math.round(modulated * METER_SLOTS), 1, METER_SLOTS) : 0;
     const text = `[${'|'.repeat(activeCount)}${'.'.repeat(METER_SLOTS - activeCount)}]`;
-    return { text, activeCount };
+    const frameIdx = Math.floor(ts / BREATH_STEP_MS) % BREATH_FRAMES.length;
+    const waveFrame = modulated > 0.06 ? BREATH_FRAMES[frameIdx] : '▁▁▂▁▁▁';
+    return { text, activeCount, waveText: `[ ${waveFrame} ]` };
   }
 
   const ChrisAsciiType = {
     AsciiTypewriter,
     formatAsciiVoiceMeter,
     computeWeightedProgress,
+    DEFAULT_CJK_MS,
+    DEFAULT_TIMED_CPS,
+    METER_DECAY_SEC,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

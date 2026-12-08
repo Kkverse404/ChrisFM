@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, globalShortcut, nativeImage, shell, dialog, screen } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, globalShortcut, nativeImage, shell, dialog, screen, powerMonitor } = require('electron');
 const { fork } = require('child_process');
 const fs = require('fs');
 const http = require('http');
@@ -18,24 +18,46 @@ const ICON_PNG_PATH = path.join(__dirname, 'icon.png');
 const START_PORT = 3791;
 const FORBIDDEN_PORTS = new Set([3789, 3790]);
 
+const VALID_WINDOW_MODES = new Set(['normal', 'mini', 'slimbar']);
+
 const NORMAL_DEFAULT_WIDTH = 540;
 const NORMAL_DEFAULT_HEIGHT = 720;
-const NORMAL_MIN_WIDTH = 400;
-const NORMAL_MIN_HEIGHT = 580;
+const NORMAL_MIN_WIDTH = 440;
+const NORMAL_MAX_WIDTH = 680;
+const NORMAL_MIN_HEIGHT = Math.round((NORMAL_MIN_WIDTH * 4) / 3);
+const NORMAL_MAX_HEIGHT = Math.round((NORMAL_MAX_WIDTH * 4) / 3);
+
 const MINI_WIDTH = 540;
 const MINI_HEIGHT = 300;
-const MINI_MIN_WIDTH = 400;
-const MINI_MIN_HEIGHT = 260;
+const MINI_MIN_WIDTH = 440;
+const MINI_MAX_WIDTH = 680;
 const MINI_EDGE_MARGIN = 20;
+
+const SLIMBAR_DEFAULT_WIDTH = 540;
+const SLIMBAR_MIN_WIDTH = 420;
+const SLIMBAR_MAX_WIDTH = 860;
+const SLIMBAR_HEIGHT = 38;
+
+const TOP_SNAP_THRESHOLD_PX = 8;
+const TOP_SNAP_DEBOUNCE_MS = 180;
+const RESTORE_SNAP_OFFSET_PX = 40;
+const RESTORE_SNAP_COOLDOWN_MS = 900;
+const RESIZE_MOVE_GUARD_MS = 400;
 
 let mainWindow = null;
 let tray = null;
 let serverProcess = null;
 let activePort = null;
 let isPinned = false;
+let windowMode = 'normal';
 let isMiniMode = false;
 let normalBounds = null;
-let preMiniPin = false;
+let slimbarWidth = SLIMBAR_DEFAULT_WIDTH;
+let preFloatPin = false;
+let isApplyingBounds = false;
+let topSnapTimer = null;
+let suppressTopSnapUntil = 0;
+let lastResizeAt = 0;
 let isQuitting = false;
 let exitOnClose = false;
 let closeToTrayTipShown = false;
@@ -462,18 +484,79 @@ function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
 }
 
-function computeMiniBounds(baseBounds) {
-  const hasBase =
-    baseBounds &&
-    Number.isFinite(baseBounds.x) &&
-    Number.isFinite(baseBounds.y) &&
-    Number.isFinite(baseBounds.width) &&
-    Number.isFinite(baseBounds.height);
+function normalizeWindowMode(mode) {
+  const normalized = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  if (!VALID_WINDOW_MODES.has(normalized)) {
+    throw new Error(`Invalid window mode: ${String(mode)}. Expected 'normal', 'mini', or 'slimbar'.`);
+  }
+  return normalized;
+}
 
-  const display = hasBase
-    ? screen.getDisplayMatching(baseBounds)
+function isValidBounds(bounds) {
+  return Boolean(
+    bounds &&
+    Number.isFinite(bounds.x) &&
+    Number.isFinite(bounds.y) &&
+    Number.isFinite(bounds.width) &&
+    Number.isFinite(bounds.height) &&
+    bounds.width > 0 &&
+    bounds.height > 0
+  );
+}
+
+function boundsEqual(a, b) {
+  return (
+    Math.round(a.x) === Math.round(b.x) &&
+    Math.round(a.y) === Math.round(b.y) &&
+    Math.round(a.width) === Math.round(b.width) &&
+    Math.round(a.height) === Math.round(b.height)
+  );
+}
+
+function getDisplayWorkArea(bounds) {
+  const display = isValidBounds(bounds)
+    ? screen.getDisplayMatching(bounds)
     : screen.getPrimaryDisplay();
-  const workArea = display.workArea;
+  return display.workArea;
+}
+
+function clampNormalSizeToWorkArea(desiredWidth, workArea) {
+  const maxWidthByWorkArea = Math.max(
+    1,
+    Math.min(NORMAL_MAX_WIDTH, workArea.width, Math.floor((workArea.height * 3) / 4))
+  );
+  const minWidthByWorkArea = Math.min(NORMAL_MIN_WIDTH, maxWidthByWorkArea);
+  let width = clamp(Math.round(desiredWidth), minWidthByWorkArea, maxWidthByWorkArea);
+  let height = Math.round((width * 4) / 3);
+  if (height > workArea.height) {
+    height = Math.max(1, workArea.height);
+    width = Math.max(1, Math.min(workArea.width, Math.round((height * 3) / 4)));
+  }
+  return { width, height };
+}
+
+function captureSafeNormalBounds(bounds, { forceOffsetBelowSnap = false } = {}) {
+  const workArea = getDisplayWorkArea(bounds);
+  const size = clampNormalSizeToWorkArea(bounds.width, workArea);
+  const maxX = workArea.x + Math.max(0, workArea.width - size.width);
+  const maxY = workArea.y + Math.max(0, workArea.height - size.height);
+  const x = clamp(Math.round(bounds.x), workArea.x, maxX);
+  let y = clamp(Math.round(bounds.y), workArea.y, maxY);
+  const safeSnapY = Math.min(workArea.y + RESTORE_SNAP_OFFSET_PX, maxY);
+  if (y <= workArea.y + TOP_SNAP_THRESHOLD_PX || (forceOffsetBelowSnap && y < safeSnapY)) {
+    y = safeSnapY;
+  }
+  return {
+    x,
+    y: Math.max(workArea.y, y),
+    width: size.width,
+    height: size.height,
+  };
+}
+
+function computeMiniBounds(baseBounds) {
+  const hasBase = isValidBounds(baseBounds);
+  const workArea = getDisplayWorkArea(hasBase ? baseBounds : null);
 
   const width = Math.min(MINI_WIDTH, workArea.width);
   const height = Math.min(MINI_HEIGHT, workArea.height);
@@ -508,39 +591,208 @@ function computeMiniBounds(baseBounds) {
   };
 }
 
-function computeRestoredNormalBounds(savedBounds) {
-  const hasSaved =
-    savedBounds &&
-    Number.isFinite(savedBounds.x) &&
-    Number.isFinite(savedBounds.y) &&
-    Number.isFinite(savedBounds.width) &&
-    Number.isFinite(savedBounds.height) &&
-    savedBounds.width >= NORMAL_MIN_WIDTH &&
-    savedBounds.height >= NORMAL_MIN_HEIGHT;
+function computeSlimbarBounds(baseBounds) {
+  const workArea = getDisplayWorkArea(baseBounds);
+  const maxWidth = Math.max(1, Math.min(SLIMBAR_MAX_WIDTH, workArea.width));
+  const minWidth = Math.min(SLIMBAR_MIN_WIDTH, maxWidth);
+  const width = clamp(Math.round(slimbarWidth), minWidth, maxWidth);
+  const height = Math.min(SLIMBAR_HEIGHT, workArea.height);
+  const x = Math.round(workArea.x + Math.max(0, (workArea.width - width) / 2));
+  const y = Math.round(workArea.y);
 
-  const display = hasSaved
-    ? screen.getDisplayMatching(savedBounds)
-    : screen.getPrimaryDisplay();
-  const workArea = display.workArea;
+  return { x, y, width, height };
+}
 
-  if (hasSaved) {
-    const width = Math.min(Math.max(Math.round(savedBounds.width), NORMAL_MIN_WIDTH), workArea.width);
-    const height = Math.min(Math.max(Math.round(savedBounds.height), NORMAL_MIN_HEIGHT), workArea.height);
-    const x = clamp(Math.round(savedBounds.x), workArea.x, workArea.x + Math.max(0, workArea.width - width));
-    const y = clamp(Math.round(savedBounds.y), workArea.y, workArea.y + Math.max(0, workArea.height - height));
-    return { x, y, width, height };
+function computeRestoredNormalBounds(savedBounds, fallbackBounds, { avoidTopSnap = false } = {}) {
+  if (isValidBounds(savedBounds)) {
+    return captureSafeNormalBounds(savedBounds, { forceOffsetBelowSnap: avoidTopSnap });
   }
 
-  const width = Math.min(NORMAL_DEFAULT_WIDTH, workArea.width);
-  const height = Math.min(NORMAL_DEFAULT_HEIGHT, workArea.height);
-  const x = Math.round(workArea.x + Math.max(0, (workArea.width - width) / 2));
-  const y = Math.round(workArea.y + Math.max(0, (workArea.height - height) / 2));
-  return { x, y, width, height };
+  const workArea = getDisplayWorkArea(fallbackBounds);
+  const size = clampNormalSizeToWorkArea(NORMAL_DEFAULT_WIDTH, workArea);
+  const maxY = workArea.y + Math.max(0, workArea.height - size.height);
+  const x = Math.round(workArea.x + Math.max(0, (workArea.width - size.width) / 2));
+  let y = Math.round(workArea.y + Math.max(0, (workArea.height - size.height) / 2));
+  if (avoidTopSnap || y <= workArea.y + TOP_SNAP_THRESHOLD_PX) {
+    y = Math.max(y, Math.min(workArea.y + RESTORE_SNAP_OFFSET_PX, maxY));
+  }
+  return { x, y, width: size.width, height: size.height };
+}
+
+function computeConstrainedResizeBounds(mode, curBounds, newBounds, edge, workArea) {
+  const isLeftEdge = edge === 'left' || edge === 'top-left' || edge === 'bottom-left';
+  const isTopEdge = edge === 'top' || edge === 'top-left' || edge === 'top-right';
+
+  if (mode === 'slimbar') {
+    const lockedHeight = Math.min(SLIMBAR_HEIGHT, workArea.height);
+    if (edge === 'top' || edge === 'bottom') {
+      return {
+        x: Math.round(curBounds.x),
+        y: Math.round(curBounds.y),
+        width: Math.round(curBounds.width),
+        height: lockedHeight,
+      };
+    }
+    const maxWidth = Math.max(1, Math.min(SLIMBAR_MAX_WIDTH, workArea.width));
+    const minWidth = Math.min(SLIMBAR_MIN_WIDTH, maxWidth);
+    const width = clamp(Math.round(newBounds.width), minWidth, maxWidth);
+    const x = isLeftEdge ? curBounds.x + curBounds.width - width : curBounds.x;
+    return {
+      x: Math.round(x),
+      y: Math.round(curBounds.y),
+      width,
+      height: lockedHeight,
+    };
+  }
+
+  if (mode === 'mini') {
+    const lockedHeight = Math.min(MINI_HEIGHT, workArea.height);
+    if (edge === 'top' || edge === 'bottom') {
+      return {
+        x: Math.round(curBounds.x),
+        y: Math.round(curBounds.y),
+        width: Math.round(curBounds.width),
+        height: lockedHeight,
+      };
+    }
+    const maxWidth = Math.max(1, Math.min(MINI_MAX_WIDTH, workArea.width));
+    const minWidth = Math.min(MINI_MIN_WIDTH, maxWidth);
+    const width = clamp(Math.round(newBounds.width), minWidth, maxWidth);
+    const x = isLeftEdge ? curBounds.x + curBounds.width - width : curBounds.x;
+    return {
+      x: Math.round(x),
+      y: Math.round(curBounds.y),
+      width,
+      height: lockedHeight,
+    };
+  }
+
+  // 'normal' mode: strict 3:4 aspect ratio (width clamped 440..680, height = round(width * 4 / 3))
+  let desiredWidth;
+  if (edge === 'top' || edge === 'bottom') {
+    desiredWidth = Math.round((newBounds.height * 3) / 4);
+  } else if (edge === 'left' || edge === 'right') {
+    desiredWidth = newBounds.width;
+  } else {
+    const dw = Math.abs(newBounds.width - curBounds.width);
+    const dhScaled = Math.abs(newBounds.height - curBounds.height) * 0.75;
+    desiredWidth = dhScaled > dw
+      ? Math.round((newBounds.height * 3) / 4)
+      : newBounds.width;
+  }
+
+  let effectiveWorkArea = workArea;
+  if (isTopEdge) {
+    const availableTopHeight = curBounds.y + curBounds.height - workArea.y;
+    const minNeededHeight = Math.min(NORMAL_MIN_HEIGHT, workArea.height);
+    if (availableTopHeight >= minNeededHeight && availableTopHeight < workArea.height) {
+      effectiveWorkArea = { ...workArea, height: availableTopHeight };
+    }
+  }
+
+  const { width, height } = clampNormalSizeToWorkArea(desiredWidth, effectiveWorkArea);
+  const x = isLeftEdge ? curBounds.x + curBounds.width - width : curBounds.x;
+  const y = isTopEdge ? curBounds.y + curBounds.height - height : curBounds.y;
+
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width,
+    height,
+  };
+}
+
+function clearTopSnapTimer() {
+  if (topSnapTimer) {
+    clearTimeout(topSnapTimer);
+    topSnapTimer = null;
+  }
+}
+
+function applyWindowBounds(bounds) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  isApplyingBounds = true;
+  try {
+    mainWindow.setBounds(bounds);
+  } finally {
+    isApplyingBounds = false;
+  }
+}
+
+function applyModeBoundsAndConstraints(mode, targetBounds) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  let minWidth;
+  let minHeight;
+  let maxWidth;
+  let maxHeight;
+
+  if (mode === 'slimbar') {
+    minWidth = Math.min(SLIMBAR_MIN_WIDTH, targetBounds.width);
+    maxWidth = Math.max(SLIMBAR_MAX_WIDTH, targetBounds.width);
+    minHeight = targetBounds.height;
+    maxHeight = targetBounds.height;
+  } else if (mode === 'mini') {
+    minWidth = Math.min(MINI_MIN_WIDTH, targetBounds.width);
+    maxWidth = Math.max(MINI_MAX_WIDTH, targetBounds.width);
+    minHeight = targetBounds.height;
+    maxHeight = targetBounds.height;
+  } else {
+    minWidth = Math.min(NORMAL_MIN_WIDTH, targetBounds.width);
+    minHeight = Math.min(NORMAL_MIN_HEIGHT, targetBounds.height);
+    maxWidth = Math.max(NORMAL_MAX_WIDTH, targetBounds.width);
+    maxHeight = Math.max(NORMAL_MAX_HEIGHT, targetBounds.height);
+  }
+
+  isApplyingBounds = true;
+  try {
+    // Relax constraints before setting bounds so transitioning between 38px/300px/720px never clips
+    mainWindow.setMinimumSize(1, 1);
+    mainWindow.setMaximumSize(10000, 10000);
+    mainWindow.setBounds(targetBounds);
+    mainWindow.setMinimumSize(minWidth, minHeight);
+    mainWindow.setMaximumSize(maxWidth, maxHeight);
+  } finally {
+    isApplyingBounds = false;
+  }
+}
+
+function emitWindowModeChange() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.webContents || mainWindow.webContents.isDestroyed()) return;
+  mainWindow.webContents.send('window-mode-changed', windowMode);
+  mainWindow.webContents.send('mini-mode-changed', windowMode === 'mini');
+}
+
+function scheduleTopSnapCheck() {
+  clearTopSnapTimer();
+  if (windowMode !== 'normal' || isApplyingBounds) return;
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || !mainWindow.isVisible()) return;
+  if (Date.now() < suppressTopSnapUntil) return;
+  if (Date.now() - lastResizeAt < RESIZE_MOVE_GUARD_MS) return;
+
+  topSnapTimer = setTimeout(() => {
+    topSnapTimer = null;
+    if (windowMode !== 'normal' || isApplyingBounds) return;
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || !mainWindow.isVisible()) return;
+    if (Date.now() < suppressTopSnapUntil) return;
+    if (Date.now() - lastResizeAt < RESIZE_MOVE_GUARD_MS) return;
+
+    const bounds = mainWindow.getBounds();
+    if (!isValidBounds(bounds)) return;
+    const workArea = getDisplayWorkArea(bounds);
+
+    if (bounds.y <= workArea.y + TOP_SNAP_THRESHOLD_PX) {
+      normalBounds = captureSafeNormalBounds(bounds, { forceOffsetBelowSnap: true });
+      setWindowMode('slimbar', { fromTopSnap: true, anchorBounds: bounds });
+    } else {
+      normalBounds = captureSafeNormalBounds(bounds);
+    }
+  }, TOP_SNAP_DEBOUNCE_MS);
 }
 
 function setAlwaysOnTop(nextState) {
   const pinned = Boolean(nextState);
-  if (!isMiniMode) {
+  if (windowMode === 'normal') {
     isPinned = pinned;
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -551,25 +803,30 @@ function setAlwaysOnTop(nextState) {
 }
 
 function toggleAlwaysOnTop() {
-  const currentPinned = isMiniMode && mainWindow && !mainWindow.isDestroyed()
+  const currentPinned = windowMode !== 'normal' && mainWindow && !mainWindow.isDestroyed()
     ? mainWindow.isAlwaysOnTop()
     : isPinned;
   return setAlwaysOnTop(!currentPinned);
 }
 
-function setMiniMode(enabled) {
-  const nextMini = Boolean(enabled);
+function setWindowMode(mode, options = {}) {
+  const nextMode = normalizeWindowMode(mode);
+  clearTopSnapTimer();
+
   if (!mainWindow || mainWindow.isDestroyed()) {
-    isMiniMode = nextMini;
+    windowMode = nextMode;
+    isMiniMode = windowMode === 'mini';
     rebuildTrayMenu();
-    return isMiniMode;
+    return windowMode;
   }
 
-  if (nextMini === isMiniMode) {
+  if (nextMode === windowMode) {
     rebuildTrayMenu();
-    mainWindow.webContents.send('mini-mode-changed', isMiniMode);
-    return isMiniMode;
+    emitWindowModeChange();
+    return windowMode;
   }
+
+  const prevMode = windowMode;
 
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
@@ -578,54 +835,63 @@ function setMiniMode(enabled) {
     mainWindow.unmaximize();
   }
 
-  if (nextMini) {
-    const currentBounds = mainWindow.getBounds();
-    if (
-      currentBounds &&
-      currentBounds.width >= NORMAL_MIN_WIDTH &&
-      currentBounds.height >= NORMAL_MIN_HEIGHT
-    ) {
-      normalBounds = { ...currentBounds };
-    }
-    preMiniPin = isPinned;
-    isMiniMode = true;
+  const currentBounds = mainWindow.getBounds();
 
+  if (prevMode === 'normal') {
+    if (!options.fromTopSnap && isValidBounds(currentBounds)) {
+      normalBounds = captureSafeNormalBounds(currentBounds);
+    }
+    preFloatPin = isPinned;
+  } else if (prevMode === 'slimbar' && isValidBounds(currentBounds)) {
+    slimbarWidth = clamp(Math.round(currentBounds.width), SLIMBAR_MIN_WIDTH, SLIMBAR_MAX_WIDTH);
+  }
+
+  windowMode = nextMode;
+  isMiniMode = windowMode === 'mini';
+
+  if (nextMode === 'mini') {
     const miniBounds = computeMiniBounds(normalBounds || currentBounds);
-    mainWindow.setMinimumSize(MINI_MIN_WIDTH, MINI_MIN_HEIGHT);
-    mainWindow.setBounds(miniBounds, true);
+    applyModeBoundsAndConstraints('mini', miniBounds);
     mainWindow.setAlwaysOnTop(true, 'floating');
-    if (!mainWindow.isVisible()) {
-      mainWindow.show();
-    }
+  } else if (nextMode === 'slimbar') {
+    const anchorBounds = isValidBounds(options.anchorBounds) ? options.anchorBounds : currentBounds;
+    const slimbarBounds = computeSlimbarBounds(anchorBounds);
+    applyModeBoundsAndConstraints('slimbar', slimbarBounds);
+    mainWindow.setAlwaysOnTop(true, 'floating');
   } else {
-    isMiniMode = false;
-    isPinned = preMiniPin;
-
-    const restoredBounds = computeRestoredNormalBounds(normalBounds);
-    mainWindow.setMinimumSize(NORMAL_MIN_WIDTH, NORMAL_MIN_HEIGHT);
-    mainWindow.setBounds(restoredBounds, true);
+    isPinned = preFloatPin;
+    suppressTopSnapUntil = Date.now() + RESTORE_SNAP_COOLDOWN_MS;
+    const restoredBounds = computeRestoredNormalBounds(normalBounds, currentBounds, {
+      avoidTopSnap: prevMode === 'slimbar',
+    });
+    applyModeBoundsAndConstraints('normal', restoredBounds);
     mainWindow.setAlwaysOnTop(isPinned, 'floating');
-    if (!mainWindow.isVisible()) {
-      mainWindow.show();
-    }
+  }
+
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
   }
 
   rebuildTrayMenu();
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('mini-mode-changed', isMiniMode);
-  }
-  return isMiniMode;
+  emitWindowModeChange();
+  return windowMode;
+}
+
+function setMiniMode(enabled) {
+  setWindowMode(Boolean(enabled) ? 'mini' : 'normal');
+  return windowMode === 'mini';
 }
 
 function quitApp() {
   isQuitting = true;
+  clearTopSnapTimer();
   stopEmbeddedServer();
   app.quit();
 }
 
 function rebuildTrayMenu() {
   if (!tray) return;
-  const effectivePinned = isMiniMode
+  const effectivePinned = windowMode !== 'normal'
     ? (mainWindow && !mainWindow.isDestroyed() ? mainWindow.isAlwaysOnTop() : true)
     : isPinned;
 
@@ -634,12 +900,35 @@ function rebuildTrayMenu() {
       label: '显示 / 隐藏 ChrisFM',
       click: () => toggleWindowVisibility(),
     },
+    { type: 'separator' },
+    {
+      label: '标准主窗 (Normal 3:4)',
+      type: 'radio',
+      checked: windowMode === 'normal',
+      click: () => {
+        setWindowMode('normal');
+        showMainWindow();
+      },
+    },
     {
       label: '悬浮迷你小窗 (Mini Mode)',
-      type: 'checkbox',
-      checked: isMiniMode,
-      click: (menuItem) => setMiniMode(menuItem.checked),
+      type: 'radio',
+      checked: windowMode === 'mini',
+      click: () => {
+        setWindowMode('mini');
+        showMainWindow();
+      },
     },
+    {
+      label: '顶部吸顶窄条 (Slimbar)',
+      type: 'radio',
+      checked: windowMode === 'slimbar',
+      click: () => {
+        setWindowMode('slimbar');
+        showMainWindow();
+      },
+    },
+    { type: 'separator' },
     {
       label: '窗口置顶 (Always on Top)',
       type: 'checkbox',
@@ -702,11 +991,21 @@ function createMainWindow(port) {
   const localOrigin = `http://127.0.0.1:${port}`;
   syncDesktopPrefsFromDisk();
 
+  const primaryWorkArea = screen.getPrimaryDisplay().workArea;
+  const initialSize = clampNormalSizeToWorkArea(NORMAL_DEFAULT_WIDTH, primaryWorkArea);
+  const initialMinWidth = Math.min(NORMAL_MIN_WIDTH, initialSize.width);
+  const initialMinHeight = Math.min(NORMAL_MIN_HEIGHT, initialSize.height);
+
   mainWindow = new BrowserWindow({
-    width: NORMAL_DEFAULT_WIDTH,
-    height: NORMAL_DEFAULT_HEIGHT,
-    minWidth: NORMAL_MIN_WIDTH,
-    minHeight: NORMAL_MIN_HEIGHT,
+    width: initialSize.width,
+    height: initialSize.height,
+    minWidth: initialMinWidth,
+    minHeight: initialMinHeight,
+    maxWidth: Math.max(NORMAL_MAX_WIDTH, initialSize.width),
+    maxHeight: Math.max(NORMAL_MAX_HEIGHT, initialSize.height),
+    resizable: true,
+    maximizable: false,
+    fullscreenable: false,
     frame: false,
     show: false,
     autoHideMenuBar: true,
@@ -723,6 +1022,97 @@ function createMainWindow(port) {
 
   mainWindow.setMenu(null);
 
+  // Manual resize constraint lock (strict 3:4 in normal, locked height in mini/slimbar).
+  // Intentionally avoids native OS aspect-ratio lock which glitches on frameless Windows windows.
+  mainWindow.on('will-resize', (event, newBounds, details) => {
+    if (isApplyingBounds || !mainWindow || mainWindow.isDestroyed()) return;
+    lastResizeAt = Date.now();
+    clearTopSnapTimer();
+
+    const curBounds = mainWindow.getBounds();
+    const workArea = getDisplayWorkArea(curBounds);
+    const edge = details && details.edge ? details.edge : '';
+    const target = computeConstrainedResizeBounds(windowMode, curBounds, newBounds, edge, workArea);
+
+    if (boundsEqual(newBounds, target)) return;
+
+    event.preventDefault();
+    if (!boundsEqual(curBounds, target)) {
+      applyWindowBounds(target);
+    }
+  });
+
+  mainWindow.on('resized', () => {
+    if (isApplyingBounds || !mainWindow || mainWindow.isDestroyed()) return;
+    lastResizeAt = Date.now();
+    clearTopSnapTimer();
+
+    const curBounds = mainWindow.getBounds();
+    if (!isValidBounds(curBounds)) return;
+    const workArea = getDisplayWorkArea(curBounds);
+
+    if (windowMode === 'slimbar') {
+      const lockedHeight = Math.min(SLIMBAR_HEIGHT, workArea.height);
+      const maxWidth = Math.max(1, Math.min(SLIMBAR_MAX_WIDTH, workArea.width));
+      const minWidth = Math.min(SLIMBAR_MIN_WIDTH, maxWidth);
+      const clampedWidth = clamp(Math.round(curBounds.width), minWidth, maxWidth);
+      slimbarWidth = clampedWidth;
+      if (
+        Math.abs(curBounds.height - lockedHeight) > 2 ||
+        curBounds.width < minWidth - 2 ||
+        curBounds.width > maxWidth + 2
+      ) {
+        applyWindowBounds({ ...curBounds, width: clampedWidth, height: lockedHeight });
+      }
+      return;
+    }
+
+    if (windowMode === 'mini') {
+      const lockedHeight = Math.min(MINI_HEIGHT, workArea.height);
+      const maxWidth = Math.max(1, Math.min(MINI_MAX_WIDTH, workArea.width));
+      const minWidth = Math.min(MINI_MIN_WIDTH, maxWidth);
+      const clampedWidth = clamp(Math.round(curBounds.width), minWidth, maxWidth);
+      if (
+        Math.abs(curBounds.height - lockedHeight) > 2 ||
+        curBounds.width < minWidth - 2 ||
+        curBounds.width > maxWidth + 2
+      ) {
+        applyWindowBounds({ ...curBounds, width: clampedWidth, height: lockedHeight });
+      }
+      return;
+    }
+
+    const lockedSize = clampNormalSizeToWorkArea(curBounds.width, workArea);
+    let finalBounds = curBounds;
+    if (
+      Math.abs(curBounds.width - lockedSize.width) > 2 ||
+      Math.abs(curBounds.height - lockedSize.height) > 2
+    ) {
+      finalBounds = { ...curBounds, width: lockedSize.width, height: lockedSize.height };
+      applyWindowBounds(finalBounds);
+    }
+
+    if (finalBounds.y > workArea.y + TOP_SNAP_THRESHOLD_PX) {
+      normalBounds = captureSafeNormalBounds(finalBounds);
+    }
+  });
+
+  mainWindow.on('move', () => {
+    clearTopSnapTimer();
+  });
+
+  mainWindow.on('moved', () => {
+    scheduleTopSnapCheck();
+  });
+
+  mainWindow.on('hide', () => {
+    clearTopSnapTimer();
+  });
+
+  mainWindow.on('minimize', () => {
+    clearTopSnapTimer();
+  });
+
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
@@ -731,8 +1121,11 @@ function createMainWindow(port) {
 
   mainWindow.webContents.on('did-finish-load', () => {
     console.log(`[ChrisFM-Desktop] Window loaded: ${localOrigin}/`);
-    if (isMiniMode && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('mini-mode-changed', true);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window-mode-changed', windowMode);
+      if (windowMode === 'mini') {
+        mainWindow.webContents.send('mini-mode-changed', true);
+      }
     }
   });
 
@@ -764,13 +1157,33 @@ function createMainWindow(port) {
   });
 
   mainWindow.on('closed', () => {
+    clearTopSnapTimer();
     mainWindow = null;
+    windowMode = 'normal';
     isMiniMode = false;
     normalBounds = null;
-    preMiniPin = false;
+    preFloatPin = false;
+    isApplyingBounds = false;
+    suppressTopSnapUntil = 0;
+    lastResizeAt = 0;
   });
 
   mainWindow.loadURL(`${localOrigin}/`);
+}
+
+function registerPowerMonitor() {
+  if (!powerMonitor || typeof powerMonitor.on !== 'function') return;
+  powerMonitor.on('resume', () => {
+    const payload = { resumedAt: Date.now() };
+    if (
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.webContents &&
+      !mainWindow.webContents.isDestroyed()
+    ) {
+      mainWindow.webContents.send('power-resume', payload);
+    }
+  });
 }
 
 function registerIpcHandlers() {
@@ -786,6 +1199,10 @@ function registerIpcHandlers() {
 
   ipcMain.handle('win:toggle-pin', () => toggleAlwaysOnTop());
 
+  ipcMain.handle('win:set-mode', (_e, mode) => setWindowMode(mode));
+
+  ipcMain.handle('win:get-mode', () => windowMode);
+
   ipcMain.handle('win:set-mini', (_e, enabled) => setMiniMode(Boolean(enabled)));
 
   ipcMain.handle('win:set-exit-on-close', (_e, enabled) => {
@@ -798,6 +1215,7 @@ function registerIpcHandlers() {
 if (gotSingleInstanceLock) {
   app.whenReady().then(async () => {
     registerIpcHandlers();
+    registerPowerMonitor();
     createTray();
     registerMediaShortcuts();
 

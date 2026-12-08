@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖页面 #fullWeatherCanvas、主控下发的实况天气类型、情绪盘坐标 (x,y)、播放/播报状态与鼠标交互坐标
- * [OUTPUT]: 提供 window.WeatherFxEngine（含静态方法 normalizeKind 及单画布场融合动态字符背景与实况天气渲染器）
- * [POS]: 暗曜石单画布场融合背景引擎，将四象限情绪流体、情绪低饱和微染、鼠标微光涟漪与实况雨雪雷雾星轨融于同一字符网格
+ * [INPUT]: 依赖页面 #fullWeatherCanvas、实况天气类型、当前频点能量与聚落形态 setStationEnergy(energy, clusterStyle)、ascii-chrome.js 边框坐标提供器 setBorderRectsProvider(fn) 及播放/挂起状态
+ * [OUTPUT]: 提供 window.WeatherFxEngine 与 module.exports（含静态方法 normalizeKind 及纯黑白银灰单色雕塑感 ASCII 地形 + 实况雨雪雷雾星轨渲染器）
+ * [POS]: 暗曜石单画布纯黑白银灰雕塑字符场引擎，将 4 套雕塑地形（海面月晕、双水波涟漪、双轨道脉冲、锯齿山脊）按一维频点能量平滑插值，并与 ASCII 边框产生流雾凝聚与雨滴擦边水花
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 (function (globalScope) {
@@ -20,14 +20,20 @@
   ]);
 
   const GLYPHS = '  .:;-~=+*#%@';
-  const MONO_FONT = '"Maple Mono CN", "Geist Mono", "JetBrainsMonoNL NF", Consolas, monospace';
   const FRAME_INTERVAL_MS = 33; // ~30fps cap for calm all-day CPU
+  const BORDER_POLL_INTERVAL_MS = 240;
 
-  // Intensity levels 1 (克制底纹) / 2 (均衡氛围) / 3 (浓郁原版)
+  const FONT_PRESETS = {
+    fusion: { family: '"Fusion Pixel 12px", "Maple Mono CN", Consolas, monospace', size: 12 },
+    unifont: { family: '"GNU Unifont", "Maple Mono CN", Consolas, monospace', size: 13 },
+    maple: { family: '"Maple Mono CN", "JetBrains Mono", Consolas, monospace', size: 11 },
+  };
+
+  // Intensity levels 1 (克制底纹 ~0.20 max) / 2 (均衡氛围 ~0.33 max) / 3 (浓郁原版 ~0.48 max)
   const STRENGTH_MAP = {
-    1: { alphaMul: 0.44, ambAlpha: 0.065, rainAlpha: 0.24, snowAlpha: 0.28, fogAlpha: 0.24 },
-    2: { alphaMul: 0.56, ambAlpha: 0.082, rainAlpha: 0.30, snowAlpha: 0.36, fogAlpha: 0.30 },
-    3: { alphaMul: 0.84, ambAlpha: 0.115, rainAlpha: 0.46, snowAlpha: 0.50, fogAlpha: 0.42 },
+    1: { alphaMul: 0.60, maxFieldAlpha: 0.21, ambAlpha: 0.038, rainAlpha: 0.24, snowAlpha: 0.28, fogAlpha: 0.16, starAlpha: 0.30 },
+    2: { alphaMul: 0.96, maxFieldAlpha: 0.33, ambAlpha: 0.056, rainAlpha: 0.32, snowAlpha: 0.36, fogAlpha: 0.22, starAlpha: 0.42 },
+    3: { alphaMul: 1.40, maxFieldAlpha: 0.48, ambAlpha: 0.080, rainAlpha: 0.48, snowAlpha: 0.52, fogAlpha: 0.30, starAlpha: 0.56 },
   };
 
   function clamp(val, min, max) {
@@ -40,6 +46,14 @@
 
   function isDocHidden() {
     return typeof document !== 'undefined' && Boolean(document.hidden);
+  }
+
+  function resolveFontPreset(explicitKey) {
+    let key = String(explicitKey || '').trim().toLowerCase();
+    if (!key && typeof document !== 'undefined' && document.documentElement) {
+      key = String(document.documentElement.getAttribute('data-font') || '').trim().toLowerCase();
+    }
+    return FONT_PRESETS[key] || FONT_PRESETS.fusion;
   }
 
   const FORECAST_CUT_RE =
@@ -177,6 +191,72 @@
     return 'fog';
   }
 
+  /**
+   * Maps 1D station energy (0..1) + optional clusterStyle to normalized weights
+   * across the 4 sculptural ASCII landscapes:
+   * - peace: calm twin concentric water ripples
+   * - tipsy: moonlit sea horizon wave + moon halo
+   * - drive: tilted orbital twin rings + grid pulse
+   * - cath:  jagged mountain ridge + storm arc
+   */
+  function computeTerrainTargets(energy01, clusterStyle) {
+    const e = clamp(Number.isFinite(Number(energy01)) ? Number(energy01) : 0.45, 0, 1);
+    const style = String(clusterStyle || '').trim().toLowerCase();
+
+    // Pure 1D continuous Gaussian basis across [0..1] energy
+    const wPeace1D = Math.exp(-Math.pow((e - 0.14) / 0.24, 2));
+    const wTipsy1D = Math.exp(-Math.pow((e - 0.40) / 0.24, 2));
+    const wDrive1D = Math.exp(-Math.pow((e - 0.68) / 0.24, 2));
+    const wCath1D = Math.exp(-Math.pow((e - 0.94) / 0.22, 2));
+    const sum1D = wPeace1D + wTipsy1D + wDrive1D + wCath1D || 1;
+    let weights = {
+      peace: wPeace1D / sum1D,
+      tipsy: wTipsy1D / sum1D,
+      drive: wDrive1D / sum1D,
+      cath: wCath1D / sum1D,
+    };
+
+    let bias = null;
+    if (style === 'now' || style.includes('此刻')) {
+      bias = { tipsy: 0.56, peace: 0.44, drive: 0, cath: 0 };
+    } else if (style === 'fresh' || style.includes('新声') || style.includes('discover')) {
+      bias = { tipsy: 0.08, peace: 0, drive: 0.84, cath: 0.08 };
+    } else if (
+      /(calm|peace|ambient|acoustic|classical|piano|folk|sleep|quiet|instrumental|zen|study|独处|留白|雨声|静)/.test(style)
+    ) {
+      bias = { tipsy: 0.14, peace: 0.86, drive: 0, cath: 0 };
+    } else if (
+      /(tipsy|warm|jazz|lofi|lo-fi|rnb|r&b|soul|dream|chill|slow|ballad|bossa|微醺|木弦|夜色|慢)/.test(style)
+    ) {
+      bias = { tipsy: 0.88, peace: 0.12, drive: 0, cath: 0 };
+    } else if (
+      /(drive|groove|hiphop|hip-hop|rap|electronic|synth|funk|disco|citypop|live|pop|dance|律动|现场|霓虹|夜驾)/.test(style)
+    ) {
+      bias = { tipsy: 0.08, peace: 0, drive: 0.84, cath: 0.08 };
+    } else if (
+      /(cath|rock|punk|metal|shoegaze|postrock|post-rock|hardcore|grunge|noise|surge|呐喊|音墙|失真)/.test(style)
+    ) {
+      bias = { tipsy: 0, peace: 0, drive: 0.14, cath: 0.86 };
+    }
+
+    if (bias) {
+      // Blend 75% clusterStyle anchor + 25% continuous energy nuance
+      weights = {
+        tipsy: bias.tipsy * 0.75 + weights.tipsy * 0.25,
+        peace: bias.peace * 0.75 + weights.peace * 0.25,
+        drive: bias.drive * 0.75 + weights.drive * 0.25,
+        cath: bias.cath * 0.75 + weights.cath * 0.25,
+      };
+      const total = weights.tipsy + weights.peace + weights.drive + weights.cath || 1;
+      weights.tipsy /= total;
+      weights.peace /= total;
+      weights.drive /= total;
+      weights.cath /= total;
+    }
+
+    return weights;
+  }
+
   class WeatherFxEngine {
     /**
      * Map any fxKind, Caiyun skycon, English condition, or Chinese weather label
@@ -208,21 +288,29 @@
       this.ctx = canvas ? canvas.getContext('2d') : null;
       this.enabled = opts.enabled !== false;
       this.paused = false;
+      this.suspended = false;
       this.destroyed = false;
 
       this.kind = WeatherFxEngine.normalizeKind(opts.kind || 'fog');
       this.mode = resolveFieldWeatherMode(this.kind);
       this.intensity = clamp(Math.round(Number(opts.intensity) || 2), 1, 3);
-      this.tintMood = opts.tintMood !== false;
+      this.fontKey = opts.font || '';
 
       this.playing = false;
       this.speaking = false;
-      this.moodX = 0;
-      this.moodY = 0;
-      this.rx = 0;
-      this.ry = 0;
-      this.vx = 0;
-      this.vy = 0;
+
+      // 1D station energy + clusterStyle terrain interpolation state
+      this.stationEnergy = clamp(Number.isFinite(Number(opts.energy)) ? Number(opts.energy) : 0.45, 0, 1);
+      this.currentEnergy = this.stationEnergy;
+      this.clusterStyle = String(opts.clusterStyle || 'now');
+      this.targetSceneW = computeTerrainTargets(this.stationEnergy, this.clusterStyle);
+      this.sceneW = { ...this.targetSceneW };
+
+      // Border condensation / rain splash rects from ascii-chrome.js
+      this._borderRectsProvider =
+        typeof opts.borderRectsProvider === 'function' ? opts.borderRectsProvider : null;
+      this._borderRects = [];
+      this._lastBorderPollTs = -Infinity;
 
       this.hover = { x: -999, y: -999, active: false };
       this.ripples = [];
@@ -290,12 +378,15 @@
       if (typeof ResizeObserver !== 'undefined' && this.canvas) {
         this._ro = new ResizeObserver(() => {
           this.resize();
+          this._pollBorderRects(true);
           this._renderFrame(0);
+          this._syncLoop();
         });
         this._ro.observe(this.canvas);
       }
 
       this.resize();
+      this._pollBorderRects(true);
       this._syncLoop();
     }
 
@@ -333,7 +424,10 @@
       this.kind = normalized;
       this.mode = nextMode;
       if (nextMode === 'storm' && changed && this.width > 0 && this.height > 0) {
-        this._fireLightningBolt(Math.max(10, Math.floor(this.width / 10)), Math.max(10, Math.floor(this.height / 14.2)));
+        this._fireLightningBolt(
+          Math.max(10, Math.floor(this.width / 10)),
+          Math.max(10, Math.floor(this.height / 14.2))
+        );
         this.boltCooldown = 2.8;
       }
       this._syncLoop();
@@ -342,7 +436,12 @@
     setIntensity(level) {
       const n = Math.round(Number(level));
       this.intensity = n === 1 || n === 3 ? n : 2;
-      if (!this.rafId) this._renderFrame(0);
+      if (!this.rafId && this._shouldRun()) this._renderFrame(0);
+    }
+
+    setFont(fontKey) {
+      this.fontKey = String(fontKey || '').trim().toLowerCase();
+      this.redraw();
     }
 
     setEnabled(bool) {
@@ -365,9 +464,51 @@
       }
     }
 
+    setSuspended(bool) {
+      const next = Boolean(bool);
+      if (next === this.suspended) return;
+      this.suspended = next;
+      if (this.suspended) {
+        this._stopLoop();
+      } else {
+        this._pollBorderRects(true);
+        this._syncLoop();
+      }
+    }
+
+    setStationEnergy(energy, clusterStyle) {
+      const nextEnergy = clamp(Number.isFinite(Number(energy)) ? Number(energy) : this.stationEnergy, 0, 1);
+      const nextStyle = clusterStyle !== undefined && clusterStyle !== null ? String(clusterStyle) : '';
+      this.stationEnergy = nextEnergy;
+      this.clusterStyle = nextStyle;
+      this.targetSceneW = computeTerrainTargets(nextEnergy, nextStyle);
+      if (!this.rafId && this._shouldRun()) {
+        this._renderFrame(0);
+      }
+    }
+
+    // Safe scalar compatibility mapper (retires legacy 2D mood tinting)
     setMood(x, y) {
-      this.moodX = clamp(Number(x) || 0, -1, 1);
-      this.moodY = clamp(Number(y) || 0, -1, 1);
+      const ny = Number.isFinite(Number(y)) ? clamp(Number(y), -1, 1) : 0;
+      const nx = Number.isFinite(Number(x)) ? clamp(Number(x), -1, 1) : 0;
+      const energy = clamp((ny + 1) * 0.5, 0, 1);
+      let style = '';
+      if (Math.hypot(nx, ny) < 0.22) style = 'now';
+      else if (ny >= 0 && nx <= 0) style = 'catharsis';
+      else if (ny >= 0 && nx > 0) style = 'drive';
+      else if (ny < 0 && nx <= 0) style = 'tipsy';
+      else style = 'calm';
+      this.setStationEnergy(energy, style);
+    }
+
+    setBorderRectsProvider(fn) {
+      this._borderRectsProvider = typeof fn === 'function' ? fn : null;
+      this._pollBorderRects(true);
+    }
+
+    setBorderRects(rects) {
+      this._borderRects = Array.isArray(rects) ? rects : [];
+      this._lastBorderPollTs = nowMs();
     }
 
     setPlaying(bool) {
@@ -378,9 +519,8 @@
       this.speaking = Boolean(bool);
     }
 
-    setTintMood(bool) {
-      this.tintMood = Boolean(bool);
-    }
+    // Legacy no-op (field is strictly pure monochrome black/white/silver-gray)
+    setTintMood() {}
 
     setHover(x, y, active) {
       this.hover.x = Number(x) || -999;
@@ -404,7 +544,7 @@
       if (!w || !h) return;
       const ns = Math.min(w, h) * 0.48;
       if (ns <= 0) return;
-      this.triggerRipple((px - w * 0.5) / ns, (py - h * 0.28) / ns, {
+      this.triggerRipple((px - w * 0.5) / ns, (py - h * 0.34) / ns, {
         strength: 1.15,
         speed: 0.65,
         local: true,
@@ -426,7 +566,7 @@
       if (this.sparks.length > 40) this.sparks.splice(0, this.sparks.length - 40);
     }
 
-    // Retained as clean no-op compatibility hooks for app.js geometry sync
+    // Retained compatibility hooks for geometry sync
     setSeamYs() {}
     setSoftMaskRects() {}
     setMaskRect() {}
@@ -434,6 +574,7 @@
     redraw() {
       if (!this._shouldRun()) return;
       this.resize();
+      this._pollBorderRects(true);
       if (this.width <= 0 || this.height <= 0) return;
       this._renderFrame(0);
     }
@@ -441,6 +582,8 @@
     destroy() {
       this.destroyed = true;
       this._stopLoop();
+      this._borderRectsProvider = null;
+      this._borderRects = [];
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', this._onVisibility);
       }
@@ -455,6 +598,7 @@
         !this.destroyed &&
         this.enabled &&
         !this.paused &&
+        !this.suspended &&
         this.mode !== 'off' &&
         !isDocHidden() &&
         Boolean(this.canvas && this.ctx)
@@ -488,23 +632,36 @@
       this.ctx.fillRect(0, 0, this.width, this.height);
     }
 
-    _computeMoodRGB(x, y) {
-      if (!this.tintMood) return [218, 212, 204];
-      const wTL = Math.max(0, -x) * Math.max(0, y) + (x < 0 && y > 0 ? 0.2 : 0);
-      const wTR = Math.max(0, x) * Math.max(0, y) + (x > 0 && y > 0 ? 0.2 : 0);
-      const wBL = Math.max(0, -x) * Math.max(0, -y) + (x < 0 && y < 0 ? 0.2 : 0);
-      const wBR = Math.max(0, x) * Math.max(0, -y) + (x > 0 && y < 0 ? 0.2 : 0);
-      const c = 0.28;
-      const s = wTL + wTR + wBL + wBR + c;
-      let r = (wTL * 226 + wTR * 144 + wBL * 232 + wBR * 188 + c * 214) / s;
-      let g = (wTL * 116 + wTR * 176 + wBL * 164 + wBR * 198 + c * 204) / s;
-      let b = (wTL * 98 + wTR * 220 + wBL * 108 + wBR * 210 + c * 192) / s;
-      if (this.mode === 'snow' || this.mode === 'sleet') {
-        r = r * 0.72 + 226 * 0.28;
-        g = g * 0.72 + 218 * 0.28;
-        b = b * 0.72 + 206 * 0.28;
+    _pollBorderRects(force = false) {
+      if (!this._borderRectsProvider) return;
+      const now = nowMs();
+      if (!force && now - this._lastBorderPollTs < BORDER_POLL_INTERVAL_MS) return;
+      this._lastBorderPollTs = now;
+      try {
+        const res = this._borderRectsProvider();
+        this._borderRects = Array.isArray(res) ? res : [];
+      } catch {
+        this._borderRects = [];
       }
-      return [Math.round(r), Math.round(g), Math.round(b)];
+    }
+
+    _distToBorderEdge(px, py) {
+      const rects = this._borderRects;
+      const len = rects.length;
+      if (!len) return 999;
+      let minD = 999;
+      for (let i = 0; i < len; i++) {
+        const r = rects[i];
+        if (px >= r.x - 16 && px <= r.x + r.w + 16 && py >= r.y - 16 && py <= r.y + r.h + 16) {
+          const dTop = Math.abs(py - r.y);
+          const dBot = Math.abs(py - (r.y + r.h));
+          const dLeft = Math.abs(px - r.x);
+          const dRight = Math.abs(px - (r.x + r.w));
+          const d = Math.min(dTop, dBot, dLeft, dRight);
+          if (d < minD) minD = d;
+        }
+      }
+      return minD;
     }
 
     _fireLightningBolt(cols, rows) {
@@ -582,22 +739,24 @@
 
       if (!this.enabled || this.mode === 'off') return;
 
-      // Spring-smooth mood coordinates for organic field morphing
+      this._pollBorderRects(false);
+
+      // Smooth morph across the 4 sculptural terrains driven by 1D station energy + clusterStyle
       if (dt > 0) {
         this.simTime += dt;
-        this.vx += (this.moodX - this.rx) * 28 * dt;
-        this.vy += (this.moodY - this.ry) * 28 * dt;
-        this.vx *= Math.pow(0.84, dt * 60);
-        this.vy *= Math.pow(0.84, dt * 60);
-        this.rx += this.vx * dt;
-        this.ry += this.vy * dt;
+        const morphRate = Math.min(1, dt * 3.4);
+        this.currentEnergy += (this.stationEnergy - this.currentEnergy) * morphRate;
+        this.sceneW.tipsy += (this.targetSceneW.tipsy - this.sceneW.tipsy) * morphRate;
+        this.sceneW.peace += (this.targetSceneW.peace - this.sceneW.peace) * morphRate;
+        this.sceneW.drive += (this.targetSceneW.drive - this.sceneW.drive) * morphRate;
+        this.sceneW.cath += (this.targetSceneW.cath - this.sceneW.cath) * morphRate;
       }
 
       const time = this.simTime;
       const cfg = STRENGTH_MAP[this.intensity] || STRENGTH_MAP[2];
-      const [mr, mg, mb] = this._computeMoodRGB(this.rx, this.ry);
-      const cellW = 10.0;
-      const cellH = 14.2;
+      const fp = resolveFontPreset(this.fontKey);
+      const cellW = 9.4;
+      const cellH = 14.0;
       const cols = Math.max(10, Math.floor(w / cellW));
       const rows = Math.max(8, Math.floor(h / cellH));
 
@@ -657,12 +816,12 @@
         }
       }
 
-      // Subtle mood-tinted radial ambient wash centered in Hero zone
+      // Pure monochrome silver-gray radial depth wash centered in upper-middle zone
       const cx = w * 0.5;
-      const cy = h * 0.28;
-      const amb = fCtx.createRadialGradient(cx, cy, 20, cx, cy, Math.max(w, h) * 0.58);
-      amb.addColorStop(0, `rgba(${mr}, ${mg}, ${mb}, ${(cfg.ambAlpha + this.flashEnergy * 0.08).toFixed(3)})`);
-      amb.addColorStop(0.55, `rgba(${mr}, ${mg}, ${mb}, ${(cfg.ambAlpha * 0.25).toFixed(3)})`);
+      const cy = h * 0.34;
+      const amb = fCtx.createRadialGradient(cx, cy, 18, cx, cy, Math.max(w, h) * 0.62);
+      amb.addColorStop(0, `rgba(225, 228, 234, ${(cfg.ambAlpha + this.flashEnergy * 0.10).toFixed(3)})`);
+      amb.addColorStop(0.55, `rgba(180, 185, 195, ${(cfg.ambAlpha * 0.30).toFixed(3)})`);
       amb.addColorStop(1, 'rgba(11, 11, 11, 0)');
       fCtx.fillStyle = amb;
       fCtx.fillRect(0, 0, w, h);
@@ -675,23 +834,18 @@
         if (rp.strength < 0.03 || rp.r > 1.8) this.ripples.splice(i, 1);
       }
 
-      // 4-corner weights: BL=微醺, TL=呐喊, TR=夜驾, BR=留白
-      const wTipsy = Math.max(0, -this.rx) * 0.6 + Math.max(0, -this.ry) * 0.6 + 0.12;
-      const wCath = Math.max(0, -this.rx) * 0.6 + Math.max(0, this.ry) * 0.6 + 0.08;
-      const wDrive = Math.max(0, this.rx) * 0.6 + Math.max(0, this.ry) * 0.6 + 0.08;
-      const wPeace = Math.max(0, this.rx) * 0.6 + Math.max(0, -this.ry) * 0.6 + 0.12;
-      const wSum = wTipsy + wCath + wDrive + wPeace;
-      const kT = wTipsy / wSum;
-      const kC = wCath / wSum;
-      const kD = wDrive / wSum;
-      const kP = wPeace / wSum;
+      const kT = this.sceneW.tipsy;
+      const kP = this.sceneW.peace;
+      const kD = this.sceneW.drive;
+      const kC = this.sceneW.cath;
 
-      const speed = this.playing ? 0.72 + (this.ry + 1) * 0.44 : 0.26;
-      const beatPulse = this.playing ? 1 + Math.sin(time * (2.9 + (this.ry + 1) * 1.6)) * 0.055 : 1;
-      const duck = this.speaking ? 0.68 : 1.0;
+      const speed = this.playing ? 0.72 + this.currentEnergy * 0.78 : 0.25;
+      const beatPulse = this.playing ? 1 + Math.sin(time * (2.6 + this.currentEnergy * 1.4)) * 0.055 : 1;
+      const duck = this.speaking ? 0.70 : 1.0;
       const normScale = Math.max(120, Math.min(w, h) * 0.48);
+      const hasBorderRects = this._borderRects.length > 0;
 
-      fCtx.font = `400 11px ${MONO_FONT}`;
+      fCtx.font = `400 ${fp.size}px ${fp.family}`;
       fCtx.textAlign = 'center';
       fCtx.textBaseline = 'middle';
 
@@ -705,7 +859,7 @@
 
           const boltChar = this.boltCells.get(key);
           if (boltChar) {
-            fCtx.fillStyle = `rgba(255, 246, 236, ${Math.min(0.95, this.boltTTL * 10).toFixed(2)})`;
+            fCtx.fillStyle = `rgba(255, 250, 244, ${Math.min(0.95, this.boltTTL * 10).toFixed(2)})`;
             fCtx.fillText(boltChar, x, y);
             continue;
           }
@@ -714,49 +868,62 @@
           const dist = Math.hypot(nx, ny);
           const ang = Math.atan2(ny, nx);
 
-          // 1) 微醺: sea horizon wave + moon halo
+          // 1) Moonlit sea horizon wave + moon halo
           const seaWave = Math.sin(nx * 4.0 + time * 0.95 * speed + Math.cos(ny * 3.0)) * 0.5 + 0.5;
-          const horizon = Math.exp(-Math.pow((ny - 0.12 - Math.sin(nx * 2.1 + time * 0.55 * speed) * 0.14) * 2.0, 2));
-          const moonD = Math.hypot(nx - 0.48, ny + 0.28);
-          const moonHalo = Math.exp(-Math.pow((moonD - 0.20) * 8.5, 2)) * 0.8 + Math.exp(-moonD * 4.2) * 0.48;
-          const imgTipsy = Math.min(1, horizon * (0.45 + seaWave * 0.55) + moonHalo * 0.68);
+          const horizon = Math.exp(-Math.pow((ny - 0.16 - Math.sin(nx * 2.1 + time * 0.55 * speed) * 0.14) * 2.0, 2));
+          const moonD = Math.hypot(nx - 0.46, ny + 0.30);
+          const moonHalo = Math.exp(-Math.pow((moonD - 0.20) * 8.5, 2)) * 0.82 + Math.exp(-moonD * 4.2) * 0.52;
+          const imgTipsy = Math.min(1, horizon * (0.45 + seaWave * 0.55) + moonHalo * 0.72);
 
-          // 2) 呐喊: jagged mountain ridge + storm arc
+          // 2) Jagged mountain ridge + storm arc
           const ridgeY =
-            -0.06 -
+            -0.02 -
             Math.abs(Math.sin(nx * 2.7 + time * 0.85 * speed)) * 0.40 -
             Math.cos(nx * 6.0 - time * 1.3 * speed) * 0.13;
-          const mountain = ny > ridgeY ? Math.exp(-(ny - ridgeY) * 2.8) : Math.exp(-(ridgeY - ny) * 13) * 0.65;
-          const stormArc = Math.sin(dist * 12 - time * 3.0 * speed + ang * 2) * 0.5 + 0.5;
-          const imgCath = Math.min(1, mountain * 0.76 + stormArc * 0.34 * Math.exp(-dist * 0.5));
+          const mountain = ny > ridgeY ? Math.exp(-(ny - ridgeY) * 2.6) : Math.exp(-(ridgeY - ny) * 12) * 0.65;
+          const stormArc = Math.sin(dist * 12 - time * 2.8 * speed + ang * 2) * 0.5 + 0.5;
+          const imgCath = Math.min(1, mountain * 0.78 + stormArc * 0.36 * Math.exp(-dist * 0.48));
 
-          // 3) 夜驾: orbital rings + crisp grid pulse
+          // 3) Tilted orbital twin rings + crisp grid pulse
           const rotX = nx * 0.88 - ny * 0.47;
           const rotY = nx * 0.47 + ny * 0.88;
           const ellipR = Math.hypot(rotX * 0.62, rotY * 1.44);
           const imgDrive = Math.min(
             1,
-            (Math.exp(-Math.pow((ellipR - 0.52) * 9.5, 2)) + Math.exp(-Math.pow((ellipR - 0.80) * 11, 2)) * 0.78) *
-              0.85 +
-              ((Math.sin(nx * 8.5 + time * 0.8 * speed) * Math.cos(ny * 6.5 - time * 0.6 * speed)) * 0.5 + 0.5) * 0.22
+            (Math.exp(-Math.pow((ellipR - 0.52) * 9.0, 2)) + Math.exp(-Math.pow((ellipR - 0.80) * 10.5, 2)) * 0.80) *
+              0.88 +
+              ((Math.sin(nx * 8.0 + time * 0.75 * speed) * Math.cos(ny * 6.0 - time * 0.55 * speed)) * 0.5 + 0.5) * 0.24
           );
 
-          // 4) 留白: calm twin water ripples
-          const ripA = Math.sin(dist * 10 - time * 1.35 * speed) * 0.5 + 0.5;
-          const r2 = Math.hypot(nx + 0.46, ny - 0.18);
-          const ripB = Math.sin(r2 * 9 - time * 1.2 * speed + 2.0) * 0.5 + 0.5;
+          // 4) Calm twin concentric water ripples
+          const ripA = Math.sin(dist * 10 - time * 1.3 * speed) * 0.5 + 0.5;
+          const r2 = Math.hypot(nx + 0.46, ny - 0.22);
+          const ripB = Math.sin(r2 * 9 - time * 1.15 * speed + 2.0) * 0.5 + 0.5;
           const imgPeace = Math.min(
             1,
-            Math.pow(ripA, 2.2) * 0.62 * Math.exp(-dist * 0.45) + Math.pow(ripB, 2.4) * 0.52 * Math.exp(-r2 * 0.55)
+            Math.pow(ripA, 2.0) * 0.68 * Math.exp(-dist * 0.42) + Math.pow(ripB, 2.2) * 0.58 * Math.exp(-r2 * 0.50)
           );
 
           let baseVal = (imgTipsy * kT + imgCath * kC + imgDrive * kD + imgPeace * kP) * beatPulse;
-          baseVal += Math.pow(Math.sin(dist * 7.2 - time * 1.45 * speed) * 0.5 + 0.5, 3) * 0.20 * Math.exp(-dist * 0.45);
+          baseVal += Math.pow(Math.sin(dist * 7.2 - time * 1.35 * speed) * 0.5 + 0.5, 3) * 0.18 * Math.exp(-dist * 0.45);
+
+          // Subtle mist band enrichment in fog mode
+          if (this.mode === 'fog') {
+            const mistBand = Math.sin(r * 0.26 - time * 0.42 + Math.sin(c * 0.08 + time * 0.28) * 1.5) * 0.5 + 0.5;
+            baseVal = Math.min(1, baseVal + Math.pow(mistBand, 1.8) * 0.26);
+          }
+
+          // Subtle border condensation near dynamic ASCII borders
+          let nearBorder = 0;
+          if (hasBorderRects) {
+            const dEdge = this._distToBorderEdge(x, y);
+            if (dEdge < 18) nearBorder = 1 - dEdge / 18;
+          }
 
           let hoverBoost = 0;
           if (this.hover.active) {
             const hd = Math.hypot(x - this.hover.x, y - this.hover.y);
-            if (hd < 62) hoverBoost = Math.exp(-(hd * hd) / 1100) * 0.30;
+            if (hd < 82) hoverBoost = Math.exp(-(hd * hd) / 1800) * 0.30;
           }
 
           let rippleHit = 0;
@@ -769,18 +936,18 @@
           }
 
           const rainCell = rainCellMap.get(key);
-          if (rainCell && rainCell.isHead && baseVal > 0.52) {
-            this.rainSplashes.set(key, { ttl: 0.055, ch: Math.random() < 0.5 ? 'o' : '*' });
+          if (rainCell && rainCell.isHead && (baseVal > 0.52 || nearBorder > 0.55)) {
+            this.rainSplashes.set(key, { ttl: 0.06, ch: Math.random() < 0.5 ? 'o' : '*' });
           }
           const splash = this.rainSplashes.get(key);
           if (splash) {
-            fCtx.fillStyle = `rgba(234, 227, 217, ${(cfg.rainAlpha * 1.25).toFixed(2)})`;
+            fCtx.fillStyle = `rgba(236, 239, 244, ${(cfg.rainAlpha * 1.25).toFixed(2)})`;
             fCtx.fillText(splash.ch, x, y);
             continue;
           }
           if (rainCell) {
             const ra = cfg.rainAlpha * (0.55 + rainCell.fade * 0.55) + this.flashEnergy * 0.28;
-            fCtx.fillStyle = `rgba(225, 220, 212, ${Math.min(0.82, ra).toFixed(2)})`;
+            fCtx.fillStyle = `rgba(226, 232, 240, ${Math.min(0.82, ra).toFixed(2)})`;
             fCtx.fillText(rainCell.ch, x, y);
             continue;
           }
@@ -791,11 +958,11 @@
             flashBoost = this.flashEnergy * (0.34 + Math.exp(-bDist * bDist * 1.6) * 0.64);
           }
 
-          const val = Math.min(1, (baseVal + rippleHit * 0.8 + hoverBoost) * duck + flashBoost);
-          if (val < 0.16) {
+          const val = Math.min(1, (baseVal + nearBorder * 0.16 + rippleHit * 0.8 + hoverBoost) * duck + flashBoost);
+          if (val < 0.15) {
             const farCh = farSnowMap.get(key);
             if (farCh) {
-              fCtx.fillStyle = `rgba(228, 222, 214, ${(cfg.snowAlpha * 0.65).toFixed(2)})`;
+              fCtx.fillStyle = `rgba(232, 236, 242, ${(cfg.snowAlpha * 0.65).toFixed(2)})`;
               fCtx.fillText(farCh, x, y);
             }
             continue;
@@ -805,20 +972,15 @@
           const chGlyph = GLYPHS[gIdx];
           if (chGlyph === ' ') continue;
 
-          const chromaMix = Math.min(1, 0.42 + val * 0.40);
-          let cr = 228 * (1 - chromaMix) + mr * chromaMix;
-          let cg = 222 * (1 - chromaMix) + mg * chromaMix;
-          let cb = 214 * (1 - chromaMix) + mb * chromaMix;
+          // Strictly monochrome silver-gray -> chalk-white sculptural field
+          const hi = Math.min(1, flashBoost * 1.1 + localBurst * 0.65 + hoverBoost * 0.45 + nearBorder * 0.25);
+          const cr = Math.round(220 + (248 - 220) * hi);
+          const cg = Math.round(224 + (250 - 224) * hi);
+          const cb = Math.round(230 + (252 - 230) * hi);
 
-          const overExp = Math.min(0.85, flashBoost * 1.1 + localBurst * 0.65 + hoverBoost * 0.45);
-          if (overExp > 0.05) {
-            cr += (255 - cr) * overExp;
-            cg += (246 - cg) * overExp;
-            cb += (236 - cb) * overExp;
-          }
-
-          const alpha = Math.min(0.92, (val - 0.12) * 1.05 * cfg.alphaMul + flashBoost * 0.35);
-          fCtx.fillStyle = `rgba(${Math.round(cr)}, ${Math.round(cg)}, ${Math.round(cb)}, ${alpha.toFixed(2)})`;
+          const fieldAlpha = Math.min(cfg.maxFieldAlpha, (0.05 + (val - 0.12) * 0.31) * cfg.alphaMul);
+          const alpha = Math.min(0.82, fieldAlpha + flashBoost * 0.35);
+          fCtx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${alpha.toFixed(3)})`;
           fCtx.fillText(chGlyph, x, y);
         }
       }
@@ -828,7 +990,7 @@
       fCtx.globalCompositeOperation = 'lighter';
 
       if (this.mode === 'fog') {
-        fCtx.font = `400 11px ${MONO_FONT}`;
+        fCtx.font = `400 ${fp.size}px ${fp.family}`;
         for (const fb of this.fogBands) {
           if (dt > 0) {
             fb.x += fb.speed * dt;
@@ -836,7 +998,7 @@
             if (fb.x < -0.25) fb.x = 1.25;
           }
           const a = cfg.fogAlpha * (0.55 + 0.45 * Math.sin(time * 0.7 + fb.y * 8));
-          fCtx.fillStyle = `rgba(220, 216, 210, ${a.toFixed(2)})`;
+          fCtx.fillStyle = `rgba(222, 226, 232, ${a.toFixed(2)})`;
           fCtx.fillText(fb.text, fb.x * w, fb.y * h);
         }
       } else if (hasSnow) {
@@ -854,9 +1016,9 @@
             if (fl.x > 1) fl.x = 0;
           }
           const a = cfg.snowAlpha * (0.55 + 0.45 * (Math.sin(time * 1.8 + fl.phase) * 0.5 + 0.5));
-          fCtx.fillStyle = `rgba(243, 239, 234, ${a.toFixed(2)})`;
+          fCtx.fillStyle = `rgba(242, 244, 248, ${a.toFixed(2)})`;
           if (fl.isStar) {
-            fCtx.font = `400 ${Math.round(9 + fl.size * 2.5)}px ${MONO_FONT}`;
+            fCtx.font = `400 ${Math.round(9 + fl.size * 2.5)}px ${fp.family}`;
             fCtx.fillText('✦', fl.x * w, fl.y * h);
           } else {
             fCtx.beginPath();
@@ -866,10 +1028,10 @@
         }
       } else if (this.mode === 'clear') {
         for (const s of this.clearStars) {
-          const a = cfg.alphaMul * 0.65 * (0.35 + 0.65 * (Math.sin(time * 1.8 + s.phase) * 0.5 + 0.5));
-          fCtx.fillStyle = `rgba(243, 239, 234, ${a.toFixed(2)})`;
+          const a = cfg.starAlpha * (0.35 + 0.65 * (Math.sin(time * 1.8 + s.phase) * 0.5 + 0.5));
+          fCtx.fillStyle = `rgba(240, 242, 248, ${a.toFixed(2)})`;
           if (s.isStar) {
-            fCtx.font = `400 10px ${MONO_FONT}`;
+            fCtx.font = `400 ${Math.max(10, fp.size - 1)}px ${fp.family}`;
             fCtx.fillText('✦', s.x * w, s.y * h);
           } else {
             fCtx.beginPath();
@@ -879,8 +1041,8 @@
         }
       }
 
-      // Click sparks
-      fCtx.font = `400 10.5px ${MONO_FONT}`;
+      // Monochrome click sparks
+      fCtx.font = `400 ${Math.max(10, fp.size - 1)}px ${fp.family}`;
       for (let i = this.sparks.length - 1; i >= 0; i--) {
         const sp = this.sparks[i];
         sp.life += dt;
@@ -893,7 +1055,7 @@
         sp.vx *= 0.93;
         sp.vy *= 0.93;
         const a = (1 - sp.life / sp.maxLife) * 0.72;
-        fCtx.fillStyle = `rgba(255, 246, 236, ${a.toFixed(2)})`;
+        fCtx.fillStyle = `rgba(245, 247, 250, ${a.toFixed(2)})`;
         fCtx.fillText(sp.ch, sp.x, sp.y);
       }
 

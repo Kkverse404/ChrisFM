@@ -45,6 +45,9 @@ async function runTests() {
       'server/tts.js',
       'server/brain.js',
       'server/state.js',
+      'server/netease.js',
+      'server/enrich.js',
+      'server/stations.js',
       'server/router.js',
       'server/radio-engine.js',
       'server/rotation.js',
@@ -301,6 +304,11 @@ async function runTests() {
       assert.strictEqual(d.djVolume, 92);
       assert.strictEqual(d.customSpeaker, '');
       assert.strictEqual(d.theme, 'dark');
+      assert.strictEqual(d.activeStationId, 'now');
+      assert.strictEqual(d.accentColor, 'vermilion');
+      assert.strictEqual(d.fontFamily, 'fusion');
+      assert.strictEqual(d.talkFrequency, 'normal');
+      assert.strictEqual('moodCoord' in freshState.DEFAULT_SETTINGS, false);
 
       // Legacy persona auto-migrates in normalizeSettings
       const migrated = freshState.normalizeSettings({ persona: 'bilingual_fm' });
@@ -729,81 +737,87 @@ async function runTests() {
       const coverExtForbidden = await fetch(`${base}/api/cover?url=${encodeURIComponent('https://example.com/a.jpg')}`);
       assert.strictEqual(coverExtForbidden.status, 403);
 
-      // 15. POST /api/radio/mood persists moodCoord and returns mood-curated tracks & DJ intro
+      // 15. POST /api/radio/tune-station persists activeStationId and returns station-curated tracks & DJ intro
       await fetch(`${base}/api/settings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ttsEnabled: false }),
       });
+      const stationsRes = await fetch(`${base}/api/stations`).then((r) => r.json());
+      assert.strictEqual(stationsRes.stations.length, 7);
+      assert.strictEqual(stationsRes.activeStationId, 'now');
+
+      const enrichRes = await fetch(`${base}/api/library/enrich-status`).then((r) => r.json());
+      assert.strictEqual(typeof enrichRes.status, 'string');
+
       const origRetuneByMood = brainMod.retuneByMood;
       const origResolvePlayable = radioEngine.resolvePlayableTracksSafe;
-      brainMod.retuneByMood = async ({ x, y, host }) => ({
+      brainMod.retuneByMood = async ({ host }) => ({
         segmentTitle: '深夜微醺',
         segmentType: 'bridge',
-        parts: ['灯光调暗一点，先听落日飞车。'],
-        say: '灯光调暗一点，先听落日飞车。',
-        tracks: [{ id: 999001, name: 'Candlelight', artist: '落日飞车', reason: '微醺象限' }],
-        mood: brainMod.describeMoodCoord(x, y),
+        parts: ['灯光调暗一点，切换到 94.8 慢拍频点。'],
+        say: '灯光调暗一点，切换到 94.8 慢拍频点。',
+        tracks: [{ id: 999001, name: 'Candlelight', artist: 'Test Band', reason: '微醺频点' }],
         hostId: host.id,
         hostName: host.name,
       });
       radioEngine.resolvePlayableTracksSafe = async (raw) => raw;
       try {
-        const moodRes = await fetch(`${base}/api/radio/mood`, {
+        const tuneRes = await fetch(`${base}/api/radio/tune-station`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ x: -0.75, y: -0.65 }),
+          body: JSON.stringify({ stationId: 's2', mode: 'now' }),
         }).then((r) => r.json());
-        assert.deepStrictEqual(moodRes.moodCoord, { x: -0.75, y: -0.65 });
-        assert.strictEqual(moodRes.mood.quadrant, 'tipsy');
-        assert.strictEqual(moodRes.tracks.length, 1);
-        assert.ok(moodRes.dj && moodRes.dj.say.includes('落日飞车'));
-        const afterMoodState = await fetch(`${base}/api/state`).then((r) => r.json());
-        assert.deepStrictEqual(afterMoodState.settings.moodCoord, { x: -0.75, y: -0.65 });
+        assert.strictEqual(tuneRes.stationId, 's2');
+        assert.strictEqual(tuneRes.station.id, 's2');
+        assert.strictEqual(tuneRes.tracks.length, 1);
+        assert.ok(tuneRes.dj && tuneRes.dj.say.includes('94.8'));
+        const afterTuneState = await fetch(`${base}/api/state`).then((r) => r.json());
+        assert.strictEqual(afterTuneState.settings.activeStationId, 's2');
+        assert.strictEqual(afterTuneState.activeStationId, 's2');
       } finally {
         brainMod.retuneByMood = origRetuneByMood;
         radioEngine.resolvePlayableTracksSafe = origResolvePlayable;
       }
 
-      // H1: POST /api/radio/mood with mode='next' returns pendingBridge without appending to messages until /api/radio/bridge-aired
+      // H1: POST /api/radio/tune-station with mode='next' returns pendingBridge without appending to messages until /api/radio/bridge-aired
       const origRetuneForH1 = brainMod.retuneByMood;
       const origResolveForH1 = radioEngine.resolvePlayableTracksSafe;
-      brainMod.retuneByMood = async ({ x, y, host }) => ({
-        segmentTitle: '下首切调',
+      brainMod.retuneByMood = async ({ host }) => ({
+        segmentTitle: '下首切频',
         segmentType: 'bridge',
-        parts: ['下一首我们换个节奏，准备接住。'],
-        say: '下一首我们换个节奏，准备接住。',
-        tracks: [{ id: 999111, name: 'Next Mood Track', artist: 'Test Artist', reason: '测试' }],
-        mood: brainMod.describeMoodCoord(x, y),
+        parts: ['下一首我们切到 101.6 频点，准备接住。'],
+        say: '下一首我们切到 101.6 频点，准备接住。',
+        tracks: [{ id: 999111, name: 'Next Station Track', artist: 'Test Artist', reason: '测试' }],
         hostId: host.id,
         hostName: host.name,
       });
       radioEngine.resolvePlayableTracksSafe = async (raw) => raw;
       try {
         const msgCountBeforeH1 = (await fetch(`${base}/api/state`).then((r) => r.json())).messages.length;
-        const nextMoodRes = await fetch(`${base}/api/radio/mood`, {
+        const nextTuneRes = await fetch(`${base}/api/radio/tune-station`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ x: 0.72, y: 0.65, mode: 'next', nowPlaying: { id: 8003, name: 'Candlelight', artist: '落日飞车' } }),
+          body: JSON.stringify({ stationId: 's4', mode: 'next', nowPlaying: { id: 8003, name: 'Current Track', artist: 'Test Band' } }),
         }).then((r) => r.json());
-        assert.ok(nextMoodRes.pendingBridge && nextMoodRes.pendingBridge.say.includes('换个节奏'), 'H1: mode=next must return pendingBridge');
-        assert.strictEqual(nextMoodRes.pendingBridge.key, '8003->999111', 'H1: pendingBridge.key must match nowPlaying.id->nextTrackId');
-        const msgCountAfterMood = (await fetch(`${base}/api/state`).then((r) => r.json())).messages.length;
-        assert.strictEqual(msgCountAfterMood, msgCountBeforeH1, 'H1: mode=next must NOT immediately append DJ message');
+        assert.ok(nextTuneRes.pendingBridge && nextTuneRes.pendingBridge.say.includes('101.6'), 'H1: mode=next must return pendingBridge');
+        assert.strictEqual(nextTuneRes.pendingBridge.key, '8003->999111', 'H1: pendingBridge.key must match nowPlaying.id->nextTrackId');
+        const msgCountAfterTune = (await fetch(`${base}/api/state`).then((r) => r.json())).messages.length;
+        assert.strictEqual(msgCountAfterTune, msgCountBeforeH1, 'H1: mode=next must NOT immediately append DJ message');
 
         const airedRes = await fetch(`${base}/api/radio/bridge-aired`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            key: nextMoodRes.pendingBridge.key,
+            key: nextTuneRes.pendingBridge.key,
             prevId: 8003,
             nextId: 999111,
-            hostId: nextMoodRes.pendingBridge.hostId,
-            hostName: nextMoodRes.pendingBridge.hostName,
-            segmentType: nextMoodRes.pendingBridge.segmentType,
-            segmentTitle: nextMoodRes.pendingBridge.segmentTitle,
-            say: nextMoodRes.pendingBridge.say,
-            parts: nextMoodRes.pendingBridge.parts,
+            hostId: nextTuneRes.pendingBridge.hostId,
+            hostName: nextTuneRes.pendingBridge.hostName,
+            segmentType: nextTuneRes.pendingBridge.segmentType,
+            segmentTitle: nextTuneRes.pendingBridge.segmentTitle,
+            say: nextTuneRes.pendingBridge.say,
+            parts: nextTuneRes.pendingBridge.parts,
           }),
         }).then((r) => r.json());
         assert.strictEqual(airedRes.ok, true);
@@ -862,9 +876,9 @@ async function runTests() {
     }
   });
 
-  await test('brain pacing anti-deadlock & XY mood sampling + hardware-widgets quadrant parity', async () => {
+  await test('brain pacing anti-deadlock & 1D 7-station candidate sampling', async () => {
     const brain = require('../server/brain');
-    const hw = require('../public/hardware-widgets');
+    const candidates = require('../server/candidates');
 
     // Even after a long cold_open, once consecutiveSilentTracks >= 1, mustSpeak MUST be true
     const longColdOpen = [{ role: 'dj', segmentType: 'cold_open', say: '一段超过一百字的深夜电台开播词'.repeat(12) }];
@@ -875,58 +889,45 @@ async function runTests() {
     // Hard guard in generateBridge enforces spoken fallback when mustSpeak is true
     const forcedBridge = await brain.generateBridge({
       prevTrack: { id: 1, name: 'Ladyfingers', artist: 'Herb Alpert' },
-      nextTrack: { id: 2, name: '夏夜晚风', artist: 'deca joins' },
+      nextTrack: { id: 2, name: 'Night Breeze', artist: 'Indie Ensemble' },
       host: 'linwan',
       recentMessages: longColdOpen,
       pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
       callModel: async () => JSON.stringify({ segmentType: 'silence', segmentTitle: '', parts: [], say: '' }),
     });
     assert.notStrictEqual(forcedBridge.segmentType, 'silence');
-    assert.ok(forcedBridge.parts.length >= 1 && forcedBridge.say.includes('夏夜晚风'));
+    assert.ok(forcedBridge.parts.length >= 1 && forcedBridge.say.includes('Night Breeze'));
 
-    // Mood coordinate quadrant parity between server/brain.js and public/hardware-widgets.js
-    const samples = [
-      [0, 0, 'center'],
-      [-0.8, 0.7, 'surge'],
-      [0.8, 0.7, 'drive'],
-      [-0.8, -0.7, 'tipsy'],
-      [0.8, -0.7, 'zen'],
-    ];
-    for (const [x, y, expected] of samples) {
-      assert.strictEqual(brain.describeMoodCoord(x, y).quadrant, expected);
-      assert.strictEqual(hw.describeMoodCoordClient(x, y).quadrant, expected);
-    }
-
-    // candidates.buildCandidateSet prioritizes matching playlist DNA by mood quadrant
-    const candidates = require('../server/candidates');
+    // candidates.buildCandidateSet prioritizes station-bound trackIds on 1D personal stations
     const mockSongs = [
-      { id: 1, name: '但', artist: '草东没有派对', fromPlaylists: ['呐喊'] },
-      { id: 2, name: '治本', artist: '鱼条', fromPlaylists: ['呐喊'] },
-      { id: 3, name: 'Rose', artist: 'Ruben Wan', fromPlaylists: ['peace'] },
-      { id: 4, name: 'Im Blau', artist: 'Mildlife', fromPlaylists: ['Rose'] },
+      { id: 1, name: 'Heavy A', artist: 'Punk Band A', fromPlaylists: ['我喜欢的音乐'] },
+      { id: 2, name: 'Heavy B', artist: 'Punk Band B', fromPlaylists: ['我喜欢的音乐'] },
+      { id: 3, name: 'Quiet A', artist: 'Piano Solo A', fromPlaylists: ['我喜欢的音乐'] },
+      { id: 4, name: 'Quiet B', artist: 'Ambient Trio B', fromPlaylists: ['我喜欢的音乐'] },
     ];
-    const mockQuads = {
-      tl: { key: 'tl', quadrant: 'surge', label: '呐喊', title: '呐喊', hint: '', playlists: ['呐喊'], artists: ['草东没有派对'] },
-      tr: { key: 'tr', quadrant: 'drive', label: '夜驾', title: '夜驾', hint: '', playlists: [], artists: [] },
-      bl: { key: 'bl', quadrant: 'tipsy', label: '微醺', title: '微醺', hint: '', playlists: [], artists: [] },
-      br: { key: 'br', quadrant: 'zen', label: '留白', title: '留白', hint: '', playlists: ['peace', 'Rose'], artists: ['Ruben Wan'] },
-    };
-    const surgeSet = candidates.buildCandidateSet({
+    const mockStations = [
+      { id: 'now', freq: '88.5', name: '此刻', kind: 'now', energy: 0.45, trackIds: [] },
+      { id: 's1', freq: '91.6', name: '静夜', kind: 'personal', energy: 0.2, clusterStyle: 'ambient_quiet', trackIds: [3, 4], topArtists: ['Piano Solo A'] },
+      { id: 's5', freq: '105.0', name: '呐喊', kind: 'personal', energy: 0.92, clusterStyle: 'raw_rock', trackIds: [1, 2], topArtists: ['Punk Band A'] },
+      { id: 'fresh', freq: '108.0', name: '新声', kind: 'fresh', energy: 0.56, trackIds: [] },
+    ];
+    const heavySet = candidates.buildCandidateSet({
       songs: mockSongs,
-      mood: brain.describeMoodCoord(-0.9, 0.9, mockQuads),
-      moodQuads: mockQuads,
+      activeStationId: 's5',
+      stations: mockStations,
       limits: { library: 2 },
     });
-    const surgeArtists = surgeSet.library.map((c) => c.track.artist);
-    assert.ok(surgeArtists.includes('草东没有派对') && surgeArtists.includes('鱼条'));
-    const zenSet = candidates.buildCandidateSet({
+    const heavyArtists = heavySet.library.map((c) => c.track.artist);
+    assert.ok(heavyArtists.includes('Punk Band A') && heavyArtists.includes('Punk Band B'));
+
+    const quietSet = candidates.buildCandidateSet({
       songs: mockSongs,
-      mood: brain.describeMoodCoord(0.9, -0.9, mockQuads),
-      moodQuads: mockQuads,
+      activeStationId: 's1',
+      stations: mockStations,
       limits: { library: 2 },
     });
-    const zenArtists = zenSet.library.map((c) => c.track.artist);
-    assert.ok(zenArtists.includes('Ruben Wan') && zenArtists.includes('Mildlife'));
+    const quietArtists = quietSet.library.map((c) => c.track.artist);
+    assert.ok(quietArtists.includes('Piano Solo A') && quietArtists.includes('Ambient Trio B'));
   });
 
   console.log(`\nAll ${passed} radio-core tests passed!`);

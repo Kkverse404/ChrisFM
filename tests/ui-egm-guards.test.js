@@ -1,17 +1,19 @@
 /**
- * Mechanical regression guards for ChrisFM visual, audio, lyrics & mood-quad contracts:
+ * Mechanical regression guards for ChrisFM Phase 2 visual, font, 7-station FM tuner,
+ * 3-mode Electron window, audio & lyrics contracts:
  *   - OPT-01: Mobile @media (max-width: 580px) scoping vs. Electron 540px desktop `.vol-wrap`
- *   - OPT-05: Removed legacy DOM controls (#quickConsoleBtn, .statusbar, etc.) & DOM/script integrity
- *   - OPT-10: Single write site for `onAirStatus.textContent` & client hygiene
+ *   - OPT-05: Removed legacy DOM controls (#quickConsoleBtn, #miniEq, #moodPadCanvas, etc.) & DOM/script integrity
+ *   - OPT-10: Single write site for `topStatusText.textContent` & client hygiene (zero alert/console.log)
  *   - OPT-18: WeatherFxEngine.normalizeKind never maps cloudy/阴 to rain
- *   - OPT-22: server/state.js persistence for `exitOnClose` & `closeToTrayTipShown`
- *   - Contract parity: Electron IPC channels, chrisDesktop API, and ChrisAudioGraph fallback API
- *   - ASCII-01 / ASCII-02: Unified ASCII typewriter, voice meter, and obsidian/blueprint hygiene
+ *   - OPT-22: server/state.js persistence for `exitOnClose`, `closeToTrayTipShown`, `fontFamily`, `accentColor`, `activeStationId`
+ *   - Contract parity: Electron preload/main IPC channels (`win:set-mode`, `win:get-mode`, `window-mode-changed`, `power-resume`), 3:4 `will-resize` lock & ChrisAudioGraph fallback API
+ *   - ASCII-01 / ASCII-02: Unified ASCII typewriter, voice meter, 95/5 single `--sig` accent, zero legacy green/amber/teal, emergent ASCII chrome wiring
  *   - LYRICS-01: netease.parseLrc chronological parsing, multi-timestamp, credit filtering & instrumental fallback
- *   - MOOD-QUAD-01: distill.deriveMoodQuadsFromLibrary dynamic 4-corner derivation & zero hardcoded personal artists
- *   - OBSIDIAN-01: Dark-only Obsidian cleanup, Maple Mono CN, #fullWeatherCanvas/#heroLyricsList, Electron #0e0e0e bg
- *   - MINI-LAYOUT-01: Scoped mobile .keybank-b, non-collapsing #miniTrackWrap/#miniCover & Mini track display sync
- *   - OBSIDIAN-POLISH-01: Uniform BOX_DIGITS 4/7 baseline, weather canvas behind .chassis-content & restrained .mood-quad.active
+ *   - STATION-TUNER-01: 7-station MechanicalFmTuner + server/stations.js contract & zero hardcoded personal artists
+ *   - OBSIDIAN-01: Dark-only Obsidian cleanup, 3 bundled fonts, #fullWeatherCanvas/#heroLyricsList, Electron #0e0e0e bg
+ *   - MINI-SLIMBAR-01: Scoped mobile .keybank-b, compact 540×300 Mini mode & 540×38 Slimbar mode + 0% CPU canvas suspension
+ *   - OBSIDIAN-POLISH-01: Emergent ASCII chrome over #fullWeatherCanvas (z-index 1 < 2), transparent `.a-band-inner` with text-shadow, borderless #playPauseBtn
+ *   - FONT-BUNDLE-01: All 3 bundled font families (4 WOFF2 files with `wOF2` header), SIL OFL 1.1 licenses, `@font-face`, pixel smoothing & `fonts.ready` redraw
  */
 
 const assert = require('assert');
@@ -94,11 +96,12 @@ async function runEgmGuards() {
     console.log(`  [PASS] ${name}`);
   }
 
-  console.log('\n=== ChrisFM Round 3 EGM Regression Guards ===');
+  console.log('\n=== ChrisFM Phase 2 EGM Regression Guards ===');
 
   const styleCss = fs.readFileSync(path.join(ROOT, 'public/style.css'), 'utf8');
   const indexHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
   const appJs = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8');
+  const asciiChromeJs = fs.readFileSync(path.join(ROOT, 'public/ascii-chrome.js'), 'utf8');
   const asciiTypeJs = fs.readFileSync(path.join(ROOT, 'public/ascii-type.js'), 'utf8');
   const audioGraphJs = fs.readFileSync(path.join(ROOT, 'public/audio-graph.js'), 'utf8');
   const hardwareWidgetsJs = fs.readFileSync(path.join(ROOT, 'public/hardware-widgets.js'), 'utf8');
@@ -109,6 +112,7 @@ async function runEgmGuards() {
   const mainJs = fs.readFileSync(path.join(ROOT, 'electron/main.js'), 'utf8');
   const serverIndexJs = fs.readFileSync(path.join(ROOT, 'server/index.js'), 'utf8');
   const brainJsSrc = fs.readFileSync(path.join(ROOT, 'server/brain.js'), 'utf8');
+  const stationsJsSrc = fs.readFileSync(path.join(ROOT, 'server/stations.js'), 'utf8');
   const radioEngineJs = fs.readFileSync(path.join(ROOT, 'server/radio-engine.js'), 'utf8');
   const djPersonaMd = fs.readFileSync(path.join(ROOT, 'prompts/dj-persona.md'), 'utf8');
 
@@ -171,14 +175,15 @@ async function runEgmGuards() {
   });
 
   // OPT-05: Removed legacy controls & HTML/JS DOM ID integrity + script load order
-  await test('OPT-05: #quickConsoleBtn & removed chrome absent, all app.js $() IDs exist, script order valid', () => {
+  await test('OPT-05: #quickConsoleBtn, #miniEq, #moodPadCanvas absent, all app.js $() IDs exist, script order valid', () => {
     assert.ok(!/id\s*=\s*["']quickConsoleBtn["']/.test(indexHtml), '#quickConsoleBtn must not exist in public/index.html');
     assert.ok(!/quickConsoleBtn/.test(appJs), 'quickConsoleBtn must not be referenced in public/app.js');
 
-    const removedIds = ['stopBtn', 'queueToggleBtn', 'favToggleBtn', 'activeHostBadge', 'coverMatrixDot'];
+    const removedIds = ['stopBtn', 'queueToggleBtn', 'favToggleBtn', 'activeHostBadge', 'coverMatrixDot', 'miniEq', 'moodPadCanvas'];
     for (const id of removedIds) {
       assert.ok(!new RegExp(`id\\s*=\\s*["']${id}["']`).test(indexHtml), `Legacy #${id} must not exist in public/index.html`);
     }
+    assert.ok(!/\bminiEq\b/.test(appJs), 'Removed #miniEq must not be referenced in public/app.js');
     assert.ok(!/class\s*=\s*["'][^"']*\bstatusbar\b/.test(indexHtml), 'Legacy .statusbar must not exist in public/index.html');
 
     const htmlIds = new Set([...indexHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
@@ -192,15 +197,19 @@ async function runEgmGuards() {
 
     const scripts = [...indexHtml.matchAll(/<script\s+[^>]*src="([^"]+)"/g)].map((m) => m[1]);
     const idxAudio = scripts.indexOf('/audio-graph.js');
+    const idxChrome = scripts.indexOf('/ascii-chrome.js');
     const idxWeather = scripts.indexOf('/weather-fx.js');
     const idxHw = scripts.indexOf('/hardware-widgets.js');
     const idxDirector = scripts.indexOf('/playback-director.js');
+    const idxType = scripts.indexOf('/ascii-type.js');
     const idxApp = scripts.indexOf('/app.js');
     const idxProgram = scripts.indexOf('/program-client.js');
     assert.ok(idxAudio !== -1 && idxAudio < idxApp, '/audio-graph.js must load before /app.js');
+    assert.ok(idxChrome !== -1 && idxChrome < idxApp, '/ascii-chrome.js must load before /app.js');
     assert.ok(idxWeather !== -1 && idxWeather < idxApp, '/weather-fx.js must load before /app.js');
     assert.ok(idxHw !== -1 && idxHw < idxApp, '/hardware-widgets.js must load before /app.js');
     assert.ok(idxDirector !== -1 && idxDirector < idxApp, '/playback-director.js must load before /app.js');
+    assert.ok(idxType !== -1 && idxType < idxApp, '/ascii-type.js must load before /app.js');
     assert.ok(idxProgram !== -1 && idxProgram > idxApp, '/program-client.js must load after /app.js');
   });
 
@@ -223,6 +232,7 @@ async function runEgmGuards() {
 
     const clientFiles = [
       ['public/app.js', appJs],
+      ['public/ascii-chrome.js', asciiChromeJs],
       ['public/ascii-type.js', asciiTypeJs],
       ['public/audio-graph.js', audioGraphJs],
       ['public/hardware-widgets.js', hardwareWidgetsJs],
@@ -294,8 +304,8 @@ async function runEgmGuards() {
     }
   });
 
-  // OPT-22: server/state.js persists exitOnClose & closeToTrayTipShown in an isolated temp dir
-  await test('OPT-22: server/state.js persists exitOnClose & closeToTrayTipShown cleanly in isolated temp dir', () => {
+  // OPT-22: server/state.js persists Phase 2 settings cleanly in an isolated temp dir
+  await test('OPT-22: server/state.js persists exitOnClose, fontFamily, accentColor & activeStationId cleanly', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-opt22-'));
     const stateModulePath = require.resolve(path.join(ROOT, 'server/state.js'));
     const prevDataDir = process.env.CHRISFM_DATA_DIR;
@@ -308,17 +318,29 @@ async function runEgmGuards() {
       const defaults = state1.getSettings();
       assert.strictEqual(defaults.exitOnClose, false);
       assert.strictEqual(defaults.closeToTrayTipShown, false);
+      assert.strictEqual(defaults.fontFamily, 'fusion');
+      assert.strictEqual(defaults.accentColor, 'vermilion');
+      assert.strictEqual(defaults.activeStationId, 'now');
 
       const updated = state1.updateSettings({
         exitOnClose: true,
         closeToTrayTipShown: true,
+        fontFamily: 'maple',
+        accentColor: 'cobalt',
+        activeStationId: 's3',
       });
       assert.strictEqual(updated.exitOnClose, true);
       assert.strictEqual(updated.closeToTrayTipShown, true);
+      assert.strictEqual(updated.fontFamily, 'maple');
+      assert.strictEqual(updated.accentColor, 'cobalt');
+      assert.strictEqual(updated.activeStationId, 's3');
 
       const diskRaw = JSON.parse(fs.readFileSync(path.join(tempDir, 'settings.json'), 'utf8'));
       assert.strictEqual(diskRaw.exitOnClose, true);
       assert.strictEqual(diskRaw.closeToTrayTipShown, true);
+      assert.strictEqual(diskRaw.fontFamily, 'maple');
+      assert.strictEqual(diskRaw.accentColor, 'cobalt');
+      assert.strictEqual(diskRaw.activeStationId, 's3');
 
       // Fresh reload from disk verifies persistence across restarts
       delete require.cache[stateModulePath];
@@ -326,11 +348,16 @@ async function runEgmGuards() {
       const reloaded = state2.getSettings();
       assert.strictEqual(reloaded.exitOnClose, true);
       assert.strictEqual(reloaded.closeToTrayTipShown, true);
+      assert.strictEqual(reloaded.fontFamily, 'maple');
+      assert.strictEqual(reloaded.accentColor, 'cobalt');
+      assert.strictEqual(reloaded.activeStationId, 's3');
 
-      // Partial toggle preserves closeToTrayTipShown
+      // Partial toggle preserves previous settings
       const partial = state2.updateSettings({ exitOnClose: false });
       assert.strictEqual(partial.exitOnClose, false);
       assert.strictEqual(partial.closeToTrayTipShown, true);
+      assert.strictEqual(partial.fontFamily, 'maple');
+      assert.strictEqual(partial.accentColor, 'cobalt');
     } finally {
       delete require.cache[stateModulePath];
       if (prevDataDir === undefined) delete process.env.CHRISFM_DATA_DIR;
@@ -339,12 +366,21 @@ async function runEgmGuards() {
     }
   });
 
-  // Cross-module contract: Electron IPC + ChrisAudioGraph fallback contract
-  await test('Contracts: Electron preload/main IPC parity & ChrisAudioGraph fallback API', () => {
+  // Cross-module contract: Electron IPC (3-mode + power-resume + 3:4 will-resize) & ChrisAudioGraph fallback
+  await test('Contracts: Electron preload/main IPC parity (slimbar + power-resume + 3:4 will-resize) & ChrisAudioGraph fallback', () => {
     const invokedChannels = [...preloadJs.matchAll(/ipcRenderer\.invoke\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
     const handledChannels = new Set([...mainJs.matchAll(/ipcMain\.handle\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]));
     const unhandled = invokedChannels.filter((ch) => !handledChannels.has(ch));
     assert.deepStrictEqual(unhandled, [], `Unhandled IPC channels: ${unhandled.join(', ')}`);
+
+    for (const reqCh of ['win:set-mode', 'win:get-mode', 'win:set-mini', 'win:toggle-pin', 'win:set-exit-on-close']) {
+      assert.ok(handledChannels.has(reqCh), `electron/main.js must handle ${reqCh}`);
+    }
+    assert.ok(/['"]window-mode-changed['"]/.test(mainJs) && /['"]window-mode-changed['"]/.test(preloadJs), 'window-mode-changed event must be wired in main & preload');
+    assert.ok(/['"]power-resume['"]/.test(mainJs) && /['"]power-resume['"]/.test(preloadJs), 'power-resume event must be wired in main & preload');
+    assert.ok(/powerMonitor\.on\(\s*['"]resume['"]/.test(mainJs), 'electron/main.js must hook powerMonitor resume');
+    assert.ok(/\.on\(\s*['"]will-resize['"]/.test(mainJs), 'electron/main.js must enforce 3:4 aspect ratio via will-resize');
+    assert.ok(/maximizable\s*:\s*false/.test(mainJs), 'electron/main.js BrowserWindow must disable maximize');
 
     const preloadKeys = new Set([
       'isDesktop',
@@ -446,13 +482,17 @@ async function runEgmGuards() {
     const activeMeter = asciiType.formatAsciiVoiceMeter(0.9, true, false);
     assert.ok(/^\[[|.]{10}\]$/.test(activeMeter.text), `Unexpected meter format: ${activeMeter.text}`);
     assert.ok(activeMeter.activeCount >= 1 && activeMeter.activeCount <= 10);
+    assert.strictEqual(typeof activeMeter.waveText, 'string');
+    assert.strictEqual(asciiType.DEFAULT_CJK_MS, 155);
   });
 
-  // ASCII-02: Hyperstudio HTML wiring & CSS obsidian/blueprint hygiene
-  await test('ASCII-02: /ascii-type.js loads before /app.js, --grain-opacity: 0 & zero teal tokens', () => {
+  // ASCII-02: 95/5 pure monochrome single --sig accent, zero legacy green/amber/teal & emergent ASCII chrome
+  await test('ASCII-02: 95/5 single --sig accent (vermilion/cobalt/titanium), zero legacy green/amber/teal & ascii-chrome wiring', () => {
     const scripts = [...indexHtml.matchAll(/<script\s+[^>]*src="([^"]+)"/g)].map((m) => m[1]);
+    const idxChrome = scripts.indexOf('/ascii-chrome.js');
     const idxAscii = scripts.indexOf('/ascii-type.js');
     const idxApp = scripts.indexOf('/app.js');
+    assert.ok(idxChrome !== -1 && idxChrome < idxApp, '/ascii-chrome.js must load before /app.js');
     assert.ok(idxAscii !== -1 && idxAscii < idxApp, '/ascii-type.js must load before /app.js');
 
     const cleanCss = stripCssComments(styleCss);
@@ -462,15 +502,41 @@ async function runEgmGuards() {
       assert.strictEqual(
         Number(m[1].trim()),
         0,
-        `--grain-opacity must remain 0 in Hyperstudio ASCII theme, got "${m[1].trim()}"`
+        `--grain-opacity must remain 0 in Obsidian ASCII theme, got "${m[1].trim()}"`
       );
     }
 
-    const legacyTealTokens = ['#3eb89a', '#56cfb0', '#1f8a70', '#16725c', 'rgba(62, 184, 154', 'rgba(31, 138, 112'];
+    // Unified single signal accent (--sig / --sig-rgb) with 3 selectable palettes
+    assert.ok(/--sig\s*:\s*#ff3b1d/i.test(cleanCss), 'Default vermilion --sig (#ff3b1d) must be declared in public/style.css');
+    assert.ok(/\[data-accent=["']cobalt["']\][\s\S]*?--sig\s*:\s*#3b7cff/i.test(cleanCss), 'Cobalt --sig (#3b7cff) must be declared in public/style.css');
+    assert.ok(/\[data-accent=["']titanium["']\][\s\S]*?--sig\s*:\s*#d9ba73/i.test(cleanCss), 'Titanium --sig (#d9ba73) must be declared in public/style.css');
+
+    // Zero legacy green, amber, or teal tokens anywhere in style.css
+    const legacyTokens = [
+      '--accent',
+      '--human',
+      '#98ff38',
+      '#e59a3c',
+      '#f2b765',
+      '#3eb89a',
+      '#56cfb0',
+      '#1f8a70',
+      '#16725c',
+      '152, 255, 56',
+      '229, 154, 60',
+      '242, 183, 101',
+      '62, 184, 154',
+      '31, 138, 112',
+    ];
     const lowerCss = cleanCss.toLowerCase();
-    for (const tok of legacyTealTokens) {
-      assert.ok(!lowerCss.includes(tok), `Legacy teal token "${tok}" must not appear in public/style.css`);
+    for (const tok of legacyTokens) {
+      assert.ok(!lowerCss.includes(tok), `Legacy dual-color/teal token "${tok}" must not appear in public/style.css`);
     }
+
+    // Emergent ASCII chrome engine wired cleanly in app.js
+    assert.ok(/(?:ChrisAsciiChrome|asciiChrome)\??\.init\s*\(/.test(appJs), 'public/app.js must initialize ChrisAsciiChrome');
+    assert.ok(/setBorderRectsProvider/.test(appJs), 'public/app.js must wire weatherFx.setBorderRectsProvider to ChrisAsciiChrome');
+    assert.ok(/decorateQueueTree/.test(appJs), 'public/app.js must decorate queue tree branches via ChrisAsciiChrome.decorateQueueTree');
   });
 
   // LYRICS-01: netease.parseLrc chronological parsing, multi-timestamp, credit filtering & instrumental fallback
@@ -521,118 +587,45 @@ async function runEgmGuards() {
     assert.deepStrictEqual(emptyRes.lines, []);
   });
 
-  // MOOD-QUAD-01: Dynamic per-user 4-corner quad distillation & zero personal artist hardcoding
-  await test('MOOD-QUAD-01: distill.deriveMoodQuadsFromLibrary derives distinct personalized 4-corner quads with zero hardcoded personal artists', () => {
-    const distill = require(path.join(ROOT, 'server/distill.js'));
-    const brain = require(path.join(ROOT, 'server/brain.js'));
+  // STATION-TUNER-01: 7-station 1D MechanicalFmTuner + server/stations.js contract & zero personal artist hardcoding
+  await test('STATION-TUNER-01: 7-station MechanicalFmTuner, server/stations.js parity & zero hardcoded personal artists', () => {
+    const stationsMod = require(path.join(ROOT, 'server/stations.js'));
     const hw = require(path.join(ROOT, 'public/hardware-widgets.js'));
 
-    assert.strictEqual(typeof distill.deriveMoodQuadsFromLibrary, 'function');
-    assert.ok(distill.DEFAULT_MOOD_QUADS && brain.DEFAULT_MOOD_QUADS && hw.DEFAULT_MOOD_QUADS);
+    assert.strictEqual(typeof hw.MechanicalFmTuner, 'function', 'hardware-widgets.js must export MechanicalFmTuner');
+    assert.ok(!hw.MoodXYPad, 'Legacy MoodXYPad must be retired from hardware-widgets.js');
+    assert.ok(Array.isArray(hw.DEFAULT_STATIONS) && hw.DEFAULT_STATIONS.length === 7, 'hardware-widgets.js DEFAULT_STATIONS must contain 7 stations');
+    assert.ok(Array.isArray(stationsMod.DEFAULT_STATIONS) && stationsMod.DEFAULT_STATIONS.length === 7, 'server/stations.js DEFAULT_STATIONS must contain 7 stations');
 
-    const syntheticPlaylists = [
-      { id: 1, name: '我喜欢的音乐', trackCount: 20, isLiked: true, isUserCreated: true, creatorUid: 88888 },
-      { id: 2, name: '摇滚现场', trackCount: 6, isLiked: false, isUserCreated: true, creatorUid: 88888 },
-      { id: 3, name: '动漫OP/ED', trackCount: 6, isLiked: false, isUserCreated: true, creatorUid: 88888 },
-      { id: 4, name: '深夜Lo-Fi', trackCount: 6, isLiked: false, isUserCreated: true, creatorUid: 88888 },
-      { id: 5, name: '古典钢琴', trackCount: 6, isLiked: false, isUserCreated: true, creatorUid: 88888 },
-      { id: 6, name: 'TED英语演讲', trackCount: 10, isLiked: false, isUserCreated: false, creatorUid: 99999 },
-    ];
-    const syntheticSongs = [
-      { id: 101, name: 'Faint', artist: 'Linkin Park', fromPlaylists: ['摇滚现场', '我喜欢的音乐'] },
-      { id: 102, name: 'Numb', artist: 'Linkin Park', fromPlaylists: ['摇滚现场'] },
-      { id: 103, name: 'Hysteria', artist: 'Muse', fromPlaylists: ['摇滚现场'] },
-      { id: 104, name: 'Killing in the Name', artist: 'Rage Against The Machine', fromPlaylists: ['摇滚现场'] },
+    const hwIds = hw.DEFAULT_STATIONS.map((s) => s.id);
+    const serverIds = stationsMod.DEFAULT_STATIONS.map((s) => s.id);
+    assert.deepStrictEqual(hwIds, ['now', 's1', 's2', 's3', 's4', 's5', 'fresh']);
+    assert.deepStrictEqual(serverIds, ['now', 's1', 's2', 's3', 's4', 's5', 'fresh']);
+    assert.strictEqual(stationsMod.DEFAULT_STATIONS[0].freq, '88.5');
+    assert.strictEqual(stationsMod.DEFAULT_STATIONS[6].freq, '108.0');
 
-      { id: 201, name: 'アイドル', artist: 'YOASOBI', fromPlaylists: ['动漫OP/ED', '我喜欢的音乐'] },
-      { id: 202, name: '群青', artist: 'YOASOBI', fromPlaylists: ['动漫OP/ED'] },
-      { id: 203, name: '紅蓮華', artist: 'LiSA', fromPlaylists: ['动漫OP/ED'] },
-      { id: 204, name: '残響散歌', artist: 'Aimer', fromPlaylists: ['动漫OP/ED'] },
+    // HTML & app.js wiring for 1D tuner & SSE events
+    assert.ok(/<canvas\b[^>]*\bid\s*=\s*["']tunerAsciiCanvas["']/.test(indexHtml), '#tunerAsciiCanvas must exist in public/index.html');
+    assert.ok(/new\s+window\.ChrisHardware\.MechanicalFmTuner/.test(appJs), 'public/app.js must instantiate MechanicalFmTuner');
+    assert.ok(/\/api\/stations/.test(appJs), 'public/app.js must query /api/stations');
+    assert.ok(/\/api\/radio\/tune-station/.test(appJs), 'public/app.js must post to /api/radio/tune-station');
+    assert.ok(/['"]stations-updated['"]/.test(appJs), 'public/app.js must handle SSE stations-updated');
+    assert.ok(/['"]station-tuned['"]/.test(appJs), 'public/app.js must handle SSE station-tuned');
+    assert.ok(/['"]station-drifted['"]/.test(appJs), 'public/app.js must handle SSE station-drifted');
+    assert.ok(/['"]enrichment-progress['"]/.test(appJs), 'public/app.js must handle SSE enrichment-progress');
+    assert.ok(/setStationEnergy/.test(appJs), 'public/app.js must pass station energy to weatherFx.setStationEnergy');
+    assert.ok(/triggerTrackChange/.test(appJs), 'public/app.js must trigger coverMatrix.triggerTrackChange on track swap');
+    assert.ok(!/MoodXYPad|moodCoord|moodQuads/.test(appJs), 'Legacy 2D mood pad logic must be retired from public/app.js');
 
-      { id: 301, name: 'Donuts (Outro)', artist: 'J Dilla', fromPlaylists: ['深夜Lo-Fi', '我喜欢的音乐'] },
-      { id: 302, name: 'Aruarian Dance', artist: 'Nujabes', fromPlaylists: ['深夜Lo-Fi'] },
-      { id: 303, name: 'Feather', artist: 'Nujabes', fromPlaylists: ['深夜Lo-Fi'] },
-      { id: 304, name: 'Nightrider', artist: 'Tom Misch', fromPlaylists: ['深夜Lo-Fi'] },
-
-      { id: 401, name: 'Nocturne Op.9 No.2', artist: 'Frédéric Chopin', fromPlaylists: ['古典钢琴', '我喜欢的音乐'] },
-      { id: 402, name: 'Clair de Lune', artist: 'Claude Debussy', fromPlaylists: ['古典钢琴'] },
-      { id: 403, name: 'Gymnopédie No.1', artist: 'Erik Satie', fromPlaylists: ['古典钢琴'] },
-      { id: 404, name: 'Ballade No.1', artist: 'Frédéric Chopin', fromPlaylists: ['古典钢琴'] },
-
-      { id: 501, name: 'How Great Leaders Inspire', artist: 'TED Speaker', fromPlaylists: ['TED英语演讲'] },
-    ];
-
-    const quads = distill.deriveMoodQuadsFromLibrary({
-      playlists: syntheticPlaylists,
-      songs: syntheticSongs,
-      user: { uid: 88888 },
-    });
-
-    assert.strictEqual(quads.personalized, true, 'Synthetic library must yield personalized mood quads');
-    const keys = ['tl', 'tr', 'bl', 'br'];
-    const expectedQuadrants = { tl: 'surge', tr: 'drive', bl: 'tipsy', br: 'zen' };
-    const seenLabels = new Set();
-    const seenPrimaryPlaylists = new Set();
-
-    for (const k of keys) {
-      const q = quads[k];
-      assert.ok(q, `Missing quad ${k}`);
-      assert.strictEqual(q.key, k);
-      assert.strictEqual(q.quadrant, expectedQuadrants[k]);
-      assert.ok(typeof q.label === 'string' && q.label.trim().length > 0, `${k} label must be non-empty`);
-      assert.ok(typeof q.title === 'string' && q.title.trim().length > 0, `${k} title must be non-empty`);
-      assert.ok(typeof q.hint === 'string' && q.hint.trim().length > 0, `${k} hint must be non-empty`);
-      assert.ok(Array.isArray(q.playlists) && q.playlists.length >= 1, `${k} must map to a playlist`);
-      assert.ok(Array.isArray(q.artists) && q.artists.length >= 2, `${k} must derive real artists`);
-      assert.ok(!q.playlists.includes('我喜欢的音乐'), `${k} must not assign Liked Songs as a corner playlist`);
-      assert.ok(!q.playlists.includes('TED英语演讲'), `${k} must skip non-music podcast playlists`);
-      seenLabels.add(q.label);
-      seenPrimaryPlaylists.add(q.playlists[0]);
-    }
-
-    assert.strictEqual(seenLabels.size, 4, `Expected 4 distinct corner labels, got: ${[...seenLabels].join(', ')}`);
-    assert.strictEqual(seenPrimaryPlaylists.size, 4, 'All 4 corners must map to distinct primary playlists');
-
-    assert.strictEqual(quads.tl.playlists[0], '摇滚现场');
-    assert.ok(quads.tl.artists.includes('Linkin Park'));
-    assert.strictEqual(quads.tr.playlists[0], '动漫OP/ED');
-    assert.ok(quads.tr.artists.includes('YOASOBI'));
-    assert.strictEqual(quads.bl.playlists[0], '深夜Lo-Fi');
-    assert.ok(quads.bl.artists.includes('Nujabes'));
-    assert.strictEqual(quads.br.playlists[0], '古典钢琴');
-    assert.ok(quads.br.artists.includes('Frédéric Chopin'));
-
-    // Backend brain.describeMoodCoord & client hw.describeMoodCoordClient parity with dynamic quads
-    const cornerCoords = [
-      [-0.8, 0.8, 'tl'],
-      [0.8, 0.8, 'tr'],
-      [-0.8, -0.8, 'bl'],
-      [0.8, -0.8, 'br'],
-    ];
-    for (const [x, y, pos] of cornerCoords) {
-      const serverMood = brain.describeMoodCoord(x, y, quads);
-      const clientMood = hw.describeMoodCoordClient(x, y, quads);
-      assert.strictEqual(serverMood.label, quads[pos].label);
-      assert.strictEqual(clientMood.label, quads[pos].label);
-      assert.strictEqual(serverMood.title, quads[pos].title);
-      assert.strictEqual(clientMood.title, quads[pos].title);
-      assert.strictEqual(serverMood.hint, quads[pos].hint);
-      assert.strictEqual(clientMood.hint, quads[pos].hint);
-    }
-
-    // Empty library degrades to universal non-personalized defaults
-    const emptyQuads = distill.deriveMoodQuadsFromLibrary({ playlists: [], songs: [] });
-    assert.strictEqual(emptyQuads.personalized, false);
-
-    // Zero hardcoded personal artist names across public source files
+    // Zero hardcoded personal artist names across public & server source files
     const personalArtistRe = /落日飞车|deca joins|Drewkey5000|草东|Ruben Wan/i;
     const personalFullRe = /落日飞车|deca joins|Drewkey5000|草东|Ruben Wan|小酌|大酌/i;
-    const brainJs = fs.readFileSync(path.join(ROOT, 'server/brain.js'), 'utf8');
     const distillJs = fs.readFileSync(path.join(ROOT, 'server/distill.js'), 'utf8');
 
     for (const [name, src] of [
-      ['server/brain.js', brainJs],
+      ['server/brain.js', brainJsSrc],
       ['server/distill.js', distillJs],
+      ['server/stations.js', stationsJsSrc],
       ['public/hardware-widgets.js', hardwareWidgetsJs],
       ['public/app.js', appJs],
     ]) {
@@ -640,26 +633,26 @@ async function runEgmGuards() {
     }
 
     for (const [name, src] of [
-      ['server/brain.js', brainJs],
+      ['server/brain.js', brainJsSrc],
+      ['server/stations.js', stationsJsSrc],
       ['public/hardware-widgets.js', hardwareWidgetsJs],
       ['public/app.js', appJs],
-      ['distill.DEFAULT_MOOD_QUADS', JSON.stringify(distill.DEFAULT_MOOD_QUADS)],
+      ['stations.DEFAULT_STATIONS', JSON.stringify(stationsMod.DEFAULT_STATIONS)],
     ]) {
       assert.ok(!personalFullRe.test(src), `Hardcoded personal artist/playlist leaked in ${name}`);
     }
   });
 
-  // OBSIDIAN-01: Dark-only Obsidian cleanup, Maple Mono CN, weather/lyrics DOM & Electron #0e0e0e bg
-  await test('OBSIDIAN-01: Dark-only Obsidian CSS, Maple Mono CN, #fullWeatherCanvas & #heroLyricsList, Electron #0e0e0e backgroundColor', () => {
+  // OBSIDIAN-01: Dark-only Obsidian cleanup, 3 bundled fonts, weather/lyrics DOM & Electron #0e0e0e bg
+  await test('OBSIDIAN-01: Dark-only Obsidian CSS, 3 bundled font families, #fullWeatherCanvas & #heroLyricsList, Electron #0e0e0e bg', () => {
     const cleanCss = stripCssComments(styleCss);
     assert.ok(
       !/\[data-theme\s*=\s*["']light["']\]/i.test(cleanCss),
       '[data-theme="light"] must be completely removed from public/style.css'
     );
-    assert.ok(
-      cleanCss.includes('Maple Mono CN'),
-      'Maple Mono CN must be configured in public/style.css'
-    );
+    assert.ok(cleanCss.includes('Fusion Pixel 12px'), 'Fusion Pixel 12px must be configured in public/style.css');
+    assert.ok(cleanCss.includes('GNU Unifont'), 'GNU Unifont must be configured in public/style.css');
+    assert.ok(cleanCss.includes('Maple Mono CN'), 'Maple Mono CN must be configured in public/style.css');
     assert.ok(
       /<canvas\b[^>]*\bid\s*=\s*["']fullWeatherCanvas["']/.test(indexHtml),
       '#fullWeatherCanvas <canvas> must exist in public/index.html'
@@ -681,11 +674,10 @@ async function runEgmGuards() {
     assert.ok(!/win:set-theme/.test(mainJs) && !/win:set-theme/.test(preloadJs), 'Dead win:set-theme IPC must be removed');
   });
 
-  // MINI-LAYOUT-01: Scoped mobile .keybank-b & compact 540px Mini mode parity
-  await test('MINI-LAYOUT-01: mobile .keybank-b stays scoped & compact 540px Mini mode collapses 01/02 cleanly', () => {
+  // MINI-SLIMBAR-01: Scoped mobile .keybank-b, compact 540×300 Mini mode & 540×38 Slimbar mode + canvas suspension
+  await test('MINI-SLIMBAR-01: Scoped mobile .keybank-b, 540×300 Mini & 540×38 Slimbar layout + 0% CPU canvas suspension', () => {
     const cleanCss = stripCssComments(styleCss);
 
-    // Must never contain an unscoped `body:not(.is-desktop) .keybank-b` rule that collides with other decks
     assert.ok(
       !/body:not\(\.is-desktop\)\s+\.keybank-b\b/.test(cleanCss),
       'Unscoped `body:not(.is-desktop) .keybank-b` rule must not exist (must be scoped to `.transport-deck .keybank-b`)'
@@ -711,7 +703,7 @@ async function runEgmGuards() {
       'Expected scoped `body:not(.is-desktop) .transport-deck .keybank-b` rule inside @media (max-width: 580px)'
     );
 
-    // Compact 540px Mini mode collapses 01/02 bays while keeping topbar, deck, queue, on-air, dock
+    // Compact 540px Mini mode collapses 01/02 bays
     assert.ok(
       /body\.is-mini\s+\.clock-window\s*\{[^}]*display\s*:\s*none/i.test(cleanCss) ||
         /body\.is-mini\s+#seamHero\b[\s\S]*?display\s*:\s*none/i.test(cleanCss),
@@ -721,11 +713,26 @@ async function runEgmGuards() {
     assert.ok(/\bMINI_WIDTH\s*=\s*540\b/.test(mainJs), 'electron/main.js MINI_WIDTH must be 540');
     const miniHMatch = /\bMINI_HEIGHT\s*=\s*(\d+)/.exec(mainJs);
     assert.ok(miniHMatch && Number(miniHMatch[1]) >= 280 && Number(miniHMatch[1]) <= 320, 'electron/main.js MINI_HEIGHT must be in [280, 320]');
+
+    // Top-docked 540×38 Slimbar mode
+    assert.ok(/\bSLIMBAR_HEIGHT\s*=\s*38\b/.test(mainJs), 'electron/main.js SLIMBAR_HEIGHT must be 38');
+    assert.ok(/\bSLIMBAR_DEFAULT_WIDTH\s*=\s*540\b/.test(mainJs), 'electron/main.js SLIMBAR_DEFAULT_WIDTH must be 540');
+    assert.ok(/\bid\s*=\s*["']slimbarShell["']/.test(indexHtml), '#slimbarShell must exist in public/index.html');
+    assert.ok(/\bid\s*=\s*["']slimbarModeBtn["']/.test(indexHtml), '#slimbarModeBtn must exist in public/index.html');
+    assert.ok(/body\.is-slimbar\s+\.slimbar-shell\b[\s\S]*?height\s*:\s*38px/i.test(cleanCss), 'body.is-slimbar .slimbar-shell must enforce 38px height');
+    assert.ok(/body\.is-slimbar\s+\.slimbar-shell\b[\s\S]*?-webkit-app-region\s*:\s*drag/i.test(cleanCss), 'body.is-slimbar .slimbar-shell must set -webkit-app-region: drag');
+    assert.ok(/\.slimbar-controls\b[\s\S]*?-webkit-app-region\s*:\s*no-drag/i.test(cleanCss), 'Slimbar interactive controls must set -webkit-app-region: no-drag');
+    assert.ok(/body\.is-slimbar\s+#fullWeatherCanvas\b[\s\S]*?display\s*:\s*none/i.test(cleanCss), 'body.is-slimbar must hide #fullWeatherCanvas');
+    assert.ok(/body\.is-slimbar\s+#asciiShell\b[\s\S]*?display\s*:\s*none/i.test(cleanCss), 'body.is-slimbar must hide main #asciiShell');
+
+    // Canvas suspension when hidden or in slimbar mode (0% background CPU)
+    assert.ok(/coverMatrix\?\.setSuspended(?:\?\.)?\s*\(/.test(appJs), 'public/app.js must call coverMatrix.setSuspended(...)');
+    assert.ok(/weatherFx\?\.setSuspended(?:\?\.)?\s*\(/.test(appJs), 'public/app.js must call weatherFx.setSuspended(...)');
+    assert.ok(/fmTuner\?\.setSuspended(?:\?\.)?\s*\(/.test(appJs), 'public/app.js must call fmTuner.setSuspended(...)');
   });
 
-  // OBSIDIAN-POLISH-01: Field-Fusion canvas layering, borderless #playPauseBtn, pure (+) mood cursor & restrained .mood-quad.active
-  await test('OBSIDIAN-POLISH-01: Field-Fusion canvas behind .chassis-content, borderless #playPauseBtn, pure (+) mood cursor & restrained .mood-quad.active', () => {
-    // 1. Verify #fullWeatherCanvas (.full-weather-canvas, z-index: 1) sits strictly behind .chassis-content (z-index: 2)
+  // OBSIDIAN-POLISH-01: Emergent ASCII chrome layering, transparent .a-band-inner, borderless #playPauseBtn
+  await test('OBSIDIAN-POLISH-01: Emergent ASCII chrome over #fullWeatherCanvas (z 1 < 2), transparent .a-band-inner, borderless #playPauseBtn', () => {
     assert.ok(
       /<canvas\b[^>]*\bid\s*=\s*["']fullWeatherCanvas["'][^>]*\bclass\s*=\s*["'][^"']*\bfull-weather-canvas\b/.test(indexHtml),
       '#fullWeatherCanvas must carry class .full-weather-canvas in public/index.html'
@@ -756,28 +763,21 @@ async function runEgmGuards() {
     assert.strictEqual(contentZ, 2, `Expected .chassis-content z-index: 2, got ${contentZ}`);
     assert.ok(weatherZ < contentZ, 'Ambient Field-Fusion canvas must layer strictly behind .chassis-content');
 
-    // 2. Verify .mood-quad.active does NOT use solid white background
-    const activeQuadDecls = collectDecls(/^\.mood-quad\.(?:active|is-active)$/);
-    assert.ok(activeQuadDecls.length > 0, 'Expected .mood-quad.active rule in public/style.css');
-    assert.ok(
-      !/\bbackground(?:-color)?\s*:\s*(?:var\(--text\)|#f3f3f3|#fff(?:fff)?|white)\b/i.test(activeQuadDecls),
-      `.mood-quad.active must not use solid white background, got: ${activeQuadDecls}`
-    );
+    // .a-band-inner must stay transparent (no solid overlay scrim) with text-shadow for legibility
+    const bandInnerDecls = collectDecls(/^\.a-band-inner$/);
+    assert.ok(/\bbackground\s*:\s*transparent\b/i.test(bandInnerDecls), '.a-band-inner must remain background: transparent so weather canvas shows through');
+    assert.ok(/\btext-shadow\s*:/i.test(bandInnerDecls), '.a-band-inner must provide subtle text-shadow over the weather canvas');
 
-    // 3. Verify #playPauseBtn (.t-key.is-primary) is borderless & transparent at rest
+    // #playPauseBtn (.t-key.is-primary) is borderless & transparent at rest
     const primaryKeyDecls = collectDecls(/\.t-key\.is-primary$/);
     assert.ok(/\bborder(?:-color)?\s*:\s*(?:none|transparent)\b/i.test(primaryKeyDecls), '.t-key.is-primary must be borderless/transparent at rest');
     assert.ok(/\bbackground\s*:\s*transparent\b/i.test(primaryKeyDecls), '.t-key.is-primary must have transparent background at rest');
 
-    // 4. Verify MoodXYPad renders pure (+) glyph without outer box strokeRect/fillRect
-    const moodPadSection = hardwareWidgetsJs.slice(hardwareWidgetsJs.indexOf('class MoodXYPad'));
-    assert.ok(moodPadSection.includes("ctx.fillText('(+)'"), 'MoodXYPad must draw pure (+) cursor glyph');
-    assert.ok(!/ctx\.(?:strokeRect|fillRect)\s*\(/.test(moodPadSection), 'MoodXYPad must not draw an outer rectangle around (+)');
-
-    // 5. Verify clock bay & legacy style switcher controls are removed from index.html, and .bracket-btn::after is never blanked
+    // Legacy controls absent & .bracket-btn::after closing bracket intact
     assert.ok(!/id\s*=\s*["']clockAsciiDisplay["']/.test(indexHtml), 'Removed #clockAsciiDisplay must not exist');
     assert.ok(!/id\s*=\s*["']coverStyleSelect["']/.test(indexHtml), 'Removed #coverStyleSelect must not exist');
     assert.ok(!/id\s*=\s*["']heroCenterBar["']/.test(indexHtml), 'Removed #heroCenterBar must not exist');
+    assert.ok(!/id\s*=\s*["']miniEq["']/.test(indexHtml), 'Removed #miniEq must not exist');
     assert.ok(
       !/\.bracket-btn::after\s*\{[^}]*content\s*:\s*["']["']/i.test(cleanCss),
       'Mobile/responsive CSS must NEVER overwrite .bracket-btn::after closing "]" bracket with empty content'
@@ -879,35 +879,52 @@ async function runEgmGuards() {
     assert.ok(!/recentPlays\.slice\(\s*-/.test(radioEngineJs), 'G6 violation: recentPlays.slice(-N) found in server/radio-engine.js');
   });
 
-  // FONT-BUNDLE-01: Bundled Maple Mono CN Regular(400) & Medium(500) WOFF2, OFL license, @font-face & canvas redraw on fonts.ready
-  await test('FONT-BUNDLE-01: Bundled Maple Mono CN 400/500 WOFF2, OFL license, @font-face & canvas font-ready redraw', () => {
+  // FONT-BUNDLE-01: All 3 bundled font families (4 WOFF2 files), SIL OFL licenses, @font-face, pixel smoothing & fonts.ready redraw
+  await test('FONT-BUNDLE-01: All 3 bundled fonts (Fusion Pixel, GNU Unifont, Maple Mono CN) WOFF2, OFL licenses, @font-face & fonts.ready redraw', () => {
     const fontsDir = path.join(ROOT, 'public', 'fonts');
     const fontFiles = [
-      { file: 'MapleMono-CN-Regular.woff2', weight: '400' },
-      { file: 'MapleMono-CN-Medium.woff2', weight: '500' },
+      { family: 'Fusion Pixel 12px', file: 'fusion-pixel-12px-monospaced-zh_hans.otf.woff2', weight: '400' },
+      { family: 'GNU Unifont', file: 'unifont-18.0.02.woff2', weight: '400' },
+      { family: 'Maple Mono CN', file: 'MapleMono-CN-Regular.woff2', weight: '400' },
+      { family: 'Maple Mono CN', file: 'MapleMono-CN-Medium.woff2', weight: '500' },
     ];
-    for (const { file, weight } of fontFiles) {
+    for (const { family, file, weight } of fontFiles) {
       const fullPath = path.join(fontsDir, file);
       assert.ok(fs.existsSync(fullPath), `Missing bundled font file: public/fonts/${file}`);
       const buf = fs.readFileSync(fullPath);
       assert.ok(buf.length > 100000, `Bundled font ${file} looks unexpectedly small (${buf.length} bytes)`);
       assert.strictEqual(buf.slice(0, 4).toString('ascii'), 'wOF2', `${file} must have valid WOFF2 magic header`);
+      const escapedFile = file.replace(/\./g, '\\.');
       const faceRe = new RegExp(
-        `@font-face\\s*\\{[^}]*font-family\\s*:\\s*["']Maple Mono CN["'][^}]*url\\(["']\\/fonts\\/${file.replace('.', '\\.')}["']\\)\\s*format\\(["']woff2["']\\)[^}]*font-weight\\s*:\\s*${weight}[^}]*font-style\\s*:\\s*normal[^}]*font-display\\s*:\\s*swap`,
+        `@font-face\\s*\\{[^}]*font-family\\s*:\\s*["']${family}["'][^}]*url\\(["']\\/fonts\\/${escapedFile}["']\\)\\s*format\\(["']woff2["']\\)[^}]*font-weight\\s*:\\s*${weight}[^}]*font-style\\s*:\\s*normal[^}]*font-display\\s*:\\s*swap`,
         'i'
       );
-      assert.ok(faceRe.test(styleCss), `public/style.css must declare @font-face for Maple Mono CN weight ${weight} (${file})`);
+      assert.ok(faceRe.test(styleCss), `public/style.css must declare @font-face for ${family} weight ${weight} (${file})`);
     }
 
-    const oflPath = path.join(fontsDir, 'OFL.txt');
-    assert.ok(fs.existsSync(oflPath), 'Missing SIL OFL 1.1 license at public/fonts/OFL.txt');
-    const oflText = fs.readFileSync(oflPath, 'utf8');
-    assert.ok(/SIL OPEN FONT LICENSE Version 1\.1/i.test(oflText), 'public/fonts/OFL.txt must contain SIL Open Font License 1.1');
+    // Default preload points to Fusion Pixel 12px
+    assert.ok(
+      /rel\s*=\s*["']preload["'][^>]*href\s*=\s*["']\/fonts\/fusion-pixel-12px-monospaced-zh_hans\.otf\.woff2["']/i.test(indexHtml),
+      'public/index.html must preload the default Fusion Pixel 12px font'
+    );
 
+    // Pixel rendering smoothing under fusion/unifont
+    assert.ok(/-webkit-font-smoothing\s*:\s*none/i.test(styleCss), 'public/style.css must apply crisp pixel font smoothing for fusion/unifont');
+
+    // Both SIL OFL 1.1 license files present
+    for (const licenseFile of ['OFL.txt', 'OFL-FusionPixel.txt']) {
+      const licPath = path.join(fontsDir, licenseFile);
+      assert.ok(fs.existsSync(licPath), `Missing SIL OFL 1.1 license at public/fonts/${licenseFile}`);
+      const licText = fs.readFileSync(licPath, 'utf8');
+      assert.ok(/SIL OPEN FONT LICENSE Version 1\.1/i.test(licText), `public/fonts/${licenseFile} must contain SIL Open Font License 1.1`);
+    }
+
+    // document.fonts.ready redraws all canvases & ASCII chrome
     assert.ok(/document\.fonts\.ready/.test(appJs), 'public/app.js must redraw text canvases after document.fonts.ready');
+    assert.ok(/asciiChrome\??\.refresh\s*\(/.test(appJs), 'public/app.js must refresh asciiChrome on font ready');
     assert.ok(/coverMatrix\?\.redraw/.test(appJs), 'public/app.js must invalidate & redraw coverMatrix on font ready');
     assert.ok(/waveformScrubber\?\.render/.test(appJs), 'public/app.js must redraw waveformScrubber on font ready');
-    assert.ok(/moodPad\?\.renderOnce/.test(appJs), 'public/app.js must redraw moodPad on font ready');
+    assert.ok(/fmTuner\?\.redraw/.test(appJs), 'public/app.js must redraw fmTuner on font ready');
     assert.ok(/weatherFx\?\.redraw/.test(appJs), 'public/app.js must redraw weatherFx on font ready');
 
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -915,6 +932,95 @@ async function runEgmGuards() {
       Array.isArray(pkg.build?.files) && pkg.build.files.includes('public/**/*'),
       'package.json build.files must include public/**/* so bundled fonts ship in Windows builds'
     );
+  });
+
+  // PHASE3-UI-01: Sleep timer 7-point anti-revival lock, power-resume, countdown chip,
+  // talkFrequency/memory/blocklist settings, playlist takeover exit & <25s skip feedback
+  await test('PHASE3-UI-01: Sleep timer 7-point locks, onPowerResume, settings (talkFrequency/memory/blocklist), playlist exit & <25s skip feedback', () => {
+    // 1. Sleep timer countdown chip & cancel DOM + slimbar sleep chip
+    for (const id of [
+      'sleepTimerChip',
+      'sleepTimerChipText',
+      'sleepTimerCancelBtn',
+      'slimbarSleepChip',
+      'playlistSessionBar',
+      'playlistSessionLabel',
+      'playlistExitBtn',
+      'talkFrequencySelector',
+      'memoryList',
+      'memoryCountBadge',
+      'clearMemoryBtn',
+      'blocklistList',
+      'blocklistCountBadge',
+    ]) {
+      assert.ok(new RegExp(`id\\s*=\\s*["']${id}["']`).test(indexHtml), `Expected Phase 3 DOM #${id} in public/index.html`);
+    }
+
+    // 2. 04 QUEUE rule right label must not duplicate the track count
+    assert.ok(
+      !/id="queueSectionRule"[^>]*data-right="0 首"/.test(indexHtml),
+      '#queueSectionRule must not duplicate track count in index.html'
+    );
+
+    // 3. 7-point sleepStopped anti-revival lock checks
+    const triggerBody = extractFnBody(appJs, 'triggerSleepStop');
+    assert.ok(/appState\.sleepStopped\s*=\s*true/.test(triggerBody), 'Lock 1: triggerSleepStop must set appState.sleepStopped = true');
+    assert.ok(/playSeq\s*\+=\s*1/.test(triggerBody), 'Lock 1: triggerSleepStop must increment playSeq');
+    assert.ok(/rampMusicFade\(\s*0\s*,\s*4\.5\s*\)/.test(triggerBody), 'Lock 2: triggerSleepStop must ramp music fade to 0 over 4.5s');
+    assert.ok(/stopped\s*:\s*true/.test(triggerBody), 'Lock 2: triggerSleepStop must notify server { stopped: true }');
+
+    const restoreBody = extractFnBody(appJs, 'restoreMusicSmooth');
+    assert.ok(/if\s*\(\s*appState\.sleepStopped\s*\)\s*return/.test(restoreBody), 'Lock 3: restoreMusicSmooth must guard appState.sleepStopped');
+
+    const refillBody = extractFnBody(appJs, 'maybeRefillQueue');
+    assert.ok(/if\s*\(\s*appState\.sleepStopped\s*\)\s*return/.test(refillBody), 'Lock 4: maybeRefillQueue must guard appState.sleepStopped');
+
+    const endedBody = extractFnBody(appJs, 'handleTrackEnded');
+    assert.ok(/if\s*\(\s*appState\.sleepStopped\s*\)\s*return/.test(endedBody), 'Lock 5: handleTrackEnded must guard appState.sleepStopped');
+    assert.ok(/songsLeft/.test(endedBody) && /triggerSleepStop/.test(endedBody), 'Lock 5: handleTrackEnded must decrement songsLeft & trigger sleep stop');
+
+    const playTrackBody = extractFnBody(appJs, 'playTrackAt');
+    assert.ok(/if\s*\(\s*appState\.sleepStopped\s*\)\s*return/.test(playTrackBody), 'Lock 5: playTrackAt must guard appState.sleepStopped');
+
+    const nextManualBody = extractFnBody(appJs, 'advanceNextManual');
+    assert.ok(/appState\.sleepStopped/.test(nextManualBody), 'Lock 6: advanceNextManual must guard appState.sleepStopped');
+    assert.ok(/reportEarlySkipFeedback/.test(nextManualBody), 'advanceNextManual must report <25s early skip feedback');
+
+    const playDjBody = extractFnBody(appJs, 'playDjParts');
+    assert.ok(/if\s*\(\s*appState\.sleepStopped\s*\)\s*return/.test(playDjBody), 'Lock 6: playDjParts must guard appState.sleepStopped');
+
+    const connectBody = extractFnBody(appJs, 'connectEvents');
+    assert.ok(/['"]hourly-check['"][\s\S]*?if\s*\(\s*appState\.sleepStopped\s*\)\s*return/.test(connectBody), 'Lock 6: hourly-check SSE must guard appState.sleepStopped');
+    assert.ok(/['"]sleep-timer-updated['"]/.test(connectBody), 'SSE sleep-timer-updated must be wired');
+    assert.ok(/['"]blocklist-updated['"]/.test(connectBody), 'SSE blocklist-updated must be wired');
+    assert.ok(/['"]playlist-session-started['"][\s\S]*?data\.playlistSession/.test(connectBody), 'SSE playlist-session-started must unwrap data.playlistSession');
+    assert.ok(/['"]playlist-session-ended['"]/.test(connectBody), 'SSE playlist-session-ended must be wired');
+
+    const unlockBody = extractFnBody(appJs, 'armAutoplayUnlock');
+    assert.ok(/if\s*\(\s*appState\.sleepStopped\s*\)/.test(unlockBody), 'armAutoplayUnlock unlockHandler must guard appState.sleepStopped');
+
+    const pruneBody = extractFnBody(appJs, 'pruneBlockedFromQueue');
+    assert.ok(/nextAfterCurIdx/.test(pruneBody), 'pruneBlockedFromQueue must preserve next unblocked track index after pruning earlier blocked items');
+
+    assert.ok(/['"]slot-handover['"][\s\S]*?isSleepStopped/.test(programClientJs), 'Lock 6: program-client.js slot-handover SSE must guard app.isSleepStopped()');
+
+    // Deadline check via Date.now() >= deadlineTs + onPowerResume + visibilitychange
+    const deadlineBody = extractFnBody(appJs, 'checkSleepTimerDeadline');
+    assert.ok(/Date\.now\(\)\s*>=\s*Number\(st\.deadlineTs\)|now\s*>=\s*Number\(st\.deadlineTs\)/.test(deadlineBody), 'checkSleepTimerDeadline must evaluate Date.now() >= deadlineTs');
+    const desktopBridgeBody = extractFnBody(appJs, 'initDesktopBridge');
+    assert.ok(/onPowerResume[\s\S]*?checkSleepTimerDeadline\s*\(/.test(desktopBridgeBody), 'initDesktopBridge onPowerResume must immediately evaluate checkSleepTimerDeadline()');
+
+    // 4. Phase 3 endpoints wired cleanly
+    assert.ok(/\/api\/radio\/sleep-timer/.test(appJs), 'public/app.js must sync /api/radio/sleep-timer');
+    assert.ok(/\/api\/radio\/skip-feedback/.test(appJs), 'public/app.js must fire /api/radio/skip-feedback');
+    assert.ok(/\/api\/playlist\/exit/.test(appJs), 'public/app.js must call /api/playlist/exit');
+    assert.ok(/\/api\/memory/.test(appJs), 'public/app.js must fetch & manage /api/memory');
+    assert.ok(/\/api\/blocklist\/track\//.test(appJs), 'public/app.js must unban tracks via /api/blocklist/track/:id');
+    assert.ok(/\/api\/blocklist\/artist\//.test(appJs), 'public/app.js must unban artists via /api/blocklist/artist/:name');
+
+    // 5. <25s early-skip guard
+    const skipBody = extractFnBody(appJs, 'reportEarlySkipFeedback');
+    assert.ok(/sec\s*>=\s*25|elapsedSec\s*>=\s*25/.test(skipBody), 'reportEarlySkipFeedback must strictly require elapsedSec > 0 && elapsedSec < 25');
   });
 
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);

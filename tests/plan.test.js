@@ -206,31 +206,29 @@ async function run() {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  // P7: auto-drift adjacent ring, <=0.45 step size, 23:00-07:00 avoids tl, 20m manual courtesy & feature freeze
-  await test('P7: auto-drift moves along adjacent ring only, caps displacement <=0.45, avoids tl at night & yields to user/feature', () => {
+  // P7: 1D linear auto-drift across s1..s5, max +/-1 step, 23:00-07:00 avoids s5, 20m/3-track manual courtesy & feature freeze
+  await test('P7: 1D auto-drift steps +/-1 across s1..s5, avoids s5 at night & yields to user/feature', () => {
     const dayNow = new Date(2026, 11, 8, 15, 0, 0).getTime();
     const nightNow = new Date(2026, 11, 8, 23, 30, 0).getTime();
 
-    // Adjacent constraint: from bl, only br or tl are adjacent (NEVER diagonal tr)
-    const adjDay = autoDrift.getAdjacentQuads('bl', { avoidSurge: false });
-    assert.strictEqual(adjDay.includes('tr'), false, 'bl must never jump diagonally to tr');
-    assert.strictEqual(adjDay.includes('br'), true);
+    // Adjacent 1D constraint: from s2, only s1 or s3 are adjacent (NEVER jump to s4/s5)
+    const adjDay = autoDrift.getAdjacentStations('s2', { avoidHighEnergy: false });
+    assert.deepStrictEqual(adjDay, ['s1', 's3']);
 
-    // Late night 23:00-07:00 excludes tl
+    // Late night 23:00-07:00 excludes s5
     assert.strictEqual(autoDrift.isLateNightHour(new Date(2026, 11, 8, 23, 0, 0)), true);
     assert.strictEqual(autoDrift.isLateNightHour(new Date(2026, 11, 8, 3, 0, 0)), true);
     assert.strictEqual(autoDrift.isLateNightHour(new Date(2026, 11, 8, 14, 0, 0)), false);
-    const adjNight = autoDrift.getAdjacentQuads('bl', { avoidSurge: true });
-    assert.strictEqual(adjNight.includes('tl'), false, 'Late night must exclude tl surge');
+    const adjNight = autoDrift.getAdjacentStations('s4', { avoidHighEnergy: true });
+    assert.strictEqual(adjNight.includes('s5'), false, 'Late night must exclude high-energy s5');
 
-    // Step through songs from bl -> reaches adjacent quad smoothly with displacement <= 0.45
+    // Step through songs from s4 at night -> steps smoothly +/-1 and never enters s5
     const tracker = autoDrift.createDriftTracker();
-    let coord = { x: -0.62, y: -0.36 };
+    let stationId = 's4';
     let steps = 0;
-    let reachedTarget = false;
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 10; i++) {
       const r = tracker.step({
-        coord,
+        stationId,
         enabled: true,
         featureActive: false,
         lastManualTuneAt: 0,
@@ -239,21 +237,16 @@ async function run() {
       });
       if (r.drifted) {
         steps++;
-        assert.ok(r.displacement <= 0.45, `Step displacement ${r.displacement} exceeded 0.45`);
-        assert.notStrictEqual(r.targetQuad, 'tl', 'Late night target must never be tl');
-        assert.notStrictEqual(r.targetQuad, 'tr', 'From bl must never target diagonal tr');
-        coord = r.coord;
-        if (autoDrift.getQuadForCoord(coord.x, coord.y) === r.targetQuad) {
-          reachedTarget = true;
-          break;
-        }
+        assert.strictEqual(Math.abs(r.stepDelta), 1, `Step delta ${r.stepDelta} must be +/-1`);
+        assert.notStrictEqual(r.stationId, 's5', 'Late night target must never be s5');
+        stationId = r.stationId;
       }
     }
-    assert.ok(reachedTarget && steps >= 2 && steps <= 5, `Expected smooth 2-5 step crossing, got steps=${steps}, reached=${reachedTarget}`);
+    assert.ok(steps >= 2, `Expected multiple smooth 1D steps, got ${steps}`);
 
     // Manual courtesy (<20 min) freezes drift
     const manualRes = autoDrift.stepDrift({
-      coord: { x: -0.5, y: -0.5 },
+      stationId: 's3',
       enabled: true,
       featureActive: false,
       lastManualTuneAt: dayNow - 5 * 60 * 1000,
@@ -264,7 +257,7 @@ async function run() {
 
     // Active feature freezes drift
     const featRes = autoDrift.stepDrift({
-      coord: { x: -0.5, y: -0.5 },
+      stationId: 's3',
       enabled: true,
       featureActive: true,
       lastManualTuneAt: 0,
