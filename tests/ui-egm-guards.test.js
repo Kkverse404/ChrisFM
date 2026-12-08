@@ -879,6 +879,44 @@ async function runEgmGuards() {
     assert.ok(!/recentPlays\.slice\(\s*-/.test(radioEngineJs), 'G6 violation: recentPlays.slice(-N) found in server/radio-engine.js');
   });
 
+  // FONT-BUNDLE-01: Bundled Maple Mono CN Regular(400) & Medium(500) WOFF2, OFL license, @font-face & canvas redraw on fonts.ready
+  await test('FONT-BUNDLE-01: Bundled Maple Mono CN 400/500 WOFF2, OFL license, @font-face & canvas font-ready redraw', () => {
+    const fontsDir = path.join(ROOT, 'public', 'fonts');
+    const fontFiles = [
+      { file: 'MapleMono-CN-Regular.woff2', weight: '400' },
+      { file: 'MapleMono-CN-Medium.woff2', weight: '500' },
+    ];
+    for (const { file, weight } of fontFiles) {
+      const fullPath = path.join(fontsDir, file);
+      assert.ok(fs.existsSync(fullPath), `Missing bundled font file: public/fonts/${file}`);
+      const buf = fs.readFileSync(fullPath);
+      assert.ok(buf.length > 100000, `Bundled font ${file} looks unexpectedly small (${buf.length} bytes)`);
+      assert.strictEqual(buf.slice(0, 4).toString('ascii'), 'wOF2', `${file} must have valid WOFF2 magic header`);
+      const faceRe = new RegExp(
+        `@font-face\\s*\\{[^}]*font-family\\s*:\\s*["']Maple Mono CN["'][^}]*url\\(["']\\/fonts\\/${file.replace('.', '\\.')}["']\\)\\s*format\\(["']woff2["']\\)[^}]*font-weight\\s*:\\s*${weight}[^}]*font-style\\s*:\\s*normal[^}]*font-display\\s*:\\s*swap`,
+        'i'
+      );
+      assert.ok(faceRe.test(styleCss), `public/style.css must declare @font-face for Maple Mono CN weight ${weight} (${file})`);
+    }
+
+    const oflPath = path.join(fontsDir, 'OFL.txt');
+    assert.ok(fs.existsSync(oflPath), 'Missing SIL OFL 1.1 license at public/fonts/OFL.txt');
+    const oflText = fs.readFileSync(oflPath, 'utf8');
+    assert.ok(/SIL OPEN FONT LICENSE Version 1\.1/i.test(oflText), 'public/fonts/OFL.txt must contain SIL Open Font License 1.1');
+
+    assert.ok(/document\.fonts\.ready/.test(appJs), 'public/app.js must redraw text canvases after document.fonts.ready');
+    assert.ok(/coverMatrix\?\.redraw/.test(appJs), 'public/app.js must invalidate & redraw coverMatrix on font ready');
+    assert.ok(/waveformScrubber\?\.render/.test(appJs), 'public/app.js must redraw waveformScrubber on font ready');
+    assert.ok(/moodPad\?\.renderOnce/.test(appJs), 'public/app.js must redraw moodPad on font ready');
+    assert.ok(/weatherFx\?\.redraw/.test(appJs), 'public/app.js must redraw weatherFx on font ready');
+
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    assert.ok(
+      Array.isArray(pkg.build?.files) && pkg.build.files.includes('public/**/*'),
+      'package.json build.files must include public/**/* so bundled fonts ship in Windows builds'
+    );
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }

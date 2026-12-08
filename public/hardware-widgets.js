@@ -531,6 +531,13 @@
       }
     }
 
+    redraw() {
+      if (this.destroyed) return;
+      this._staticKey = '';
+      this._mainDrawnKey = '';
+      this.renderOnce(nowMs());
+    }
+
     renderOnce(ts = nowMs()) {
       if (!this.canvas || !this.ctx || this.destroyed) return;
       if (!isElementVisible(this.canvas)) return;

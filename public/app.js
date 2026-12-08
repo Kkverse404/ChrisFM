@@ -313,6 +313,21 @@ const moodPad =
       })
     : null;
 
+if (typeof document !== 'undefined' && document.fonts) {
+  const redrawCanvasesForFonts = () => {
+    coverMatrix?.redraw?.();
+    waveformScrubber?.render?.();
+    moodPad?.renderOnce?.();
+    weatherFx?.redraw?.();
+  };
+  if (document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+    document.fonts.ready.then(redrawCanvasesForFonts);
+  }
+  if (typeof document.fonts.addEventListener === 'function') {
+    document.fonts.addEventListener('loadingdone', redrawCanvasesForFonts);
+  }
+}
+
 function syncWaveformUI() {
   if (!waveformScrubber) return;
   const musicPlaying = !musicAudio.paused && !musicAudio.ended && Boolean(musicAudio.src);

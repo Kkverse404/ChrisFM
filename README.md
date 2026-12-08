@@ -52,4 +52,4 @@ cp .env.example .env
 
 ## 致谢与许可
 
-部分电台直播机制与外观灵感参考自 [Claudio-FM](https://github.com/bingyanglu/Claudio-FM)。项目基于 [MIT License](LICENSE) 开源。
+部分电台直播机制与外观灵感参考自 [Claudio-FM](https://github.com/bingyanglu/Claudio-FM)。界面内置 [Maple Mono CN](https://github.com/subframe7536/maple-font) 双字重字体（400 / 500），遵循 SIL Open Font License 1.1（详见 [`public/fonts/OFL.txt`](public/fonts/OFL.txt)）。项目代码基于 [MIT License](LICENSE) 开源。

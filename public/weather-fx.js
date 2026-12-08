@@ -431,6 +431,13 @@
     setSoftMaskRects() {}
     setMaskRect() {}
 
+    redraw() {
+      if (!this._shouldRun()) return;
+      this.resize();
+      if (this.width <= 0 || this.height <= 0) return;
+      this._renderFrame(0);
+    }
+
     destroy() {
       this.destroyed = true;
       this._stopLoop();

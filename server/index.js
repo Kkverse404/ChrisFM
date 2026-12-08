@@ -147,6 +147,13 @@ function isAllowedCoverUrl(rawUrl) {
 
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
+app.use(
+  '/fonts',
+  express.static(path.join(__dirname, '..', 'public', 'fonts'), {
+    maxAge: '30d',
+    immutable: true,
+  })
+);
 app.use(express.static(path.join(__dirname, '..', 'public')));
 app.use('/api/tts', express.static(state.TTS_DIR));
 

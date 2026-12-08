@@ -476,6 +476,14 @@ async function runTests() {
       assert.strictEqual(chunkBuf[0], 10);
       assert.strictEqual(chunkBuf[19], 29);
 
+      // 6b. Bundled Maple Mono CN WOFF2 fonts served with font/woff2 and immutable cache
+      for (const fontFile of ['MapleMono-CN-Regular.woff2', 'MapleMono-CN-Medium.woff2']) {
+        const fontRes = await fetch(`${base}/fonts/${fontFile}`, { method: 'HEAD' });
+        assert.strictEqual(fontRes.status, 200, `/fonts/${fontFile} should return 200`);
+        assert.ok(String(fontRes.headers.get('content-type') || '').includes('font/woff2'));
+        assert.ok(String(fontRes.headers.get('cache-control') || '').includes('immutable'));
+      }
+
       // 7. GET /api/events SSE stream receives emitted events
       const sseReceived = await new Promise((resolve, reject) => {
         const req = http.get(`${base}/api/events`, (res) => {
