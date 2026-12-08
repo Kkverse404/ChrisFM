@@ -24,6 +24,8 @@ const memory = require('./memory');
 const actions = require('./actions');
 const featureService = require('./feature-service');
 const planService = require('./plan-service');
+const access = require('./access');
+const broadcast = require('./broadcast');
 const { createFeatureRouter } = require('./routes/feature');
 const { createPlanRouter } = require('./routes/plan');
 
@@ -701,6 +703,50 @@ function isAllowedCoverUrl(rawUrl) {
 
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
+app.use(access.attachAccessContext);
+
+// Default-deny public H5 access gate: when CHRISFM_PUBLIC_MODE=1, public listeners
+// may only read broadcast/media endpoints and submit rate-limited audience hotlines.
+const PUBLIC_LISTENER_GET_ALLOW = [
+  /^\/api\/state$/,
+  /^\/api\/live$/,
+  /^\/api\/events$/,
+  /^\/api\/hotline\/status$/,
+  /^\/api\/stations$/,
+  /^\/api\/weather$/,
+  /^\/api\/plan$/,
+  /^\/api\/feature$/,
+  /^\/api\/cover$/,
+  /^\/api\/music\/url\/[^/]+$/,
+  /^\/api\/music\/stream\/[^/]+$/,
+  /^\/api\/music\/lyric\/[^/]+$/,
+  /^\/api\/tts\/.+$/,
+];
+
+const PUBLIC_LISTENER_POST_ALLOW = [
+  /^\/api\/hotline$/,
+  /^\/api\/live\/listener-name$/,
+];
+
+app.use('/api', (req, res, next) => {
+  if (!access.isPublicModeEnabled()) return next();
+  if (req.clientCtx && req.clientCtx.role === 'admin') return next();
+  const fullPath = `/api${req.path}`;
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    if (PUBLIC_LISTENER_GET_ALLOW.some((re) => re.test(fullPath))) return next();
+  } else if (req.method === 'POST') {
+    if (PUBLIC_LISTENER_POST_ALLOW.some((re) => re.test(fullPath))) return next();
+  }
+  if (fullPath === '/api/chat') {
+    return res.status(403).json({
+      error: '公网听众请通过观众热线连线（每 10 秒限发一条）',
+      code: 'USE_HOTLINE',
+      role: 'listener',
+    });
+  }
+  return access.requireAdmin(req, res, next);
+});
+
 app.use(
   '/fonts',
   express.static(path.join(__dirname, '..', 'public', 'fonts'), {
@@ -790,7 +836,146 @@ function triggerPreloadSafe(tracks) {
 
 // --- Live SSE Event Stream ---
 app.get('/api/events', (req, res) => {
-  radioEngine.addSseClient(res);
+  const ctx = req.clientCtx || access.resolveClientContext(req);
+  const clientId = String(req.query.clientId || '').trim() || `sse_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const nickname = access.sanitizeListenerName(req.query.name || '');
+  const cleanupSse = radioEngine.addSseClient(res);
+
+  if (access.isPublicModeEnabled()) {
+    broadcast.defaultBroadcast.registerListener({
+      clientId,
+      role: ctx.role,
+      nickname: nickname || (ctx.role === 'admin' ? state.getSettings().userCallName || '电台主理人' : '听众'),
+      ip: ctx.clientIp,
+    });
+    const onDisconnect = () => {
+      broadcast.defaultBroadcast.unregisterListener(clientId);
+    };
+    res.on('close', onDisconnect);
+    res.on('error', onDisconnect);
+    try {
+      res.write(`event: live-state\ndata: ${JSON.stringify(broadcast.defaultBroadcast.getSnapshot())}\n\n`);
+    } catch {
+      onDisconnect();
+      cleanupSse();
+    }
+  }
+});
+
+// --- Shared Live Broadcast & Public Audience Hotline ---
+app.get('/api/live', (req, res) => {
+  const ctx = req.clientCtx || access.resolveClientContext(req);
+  const cooldownMs =
+    ctx.role === 'listener' ? access.defaultHotlineLimiter.getRemainingMs(ctx.clientIp) : 0;
+  res.json({
+    access: {
+      role: ctx.role,
+      canControl: ctx.canControl,
+      publicMode: ctx.publicMode,
+      hotlineCooldownMs: access.HOTLINE_COOLDOWN_MS,
+      cooldownRemainingMs: cooldownMs,
+    },
+    live: broadcast.defaultBroadcast.getSnapshot(),
+  });
+});
+
+app.post('/api/live/listener-name', (req, res) => {
+  const clientId = String(req.body?.clientId || '').trim();
+  const nickname = access.sanitizeListenerName(req.body?.username || req.body?.name || '');
+  if (!nickname) return res.status(400).json({ error: '请输入有效的用户名（1–20字）' });
+  if (clientId) {
+    broadcast.defaultBroadcast.updateListenerNickname(clientId, nickname);
+  }
+  res.json({ ok: true, nickname, listeners: broadcast.defaultBroadcast.getListenersSummary() });
+});
+
+app.post('/api/live/control', access.requireAdmin, async (req, res) => {
+  try {
+    const action = String(req.body?.action || '').trim().toLowerCase();
+    if (!action) return res.status(400).json({ error: '缺少控制指令 action' });
+    if (action === 'sync') {
+      const snap = broadcast.defaultBroadcast.syncFromAdminAction({
+        tracks: Array.isArray(req.body?.tracks) ? req.body.tracks : [],
+        broadcast: req.body?.broadcast || null,
+        replaceCurrent: req.body?.replaceCurrent !== false,
+        preserveHotlines: req.body?.preserveHotlines !== false,
+      });
+      return res.json({ ok: true, live: snap });
+    }
+    const snap = await broadcast.defaultBroadcast.adminControl(action, req.body || {});
+    return res.json({ ok: true, live: snap });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/hotline/status', (req, res) => {
+  const ctx = req.clientCtx || access.resolveClientContext(req);
+  const remainingMs =
+    ctx.role === 'listener' ? access.defaultHotlineLimiter.getRemainingMs(ctx.clientIp) : 0;
+  const snap = broadcast.defaultBroadcast.getSnapshot();
+  res.json({
+    role: ctx.role,
+    cooldownMs: access.HOTLINE_COOLDOWN_MS,
+    cooldownRemainingMs: remainingMs,
+    cooldownRemainingSec: remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0,
+    hotlineQueue: snap.hotlineQueue,
+    recentHotlines: snap.recentHotlines,
+  });
+});
+
+app.post('/api/hotline', (req, res) => {
+  const ctx = req.clientCtx || access.resolveClientContext(req);
+  const rawName = req.body?.username ?? req.body?.name ?? '';
+  const username =
+    access.sanitizeListenerName(rawName) ||
+    (ctx.role === 'admin' ? access.sanitizeListenerName(state.getSettings().userCallName || '电台主理人') : '');
+  if (!username) {
+    return res.status(400).json({ error: '请先输入你的用户名再连线热线', code: 'USERNAME_REQUIRED' });
+  }
+
+  const message = access.sanitizeHotlineMessage(req.body?.message || '');
+  if (!message) {
+    return res.status(400).json({ error: '热线留言不能为空', code: 'MESSAGE_REQUIRED' });
+  }
+
+  let lease = null;
+  if (ctx.role !== 'admin') {
+    lease = access.defaultHotlineLimiter.tryAcquire(ctx.clientIp);
+    if (!lease.ok) {
+      res.setHeader('Retry-After', String(lease.retryAfterSec));
+      return res.status(429).json({
+        error: `热线冷却中，请 ${lease.retryAfterSec} 秒后再发送`,
+        code: 'RATE_LIMITED',
+        retryAfterSec: lease.retryAfterSec,
+        retryAfterMs: lease.retryAfterMs,
+      });
+    }
+  }
+
+  try {
+    const clientId = String(req.body?.clientId || '').trim();
+    if (clientId) {
+      broadcast.defaultBroadcast.updateListenerNickname(clientId, username);
+    }
+    const submitted = broadcast.defaultBroadcast.submitHotline({
+      username,
+      message,
+      clientIp: ctx.clientIp,
+    });
+    if (lease) lease.release();
+    return res.status(202).json({
+      ok: true,
+      queued: true,
+      hotline: submitted.hotline,
+      position: submitted.position,
+      cooldownSec: Math.ceil(access.HOTLINE_COOLDOWN_MS / 1000),
+      notice: '热线已接入排播，将在当前曲目切歌时播报',
+    });
+  } catch (err) {
+    if (lease) lease.release();
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 // --- Same-Origin NetEase Album Cover Proxy (CORS-safe for Dot-Matrix Canvas) ---
@@ -877,7 +1062,74 @@ app.get('/api/state', async (req, res) => {
       planService.ensureToday().catch(() => {});
     }
 
+    const ctx = req.clientCtx || access.resolveClientContext(req);
+    const isListener = ctx.publicMode && ctx.role !== 'admin';
+    const liveSnap = broadcast.defaultBroadcast.getSnapshot();
+    const accessInfo = {
+      role: ctx.role,
+      canControl: ctx.canControl,
+      publicMode: ctx.publicMode,
+      hotlineCooldownMs: access.HOTLINE_COOLDOWN_MS,
+      cooldownRemainingMs: isListener ? access.defaultHotlineLimiter.getRemainingMs(ctx.clientIp) : 0,
+    };
+
+    if (isListener) {
+      return res.json({
+        access: accessInfo,
+        live: liveSnap,
+        user: user ? { nickname: state.getSettings().radioName || 'ChrisFM', loggedIn: true } : null,
+        settings: {
+          radioName: settings.radioName,
+          djLanguage: settings.djLanguage,
+          city: settings.city,
+          onboarded: true,
+          ttsEnabled: settings.ttsEnabled,
+          weatherFxEnabled: settings.weatherFxEnabled,
+          weatherFxOverride: settings.weatherFxOverride,
+          weatherIntensity: settings.weatherIntensity,
+          heroLayout: settings.heroLayout,
+          showLyricTranslation: settings.showLyricTranslation,
+          accentColor: settings.accentColor,
+          fontFamily: settings.fontFamily,
+          activeStationId,
+          talkFrequency: settings.talkFrequency,
+        },
+        hosts: hosts.HOST_LIST,
+        voicePresets: hosts.HOST_LIST,
+        activeHost: hosts.toPublicHost(activeHost),
+        pacing: radioEngine.getPacingState(),
+        ttsAvailable: tts.hasApiKey(),
+        weather,
+        schedule: {
+          slots: schedule.SLOT_DEFS,
+          currentSlot: schedule.slotAt(),
+        },
+        feature: featureService.getActiveSnapshot(),
+        stats: {
+          playlists: state.getPlaylists().length,
+          songs: state.getSongs().length,
+          hasTaste: Boolean(state.getTaste()),
+        },
+        stations: stationsData.stations,
+        stationsMeta: {
+          distilledAt: stationsData.distilledAt,
+          sourceKind: stationsData.sourceKind,
+          fallbackUsed: stationsData.fallbackUsed,
+          isProvisional: stationsData.isProvisional,
+          likedCount: stationsData.likedCount,
+        },
+        activeStationId,
+        activeStation,
+        activePlaylistSession: getPlaylistSessionSnapshot(),
+        plan: currentPlan,
+        messages: state.getMessages().slice(-30),
+        playlists: [],
+      });
+    }
+
     res.json({
+      access: accessInfo,
+      live: liveSnap,
       user,
       settings,
       hosts: hosts.HOST_LIST,
@@ -1097,6 +1349,13 @@ app.post('/api/playlist/play-by-name', async (req, res) => {
     });
     if (!result.ok) {
       return res.status(404).json({ error: result.error, notFound: true });
+    }
+    if (access.isPublicModeEnabled() && Array.isArray(result.tracks) && result.tracks.length) {
+      broadcast.defaultBroadcast.syncFromAdminAction({
+        tracks: result.tracks,
+        replaceCurrent: true,
+        preserveHotlines: true,
+      });
     }
     res.json({
       ok: true,
@@ -1876,6 +2135,23 @@ app.post('/api/radio/start', async (req, res) => {
       readyBridges = prep.ready || {};
     }
 
+    if (access.isPublicModeEnabled() && tracks.length) {
+      broadcast.defaultBroadcast.syncFromAdminAction({
+        tracks,
+        broadcast: djMsg && djMsg.say ? {
+          kind: 'intro',
+          host: hosts.toPublicHost(host),
+          segmentTitle: djMsg.segmentTitle || '',
+          text: djMsg.say,
+          parts: djMsg.parts || [djMsg.say],
+          audioUrls: djMsg.audioUrls || [],
+          durationSec: Math.max(5, Math.ceil(String(djMsg.say).length / 4.2)),
+        } : null,
+        replaceCurrent: true,
+        preserveHotlines: true,
+      });
+    }
+
     res.json({
       dj: djMsg,
       tracks,
@@ -2184,6 +2460,23 @@ app.post('/api/radio/tune-station', async (req, res) => {
       seq: mySeq,
       mode,
     });
+
+    if (access.isPublicModeEnabled() && tracks.length) {
+      broadcast.defaultBroadcast.syncFromAdminAction({
+        tracks,
+        broadcast: djMsg && djMsg.say ? {
+          kind: 'intro',
+          host: hosts.toPublicHost(host),
+          segmentTitle: djMsg.segmentTitle || '',
+          text: djMsg.say,
+          parts: djMsg.parts || [djMsg.say],
+          audioUrls: djMsg.audioUrls || [],
+          durationSec: Math.max(5, Math.ceil(String(djMsg.say).length / 4.2)),
+        } : null,
+        replaceCurrent: mode === 'immediate',
+        preserveHotlines: true,
+      });
+    }
 
     res.json({
       mode,
@@ -3111,6 +3404,7 @@ function startServer(port = PORT) {
   radioEngine.startBackgroundLoops();
   triggerEnrichmentAndDistillation();
   server.on('close', () => {
+    broadcast.defaultBroadcast.destroy();
     radioEngine.stopBackgroundLoops();
     const enrichMod = getEnrichModule();
     if (enrichMod && typeof enrichMod.stopBackgroundEnrichment === 'function') {

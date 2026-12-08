@@ -7,7 +7,7 @@
     "start": "node server/index.js",
     "desktop": "electron .",
     "build:win": "electron-builder --win dir",
-    "test": "node tests/radio-core.test.js && node tests/weather-preload.test.js && node tests/distill.test.js && node tests/enrich.test.js && node tests/stations.test.js && node tests/rotation.test.js && node tests/candidates.test.js && node tests/selection.test.js && node tests/discovery.test.js && node tests/feature.test.js && node tests/plan.test.js && node tests/playback-director.test.js && node tests/dj-actions.test.js && node tests/p3-routes.test.js"
+    "test": "node tests/radio-core.test.js && node tests/weather-preload.test.js && node tests/distill.test.js && node tests/enrich.test.js && node tests/stations.test.js && node tests/rotation.test.js && node tests/candidates.test.js && node tests/selection.test.js && node tests/discovery.test.js && node tests/feature.test.js && node tests/plan.test.js && node tests/playback-director.test.js && node tests/dj-actions.test.js && node tests/p3-routes.test.js && node tests/public-broadcast.test.js"
   },
   "build": {
     "appId": "cc.kverse.chrisfm",

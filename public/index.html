@@ -49,6 +49,7 @@
                 <span class="live-signal-dot" id="topStatusDot" aria-hidden="true">●</span>
                 <span class="topbar-live-label" id="topStatusText" role="status">PAUSED</span>
               </span>
+              <span class="listener-count-pill hidden" id="listenerCountPill" role="status" aria-live="polite" title="当前在线收听人数"></span>
               <span class="sleep-timer-chip hidden" id="sleepTimerChip" role="status" aria-live="polite" title="睡眠定时器倒计时">
                 <span class="sleep-chip-text" id="sleepTimerChipText">☾ 00:00</span>
                 <button class="sleep-chip-cancel" id="sleepTimerCancelBtn" type="button" title="取消睡眠定时器" aria-label="取消睡眠定时器">×</button>
@@ -56,9 +57,10 @@
             </div>
 
             <div class="topbar-actions">
-              <button class="cap-btn bracket-btn" id="slimbarModeBtn" type="button" title="切换顶部吸顶超窄条 (540×38)" aria-label="顶部吸顶窄条">SLIM</button>
+              <button class="cap-btn bracket-btn desktop-only" id="slimbarModeBtn" type="button" title="切换顶部吸顶超窄条 (540×38)" aria-label="顶部吸顶窄条">SLIM</button>
               <button class="cap-btn bracket-btn" id="miniModeBtn" type="button" title="切换紧凑迷你模式">MINI</button>
               <button class="cap-btn bracket-btn" id="planBtn" type="button" title="今日电台节目单">PLAN</button>
+              <button class="cap-btn bracket-btn listener-name-btn hidden" id="listenerNameBtn" type="button" title="点击修改听众昵称" aria-label="修改听众昵称"></button>
               <button class="cap-btn bracket-btn auth-chip" id="authBtn" type="button" title="未登录 · 点击打开设置" aria-label="未登录 · 点击打开设置">
                 <img class="auth-avatar hidden" id="authAvatar" alt="" />
                 <span id="authBtnText">未登录</span>
@@ -849,6 +851,27 @@
         </div>
         <div id="planContent" class="plan-slots"></div>
       </div>
+    </div>
+  </div>
+
+  <!-- Public Listener Join Modal (Shown to external web listeners on first visit) -->
+  <div class="modal-backdrop hidden" id="listenerJoinModal" role="dialog" aria-modal="true" aria-labelledby="listenerJoinTitle">
+    <div class="modal-card listener-join-card">
+      <div class="modal-head">
+        <h3 id="listenerJoinTitle">CHRIS.FM · 观众席接入</h3>
+        <button class="icon-mini-btn" id="listenerJoinCloseBtn" type="button" aria-label="暂先旁听">✕</button>
+      </div>
+      <form class="modal-body listener-join-body" id="listenerJoinForm">
+        <p class="listener-join-desc">输入你的听众昵称即可连线电台热线，与大家同频收听正在播出的曲目。观众热线每 10 秒限发一条，将在当前歌曲切完后由主播播报，绝不插队。</p>
+        <div class="form-row">
+          <label for="listenerJoinInput">你的听众用户名</label>
+          <input type="text" id="listenerJoinInput" maxlength="20" autocomplete="nickname" placeholder="例如 晚风 / 阿哲 / 深夜赶路人" />
+        </div>
+        <div class="listener-join-actions">
+          <button type="button" class="cap-btn" id="listenerJoinSilentBtn">先旁听</button>
+          <button type="submit" class="cap-btn accent" id="listenerJoinSubmitBtn">接入电台收听</button>
+        </div>
+      </form>
     </div>
   </div>
 

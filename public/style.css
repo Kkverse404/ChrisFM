@@ -242,7 +242,7 @@ textarea {
 }
 
 body.is-desktop .desktop-only {
-  display: flex;
+  display: inline-flex;
 }
 
 /* Global Keyboard Accessibility Focus Ring */
@@ -4824,4 +4824,94 @@ body.is-desktop .desktop-win-controls {
   body:not(.is-desktop) .hero-window[data-hero-layout="center"] .cover-matrix-frame {
     width: 172px;
   }
+}
+
+/* =========================================================
+   Public Shared Radio & Listener Read-Only Mode (`fm.kverse.cc`)
+   ========================================================= */
+.listener-count-pill {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.listener-name-btn {
+  color: var(--text);
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-hotline-badge,
+.track-feature-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+}
+
+.track-hotline-badge {
+  color: var(--sig);
+  border: 1px solid rgba(var(--sig-rgb), 0.45);
+}
+
+.track-feature-badge {
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+}
+
+/* Public listeners: read-only broadcast controls, local listening + hotline only */
+body.is-listener #prevBtn,
+body.is-listener #nextBtn,
+body.is-listener #favBtn,
+body.is-listener #authBtn,
+body.is-listener #miniModeBtn,
+body.is-listener #slimbarModeBtn,
+body.is-listener #autoDriftBtn,
+body.is-listener #featureBtn,
+body.is-listener #reopenBtn,
+body.is-listener #playlistExitBtn,
+body.is-listener #tunerPrevBtn,
+body.is-listener #tunerNextBtn,
+body.is-listener #generatePlanBtn,
+body.is-listener .plan-tone-bar,
+body.is-listener .plan-slot-actions,
+body.is-listener [data-drawer-tab="fav"] {
+  display: none !important;
+}
+
+body.is-listener #tunerAsciiCanvas,
+body.is-listener #waveformCanvas {
+  pointer-events: none;
+  cursor: default;
+}
+
+body.is-listener .queue-item-btn {
+  cursor: default;
+}
+
+.listener-join-card {
+  max-width: 420px;
+}
+
+.listener-join-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.listener-join-desc {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-muted);
+}
+
+.listener-join-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }

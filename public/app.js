@@ -78,6 +78,35 @@ const DJ_AVATAR_URI =
   );
 
 const FAVS_KEY = 'chrisfm_favs_v1';
+const LISTENER_NAME_KEY = 'chrisfm_listener_name_v1';
+const LISTENER_CLIENT_ID_KEY = 'chrisfm_client_id_v1';
+
+function loadListenerName() {
+  try {
+    return String(localStorage.getItem(LISTENER_NAME_KEY) || '').trim().slice(0, 20);
+  } catch {
+    return '';
+  }
+}
+
+function saveListenerName(name) {
+  try {
+    localStorage.setItem(LISTENER_NAME_KEY, String(name || '').trim().slice(0, 20));
+  } catch {}
+}
+
+function getOrCreateClientId() {
+  try {
+    let id = sessionStorage.getItem(LISTENER_CLIENT_ID_KEY);
+    if (!id) {
+      id = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      sessionStorage.setItem(LISTENER_CLIENT_ID_KEY, id);
+    }
+    return id;
+  } catch {
+    return `c_${Date.now().toString(36)}`;
+  }
+}
 
 function loadFavs() {
   try {
@@ -95,6 +124,22 @@ function saveFavs(list) {
 
 const appState = {
   user: null,
+  access: {
+    role: 'admin',
+    canControl: true,
+    publicMode: false,
+    hotlineCooldownMs: 10000,
+    cooldownRemainingMs: 0,
+  },
+  live: null,
+  listenerClientId: getOrCreateClientId(),
+  listenerName: loadListenerName(),
+  listenerMuted: false,
+  pendingHotlineText: '',
+  hotlineCooldownUntil: 0,
+  hotlineCooldownTimer: null,
+  lastBroadcastId: '',
+  liveSyncTrackId: '',
   settings: {
     radioName: 'ChrisFM',
     djLanguage: 'zh',
@@ -353,8 +398,13 @@ const waveformScrubber =
           if (Number.isFinite(sec) && $('curTime')) $('curTime').textContent = fmtTimePad(sec);
         },
         onSeek: (sec) => {
+          if (isPublicListener()) return;
           if (!musicAudio.duration || !Number.isFinite(musicAudio.duration) || !Number.isFinite(sec)) return;
-          musicAudio.currentTime = Math.max(0, Math.min(musicAudio.duration, sec));
+          const targetSec = Math.max(0, Math.min(musicAudio.duration, sec));
+          if (isPublicSharedMode() && appState.access.canControl) {
+            sendAdminLiveControl('seek', { seconds: targetSec });
+          }
+          musicAudio.currentTime = targetSec;
           if ($('curTime')) $('curTime').textContent = fmtTimePad(musicAudio.currentTime);
           appState.lyrics.activeIdx = -1;
           syncLyricsUI({ forceRebuild: true });
@@ -898,6 +948,10 @@ $('autoDriftBtn')?.addEventListener('click', () => {
 });
 
 function handleStationCommit(station, info = {}) {
+  if (isPublicListener()) {
+    setStatus('观众模式仅可收听与发热线，主控可调频');
+    return;
+  }
   if (!station || !station.id) return;
   handleStationPreview(station, { locked: true, dragging: false });
   if (!info.changed && station.id === appState.activeStationId && appState.started) {
@@ -3120,8 +3174,16 @@ $('liveStripTicker')?.addEventListener('keydown', (e) => {
 });
 
 // --- 3-Mode Desktop & Web Window Controller ('normal' | 'mini' | 'slimbar') ---
+// Top-edge slimbar docking is strictly a desktop (Electron) feature; web H5 stays normal/mini.
+function isDesktopClient() {
+  return Boolean(typeof window !== 'undefined' && window.chrisDesktop && window.chrisDesktop.isDesktop);
+}
+
 function applyWindowModeUI(mode) {
-  const nextMode = mode === 'mini' || mode === 'slimbar' ? mode : 'normal';
+  let nextMode = mode === 'mini' || mode === 'slimbar' ? mode : 'normal';
+  if (nextMode === 'slimbar' && !isDesktopClient()) {
+    nextMode = 'normal';
+  }
   appState.windowMode = nextMode;
   appState.isMini = nextMode === 'mini';
   appState.isSlimbar = nextMode === 'slimbar';
@@ -3169,7 +3231,10 @@ function applyMiniModeUI(enabled) {
 }
 
 async function setWindowMode(targetMode) {
-  const next = targetMode === 'mini' || targetMode === 'slimbar' ? targetMode : 'normal';
+  let next = targetMode === 'mini' || targetMode === 'slimbar' ? targetMode : 'normal';
+  if (next === 'slimbar' && !isDesktopClient()) {
+    next = 'normal';
+  }
   if (window.chrisDesktop && typeof window.chrisDesktop.setWindowMode === 'function') {
     try {
       const actual = await window.chrisDesktop.setWindowMode(next);
@@ -3927,9 +3992,17 @@ function updateFavBtn() {
 }
 
 function renderTrackBadges(track) {
-  return track && track.source === 'discovery'
-    ? '<span class="track-new-badge" aria-label="歌单外新发现">NEW</span>'
-    : '';
+  if (!track) return '';
+  const badges = [];
+  if (track.origin === 'feature_hotline' && track.featureLabel) {
+    badges.push(`<span class="track-feature-badge">${escapeHtml(track.featureLabel)}</span>`);
+  } else if (track.origin === 'hotline' && track.requester) {
+    badges.push(`<span class="track-hotline-badge">热线·${escapeHtml(track.requester)}</span>`);
+  }
+  if (track.source === 'discovery') {
+    badges.push('<span class="track-new-badge" aria-label="歌单外新发现">NEW</span>');
+  }
+  return badges.join('');
 }
 
 function getQueueIds() {
@@ -4051,10 +4124,17 @@ function renderQueue() {
 
     $('queueList').querySelectorAll('[data-qidx]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (isPublicListener()) {
+          setStatus('观众模式暂不可切歌，发热线点歌不插队');
+          return;
+        }
         const idx = Number(btn.dataset.qidx);
         if (isFavMode) {
           const picked = appState.favs[idx];
           if (picked) playOrJumpTrack(picked);
+        } else if (isPublicSharedMode() && appState.access.canControl) {
+          const liveIdx = appState.currentIndex === 0 ? idx - 1 : idx;
+          if (liveIdx >= 0) sendAdminLiveControl('jump', { index: liveIdx });
         } else {
           transitionToTrack(idx);
         }
@@ -4279,6 +4359,7 @@ async function advanceNextManual({ userResume = false } = {}) {
 }
 
 async function maybeRefillQueue() {
+  if (isPublicSharedMode()) return false;
   if (appState.sleepStopped) return false;
   if (appState.refilling) return false;
   if (!appState.queue.length) return false;
@@ -4572,6 +4653,24 @@ function enqueueAndPlay(tracks, autoplayFirst = true, { narration = null } = {})
 
 $('playPauseBtn')?.addEventListener('click', () => {
   resumeAudioGraph();
+  if (isPublicListener()) {
+    appState.listenerMuted = !appState.listenerMuted;
+    if (appState.listenerMuted) {
+      musicAudio.pause();
+      ttsAudio.pause();
+      setStatus('已静音（直播仍在继续，再点恢复收听）');
+    } else if (appState.live) {
+      applyLiveSnapshot(appState.live, { forceAudioSync: true });
+      setStatus('已接入电台同步直播');
+    }
+    renderStation();
+    return;
+  }
+  if (isPublicSharedMode() && appState.access.canControl) {
+    const wantPlay = appState.live?.status !== 'playing' || musicAudio.paused;
+    sendAdminLiveControl(wantPlay ? 'resume' : 'pause');
+    return;
+  }
   if (!musicAudio.src) {
     clearSleepStop({ syncServer: true });
     if (appState.queue.length) {
@@ -4604,6 +4703,15 @@ $('playPauseBtn')?.addEventListener('click', () => {
 
 // OPT-29: restart current song when >3s in, otherwise step to previous track
 $('prevBtn')?.addEventListener('click', () => {
+  if (isPublicListener()) return;
+  if (isPublicSharedMode() && appState.access.canControl) {
+    if (musicAudio.src && (musicAudio.currentTime || 0) > 3) {
+      sendAdminLiveControl('seek', { seconds: 0 });
+    } else {
+      sendAdminLiveControl('prev');
+    }
+    return;
+  }
   appState.pendingManualIntroKey = '';
   appState.pendingManualIntroTrackId = '';
   if (musicAudio.src && (musicAudio.currentTime || 0) > 3) {
@@ -4619,6 +4727,11 @@ $('prevBtn')?.addEventListener('click', () => {
 });
 
 $('nextBtn')?.addEventListener('click', () => {
+  if (isPublicListener()) return;
+  if (isPublicSharedMode() && appState.access.canControl) {
+    sendAdminLiveControl('next');
+    return;
+  }
   advanceNextManual();
 });
 
@@ -4738,6 +4851,10 @@ musicAudio.addEventListener('timeupdate', () => {
 });
 
 async function handleTrackEnded() {
+  if (isPublicSharedMode()) {
+    // In shared live broadcast mode, server authoritative live-state drives track switches
+    return;
+  }
   // Lock 5: hard-block track-end advance & transition while sleepStopped
   if (appState.sleepStopped) return;
 
@@ -5237,6 +5354,9 @@ $('chatInput')?.addEventListener('input', syncSendBtnState);
 async function sendChat(text) {
   const clean = (text || '').trim();
   if (!clean) return;
+  if (isPublicListener()) {
+    return await sendPublicHotline(clean);
+  }
   const input = $('chatInput');
   if (input) {
     input.value = '';
@@ -5390,8 +5510,51 @@ function connectEvents() {
   }
 
   try {
-    const es = new EventSource('/api/events');
+    const qs = new URLSearchParams();
+    if (appState.listenerClientId) qs.set('clientId', appState.listenerClientId);
+    if (appState.listenerName) qs.set('name', appState.listenerName);
+    const es = new EventSource(`/api/events?${qs.toString()}`);
     appState.eventSource = es;
+
+    es.addEventListener('live-state', (ev) => {
+      try {
+        const snap = JSON.parse(ev.data);
+        if (snap && typeof snap === 'object') {
+          applyLiveSnapshot(snap);
+        }
+      } catch {}
+    });
+
+    es.addEventListener('live-broadcast', (ev) => {
+      try {
+        const bc = JSON.parse(ev.data);
+        if (bc && typeof bc === 'object') {
+          handleLiveBroadcast(bc);
+        }
+      } catch {}
+    });
+
+    es.addEventListener('listeners-updated', (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data && Number.isFinite(Number(data.count))) {
+          renderListenerCount(Number(data.count));
+        }
+      } catch {}
+    });
+
+    es.addEventListener('hotline-updated', (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data?.hotline && isPublicSharedMode()) {
+          const hl = data.hotline;
+          if (hl.status === 'queued') {
+            const label = hl.kind === 'band_feature' && hl.targetBand ? `「${hl.targetBand}」特辑` : '点播热线';
+            setStatus(`听众「${hl.username}」的${label}已排播`);
+          }
+        }
+      } catch {}
+    });
 
     es.addEventListener('bridge-ready', (ev) => {
       try {
@@ -6293,7 +6456,342 @@ document.querySelectorAll('[data-profile-tab]').forEach((btn) => {
   btn.addEventListener('click', () => switchProfileTab(btn.dataset.profileTab));
 });
 
-$('openProfileBtn')?.addEventListener('click', () => openProfileModal('profile'));
+$('openProfileBtn')?.addEventListener('click', () => {
+  if (isPublicListener()) {
+    openListenerJoinModal();
+    return;
+  }
+  openProfileModal('profile');
+});
+
+// --- Public Shared Live Broadcast & Audience Hotline Subsystem ---
+function isPublicSharedMode() {
+  return Boolean(appState.access && appState.access.publicMode);
+}
+
+function isPublicListener() {
+  return Boolean(appState.access && appState.access.publicMode && !appState.access.canControl);
+}
+
+function renderListenerCount(count) {
+  const pill = $('listenerCountPill');
+  if (!pill) return;
+  if (!isPublicSharedMode()) {
+    pill.classList.add('hidden');
+    return;
+  }
+  const n = Math.max(0, Number(count) || 0);
+  pill.textContent = n > 0 ? `${n} 在听` : '待机暂停';
+  pill.classList.remove('hidden');
+}
+
+function renderListenerNameUI() {
+  const btn = $('listenerNameBtn');
+  if (btn) {
+    if (isPublicListener()) {
+      btn.textContent = appState.listenerName ? `@${appState.listenerName}` : '设昵称';
+      btn.classList.remove('hidden');
+    } else {
+      btn.classList.add('hidden');
+    }
+  }
+  const input = $('chatInput');
+  if (input && isPublicListener()) {
+    const tag = appState.listenerName ? `以「${appState.listenerName}」发观众热线` : '输入用户名后发观众热线';
+    input.placeholder = `${tag}（可点歌/点乐队特辑，切歌时播报，10秒限1条）`;
+  }
+}
+
+function openListenerJoinModal() {
+  const inp = $('listenerJoinInput');
+  if (inp) inp.value = appState.listenerName || '';
+  openModal('listenerJoinModal', { focusId: 'listenerJoinInput' });
+}
+
+function syncHotlineCooldownUI() {
+  const sendBtn = $('sendBtn');
+  if (!sendBtn || !isPublicListener()) return;
+  const remMs = Math.max(0, appState.hotlineCooldownUntil - Date.now());
+  if (remMs > 0) {
+    const sec = Math.ceil(remMs / 1000);
+    sendBtn.disabled = true;
+    sendBtn.textContent = `${sec}s`;
+    if (!appState.hotlineCooldownTimer) {
+      appState.hotlineCooldownTimer = setInterval(() => {
+        if (Date.now() >= appState.hotlineCooldownUntil) {
+          clearInterval(appState.hotlineCooldownTimer);
+          appState.hotlineCooldownTimer = null;
+          sendBtn.textContent = '↑';
+          syncSendBtnState();
+          return;
+        }
+        const left = Math.ceil((appState.hotlineCooldownUntil - Date.now()) / 1000);
+        sendBtn.disabled = true;
+        sendBtn.textContent = `${left}s`;
+      }, 250);
+    }
+  } else {
+    if (appState.hotlineCooldownTimer) {
+      clearInterval(appState.hotlineCooldownTimer);
+      appState.hotlineCooldownTimer = null;
+    }
+    sendBtn.textContent = '↑';
+    syncSendBtnState();
+  }
+}
+
+function startHotlineCooldown(ms) {
+  const dur = Math.max(0, Number(ms) || 0);
+  if (dur <= 0) return;
+  appState.hotlineCooldownUntil = Math.max(appState.hotlineCooldownUntil, Date.now() + dur);
+  syncHotlineCooldownUI();
+}
+
+function applyAccessModeUI(accessObj) {
+  if (!accessObj || typeof accessObj !== 'object') return;
+  appState.access = {
+    role: accessObj.role || 'admin',
+    canControl: accessObj.canControl !== false,
+    publicMode: Boolean(accessObj.publicMode),
+    hotlineCooldownMs: Number(accessObj.hotlineCooldownMs) || 10000,
+    cooldownRemainingMs: Number(accessObj.cooldownRemainingMs) || 0,
+  };
+  document.body.classList.toggle('is-listener', isPublicListener());
+  document.body.classList.toggle('is-public-shared', isPublicSharedMode());
+  renderListenerNameUI();
+  if (appState.access.cooldownRemainingMs > 0) {
+    startHotlineCooldown(appState.access.cooldownRemainingMs);
+  }
+}
+
+async function sendAdminLiveControl(action, payload = {}) {
+  try {
+    const res = await fetch('/api/live/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, ...payload }),
+    });
+    const data = await res.json();
+    if (res.ok && data.live) {
+      applyLiveSnapshot(data.live, { forceAudioSync: true });
+    }
+  } catch {}
+}
+
+async function sendPublicHotline(cleanText) {
+  if (!appState.listenerName) {
+    appState.pendingHotlineText = cleanText;
+    openListenerJoinModal();
+    setStatus('请先输入你的听众用户名再发热线');
+    return;
+  }
+  const remMs = Math.max(0, appState.hotlineCooldownUntil - Date.now());
+  if (remMs > 0) {
+    const sec = Math.ceil(remMs / 1000);
+    setStatus(`热线冷却中，请 ${sec} 秒后再试`);
+    syncHotlineCooldownUI();
+    return;
+  }
+  const input = $('chatInput');
+  if (input) {
+    input.value = '';
+    syncSendBtnState();
+  }
+  try {
+    const res = await fetch('/api/hotline', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: appState.listenerName,
+        message: cleanText,
+        clientId: appState.listenerClientId,
+      }),
+    });
+    const data = await res.json();
+    if (res.status === 429) {
+      const waitMs = Number(data.retryAfterMs) || (Number(data.retryAfterSec) || 10) * 1000;
+      startHotlineCooldown(waitMs);
+      setStatus(data.error || '热线 10 秒内限发一条', { error: true });
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(data.error || '热线发送失败');
+    }
+    startHotlineCooldown((Number(data.cooldownSec) || 10) * 1000);
+    appState.messages.push({ role: 'user', text: `${appState.listenerName}：${cleanText}`, ts: Date.now() });
+    renderMessages();
+    updateHistoryBadges();
+    const posText = data.position > 1 ? `排在第 ${data.position} 位` : '将在本首切歌时播报';
+    setStatus(`热线已连线（${posText}，绝不插队）`);
+    updateLiveTicker(`收到「${appState.listenerName}」热线 · ${posText}`, appState.activeHost?.name || '主播', {
+      preserveBase: false,
+    });
+  } catch (err) {
+    setStatus(`热线发送失败：${err.message}`, { error: true });
+  }
+}
+
+function handleLiveBroadcast(bc) {
+  if (!bc || !bc.id || bc.id === appState.lastBroadcastId) return;
+  appState.lastBroadcastId = bc.id;
+  if (bc.host) setActiveHost(bc.host);
+  const parts = normalizeDjParts(
+    Array.isArray(bc.parts)
+      ? bc.parts.map((text, idx) => ({ text, ttsUrl: bc.audioUrls?.[idx] || '' }))
+      : [],
+    bc.text,
+    bc.audioUrls?.[0] || ''
+  );
+  if (!parts.length) return;
+  appState.messages.push({
+    role: 'dj',
+    text: bc.text,
+    say: bc.text,
+    parts,
+    hostId: bc.host?.id || '',
+    hostName: bc.host?.name || '',
+    segmentTitle: bc.segmentTitle || '',
+    segmentType: bc.isHotline ? 'hotline' : 'bridge',
+    ts: Date.now(),
+  });
+  if (!appState.historyOpen) appState.unreadHistoryCount += 1;
+  renderMessages();
+  updateHistoryBadges();
+
+  if (appState.listenerMuted) {
+    updateLiveTicker(bc.text, bc.host?.name || appState.activeHost?.name);
+    return;
+  }
+  playDjParts(parts, {
+    text: bc.text,
+    ttsUrl: bc.audioUrls?.[0] || '',
+    hostId: bc.host?.id || '',
+    hostName: bc.host?.name || '',
+    segmentTitle: bc.segmentTitle || '',
+    segmentType: bc.isHotline ? 'hotline' : 'bridge',
+    openOverlay: false,
+  });
+}
+
+function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
+  if (!live || typeof live !== 'object') return;
+  appState.live = live;
+  renderListenerCount(live.listenerCount);
+
+  const cur = live.currentTrack || null;
+  const upcoming = Array.isArray(live.queue) ? live.queue : [];
+  appState.queue = cur ? [cur, ...upcoming] : [...upcoming];
+  appState.currentIndex = cur ? 0 : -1;
+  renderQueue();
+
+  if (live.status === 'paused_idle') {
+    if (!musicAudio.paused) musicAudio.pause();
+    if (cur) updateTrackDisplay(cur);
+    renderStation();
+    return;
+  }
+
+  if (live.status === 'paused_admin') {
+    if (!musicAudio.paused) musicAudio.pause();
+    if (cur) updateTrackDisplay(cur);
+    renderStation();
+    return;
+  }
+
+  if (cur && live.status === 'playing') {
+    const trackChanged = String(cur.id) !== String(appState.liveSyncTrackId);
+    if (trackChanged) {
+      appState.liveSyncTrackId = String(cur.id);
+      updateTrackDisplay(cur);
+      coverMatrix?.triggerTrackChange?.();
+      loadTrackLyrics(cur);
+    }
+    const targetSec = Math.max(0, Number(live.positionSec) || 0);
+    if (!appState.listenerMuted) {
+      const streamUrl = `/api/music/stream/${encodeURIComponent(cur.id)}`;
+      if (trackChanged || !musicAudio.src || !musicAudio.src.includes(`/api/music/stream/${encodeURIComponent(cur.id)}`)) {
+        musicAudio.src = streamUrl;
+        const onMeta = () => {
+          try {
+            if (targetSec > 1 && Number.isFinite(musicAudio.duration) && targetSec < musicAudio.duration - 2) {
+              musicAudio.currentTime = targetSec;
+            }
+          } catch {}
+        };
+        musicAudio.addEventListener('loadedmetadata', onMeta, { once: true });
+        setMusicLevel(currentMusicLevel());
+        setMusicFade(1);
+        musicAudio
+          .play()
+          .then(() => {
+            onMeta();
+            renderStation();
+          })
+          .catch(() => {
+            armAutoplayUnlock({ music: true });
+          });
+      } else {
+        const drift = Math.abs((musicAudio.currentTime || 0) - targetSec);
+        if ((forceAudioSync || drift > 2.5) && Number.isFinite(musicAudio.duration) && targetSec < musicAudio.duration - 1) {
+          try {
+            musicAudio.currentTime = targetSec;
+          } catch {}
+        }
+        if (musicAudio.paused) {
+          setMusicLevel(currentMusicLevel());
+          setMusicFade(1);
+          musicAudio.play().then(renderStation).catch(() => armAutoplayUnlock({ music: true }));
+        }
+      }
+    }
+    if (live.activeBroadcast && live.activeBroadcast.id && live.activeBroadcast.id !== appState.lastBroadcastId) {
+      if ((Number(live.activeBroadcast.elapsedSec) || 0) < 4) {
+        handleLiveBroadcast(live.activeBroadcast);
+      } else {
+        appState.lastBroadcastId = live.activeBroadcast.id;
+        updateLiveTicker(live.activeBroadcast.text, live.activeBroadcast.host?.name || appState.activeHost?.name);
+      }
+    }
+    syncWaveformUI();
+    renderStation();
+  }
+}
+
+$('listenerNameBtn')?.addEventListener('click', () => openListenerJoinModal());
+$('listenerJoinCloseBtn')?.addEventListener('click', () => closeModal('listenerJoinModal'));
+$('listenerJoinSilentBtn')?.addEventListener('click', () => {
+  appState.listenerMuted = true;
+  closeModal('listenerJoinModal');
+  renderStation();
+});
+$('listenerJoinForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const raw = ($('listenerJoinInput')?.value || '').trim().slice(0, 20);
+  if (!raw) {
+    $('listenerJoinInput')?.focus();
+    setStatus('请输入 1–20 字听众昵称');
+    return;
+  }
+  appState.listenerName = raw;
+  saveListenerName(raw);
+  appState.listenerMuted = false;
+  renderListenerNameUI();
+  closeModal('listenerJoinModal');
+  resumeAudioGraph();
+  fetch('/api/live/listener-name', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientId: appState.listenerClientId, username: raw }),
+  }).catch(() => {});
+  if (appState.live) {
+    applyLiveSnapshot(appState.live, { forceAudioSync: true });
+  }
+  if (appState.pendingHotlineText) {
+    const queuedText = appState.pendingHotlineText;
+    appState.pendingHotlineText = '';
+    sendPublicHotline(queuedText);
+  }
+});
 
 $('saveSettingsBtn')?.addEventListener('click', async () => {
   clearPendingSettingsPersist();
@@ -6722,6 +7220,10 @@ async function loadState({ bootAutoStart = true } = {}) {
     const res = await fetch('/api/state');
     const data = await res.json();
 
+    if (data.access) {
+      applyAccessModeUI(data.access);
+    }
+
     appState.user = data.user || null;
     appState.settings = {
       ...appState.settings,
@@ -6888,6 +7390,16 @@ async function loadState({ bootAutoStart = true } = {}) {
     renderStation();
     refreshAsciiChrome();
     syncSlimbarUI({ force: true });
+
+    if (isPublicSharedMode()) {
+      if (data.live) {
+        applyLiveSnapshot(data.live);
+      }
+      if (isPublicListener() && !appState.listenerName) {
+        openListenerJoinModal();
+      }
+      return;
+    }
 
     // First-launch onboarding OR auto-start on enter (respecting sleepStopped lock)
     if (bootAutoStart && !appState.sleepStopped) {

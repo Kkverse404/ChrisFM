@@ -1023,6 +1023,24 @@ async function runEgmGuards() {
     assert.ok(/sec\s*>=\s*25|elapsedSec\s*>=\s*25/.test(skipBody), 'reportEarlySkipFeedback must strictly require elapsedSec > 0 && elapsedSec < 25');
   });
 
+  // PUBLIC-H5-01: Desktop-only slimbar docking isolation & public shared H5 listener mode
+  await test('PUBLIC-H5-01: Slimbar is strictly desktop-only on web H5; public listener modal, read-only locks & /api/hotline wired', () => {
+    assert.ok(
+      /<button\b[^>]*class="[^"]*\bdesktop-only\b[^"]*"[^>]*id="slimbarModeBtn"|<button\b[^>]*id="slimbarModeBtn"[^>]*class="[^"]*\bdesktop-only\b/.test(indexHtml),
+      '#slimbarModeBtn must carry class desktop-only so web H5 never shows desktop top-docking slimbar'
+    );
+    const applyWinBody = extractFnBody(appJs, 'applyWindowModeUI');
+    assert.ok(/!isDesktopClient\(\)/.test(applyWinBody), 'applyWindowModeUI must block slimbar when not running in desktop Electron');
+
+    for (const id of ['listenerCountPill', 'listenerNameBtn', 'listenerJoinModal', 'listenerJoinForm', 'listenerJoinInput', 'listenerJoinSubmitBtn']) {
+      assert.ok(new RegExp(`id\\s*=\\s*["']${id}["']`).test(indexHtml), `Expected public H5 DOM #${id} in public/index.html`);
+    }
+    assert.ok(/body\.is-listener\s+#nextBtn/.test(styleCss) && /body\.is-listener\s+#tunerAsciiCanvas/.test(styleCss), 'style.css must lock admin controls for body.is-listener');
+    assert.ok(/\/api\/hotline/.test(appJs), 'public/app.js must submit audience hotlines via /api/hotline');
+    assert.ok(/\/api\/live\/control/.test(appJs), 'public/app.js must sync admin controls via /api/live/control');
+    assert.ok(/['"]live-state['"]/.test(appJs) && /['"]live-broadcast['"]/.test(appJs), 'public/app.js must subscribe to live-state and live-broadcast SSE events');
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }
