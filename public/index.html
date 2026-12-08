@@ -20,15 +20,14 @@
             <span class="brand-glyph-badge" aria-hidden="true">◉</span>
             <span class="brand-wordmark" id="brandWordmark" aria-label="ChrisFM">CHRIS.FM</span>
           </button>
-          <span class="topbar-live-pill" aria-hidden="true">
-            <span class="live-signal-dot"></span>
-            <span class="topbar-live-label">ON AIR</span>
+          <span class="topbar-live-pill" aria-live="polite">
+            <span class="live-signal-dot" id="topStatusDot" aria-hidden="true"></span>
+            <span class="topbar-live-label" id="topStatusText" role="status">PAUSED</span>
           </span>
-          <span class="topbar-clock" id="topbarClock" aria-label="当前时间">00:00</span>
         </div>
 
         <div class="topbar-actions">
-          <button class="cap-btn bracket-btn" id="miniModeBtn" type="button" title="切换悬浮迷你小窗">MINI</button>
+          <button class="cap-btn bracket-btn" id="miniModeBtn" type="button" title="切换紧凑迷你模式">MINI</button>
           <button class="cap-btn bracket-btn" id="planBtn" type="button" title="今日电台节目单">PLAN</button>
           <button class="cap-btn bracket-btn auth-chip" id="authBtn" type="button" title="未登录 · 点击打开设置" aria-label="未登录 · 点击打开设置">
             <img class="auth-avatar hidden" id="authAvatar" alt="" />
@@ -48,68 +47,38 @@
         </div>
       </header>
 
-      <!-- 01 NOW PLAYING // COVER + LYRICS (Blueprint 24px Hairline Grid Hero) -->
+      <!-- 01 NOW PLAYING // COVER + LYRICS (Click Cover directly to toggle Split <-> Pure Gallery) -->
       <section class="hero-window clock-window ascii-section" id="seamHero" data-section="01 NOW PLAYING // COVER + LYRICS" data-hero-layout="split" aria-label="正在播放封面与同步歌词">
-        <div class="hero-center-tools" id="heroCenterTools">
-          <button class="hero-meta-btn" id="coverStyleCycleCenterBtn" type="button" title="点击切换 ASCII 封面风格">88×88 BRAILLE</button>
-          <button class="hero-meta-btn is-action" id="heroBackToSplitBtn" type="button" title="切回封面与歌词并排视图">[ 切回歌词 ]</button>
-        </div>
-
         <div class="hero-layout">
-          <div class="cover-matrix-frame" id="coverMatrixFrame">
+          <div class="cover-matrix-frame" id="coverMatrixFrame" role="button" tabindex="0" aria-pressed="false" title="点击切换为纯净居中大封面">
             <span class="frame-corner tl" aria-hidden="true">+</span>
             <span class="frame-corner tr" aria-hidden="true">+</span>
             <span class="frame-corner bl" aria-hidden="true">+</span>
             <span class="frame-corner br" aria-hidden="true">+</span>
-            <canvas id="coverMatrixCanvas" class="cover-matrix-canvas" width="176" height="176" aria-label="当前曲目 ASCII 封面"></canvas>
+            <canvas id="coverMatrixCanvas" class="cover-matrix-canvas" width="174" height="174" aria-label="当前曲目 100×100 点阵封面"></canvas>
           </div>
 
           <div class="hero-lyrics-pane" id="heroLyricsPane">
             <div class="hero-lyrics-head">
-              <button class="hero-meta-btn is-action" id="heroLayoutToggleBtn" type="button" title="切换为居中大封面模式">[ LYRICS // SYNC ]</button>
-              <button class="hero-meta-btn" id="coverStyleCycleBtn" type="button" title="点击切换 ASCII 封面风格">88×88 BRAILLE</button>
+              <span class="hero-lyrics-label">LYRICS // SYNC</span>
             </div>
             <div class="hero-lyrics-list" id="heroLyricsList" aria-label="同步歌词"></div>
-          </div>
-
-          <div class="hero-center-bar" id="heroCenterBar" aria-live="off">
-            <span class="hero-center-arrow" aria-hidden="true">▸</span>
-            <span class="hero-center-lyric" id="centerSingleLyric">等待调频或点击「▶ 开播」</span>
           </div>
         </div>
       </section>
 
-      <!-- 02 CLOCK // MOOD Two-Column Studio -->
-      <section class="studio-bay ascii-section" id="seamStudio" data-section="02 CLOCK // MOOD" aria-label="时钟与情绪调频">
-        <div class="clock-bay">
-          <div class="clock-head-row">
-            <span class="clock-date-compact" id="clockDateCompact">MON · 12/08</span>
-            <span class="clock-sec-text" id="clockSecText">:00</span>
-          </div>
-
-          <div class="clock-face-wrap">
-            <pre class="ascii-box-clock" id="asciiBoxClock" aria-label="当前时间">┌─┐ ┌─┐     ┌─┐ ┌─┐
-│ │ │ │  :  │ │ │ │
-└─┘ └─┘     └─┘ └─┘</pre>
-            <div class="clock-sec-rail" id="clockSecRail" aria-hidden="true"><span class="sec-rail-on">━</span><span class="sec-rail-off">─────────────</span></div>
-          </div>
-
-          <div class="on-air-col">
-            <span class="on-air-status-wrap">
-              <span class="on-air-dot" aria-hidden="true"></span>
-              <span class="on-air-text" id="onAirStatus" role="status">已暂停</span>
-            </span>
-            <button class="start-station-btn" id="startStationBtn" type="button" title="一键调频开播私人电台">▶ 开播</button>
-          </div>
-        </div>
-
+      <!-- 02 MOOD (Full-Width 540px Emotional XY Pad + Auto-Drift Toggle) -->
+      <section class="studio-bay ascii-section" id="seamStudio" data-section="02 MOOD" aria-label="情绪调频盘">
         <div class="mood-pad-bay">
           <div class="bay-head">
             <div class="mood-head-left">
               <span class="bay-label" id="moodPadLabel">MOOD //</span>
               <span class="mood-pad-readout" id="moodPadReadout">此刻平衡</span>
             </div>
-            <span class="mood-coord-readout" id="moodCoordReadout" aria-hidden="true">X:+0.00 Y:+0.00</span>
+            <div class="mood-head-right">
+              <button type="button" class="auto-drift-btn is-on" id="autoDriftBtn" aria-pressed="true" title="开启后每首顺着相邻象限缓慢漂移跨频，深夜自动避开呐喊">AUTO: ON</button>
+              <span class="mood-coord-readout" id="moodCoordReadout" aria-hidden="true">X:+0.00 Y:+0.00</span>
+            </div>
           </div>
           <div class="mood-pad-stage" id="moodPadStage">
             <div class="mood-quad-row top" aria-hidden="true">
@@ -120,8 +89,8 @@
               <canvas
                 id="moodPadCanvas"
                 class="mood-pad-canvas"
-                width="312"
-                height="72"
+                width="508"
+                height="88"
                 tabindex="0"
                 role="application"
                 aria-labelledby="moodPadLabel"
@@ -137,13 +106,13 @@
         </div>
       </section>
 
-      <!-- 03 DECK (Unified Pure ASCII Bracket Keys + Compact ASCII Volume) -->
+      <!-- 03 DECK (Borderless Pure ASCII Play Key + Pure Flat `=` Progress Bar) -->
       <section class="transport-deck ascii-section" id="seamDeck" data-section="03 DECK">
         <div class="deck-row">
           <div class="deck-track">
             <div class="mini-eq" id="miniEq" aria-hidden="true">▯▯▯</div>
             <div class="deck-meta">
-              <div class="deck-title" id="trackTitle">等待调频或点击「▶ 开播」</div>
+              <div class="deck-title" id="trackTitle">等待调频或点击「↻ 换台」</div>
               <div class="deck-sub" id="trackArtist">网易云 · 待机</div>
             </div>
           </div>
@@ -173,11 +142,11 @@
             <canvas
               id="waveformCanvas"
               class="waveform-canvas"
-              width="420"
-              height="28"
+              width="412"
+              height="18"
               tabindex="0"
               role="slider"
-              aria-label="播放进度与尾奏主播串场标记"
+              aria-label="播放进度"
               aria-valuemin="0"
               aria-valuemax="100"
               aria-valuenow="0"
@@ -199,7 +168,7 @@
             <button class="drawer-tab active" type="button" role="tab" aria-selected="true" data-drawer-tab="queue">队列</button>
             <button class="drawer-tab" type="button" role="tab" aria-selected="false" data-drawer-tab="fav">收藏</button>
           </div>
-          <div class="queue-empty" id="queueEmpty">队列为空，点击「▶ 开播」或跟主播说一句想听什么</div>
+          <div class="queue-empty" id="queueEmpty">队列为空，点击「↻ 换台」或跟主播说一句想听什么</div>
           <ul class="queue-list" id="queueList"></ul>
           <div class="queue-footer hidden" id="queueFooter" aria-hidden="true"></div>
         </div>
@@ -240,6 +209,11 @@
             </button>
 
             <div class="live-strip-actions">
+              <span class="feature-status-pill hidden" id="featureStatusPill">
+                <span id="featureStatusText"></span>
+                <button class="strip-pill-btn bracket-btn feature-exit-btn" id="featureExitBtn" type="button">回到日常</button>
+              </span>
+              <button class="strip-pill-btn bracket-btn strip-action-btn hidden" id="liveStripActionBtn" type="button">立即淡出切歌</button>
               <button class="strip-pill-btn bracket-btn strip-undo-btn hidden" id="liveStripUndoBtn" type="button">撤销</button>
               <button class="strip-pill-btn bracket-btn hidden" id="reopenCardBtn" type="button" title="打开本段串场文稿" aria-controls="broadcastOverlay" aria-expanded="false">
                 <span>播报卡</span>
@@ -251,75 +225,28 @@
             </div>
           </div>
 
-          <div class="live-strip-ticker" id="liveStripTicker" role="button" tabindex="0" title="展开 / 收起对话历史（H）"><span class="ticker-inner" id="liveStripTickerText">调频待机中 · 点击「▶ 开播」或给当班主播发一条热线</span></div>
+          <div class="live-strip-ticker" id="liveStripTicker" role="button" tabindex="0" title="展开 / 收起对话历史（H）"><span class="ticker-inner" id="liveStripTickerText">调频待机中 · 点击「↻ 换台」或给当班主播发一条热线</span></div>
+          <!-- Dynamic 3-Option Series Picker (appears ONLY when DJ proposes themed sets; zero resting clutter) -->
+          <div class="series-options-row hidden" id="seriesOptionsRow" role="group" aria-label="推荐主题系列"></div>
         </div>
 
-        <!-- Single-line Terminal Prompt Hotline Input Bar -->
+        <!-- Single-line Terminal Prompt Hotline Input Bar + One-Click [ ◉ 特辑 ] & [ ↻ 换台 ] -->
         <form class="input-dock" id="chatForm">
           <span class="input-prompt" aria-hidden="true">›</span>
-          <input
-            type="text"
-            id="chatInput"
-            placeholder="跟何安说点什么，或点一首歌…"
-            aria-label="热线留言"
-            autocomplete="off"
-          />
-          <button type="submit" class="dock-round-btn send" id="sendBtn" aria-label="发送" title="发送">↑</button>
+          <div class="dock-input-wrap">
+            <input
+              type="text"
+              id="chatInput"
+              placeholder="跟何安聊点想听的，或点艺人/专辑…"
+              aria-label="热线留言"
+              autocomplete="off"
+            />
+            <button type="submit" class="dock-round-btn send" id="sendBtn" aria-label="发送" title="发送">↑</button>
+          </div>
+          <button type="button" class="dock-action-btn" id="specialBtn" aria-pressed="false" title="一键开播随机艺人 / 专辑深度特辑（再次点击回到日常）">◉ 特辑</button>
+          <button type="button" class="dock-action-btn" id="retuneBtn" title="重新选台 / 换个频道">↻ 换台</button>
         </form>
       </section>
-    </div>
-  </div>
-
-  <!-- Mini Floating Always-on-Top ASCII Bar (360×132, body.is-mini) -->
-  <div class="mini-widget" id="miniWidget" aria-label="ChrisFM 迷你悬浮电台">
-    <span class="frame-corner tl" aria-hidden="true">+</span>
-    <span class="frame-corner tr" aria-hidden="true">+</span>
-    <div class="mini-top-row">
-      <div class="mini-clock-weather">
-        <span class="mini-mono-clock" id="miniDotClock" aria-label="当前时间">00:00</span>
-        <span class="mini-weather-chip" id="miniWeather"><svg class="mini-weather-svg" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 12.2h7.3a2.7 2.7 0 0 0 .4-5.36A4 4 0 0 0 4.6 5.9a2.8 2.8 0 0 0-.1 6.3Z"/></svg><span>--°C</span></span>
-      </div>
-      <div class="mini-top-right">
-        <span class="mini-host-chip">
-          <span class="live-dot" id="miniLiveDot" aria-hidden="true"></span>
-          <span id="miniHostName">何安</span>
-        </span>
-        <button type="button" class="cap-btn bracket-btn mini-expand-btn" id="miniExpandBtn" title="展开完整电台（也可双击封面或曲名）">⤢ 展开</button>
-      </div>
-    </div>
-
-    <div class="mini-subtitle-bar">
-      <span class="mini-sub-prefix" id="miniSubPrefix">NEXT //</span>
-      <div class="mini-subtitle" id="miniSubtitle" aria-live="off">
-        <span class="ticker-inner" id="miniSubtitleText">队列待续…</span>
-      </div>
-      <span class="mini-time-readout" id="miniTimeReadout" aria-hidden="true">00:00/00:00</span>
-    </div>
-
-    <div class="mini-bottom-row">
-      <span class="mini-cover" id="miniCover" title="双击展开完整电台">
-        <canvas class="mini-cover-canvas" id="miniCoverCanvas" width="36" height="36" aria-hidden="true"></canvas>
-        <img class="mini-cover-img hidden" id="miniCoverImg" alt="" />
-      </span>
-
-      <div class="mini-track-wrap" id="miniTrackWrap" title="双击展开完整电台">
-        <div class="mini-marquee-clip">
-          <span class="mini-track-title" id="miniTrackTitle">ChrisFM · 等待开播</span>
-        </div>
-        <div class="mini-artist-row">
-          <span class="mini-track-artist" id="miniTrackArtist">网易云 · 待机</span>
-        </div>
-      </div>
-
-      <div class="mini-controls keybank-b" role="group" aria-label="迷你播放控制">
-        <button class="t-key mini-key" id="miniPrevBtn" type="button" title="上一首" aria-label="上一首"><span class="kb">[</span><span class="kg">«</span><span class="kb">]</span></button>
-        <button class="t-key is-primary mini-key" id="miniPlayPauseBtn" type="button" title="播放 / 暂停" aria-label="播放或暂停"><span class="kb">[</span><span class="kg" id="miniPlayIcon">▶</span><span class="kg hidden" id="miniPauseIcon">❚❚</span><span class="kb">]</span></button>
-        <button class="t-key mini-key" id="miniNextBtn" type="button" title="下一首" aria-label="下一首"><span class="kb">[</span><span class="kg">»</span><span class="kb">]</span></button>
-      </div>
-    </div>
-
-    <div class="mini-progress-track" aria-hidden="true">
-      <div class="mini-progress-fill" id="miniScrubFill"></div>
     </div>
   </div>
 
@@ -489,50 +416,34 @@
 
           <div class="visual-controls-grid">
             <div class="form-row">
-              <label for="weatherFxOverrideSelect">全窗氛围天气</label>
+              <label for="weatherFxOverrideSelect">场融合天气背景</label>
               <select id="weatherFxOverrideSelect" class="hw-select">
                 <option value="auto">自动跟天气</option>
+                <option value="rain">细雨 + 水花</option>
                 <option value="fog">流雾地带</option>
-                <option value="rain">景深细雨</option>
-                <option value="snow">双层飘雪</option>
-                <option value="sleet">雨夹雪</option>
+                <option value="snow">双层落雪 ✦</option>
+                <option value="storm">雷暴双闪</option>
+                <option value="clear">晴夜微星</option>
                 <option value="off">关闭</option>
               </select>
             </div>
 
             <div class="form-row">
-              <label for="weatherIntensitySelect">天气浓度</label>
+              <label for="weatherIntensitySelect">背景浓度</label>
               <select id="weatherIntensitySelect" class="hw-select">
-                <option value="1">轻柔</option>
-                <option value="2" selected>适中</option>
-                <option value="3">浓密</option>
-              </select>
-            </div>
-
-            <div class="form-row">
-              <label for="coverStyleSelect">ASCII 封面风格</label>
-              <select id="coverStyleSelect" class="hw-select">
-                <option value="braille">88×88 盲文</option>
-                <option value="hyper">Hyperstudio 扫描</option>
-                <option value="subblock">双密半块</option>
-                <option value="ascii60">锐化字符</option>
-              </select>
-            </div>
-
-            <div class="form-row">
-              <label for="coverTintSelect">封面着色</label>
-              <select id="coverTintSelect" class="hw-select">
-                <option value="true">微彩胶片</option>
-                <option value="false">纯单色</option>
+                <option value="1">克制底纹 (推荐)</option>
+                <option value="2" selected>均衡氛围</option>
+                <option value="3">浓郁原版</option>
               </select>
             </div>
           </div>
 
           <div class="form-row weather-fx-row">
-            <label for="heroLayoutSelect">顶部视图布局</label>
-            <select id="heroLayoutSelect" class="hw-select">
-              <option value="split">封面 + 同步歌词</option>
-              <option value="center">居中大封面</option>
+            <label for="discoveryModeSelect">歌单外新歌发现比例</label>
+            <select id="discoveryModeSelect" class="hw-select">
+              <option value="library_only">只听歌单 (0%)</option>
+              <option value="balanced" selected>均衡拓新 (30% · 默认)</option>
+              <option value="explore">多听新歌 (60%)</option>
             </select>
           </div>
         </div>
@@ -767,9 +678,18 @@
         <button class="icon-mini-btn" type="button" data-close-modal="planModal" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
+        <div class="plan-tone-bar">
+          <input
+            type="text"
+            id="planDayToneInput"
+            maxlength="48"
+            placeholder="可选今日基调，如：下雨想听爵士 / 清醒干活…"
+            aria-label="今日基调"
+          />
+          <button class="cap-btn accent" type="button" id="generatePlanBtn">重排今日节目</button>
+        </div>
         <div class="plan-toolbar">
           <span id="planDateLabel">尚未生成今日策展</span>
-          <button class="cap-btn accent" type="button" id="generatePlanBtn">生成 / 刷新节目单</button>
         </div>
         <div id="planContent" class="plan-slots"></div>
       </div>
@@ -780,9 +700,11 @@
   <audio id="ttsAudio"></audio>
 
   <script src="/audio-graph.js"></script>
+  <script src="/playback-director.js"></script>
   <script src="/weather-fx.js"></script>
   <script src="/hardware-widgets.js"></script>
   <script src="/ascii-type.js"></script>
   <script src="/app.js"></script>
+  <script src="/program-client.js"></script>
 </body>
 </html>

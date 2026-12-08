@@ -9,7 +9,10 @@ const state = require('./state');
 const hosts = require('./hosts');
 const brain = require('./brain');
 const tts = require('./tts');
-const netease = require('./netease');
+const rotation = require('./rotation');
+const selection = require('./selection');
+const candidates = require('./candidates');
+const autoDrift = require('./auto-drift');
 
 const PREWARM_TTL_MS = 25 * 60 * 1000;
 const WEATHER_MEM_TTL_MS = 10 * 60 * 1000;
@@ -27,6 +30,7 @@ let currentNowPlaying = null;
 let cachedWeather = null;
 let cachedWeatherKey = '';
 let cachedWeatherTs = 0;
+let lastManualTuneAt = 0;
 
 let pacingState = {
   consecutiveSilentTracks: 0,
@@ -171,6 +175,18 @@ function getNowPlaying() {
   return currentNowPlaying;
 }
 
+function recordManualTune(ts = Date.now()) {
+  lastManualTuneAt = Number(ts) || Date.now();
+  if (autoDrift.defaultTracker) {
+    autoDrift.defaultTracker.notifyManualTune();
+  }
+  return lastManualTuneAt;
+}
+
+function getLastManualTuneAt() {
+  return lastManualTuneAt;
+}
+
 // --- Explicit Pacing State (Prevents Silence Deadlock Across Transitions) ---
 function getPacingState() {
   return { ...pacingState };
@@ -279,52 +295,13 @@ async function fetchWeatherSafe(settings = null, { forceRefresh = false, timeout
   return getCachedWeather(s) || null;
 }
 
-async function resolvePlayableTracksSafe(rawTracks = [], localSongs = null, avoidIds = []) {
+async function resolvePlayableTracksSafe(rawTracks = [], localSongs = null, optsOrAvoidIds = []) {
   const songs = Array.isArray(localSongs) ? localSongs : state.getSongs();
   const audioCache = getAudioCacheModule();
   if (audioCache && typeof audioCache.resolvePlayableTracks === 'function') {
-    try {
-      return await audioCache.resolvePlayableTracks(rawTracks, songs, avoidIds);
-    } catch {
-      // Fall through to safe NetEase lookup fallback
-    }
+    return await audioCache.resolvePlayableTracks(rawTracks, songs, optsOrAvoidIds);
   }
-
-  const avoidSet = new Set((avoidIds || []).map((id) => String(id)));
-  const resolved = [];
-  const seenIds = new Set();
-
-  for (const item of rawTracks || []) {
-    const qName = (item?.name || '').trim();
-    const qArtist = (item?.artist || '').trim();
-    if (!qName) continue;
-
-    const lowerName = qName.toLowerCase();
-    const lowerArtist = qArtist.toLowerCase();
-    let match = songs.find(
-      (s) =>
-        s.name.toLowerCase() === lowerName &&
-        (!lowerArtist || s.artist.toLowerCase().includes(lowerArtist))
-    );
-
-    if (!match) {
-      try {
-        const found = await netease.searchSongs(`${qName} ${qArtist}`.trim(), 3);
-        match = found[0];
-      } catch {
-        match = null;
-      }
-    }
-
-    if (match && !seenIds.has(match.id) && !avoidSet.has(String(match.id))) {
-      seenIds.add(match.id);
-      resolved.push({
-        ...match,
-        reason: item.reason || '',
-      });
-    }
-  }
-  return resolved;
+  return [];
 }
 
 // --- Background Opening Set Pre-Warm Cache ---
@@ -372,20 +349,45 @@ async function prewarmOpeningSet({ force = false } = {}) {
     });
     const weather = await fetchWeatherSafe(settings, { timeoutMs: 4500 });
     const recentPlays = state.getPlays();
+    const playStats = state.getPlayStats();
+    const rotationCtx = rotation.buildRotationContext({
+      plays: recentPlays,
+      stats: playStats,
+      librarySize: songs.length,
+    });
+    const moodQuads = state.getMoodQuads();
+    const mood = brain.describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, moodQuads);
+    const candidateSet = candidates.buildCandidateSet({
+      songs,
+      mood,
+      moodQuads,
+      rotationCtx,
+      discoveryMode: settings.discoveryMode || 'balanced',
+    });
+
     const ai = await brain.openStation({
       host,
       weather,
       taste,
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
+      moodQuads,
       songs,
       settings,
       recentPlays,
       recentMessages: state.getMessages(),
+      candidateText: candidateSet.text,
     });
 
-    const avoidIds = recentPlays.slice(-15).map((p) => p.id).filter(Boolean);
-    const tracks = await resolvePlayableTracksSafe(ai.tracks || [], songs, avoidIds);
+    const sel = await selection.resolveSelection({
+      rawTracks: ai.tracks || [],
+      candidateSet,
+      songs,
+      rotationCtx,
+      discoveryMode: settings.discoveryMode || 'balanced',
+      targetCount: 4,
+    });
+    const tracks = sel.tracks;
     const parts = await tts.synthesizeParts(
       ai.parts && ai.parts.length ? ai.parts : ai.say,
       host.id,
@@ -455,6 +457,23 @@ function consumePrewarmed({ djLanguage = 'zh', pinnedHost = '', slotId = '' } = 
   }
 
   prewarmCache.delete(key);
+
+  // Re-filter prewarmed tracks against fresh cooldown (discard stale set if < 2 tracks survive)
+  const songs = state.getSongs();
+  const rotationCtx = rotation.buildRotationContext({
+    plays: state.getPlays(),
+    stats: state.getPlayStats(),
+    librarySize: songs.length,
+  });
+  const freshTracks = (entry.tracks || []).filter(
+    (t) => t && !rotation.isBlocked(rotationCtx, t) && rotation.artistFactor(rotationCtx, t) > 0
+  );
+  if ((entry.tracks || []).length >= 2 && freshTracks.length < 2) {
+    schedulePrewarm(4000);
+    return null;
+  }
+  entry.tracks = freshTracks.length ? freshTracks : entry.tracks;
+
   lastHostId = entry.host.id;
   schedulePrewarm(10000);
   return entry;
@@ -515,6 +534,23 @@ function getBridgesForTracks(tracks = []) {
 
 function clearBridges() {
   bridgeCache.clear();
+}
+
+function deleteBridge(key) {
+  if (!key) return false;
+  return bridgeCache.delete(key);
+}
+
+function removeBridgesByFeatureId(featureId) {
+  if (!featureId) return 0;
+  let removed = 0;
+  for (const [k, b] of Array.from(bridgeCache.entries())) {
+    if (b && b.featureId === featureId) {
+      bridgeCache.delete(k);
+      removed++;
+    }
+  }
+  return removed;
 }
 
 async function generateAndStoreSingleBridge({
@@ -591,6 +627,8 @@ async function generateAndStoreSingleBridge({
       hostName: host.name,
       segmentType: ai.segmentType || 'bridge',
       segmentTitle: ai.segmentTitle || '',
+      segueStyle: ai.segueStyle || (nextTrack?.isDiscovery ? 'intro' : 'cross'),
+      kind: 'bridge',
       parts,
       say: ai.say || '',
       ttsUrl: parts[0]?.ttsUrl || '',
@@ -628,6 +666,12 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
     const prevTrack = tracks[i];
     const nextTrack = tracks[i + 1];
     if (!prevTrack?.id || !nextTrack?.id) continue;
+    // Feature chapters own their own inter-chapter & intra-chapter bridges
+    if (prevTrack.featureId && prevTrack.featureId === nextTrack.featureId) {
+      const fKey = bridgeKey(prevTrack.id, nextTrack.id);
+      if (bridgeCache.has(fKey)) ready[fKey] = bridgeCache.get(fKey);
+      continue;
+    }
     const key = bridgeKey(prevTrack.id, nextTrack.id);
     if (bridgeCache.has(key)) {
       const cached = bridgeCache.get(key);
@@ -721,9 +765,9 @@ async function runHourlyCheck({ force = false } = {}) {
 
     const time = brain.getTimeContext();
     const host = selectNextHost(settings, time.slotId);
-    const songs = state.getSongs();
     const recentPlays = state.getPlays();
 
+    // Hourly check is strictly station-ID & weather shift (slot music handover is owned by plan-service, I7)
     const ai = await brain.generateHourlyCheck({
       nowPlaying: currentNowPlaying,
       host,
@@ -732,19 +776,10 @@ async function runHourlyCheck({ force = false } = {}) {
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
       settings,
-      songs,
       recentPlays,
     });
 
-    let tracks = [];
-    if (ai.shouldShift && Array.isArray(ai.tracks) && ai.tracks.length) {
-      const avoidIds = recentPlays.slice(-15).map((p) => p.id).filter(Boolean);
-      tracks = await resolvePlayableTracksSafe(ai.tracks, songs, avoidIds);
-      const audioCache = getAudioCacheModule();
-      if (audioCache && typeof audioCache.preloadTracks === 'function' && tracks.length) {
-        audioCache.preloadTracks(tracks.slice(0, 3));
-      }
-    }
+    const tracks = [];
 
     let parts = [];
     if (ai.segmentType !== 'silence' && ((ai.parts && ai.parts.length) || ai.say)) {
@@ -813,6 +848,28 @@ function startBackgroundLoops() {
   if (!hourlyTimer) {
     hourlyTimer = setInterval(() => {
       const now = new Date();
+      // Check 24h daily plan slot handover every 30s (lazy require avoids circular dependency)
+      try {
+        const planService = require('./plan-service');
+        const featureService = require('./feature-service');
+        if (sseClients.size) {
+          planService
+            .handoverTick({
+              now: now.getTime(),
+              sseClientsCount: sseClients.size,
+              featureActive: featureService.isFeatureActive(),
+              lastManualTuneAt,
+              nowPlaying: currentNowPlaying,
+            })
+            .catch(() => {});
+        }
+        if (state.getSongs().length > 0 && !planService.isPlanValidForToday(state.getPlan())) {
+          planService.ensureToday().catch(() => {});
+        }
+      } catch {
+        // non-fatal
+      }
+
       if (now.getMinutes() !== 0) return;
       const key = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${now.getHours()}`;
       if (lastHourlyKey === key) return;
@@ -858,6 +915,8 @@ module.exports = {
   selectNextHost,
   setNowPlaying,
   getNowPlaying,
+  recordManualTune,
+  getLastManualTuneAt,
   getPacingState,
   recordPacingOutcome,
   resetPacingState,
@@ -874,6 +933,9 @@ module.exports = {
   invalidatePrewarm,
   prepareBridgesForQueue,
   generateAndStoreSingleBridge,
+  storeBridge,
+  deleteBridge,
+  removeBridgesByFeatureId,
   getBridge,
   getBridgesForTracks,
   clearBridges,

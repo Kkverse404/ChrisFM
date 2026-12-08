@@ -1,0 +1,169 @@
+/**
+ * [INPUT]: 依赖播放记录 plays、累计播放统计 stats、当前队列 queueIds 与曲库规模 librarySize
+ * [OUTPUT]: 提供 splitArtists / buildRotationContext / isBlocked / artistFactor / weightOf / weightedSample / shuffle
+ * [POS]: 后端防重与曲库盘活唯一纯函数核心，为 candidates、selection、discovery 与 audio-cache 提供冷却判定与久未播加权抽样
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_BLOCK_WINDOW = 150;
+const BLOCK_WINDOW_RATIO = 0.4;
+const HARD_ARTIST_WINDOW = 2;
+const SOFT_ARTIST_WINDOW = 10;
+const SOFT_ARTIST_FACTOR = 0.25;
+const UNPLAYED_WEIGHT = 1.6;
+
+function splitArtists(str) {
+  return String(str || '')
+    .split(/[\/,&、;]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function buildRotationContext({
+  plays = [],
+  stats = null,
+  queueIds = [],
+  librarySize = 0,
+  now = Date.now(),
+} = {}) {
+  const playList = Array.isArray(plays) ? plays : [];
+  const libSize = Number(librarySize) || 0;
+  const windowSize =
+    libSize > 0
+      ? Math.max(1, Math.min(MAX_BLOCK_WINDOW, Math.floor(libSize * BLOCK_WINDOW_RATIO)))
+      : MAX_BLOCK_WINDOW;
+
+  const blockedIds = new Set();
+  const recentWindow = playList.slice(-windowSize);
+  for (const p of recentWindow) {
+    if (p && p.id !== undefined && p.id !== null && String(p.id).trim() !== '') {
+      blockedIds.add(String(p.id));
+    }
+  }
+  for (const qid of queueIds || []) {
+    if (qid !== undefined && qid !== null && String(qid).trim() !== '') {
+      blockedIds.add(String(qid));
+    }
+  }
+
+  const hardArtists = new Set();
+  for (const p of playList.slice(-HARD_ARTIST_WINDOW)) {
+    for (const a of splitArtists(p?.artist)) {
+      hardArtists.add(a);
+    }
+  }
+
+  const softArtists = new Set();
+  for (const p of playList.slice(-SOFT_ARTIST_WINDOW)) {
+    for (const a of splitArtists(p?.artist)) {
+      softArtists.add(a);
+    }
+  }
+
+  const statsMap =
+    stats && typeof stats === 'object'
+      ? stats.tracks && typeof stats.tracks === 'object'
+        ? stats.tracks
+        : stats
+      : {};
+
+  return {
+    blockedIds,
+    hardArtists,
+    softArtists,
+    stats: statsMap,
+    now: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
+    windowSize,
+  };
+}
+
+function isBlocked(ctx, track) {
+  if (!ctx || !track || track.id === undefined || track.id === null) return false;
+  return ctx.blockedIds instanceof Set && ctx.blockedIds.has(String(track.id));
+}
+
+function artistFactor(ctx, track) {
+  if (!ctx || !track) return 1;
+  const artists = splitArtists(track.artist);
+  if (!artists.length) return 1;
+  if (ctx.hardArtists instanceof Set && artists.some((a) => ctx.hardArtists.has(a))) {
+    return 0;
+  }
+  if (ctx.softArtists instanceof Set && artists.some((a) => ctx.softArtists.has(a))) {
+    return SOFT_ARTIST_FACTOR;
+  }
+  return 1;
+}
+
+function weightOf(track, ctx) {
+  if (!track) return 0;
+  const factor = artistFactor(ctx, track);
+  if (factor <= 0) return 0;
+
+  const idStr = track.id !== undefined && track.id !== null ? String(track.id) : '';
+  const rec = idStr && ctx?.stats ? ctx.stats[idStr] : null;
+
+  let baseWeight;
+  if (!rec || !Number(rec.c)) {
+    baseWeight = UNPLAYED_WEIGHT;
+  } else {
+    const count = Math.max(1, Number(rec.c) || 1);
+    const lastTs = Number(rec.t) || 0;
+    const now = Number(ctx?.now) || Date.now();
+    const daysSince = Math.max(0, (now - lastTs) / DAY_MS);
+    const recency = 0.15 + 0.85 * Math.min(1, daysSince / 30);
+    const freqPenalty = 1 + 0.35 * Math.log2(1 + count);
+    baseWeight = recency / freqPenalty;
+  }
+
+  return baseWeight * factor;
+}
+
+function weightedSample(items, k, weightFn, rng = Math.random) {
+  const list = Array.isArray(items) ? items : [];
+  const count = Math.max(0, Math.floor(Number(k) || 0));
+  if (!list.length || count === 0) return [];
+
+  const scored = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    const w = Number(typeof weightFn === 'function' ? weightFn(item, i) : 1);
+    if (!Number.isFinite(w) || w <= 0) continue;
+    const rawU = Number(rng());
+    const u = Math.max(1e-12, Math.min(1 - 1e-12, Number.isFinite(rawU) ? rawU : 0.5));
+    const key = Math.pow(u, 1 / w);
+    scored.push({ item, key });
+  }
+
+  scored.sort((a, b) => b.key - a.key);
+  return scored.slice(0, count).map((entry) => entry.item);
+}
+
+function shuffle(arr, rng = Math.random) {
+  const out = Array.isArray(arr) ? arr.slice() : [];
+  for (let i = out.length - 1; i > 0; i--) {
+    const r = Number(rng());
+    const j = Math.floor(Math.max(0, Math.min(0.999999999, Number.isFinite(r) ? r : 0.5)) * (i + 1));
+    const tmp = out[i];
+    out[i] = out[j];
+    out[j] = tmp;
+  }
+  return out;
+}
+
+module.exports = {
+  MAX_BLOCK_WINDOW,
+  BLOCK_WINDOW_RATIO,
+  HARD_ARTIST_WINDOW,
+  SOFT_ARTIST_WINDOW,
+  SOFT_ARTIST_FACTOR,
+  UNPLAYED_WEIGHT,
+  splitArtists,
+  buildRotationContext,
+  isBlocked,
+  artistFactor,
+  weightOf,
+  weightedSample,
+  shuffle,
+};

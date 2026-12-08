@@ -1,0 +1,465 @@
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const ROOT = path.join(__dirname, '..');
+
+async function run() {
+  let passed = 0;
+  async function test(name, fn) {
+    await fn();
+    passed++;
+    console.log(`  [PASS] ${name}`);
+  }
+
+  console.log('Running feature, artist-bio & theme_set test suite (F1-F10)...');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-feat-'));
+  const prevDataEnv = process.env.CHRISFM_DATA_DIR;
+  const prevBgEnv = process.env.CHRISFM_DISABLE_BACKGROUND;
+
+  const modsToReset = [
+    'server/state.js',
+    'server/radio-engine.js',
+    'server/feature-service.js',
+    'server/artist-bio.js',
+    'server/router.js',
+    'server/brain.js',
+  ].map((rel) => require.resolve(path.join(ROOT, rel)));
+
+  try {
+    process.env.CHRISFM_DATA_DIR = tmpDir;
+    process.env.CHRISFM_DISABLE_BACKGROUND = '1';
+    for (const id of modsToReset) delete require.cache[id];
+
+    const state = require(path.join(ROOT, 'server', 'state.js'));
+    const radioEngine = require(path.join(ROOT, 'server', 'radio-engine.js'));
+    const featureService = require(path.join(ROOT, 'server', 'feature-service.js'));
+    const artistBio = require(path.join(ROOT, 'server', 'artist-bio.js'));
+    const router = require(path.join(ROOT, 'server', 'router.js'));
+    const brain = require(path.join(ROOT, 'server', 'brain.js'));
+
+    // F1: buildAlbumChapters preserves original order & puts strictly 1 track in Chapter 1; startFeature filters unplayable
+    await test('F1: buildAlbumChapters keeps track order, puts strictly 1 track in Chapter 1 & album startFeature filters unplayable', async () => {
+      const albumTracks = Array.from({ length: 12 }, (_, i) => ({
+        id: 100 + i,
+        name: `Track ${i + 1}`,
+        artist: 'Test Artist',
+        album: 'Test Album',
+      }));
+      const chapters = featureService.buildAlbumChapters(albumTracks);
+      assert.ok(chapters.length >= 2 && chapters.length <= 6);
+      assert.strictEqual(chapters[0].tracks.length, 1, 'Chapter 1 must have strictly 1 track for fast start');
+      assert.strictEqual(chapters[0].tracks[0].id, 100);
+      const flatIds = chapters.flatMap((c) => c.tracks.map((t) => t.id));
+      assert.strictEqual(flatIds.length, 11, 'must cap album feature at 11 tracks');
+      for (let i = 1; i < flatIds.length; i++) {
+        assert.ok(flatIds[i] > flatIds[i - 1], 'track order must remain strictly chronological');
+      }
+
+      // Verify startFeature({ kind: 'album' }) skips unplayable tracks 101 & 104 while preserving order
+      state.updateSettings({ ttsEnabled: false });
+      const res = await featureService.startFeature(
+        { kind: 'album', id: 777, query: 'Test Album' },
+        {
+          netease: {
+            getAlbum: async () => ({
+              album: { id: 777, name: 'Test Album', artist: 'Test Artist', publishTime: Date.UTC(2020, 0, 1) },
+              songs: albumTracks,
+            }),
+          },
+          isPlayableFn: async (t) => t.id !== 101 && t.id !== 104,
+          runBackground: false,
+          callModel: async () =>
+            JSON.stringify({
+              segmentTitle: 'Test Album · 序章',
+              parts: ['2020年的《Test Album》，从第一首《Track 1》开始。'],
+            }),
+        }
+      );
+      const resIds = res.tracks.map((t) => t.id);
+      assert.strictEqual(resIds.includes(101), false, 'unplayable id 101 must be skipped');
+      assert.strictEqual(resIds.includes(104), false, 'unplayable id 104 must be skipped');
+      assert.strictEqual(resIds[0], 100);
+      featureService.endActive('cleanup');
+    });
+
+    // F2: buildArtistChapters groups albums chronologically into 4-5 eras, picking era-appropriate tracks
+    await test('F2: buildArtistChapters splits albums into 4-5 chronological eras with matching era tracks', async () => {
+      const albums = [2008, 2010, 2013, 2016, 2019, 2022, 2024].map((yr, idx) => ({
+        id: 500 + idx,
+        name: `Album ${yr}`,
+        publishTime: Date.UTC(yr, 5, 1),
+      }));
+      const topSongs = albums.map((al, idx) => ({
+        id: 900 + idx,
+        name: `Hit ${al.name}`,
+        artist: 'Era Band',
+        album: al.name,
+        albumId: al.id,
+        pop: 80 + idx,
+      }));
+      const chapters = await featureService.buildArtistChapters({
+        albums,
+        topSongs,
+        isPlayableFn: async () => true,
+        getAlbumFn: async () => ({ songs: [] }),
+      });
+      assert.ok(chapters.length >= 4 && chapters.length <= 5, `Expected 4-5 eras, got ${chapters.length}`);
+      let prevAlbumId = -1;
+      for (const ch of chapters) {
+        assert.strictEqual(ch.tracks.length, 1);
+        assert.ok(ch.tracks[0].albumId > prevAlbumId, 'eras must advance strictly chronologically');
+        prevAlbumId = ch.tracks[0].albumId;
+      }
+    });
+
+    // F3: factGuard catches fabricated years & fabricated 《titles》, sanitize strips offending sentences
+    await test('F3: factGuard catches hallucinated 4-digit years and 《titles》', async () => {
+      const facts = {
+        years: [2016, 2020],
+        titles: ['真实专辑', '真实单曲'],
+      };
+      const badText = '这张2016年的《真实专辑》非常动人。其实他们1998年还发过《编造歌曲》。现在先听《真实单曲》。';
+      const check = featureService.factGuard(badText, facts);
+      assert.strictEqual(check.ok, false);
+      assert.ok(check.violations.some((v) => v.type === 'year' && v.value === '1998'), 'must flag fabricated year 1998');
+      assert.ok(check.violations.some((v) => v.type === 'title' && v.value === '编造歌曲'), 'must flag fabricated title 《编造歌曲》');
+
+      const sanitized = await featureService.sanitizeWithFactGuard(badText, facts);
+      assert.strictEqual(sanitized.passed, true);
+      assert.ok(!sanitized.text.includes('1998') && !sanitized.text.includes('编造歌曲'));
+      assert.ok(sanitized.text.includes('真实单曲'));
+
+      const goodCheck = featureService.factGuard('2016年发行的《真实专辑》里，这首《真实单曲》很耐听。', facts);
+      assert.strictEqual(goodCheck.ok, true);
+    });
+
+    // F4 & F6: Intra-chapter silent bridges + abort guard prevents background write after exit
+    await test('F4 & F6: stores intra-chapter silent bridges and blocks background writes after feature exit', async () => {
+      const mockAlbum = {
+        album: {
+          id: 888,
+          name: '测试专辑',
+          artist: '测试艺人',
+          publishTime: Date.UTC(2020, 1, 1),
+          company: '独立厂牌',
+          description: '测试专辑企划',
+        },
+        songs: [
+          { id: 8001, name: 'Ch1-1', artist: '测试艺人', album: '测试专辑', albumId: 888 },
+          { id: 8002, name: 'Ch2-1', artist: '测试艺人', album: '测试专辑', albumId: 888 },
+          { id: 8003, name: 'Ch2-2', artist: '测试艺人', album: '测试专辑', albumId: 888 },
+          { id: 8004, name: 'Ch3-1', artist: '测试艺人', album: '测试专辑', albumId: 888 },
+        ],
+      };
+
+      let resolveSlowBg;
+      const slowBgPromise = new Promise((r) => {
+        resolveSlowBg = r;
+      });
+      let modelCalls = 0;
+
+      state.updateSettings({ ttsEnabled: false });
+      state.setSongs(mockAlbum.songs);
+
+      const started = await featureService.startFeature(
+        { kind: 'album', id: 888, query: '测试专辑' },
+        {
+          netease: {
+            searchAlbums: async () => [mockAlbum.album],
+            getAlbum: async () => mockAlbum,
+          },
+          isPlayableFn: async () => true,
+          runBackground: true,
+          callModel: async () => {
+            modelCalls++;
+            if (modelCalls === 1) {
+              return JSON.stringify({
+                segmentTitle: '测试专辑 · 开篇',
+                parts: ['2020年这张《测试专辑》，我们先从《Ch1-1》听起。'],
+              });
+            }
+            await slowBgPromise;
+            return JSON.stringify({
+              segmentTitle: '后续章节',
+              parts: ['2020年接着听《Ch2-1》。'],
+            });
+          },
+        }
+      );
+
+      assert.ok(started.feature && started.feature.id);
+      // F6: Chapter 2 has [8002, 8003] -> intra-chapter silent bridge 8002->8003 must exist!
+      const intraBridge = radioEngine.getBridge(8002, 8003);
+      assert.ok(intraBridge && intraBridge.segmentType === 'silence', 'intra-chapter pair 8002->8003 must have silent bridge');
+
+      // F4: Exit immediately while background narration is still pending
+      const ended = featureService.endActive('exited');
+      assert.strictEqual(ended.ended, true);
+      assert.strictEqual(radioEngine.getBridge(8002, 8003), null, 'exiting feature must purge its bridges');
+
+      // Release the slow background call and verify it does NOT write 8001->8002 into bridge cache
+      resolveSlowBg();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.strictEqual(radioEngine.getBridge(8001, 8002), null, 'aborted background task must never write stale bridge');
+    });
+
+    // F5: endActive preemption cleanly clears active feature state
+    await test('F5: preemption ends active feature cleanly and returns ended=true', async () => {
+      const started = await featureService.startFeature(
+        { kind: 'theme_set', query: '深夜写代码氛围纯音乐专场' },
+        {
+          netease: { searchSongs: async () => [] },
+          isPlayableFn: async () => true,
+          runBackground: false,
+          callModel: async () =>
+            JSON.stringify({
+              title: '深夜写代码专场',
+              arc: '暖场 -> 专注 -> 收尾',
+              say: '今夜先铺开一组沉静的氛围电子。',
+              tracks: [
+                { id: 8001, name: 'Ch1-1', artist: '测试艺人' },
+                { id: 8002, name: 'Ch2-1', artist: '测试艺人' },
+              ],
+            }),
+        }
+      );
+      assert.ok(started.feature && featureService.isFeatureActive());
+      const preempted = featureService.endActive('preempted');
+      assert.strictEqual(preempted.ended, true);
+      assert.strictEqual(featureService.isFeatureActive(), false);
+      assert.strictEqual(featureService.getThemeAnchor(), null);
+    });
+
+    // F7: router intent matching (album, artist, theme_set, feature_exit, suggestSeries, normal music chat)
+    await test('F7: router classifies album/artist/theme_set/feature_exit/suggestSeries while keeping normal music chat intact', () => {
+      const rAlbum = router.route('放一张《万能青年旅店》专辑细讲幕后');
+      assert.strictEqual(rAlbum.action, 'feature');
+      assert.strictEqual(rAlbum.kind, 'album');
+
+      const rArtist = router.route('来一期王菲的艺人特辑');
+      assert.strictEqual(rArtist.action, 'feature');
+      assert.strictEqual(rArtist.kind, 'artist');
+
+      const rTheme = router.route('今晚和朋友喝酒，规划一系列微醺夜店风长歌单');
+      assert.strictEqual(rTheme.action, 'feature');
+      assert.strictEqual(rTheme.kind, 'theme_set');
+
+      const rExit = router.route('换回日常频道');
+      assert.strictEqual(rExit.action, 'feature_exit');
+
+      const rVague = router.route('不知道听什么，推荐几个系列吧');
+      assert.strictEqual(rVague.suggestSeries, true);
+
+      const rNormal = router.route('来点深夜爵士');
+      assert.strictEqual(rNormal.mode, 'music');
+      assert.notStrictEqual(rNormal.action, 'feature');
+      assert.ok(!rNormal.suggestSeries, '"来点深夜爵士" must stay normal music chat');
+    });
+
+    // F8: artist-bio preload limit <=2/day, specialArtist priority, homonym filter, 30d cache, 5s timeout degradation
+    await test('F8: artist-bio enforces <=2/day preload, special priority, music-context filter, 30d cache & timeout fallback', async () => {
+      const wikiCalls = [];
+      const mockFetch = async (url) => {
+        wikiCalls.push(url);
+        const u = String(url);
+        if (u.includes('list=search')) {
+          if (u.includes(encodeURIComponent('苹果'))) {
+            return {
+              ok: true,
+              json: async () => ({ query: { search: [{ title: '苹果' }] } }),
+            };
+          }
+          const m = /srsearch=([^&]+)/.exec(u);
+          const q = m ? decodeURIComponent(m[1]).trim() : 'Unknown';
+          return {
+            ok: true,
+            json: async () => ({ query: { search: [{ title: q }] } }),
+          };
+        }
+        if (u.includes(encodeURIComponent('苹果'))) {
+          return {
+            ok: true,
+            json: async () => ({
+              query: {
+                pages: {
+                  '1': { title: '苹果', extract: '苹果是一种常见水果，广泛种植于温带地区，富含维生素与膳食纤维。' },
+                },
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            query: {
+              pages: {
+                '2': {
+                  title: 'TestArtist',
+                  extract: '这是一支成立于2014年的独立乐队，2018年发行首张专辑并广受乐迷喜爱。',
+                },
+              },
+            },
+          }),
+        };
+      };
+
+      // Non-music homonym rejected
+      const fruitBio = await artistBio.getArtistBio('苹果', { fetchFn: mockFetch, stateApi: state });
+      assert.strictEqual(fruitBio, null, 'Non-music homonym must be rejected by context filter');
+
+      // Preload max 2/day prioritizing tonight's specialArtist
+      const songs = [
+        { id: 1, artist: 'FreqOne' },
+        { id: 2, artist: 'FreqOne' },
+        { id: 3, artist: 'FreqTwo' },
+        { id: 4, artist: 'FreqThree' },
+      ];
+      const preload1 = await artistBio.preloadDaily({
+        songs,
+        specialArtist: 'TonightSpecial',
+        limit: 2,
+        fetchFn: mockFetch,
+        stateApi: state,
+      });
+      assert.strictEqual(preload1.preloaded.length, 2);
+      assert.strictEqual(preload1.preloaded[0].name, 'TonightSpecial', 'specialArtist must be preloaded first');
+
+      // Same day second preload does 0 extra fetches
+      const preload2 = await artistBio.preloadDaily({
+        songs,
+        specialArtist: 'AnotherOne',
+        limit: 2,
+        fetchFn: mockFetch,
+        stateApi: state,
+      });
+      assert.strictEqual(preload2.preloaded.length, 0, 'Daily preload cap of 2 must prevent extra fetches same day');
+
+      // Cached hit makes 0 network calls within 30 days
+      const callsBefore = wikiCalls.length;
+      const cached = await artistBio.getArtistBio('TonightSpecial', { fetchFn: mockFetch, stateApi: state });
+      assert.ok(cached && cached.years.includes(2014));
+      assert.strictEqual(wikiCalls.length, callsBefore, 'Cached artist bio within 30d must not refetch');
+
+      // Timeout degrades cleanly to null without throwing
+      const slowFetch = (_url, opts) =>
+        new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+        });
+      const timedOut = await artistBio.getArtistBio('SlowArtist', {
+        fetchFn: slowFetch,
+        stateApi: state,
+        timeoutMs: 220,
+      });
+      assert.strictEqual(timedOut, null, 'Timeout must degrade cleanly to null');
+    });
+
+    // F9: theme_set fast 6-track start, themeAnchor refill lock, mid-session nudge & clean exit
+    await test('F9: theme_set returns fast 6 tracks, locks themeAnchor on refill, supports nudge & clean exit', async () => {
+      const lib = Array.from({ length: 16 }, (_, i) => ({
+        id: 3000 + i,
+        name: `Club Track ${i + 1}`,
+        artist: `Club Artist ${i + 1}`,
+        fromPlaylists: ['夜店派对'],
+      }));
+      state.setSongs(lib);
+
+      const started = await featureService.startFeature(
+        { kind: 'theme_set', query: '朋友聚会夜店风长专场' },
+        {
+          netease: { searchSongs: async () => [] },
+          isPlayableFn: async () => true,
+          runBackground: true,
+          callModel: async () =>
+            JSON.stringify({
+              title: '夜店微醺聚会专场',
+              arc: '暖场 -> 高能 -> 回落',
+              say: '今晚和朋友小酌，先从律动感满满的节拍铺开。',
+              tracks: lib.slice(0, 12).map((s) => ({ id: s.id, name: s.name, artist: s.artist })),
+            }),
+        }
+      );
+
+      assert.strictEqual(started.tracks.length, 6, 'theme_set fast initial launch should return 6 tracks');
+      assert.ok(featureService.getThemeAnchor(), 'themeAnchor must remain locked during theme_set');
+
+      // Allow background resolveRemaining to settle into pendingPool
+      await new Promise((r) => setTimeout(r, 30));
+
+      const refilled = await featureService.refillThemeSet(
+        { queueIds: started.tracks.map((t) => t.id) },
+        {
+          isPlayableFn: async () => true,
+          callModel: async () =>
+            JSON.stringify({
+              title: '夜店微醺聚会专场',
+              say: '继续延续节拍。',
+              tracks: lib.slice(6, 12).map((s) => ({ id: s.id, name: s.name, artist: s.artist })),
+            }),
+        }
+      );
+      assert.ok(refilled && refilled.tracks.length > 0, 'theme_set refill must pull remaining tracks along themeAnchor');
+
+      const nudged = await featureService.nudgeThemeSet(
+        '再嗨一点，多放中文说唱',
+        { queueIds: started.tracks.map((t) => t.id) },
+        {
+          netease: { searchSongs: async () => [] },
+          isPlayableFn: async () => true,
+          callModel: async () =>
+            JSON.stringify({
+              title: '夜店微醺聚会专场',
+              say: '收到，接下来把节奏往上推一档。',
+              tracks: lib.slice(10, 16).map((s) => ({ id: s.id, name: s.name, artist: s.artist })),
+            }),
+        }
+      );
+      assert.ok(nudged && nudged.tracks.length > 0, 'nudgeThemeSet must update upcoming tracks');
+      assert.ok(featureService.getThemeAnchor().query.includes('中文说唱'));
+
+      await featureService.exitFeature();
+      assert.strictEqual(featureService.getThemeAnchor(), null, 'exitFeature must clear themeAnchor');
+    });
+
+    // F10: chatWithDJ with suggestSeries returns strictly 3 clickable series options
+    await test('F10: chatWithDJ suggestSeries returns strictly 3 structured seriesOptions', async () => {
+      const res = await brain.chatWithDJ({
+        userMessage: '不知道听什么，给我推荐几个系列吧',
+        host: 'hean',
+        suggestSeries: true,
+        callModel: async () =>
+          JSON.stringify({
+            say: '先按今晚气氛给你挑了三个长专场，点一个直接开播，或者下面继续告诉我。',
+            parts: ['先按今晚气氛给你挑了三个长专场，点一个直接开播，或者下面继续告诉我。'],
+            action: 'chat',
+            tracks: [],
+            seriesOptions: [
+              { id: 's1', title: '深夜微醺爵士', subtitle: '慵懒萨克斯与低保真节拍', query: '深夜微醺爵士长专场', arc: '暖场->沉醉' },
+              { id: 's2', title: '复古都会夜驾', subtitle: '80s 合成器与清脆贝斯线', query: '复古都会夜驾长专场', arc: '起速->巡航' },
+              { id: 's3', title: '安静器乐留白', subtitle: '吉他与钢琴心流纯音乐', query: '安静器乐留白长专场', arc: '平缓->深潜' },
+              { id: 's4', title: '多余第四项应被截断', subtitle: 'extra', query: 'extra', arc: '' },
+            ],
+          }),
+      });
+      assert.ok(Array.isArray(res.seriesOptions));
+      assert.strictEqual(res.seriesOptions.length, 3, 'seriesOptions must be capped strictly at 3 items');
+      assert.ok(res.seriesOptions.every((o) => o.title && o.query));
+    });
+  } finally {
+    for (const id of modsToReset) delete require.cache[id];
+    if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;
+    else process.env.CHRISFM_DATA_DIR = prevDataEnv;
+    if (prevBgEnv === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+    else process.env.CHRISFM_DISABLE_BACKGROUND = prevBgEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log(`\nAll ${passed} feature tests passed!`);
+}
+
+run().catch((err) => {
+  console.error('\n[FAIL]', err);
+  process.exit(1);
+});

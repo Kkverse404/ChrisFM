@@ -45,9 +45,26 @@ async function runTests() {
       'server/tts.js',
       'server/brain.js',
       'server/state.js',
+      'server/router.js',
       'server/radio-engine.js',
+      'server/rotation.js',
+      'server/candidates.js',
+      'server/discovery.js',
+      'server/selection.js',
+      'server/artist-bio.js',
+      'server/feature-service.js',
+      'server/schedule.js',
+      'server/auto-drift.js',
+      'server/plan-service.js',
+      'server/routes/feature.js',
+      'server/routes/plan.js',
       'server/index.js',
+      'public/audio-graph.js',
+      'public/weather-fx.js',
+      'public/ascii-type.js',
       'public/hardware-widgets.js',
+      'public/playback-director.js',
+      'public/program-client.js',
       'public/app.js',
       'electron/main.js',
       'tests/radio-core.test.js',
@@ -740,6 +757,74 @@ async function runTests() {
         radioEngine.resolvePlayableTracksSafe = origResolvePlayable;
       }
 
+      // H1: POST /api/radio/mood with mode='next' returns pendingBridge without appending to messages until /api/radio/bridge-aired
+      const origRetuneForH1 = brainMod.retuneByMood;
+      const origResolveForH1 = radioEngine.resolvePlayableTracksSafe;
+      brainMod.retuneByMood = async ({ x, y, host }) => ({
+        segmentTitle: '下首切调',
+        segmentType: 'bridge',
+        parts: ['下一首我们换个节奏，准备接住。'],
+        say: '下一首我们换个节奏，准备接住。',
+        tracks: [{ id: 999111, name: 'Next Mood Track', artist: 'Test Artist', reason: '测试' }],
+        mood: brainMod.describeMoodCoord(x, y),
+        hostId: host.id,
+        hostName: host.name,
+      });
+      radioEngine.resolvePlayableTracksSafe = async (raw) => raw;
+      try {
+        const msgCountBeforeH1 = (await fetch(`${base}/api/state`).then((r) => r.json())).messages.length;
+        const nextMoodRes = await fetch(`${base}/api/radio/mood`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ x: 0.72, y: 0.65, mode: 'next', nowPlaying: { id: 8003, name: 'Candlelight', artist: '落日飞车' } }),
+        }).then((r) => r.json());
+        assert.ok(nextMoodRes.pendingBridge && nextMoodRes.pendingBridge.say.includes('换个节奏'), 'H1: mode=next must return pendingBridge');
+        assert.strictEqual(nextMoodRes.pendingBridge.key, '8003->999111', 'H1: pendingBridge.key must match nowPlaying.id->nextTrackId');
+        const msgCountAfterMood = (await fetch(`${base}/api/state`).then((r) => r.json())).messages.length;
+        assert.strictEqual(msgCountAfterMood, msgCountBeforeH1, 'H1: mode=next must NOT immediately append DJ message');
+
+        const airedRes = await fetch(`${base}/api/radio/bridge-aired`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            key: nextMoodRes.pendingBridge.key,
+            prevId: 8003,
+            nextId: 999111,
+            hostId: nextMoodRes.pendingBridge.hostId,
+            hostName: nextMoodRes.pendingBridge.hostName,
+            segmentType: nextMoodRes.pendingBridge.segmentType,
+            segmentTitle: nextMoodRes.pendingBridge.segmentTitle,
+            say: nextMoodRes.pendingBridge.say,
+            parts: nextMoodRes.pendingBridge.parts,
+          }),
+        }).then((r) => r.json());
+        assert.strictEqual(airedRes.ok, true);
+        assert.strictEqual(airedRes.messages.length, msgCountBeforeH1 + 1, 'H1: bridge-aired must append exactly 1 message');
+      } finally {
+        brainMod.retuneByMood = origRetuneForH1;
+        radioEngine.resolvePlayableTracksSafe = origResolveForH1;
+      }
+
+      // H2: POST /api/settings accepts every key declared in state.DEFAULT_SETTINGS (including discoveryMode & autoDriftEnabled)
+      const stateMod = require('../server/state');
+      const h2Res = await fetch(`${base}/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          discoveryMode: 'explore',
+          autoDriftEnabled: false,
+          weatherIntensity: 3,
+          showLyricTranslation: false,
+        }),
+      }).then((r) => r.json());
+      assert.strictEqual(h2Res.settings.discoveryMode, 'explore', 'H2: discoveryMode must persist');
+      assert.strictEqual(h2Res.settings.autoDriftEnabled, false, 'H2: autoDriftEnabled must persist');
+      assert.strictEqual(h2Res.settings.weatherIntensity, 3, 'H2: weatherIntensity must persist');
+      assert.strictEqual(h2Res.settings.showLyricTranslation, false, 'H2: showLyricTranslation must persist');
+      for (const defaultKey of Object.keys(stateMod.DEFAULT_SETTINGS)) {
+        assert.ok(defaultKey in h2Res.settings, `H2: settings response must expose DEFAULT_SETTINGS key "${defaultKey}"`);
+      }
+
       // Switching djLanguage while unpinned DOES transition activeHost into the new language pool
       const switchEn = await fetch(`${base}/api/settings`, {
         method: 'POST',
@@ -804,17 +889,36 @@ async function runTests() {
       assert.strictEqual(hw.describeMoodCoordClient(x, y).quadrant, expected);
     }
 
-    // sampleSongsForMood prioritizes matching playlist DNA
+    // candidates.buildCandidateSet prioritizes matching playlist DNA by mood quadrant
+    const candidates = require('../server/candidates');
     const mockSongs = [
       { id: 1, name: '但', artist: '草东没有派对', fromPlaylists: ['呐喊'] },
       { id: 2, name: '治本', artist: '鱼条', fromPlaylists: ['呐喊'] },
       { id: 3, name: 'Rose', artist: 'Ruben Wan', fromPlaylists: ['peace'] },
       { id: 4, name: 'Im Blau', artist: 'Mildlife', fromPlaylists: ['Rose'] },
     ];
-    const surgeSample = brain.sampleSongsForMood(mockSongs, -0.9, 0.9, [], 2);
-    assert.ok(surgeSample.includes('草东没有派对') && surgeSample.includes('鱼条'));
-    const zenSample = brain.sampleSongsForMood(mockSongs, 0.9, -0.9, [], 2);
-    assert.ok(zenSample.includes('Ruben Wan') && zenSample.includes('Mildlife'));
+    const mockQuads = {
+      tl: { key: 'tl', quadrant: 'surge', label: '呐喊', title: '呐喊', hint: '', playlists: ['呐喊'], artists: ['草东没有派对'] },
+      tr: { key: 'tr', quadrant: 'drive', label: '夜驾', title: '夜驾', hint: '', playlists: [], artists: [] },
+      bl: { key: 'bl', quadrant: 'tipsy', label: '微醺', title: '微醺', hint: '', playlists: [], artists: [] },
+      br: { key: 'br', quadrant: 'zen', label: '留白', title: '留白', hint: '', playlists: ['peace', 'Rose'], artists: ['Ruben Wan'] },
+    };
+    const surgeSet = candidates.buildCandidateSet({
+      songs: mockSongs,
+      mood: brain.describeMoodCoord(-0.9, 0.9, mockQuads),
+      moodQuads: mockQuads,
+      limits: { library: 2 },
+    });
+    const surgeArtists = surgeSet.library.map((c) => c.track.artist);
+    assert.ok(surgeArtists.includes('草东没有派对') && surgeArtists.includes('鱼条'));
+    const zenSet = candidates.buildCandidateSet({
+      songs: mockSongs,
+      mood: brain.describeMoodCoord(0.9, -0.9, mockQuads),
+      moodQuads: mockQuads,
+      limits: { library: 2 },
+    });
+    const zenArtists = zenSet.library.map((c) => c.track.artist);
+    assert.ok(zenArtists.includes('Ruben Wan') && zenArtists.includes('Mildlife'));
   });
 
   console.log(`\nAll ${passed} radio-core tests passed!`);

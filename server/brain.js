@@ -3,7 +3,10 @@ const path = require('path');
 const { spawn } = require('child_process');
 const hosts = require('./hosts');
 const state = require('./state');
-const { DEFAULT_MOOD_QUADS, normalizeMoodQuads, deriveMoodQuadsFromLibrary } = require('./distill');
+const schedule = require('./schedule');
+const candidates = require('./candidates');
+const rotation = require('./rotation');
+const { DEFAULT_MOOD_QUADS, normalizeMoodQuads } = require('./distill');
 const { splitSpeechParts } = require('./tts');
 
 const PERSONA_DOC_PATH = path.join(__dirname, '..', 'prompts', 'dj-persona.md');
@@ -167,27 +170,7 @@ function getTimeContext(now = new Date()) {
   const hh = String(now.getHours()).padStart(2, '0');
   const mm = String(now.getMinutes()).padStart(2, '0');
   const hour = now.getHours();
-
-  let slot = '深夜微醺';
-  let slotEn = 'Late Night';
-  let slotId = 'night';
-  if (hour >= 6 && hour < 10) {
-    slot = '清晨唤醒';
-    slotEn = 'Morning Wakeup';
-    slotId = 'morning';
-  } else if (hour >= 10 && hour < 13) {
-    slot = '上午专注';
-    slotEn = 'Deep Focus';
-    slotId = 'focus';
-  } else if (hour >= 13 && hour < 18) {
-    slot = '午后松弛';
-    slotEn = 'Afternoon Drift';
-    slotId = 'afternoon';
-  } else if (hour >= 18 && hour < 22) {
-    slot = '傍晚归途';
-    slotEn = 'Evening Unwind';
-    slotId = 'evening';
-  }
+  const def = schedule.slotAt(now);
 
   return {
     dateStr: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
@@ -197,9 +180,9 @@ function getTimeContext(now = new Date()) {
     dayOfWeekEn: daysEn[now.getDay()],
     timeStr: `${hh}:${mm}`,
     hour,
-    slot,
-    slotEn,
-    slotId,
+    slot: def.title,
+    slotEn: def.titleEn,
+    slotId: def.id,
   };
 }
 
@@ -215,68 +198,24 @@ function defaultSegmentTitle(time, isEn, fallbackKind = 'cold_open') {
     清晨唤醒: '晨光里的第一拍',
     上午专注: '桌面上的安静频段',
     午后松弛: '午后慢拍时光',
-    傍晚归途: '落日后的归途频率',
+    傍晚夜驾: '落日后的夜驾频率',
     深夜微醺: '深夜窗前的慢拍',
   };
   return map[time.slot] || `${time.dayOfWeek}夜色频段`;
 }
 
-function sampleSongsForPrompt(songs = [], avoidTracks = [], limit = 85) {
-  if (!Array.isArray(songs) || !songs.length) return '';
-  const avoidKeySet = new Set();
-  const avoidIdSet = new Set();
+function stripAnchorSection(taste) {
+  if (!taste) return '';
+  return String(taste)
+    .replace(/\r?\n##\s*代表曲目锚点[\s\S]*?(?=\r?\n##\s|$)/g, '')
+    .replace(/^##\s*代表曲目锚点[\s\S]*?(?=\r?\n##\s|$)/g, '')
+    .trim();
+}
 
-  for (const p of (avoidTracks || []).slice(-45)) {
-    if (!p) continue;
-    if (p.id !== undefined && p.id !== null) avoidIdSet.add(String(p.id));
-    if (p.name) {
-      avoidKeySet.add(`${String(p.name).toLowerCase()}::${String(p.artist || '').toLowerCase()}`);
-    }
-  }
-
-  const byPlaylist = new Map();
-  for (const s of songs) {
-    if (!s || !s.name) continue;
-    if (s.id !== undefined && avoidIdSet.has(String(s.id))) continue;
-    const key = `${(s.name || '').toLowerCase()}::${(s.artist || '').toLowerCase()}`;
-    if (avoidKeySet.has(key)) continue;
-    const pl = (Array.isArray(s.fromPlaylists) && s.fromPlaylists[0]) || s.fromPlaylist || '曲库';
-    if (!byPlaylist.has(pl)) byPlaylist.set(pl, []);
-    byPlaylist.get(pl).push(s);
-  }
-
-  const picked = [];
-  const seenIds = new Set();
-  const playlists = Array.from(byPlaylist.entries());
-  const perPlaylist = Math.max(4, Math.floor(limit / Math.max(1, Math.min(playlists.length, 16))));
-
-  for (const [plName, list] of playlists) {
-    const stride = Math.max(1, Math.floor(list.length / perPlaylist));
-    let count = 0;
-    for (let i = 0; i < list.length && count < perPlaylist && picked.length < limit; i += stride) {
-      const s = list[i];
-      const uid = s.id || `${s.name}-${s.artist}`;
-      if (seenIds.has(uid)) continue;
-      seenIds.add(uid);
-      picked.push(`${s.name} - ${s.artist}${plName && plName !== '曲库' ? ` [${plName}]` : ''}`);
-      count++;
-    }
-  }
-
-  if (picked.length < limit) {
-    const stride = Math.max(1, Math.floor(songs.length / limit));
-    for (let i = 0; i < songs.length && picked.length < limit; i += stride) {
-      const s = songs[i];
-      if (!s || !s.name) continue;
-      if (s.id !== undefined && avoidIdSet.has(String(s.id))) continue;
-      const uid = s.id || `${s.name}-${s.artist}`;
-      if (seenIds.has(uid)) continue;
-      seenIds.add(uid);
-      picked.push(`${s.name} - ${s.artist}`);
-    }
-  }
-
-  return picked.join('\n');
+function normalizeSegueStyle(rawStyle, fallback = 'cross') {
+  const s = String(rawStyle || '').trim().toLowerCase();
+  if (s === 'tail' || s === 'cross' || s === 'intro') return s;
+  return fallback;
 }
 
 function describeMoodCoord(x = 0, y = 0, moodQuads = null) {
@@ -332,115 +271,7 @@ function describeMoodCoord(x = 0, y = 0, moodQuads = null) {
   };
 }
 
-function playlistMatchesTarget(playlistName, lowerTargets) {
-  const lp = String(playlistName || '').trim().toLowerCase();
-  if (!lp) return false;
-  return lowerTargets.some((t) => {
-    if (!t) return false;
-    if (lp === t) return true;
-    // Avoid false substring matches on ultra-short 1-2 char ASCII playlist names
-    if (/^[a-z0-9]{1,2}$/.test(t)) return false;
-    return lp.includes(t);
-  });
-}
-
-function sampleSongsForMood(songs = [], x = 0, y = 0, avoidTracks = [], limit = 85, moodQuads = null) {
-  if (!Array.isArray(songs) || !songs.length) {
-    return sampleSongsForPrompt(songs, avoidTracks, limit);
-  }
-
-  let mood = describeMoodCoord(x, y, moodQuads);
-  if (mood.quadrant === 'center') {
-    return sampleSongsForPrompt(songs, avoidTracks, limit);
-  }
-
-  // If no explicit personalized quad playlists/artists exist yet, derive ephemerally from songs
-  if (!mood.playlists.length && !mood.artists.length) {
-    const derived = deriveMoodQuadsFromLibrary({ playlists: [], songs });
-    mood = describeMoodCoord(x, y, derived);
-  }
-
-  if (!mood.playlists.length && !mood.artists.length) {
-    return sampleSongsForPrompt(songs, avoidTracks, limit);
-  }
-
-  const avoidKeySet = new Set();
-  const avoidIdSet = new Set();
-  for (const p of (avoidTracks || []).slice(-45)) {
-    if (!p) continue;
-    if (p.id !== undefined && p.id !== null) avoidIdSet.add(String(p.id));
-    if (p.name) {
-      avoidKeySet.add(`${String(p.name).toLowerCase()}::${String(p.artist || '').toLowerCase()}`);
-    }
-  }
-
-  const lowerTargets = mood.playlists.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean);
-  const artistTargets = new Set(
-    (mood.artists || []).map((a) => String(a || '').trim().toLowerCase()).filter(Boolean)
-  );
-
-  const playlistMatched = [];
-  const artistMatched = [];
-  for (const s of songs) {
-    if (!s || !s.name) continue;
-    if (s.id !== undefined && avoidIdSet.has(String(s.id))) continue;
-    const key = `${(s.name || '').toLowerCase()}::${(s.artist || '').toLowerCase()}`;
-    if (avoidKeySet.has(key)) continue;
-
-    const pls = Array.isArray(s.fromPlaylists)
-      ? s.fromPlaylists
-      : s.fromPlaylist
-        ? [s.fromPlaylist]
-        : [];
-    const matchedPl = lowerTargets.length > 0 && pls.some((pl) => playlistMatchesTarget(pl, lowerTargets));
-    if (matchedPl) {
-      playlistMatched.push(s);
-      continue;
-    }
-
-    if (artistTargets.size > 0 && s.artist) {
-      const songArtists = String(s.artist)
-        .split(/\s*\/\s*/)
-        .map((a) => a.trim().toLowerCase())
-        .filter(Boolean);
-      if (songArtists.some((a) => artistTargets.has(a))) {
-        artistMatched.push(s);
-      }
-    }
-  }
-
-  const prioritySongs = [...playlistMatched, ...artistMatched];
-  const priorityBudget = Math.min(
-    prioritySongs.length,
-    limit <= 4 ? limit : Math.round(limit * 0.72)
-  );
-  const picked = [];
-  const seenIds = new Set();
-
-  if (priorityBudget > 0) {
-    const stride = Math.max(1, Math.floor(prioritySongs.length / priorityBudget));
-    for (let i = 0; i < prioritySongs.length && picked.length < priorityBudget; i += stride) {
-      const s = prioritySongs[i];
-      const uid = s.id || `${s.name}-${s.artist}`;
-      if (seenIds.has(uid)) continue;
-      seenIds.add(uid);
-      const pl = (Array.isArray(s.fromPlaylists) && s.fromPlaylists[0]) || s.fromPlaylist || '';
-      picked.push(`${s.name} - ${s.artist}${pl ? ` [${pl}]` : ''}`);
-    }
-  }
-
-  const remaining = limit - picked.length;
-  if (remaining > 0) {
-    const extraAvoid = [
-      ...(avoidTracks || []),
-      ...prioritySongs.filter((s) => seenIds.has(s.id || `${s.name}-${s.artist}`)),
-    ];
-    const baseText = sampleSongsForPrompt(songs, extraAvoid, remaining);
-    if (baseText) picked.push(baseText);
-  }
-
-  return picked.join('\n');
-}
+// Legacy fixed-stride samplers deleted (replaced by server/candidates.js).
 
 function buildWeatherBlock(weather, settings = {}) {
   if (!weather) {
@@ -475,6 +306,8 @@ function buildSharedContext({
   moodRules = '',
   recentPlays = [],
   recentMessages = [],
+  stripAnchors = false,
+  dayTone = '',
 }) {
   const activeHost = resolveActiveHost({ host, settings });
   const isEn = activeHost.language === 'en';
@@ -513,14 +346,29 @@ function buildSharedContext({
     .join('\n');
 
   const weatherSection = buildWeatherBlock(weather, settings);
+  const effectiveTaste = stripAnchors ? stripAnchorSection(taste) : taste;
+
+  // Read today's dayTone from plan.json if caller did not pass explicitly
+  let resolvedDayTone = String(dayTone || '').trim();
+  if (!resolvedDayTone) {
+    try {
+      const savedPlan = state.getPlan();
+      if (savedPlan && savedPlan.date === time.dateStr && savedPlan.dayTone) {
+        resolvedDayTone = String(savedPlan.dayTone).trim();
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   const blocks = [
     personaDoc,
     hostSection,
     `## 当前现场时间\n${time.dateStr} ${time.dayOfWeek} (${time.dayOfWeekEn}) ${time.timeStr} · 时段：${time.slot} (${time.slotEn})`,
+    resolvedDayTone ? `## 今日基调\n听众为今天设定的整体收听基调：${resolvedDayTone}（全天选曲与说话质感请自然贴合这个方向）` : '',
     weatherSection,
-    taste
-      ? `## 听众音乐品味档案 (taste.md)\n${String(taste).slice(0, 2400)}`
+    effectiveTaste
+      ? `## 听众音乐品味档案 (taste.md)\n${String(effectiveTaste).slice(0, 2400)}`
       : '## 听众音乐品味档案\n暂无个人歌单档案，请按高品味独立音乐、爵士、复古华语与氛围器乐来策展。',
     routines ? `## 听众作息节律 (routines.md)\n${String(routines).slice(0, 900)}` : '',
     moodRules ? `## 情绪规则 (mood-rules.md)\n${String(moodRules).slice(0, 900)}` : '',
@@ -660,6 +508,27 @@ ${songSample}
   return await callAgy(prompt, { effort: 'medium' });
 }
 
+const CANDIDATE_SELECTION_RULE =
+  '选曲纪律：品味档案只用来把握风格质感；优先从本轮洗牌候选里挑平时少露面的曲目（标有「未播」的优先考虑）；返回的每首 tracks 必须带上对应的候选编号 "ref"（如 "L07" 或 "N03"）。';
+
+function buildFallbackCandidateText({ songs, mood, moodQuads, recentPlays, discoveryMode = 'balanced', discoveryPool = [], limits = {} }) {
+  if (!Array.isArray(songs) || !songs.length) return '';
+  const ctx = rotation.buildRotationContext({
+    plays: recentPlays || [],
+    stats: state.getPlayStats(),
+    librarySize: songs.length,
+  });
+  return candidates.buildCandidateSet({
+    songs,
+    mood,
+    moodQuads,
+    rotationCtx: ctx,
+    discoveryPool,
+    discoveryMode,
+    limits,
+  }).text;
+}
+
 async function openStation({
   host,
   weather = null,
@@ -671,6 +540,9 @@ async function openStation({
   settings = {},
   recentPlays = [],
   recentMessages = [],
+  candidateText = '',
+  discoveryPool = [],
+  callModel = callAgy,
 }) {
   const { contextText, time, activeHost, isEn } = buildSharedContext({
     host,
@@ -681,25 +553,33 @@ async function openStation({
     moodRules,
     recentPlays,
     recentMessages,
+    stripAnchors: true,
   });
 
   const effectiveMoodQuads = moodQuads || state.getMoodQuads();
   const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, effectiveMoodQuads);
-  const songSample = mood.promptBlock
-    ? sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 95, effectiveMoodQuads)
-    : sampleSongsForPrompt(songs, recentPlays, 95);
+  const songSample =
+    candidateText ||
+    buildFallbackCandidateText({
+      songs,
+      mood,
+      moodQuads: effectiveMoodQuads,
+      recentPlays,
+      discoveryMode: settings.discoveryMode || 'balanced',
+      discoveryPool,
+    });
   const lengthRule = isEn
     ? `Write a soulful cold_open narration as 2-4 natural breath-paced English sentences in "parts" (60-110 words total) following the five-part arc (Anchor -> Heart -> Turn -> Image -> Invitation) organically, weaving in live weather/rain/sunset only if it elevates the moment. Casually sign in as ${activeHost.name}. segmentTitle must be 2-5 evocative English words.`
     : `请用五段式故事弧线（锚点具体年代/器乐/专辑细节 → 质感与故事 → 落回此刻时段、窗外天气与心境 → 一句有画面感的感官意象 → 轻递入歌），拆分为 2~4 个自然呼吸短句输出在 "parts" 数组中（总字数 90~170 字），并在合适处自然自报一声「${activeHost.name}」。严禁 Markdown、列表或播报式气象数字。segmentTitle 必须是 2~5 个有画面感的中文词组。`;
 
   const prompt = `${contextText}
 ${mood.promptBlock ? `\n${mood.promptBlock}\n` : ''}
-## 听众网易云曲库参考（优先从中选曲，也可混入 1 首同品味惊喜曲）
 ${songSample || '（尚未同步曲库，请推荐网易云音乐上真实存在、高口碑且贴合此刻氛围的曲目）'}
 
 ## 本次任务：正式开播 Cold Open
 听众刚刚打开电台收听今天这一刻的「${settings.radioName || 'ChrisFM'}」。
 请结合当前时间（${time.dayOfWeek} ${time.timeStr} · ${time.slot}）、窗外天气氛围、听众的品味档案、作息节律与情绪规则，策展一组 **3~4 首**情绪顺畅的开场歌单，并为第 1 首歌写出极具电台灵魂的 Cold Open 开播词。
+${CANDIDATE_SELECTION_RULE}
 ${lengthRule}
 
 只输出严格合法的 JSON，不要输出任何额外文字或代码围栏：
@@ -710,11 +590,11 @@ ${lengthRule}
   "say": "由 parts 组成的完整适合直接语音朗读的开播串场词（无Markdown无Emoji）",
   "reply": "显示在电台聊天卡片中的文字（可与say一致）",
   "tracks": [
-    { "name": "歌名", "artist": "歌手", "reason": "一句话选曲理由" }
+    { "ref": "L07", "name": "歌名", "artist": "歌手", "reason": "一句话选曲理由" }
   ]
 }`;
 
-  const raw = await callAgy(prompt, { effort: 'low' });
+  const raw = await callModel(prompt, { effort: 'low' });
   const parsed = extractJson(raw);
   const segmentType = normalizeSegmentType(parsed.segmentType, 'cold_open');
   const rawSay = cleanSpokenText(parsed.say || parsed.reply || '');
@@ -736,6 +616,79 @@ ${lengthRule}
   };
 }
 
+async function generatePlanSlot({
+  slotDef,
+  host,
+  weather = null,
+  taste = '',
+  routines = '',
+  moodRules = '',
+  settings = {},
+  dayTone = '',
+  candidateText = '',
+  specialCandidates = [],
+  callModel = callAgy,
+}) {
+  const { contextText, time, activeHost, isEn } = buildSharedContext({
+    host,
+    weather,
+    settings,
+    taste,
+    routines,
+    moodRules,
+    recentPlays: [],
+    recentMessages: [],
+    stripAnchors: true,
+    dayTone,
+  });
+
+  const isEvening = slotDef?.id === 'evening';
+  const specialSection =
+    isEvening && Array.isArray(specialCandidates) && specialCandidates.length
+      ? `\n## 今晚特别企划候选艺人（仅可从中挑选 1 位或选出其代表专辑，严禁编造名单外艺人）\n${specialCandidates.slice(0, 24).join('、')}\n`
+      : '';
+  const specialInstruction = isEvening
+    ? `- 作为晚间黄金档，额外返回 "special"：{ "kind": "artist"|"album", "name": "艺人名或专辑名", "artist": "歌手名", "pitch": "一句吸引人的企划导语（20~40字）" }；如果没有把握可返回 null。`
+    : '';
+  const openingRule = isEn
+    ? 'openingSay must be 28-60 warm English words suitable for TTS when the listener tunes into this slot.'
+    : 'openingSay 为收听本档时的开场口播，45~90 字自然中文口语，带停顿感，无 Markdown、无客服腔。';
+
+  const prompt = `${contextText}
+${specialSection}
+${candidateText || '（请结合听众品味推荐 4~5 首高口碑曲目）'}
+
+## 本次任务：策展今日「${slotDef.title}（${slotDef.start} - ${slotDef.end}）」单档节目
+- 请给本档起一个有画面感的专属栏目名（title，4~10 字），写一句贴合今天天气与基调的真实氛围描述（vibe，15~32 字，严禁照抄「一句氛围描述」等模板占位字）。
+- 从上方候选名单中挑选 **4~5 首**情绪连贯、不重复歌手的曲目，每首附一句真实的选曲理由（严禁写「简短理由」「一句话选曲理由」）。
+- ${CANDIDATE_SELECTION_RULE}
+- ${openingRule}
+${specialInstruction}
+
+只输出严格合法的 JSON，不要输出额外解释：
+{
+  "title": "本档专属栏目名",
+  "vibe": "真实的氛围描述",
+  "openingSay": "收听本档时的主播开场白",
+  "tracks": [
+    { "ref": "L03", "name": "歌名", "artist": "歌手", "reason": "真实具体的选曲理由" }
+  ]${isEvening ? ',\n  "special": { "kind": "artist", "name": "艺人名", "artist": "艺人名", "pitch": "今晚企划导语" }' : ''}
+}`;
+
+  const raw = await callModel(prompt, { effort: 'low' });
+  const parsed = extractJson(raw);
+  return {
+    title: cleanSpokenText(parsed.title || '') || slotDef.title,
+    vibe: cleanSpokenText(parsed.vibe || ''),
+    openingSay: cleanSpokenText(parsed.openingSay || parsed.greeting || ''),
+    tracks: Array.isArray(parsed.tracks) ? parsed.tracks.slice(0, 5) : [],
+    special: isEvening && parsed.special && typeof parsed.special === 'object' ? parsed.special : null,
+    hostId: activeHost.id,
+    hostName: activeHost.name,
+    dateStr: time.dateStr,
+  };
+}
+
 async function generateDailyPlan({
   host,
   weather = null,
@@ -745,8 +698,10 @@ async function generateDailyPlan({
   songs,
   settings = {},
   recentPlays = [],
+  dayTone = '',
+  callModel = callAgy,
 }) {
-  const { contextText, time, activeHost, isEn } = buildSharedContext({
+  const { time, activeHost } = buildSharedContext({
     host,
     weather,
     settings,
@@ -755,67 +710,82 @@ async function generateDailyPlan({
     moodRules,
     recentPlays,
     recentMessages: [],
+    stripAnchors: true,
+    dayTone,
   });
-  const sample = sampleSongsForPrompt(songs, recentPlays, 100);
-  const greetingRule = isEn
-    ? 'greeting must be 45-85 warm, atmospheric English words suitable for direct TTS.'
-    : 'greeting 为针对当下时段的开场播报，60~120 字自然中文口语，短句带停顿，无 Markdown、无客服套话。';
+  const slots = [];
+  let prevHostId = activeHost.id;
+  for (const def of schedule.SLOT_DEFS) {
+    const slotHost = hosts.pickHost({
+      djLanguage: settings.djLanguage || 'zh',
+      pinnedHost: settings.pinnedHost || '',
+      lastHostId: prevHostId,
+      slot: def.id,
+    });
+    prevHostId = slotHost.id;
+    const candidateText = buildFallbackCandidateText({
+      songs,
+      mood: null,
+      recentPlays,
+      discoveryMode: settings.discoveryMode || 'balanced',
+    });
+    const out = await generatePlanSlot({
+      slotDef: def,
+      host: slotHost,
+      weather,
+      taste,
+      routines,
+      moodRules,
+      settings,
+      dayTone,
+      candidateText,
+      callModel,
+    });
+    slots.push({
+      id: def.id,
+      start: def.start,
+      end: def.end,
+      baseTitle: def.title,
+      title: out.title,
+      vibe: out.vibe || def.defaultVibe,
+      hostId: slotHost.id,
+      hostName: slotHost.name,
+      openingSay: out.openingSay,
+      openingParts: null,
+      tracks: out.tracks,
+      status: 'ready',
+      ...(out.special ? { special: out.special } : {}),
+    });
+  }
+  return {
+    version: 2,
+    date: time.dateStr,
+    dayTone: String(dayTone || '').trim(),
+    weatherBrief: weather?.radioBrief || '',
+    slots,
+    hostId: activeHost.id,
+    hostName: activeHost.name,
+  };
+}
 
-  const prompt = `${contextText}
-
-## 听众曲库抽样
-${sample || '（尚未同步曲库，可自由推荐网易云上可搜到的高口碑曲目）'}
-
-## 本次任务：生成今日四时段节目单
-请为听众策展今天 4 个时段的电台节目单（每个时段 3 首歌，优先从听众曲库中选，再混入 1 首同品味惊喜新歌），并写一段当下时段（${time.slot}）的开场白。
-${greetingRule}
-
-只输出严格合法的 JSON，不要输出任何额外解释：
-{
-  "date": "${time.dateStr}",
-  "segmentTitle": "当下时段的电台时刻标题",
-  "greeting": "针对当下时段（${time.slot}）的电台开场串场词，适合直接语音朗读",
-  "slots": [
-    {
-      "id": "morning",
-      "time": "08:30 - 10:30",
-      "title": "清晨唤醒",
-      "vibe": "一句氛围描述",
-      "tracks": [
-        { "name": "歌名", "artist": "歌手", "reason": "简短理由" }
-      ]
-    },
-    {
-      "id": "focus",
-      "time": "10:30 - 13:00",
-      "title": "深度工作",
-      "vibe": "一句氛围描述",
-      "tracks": []
-    },
-    {
-      "id": "afternoon",
-      "time": "14:00 - 18:30",
-      "title": "午后松弛",
-      "vibe": "一句氛围描述",
-      "tracks": []
-    },
-    {
-      "id": "night",
-      "time": "21:00 - 01:00",
-      "title": "深夜独处",
-      "vibe": "一句氛围描述",
-      "tracks": []
-    }
-  ]
-}`;
-
-  const raw = await callAgy(prompt, { effort: 'low' });
-  const parsed = extractJson(raw);
-  if (parsed.greeting) parsed.greeting = cleanSpokenText(parsed.greeting);
-  if (!parsed.segmentTitle) parsed.segmentTitle = defaultSegmentTitle(time, isEn, 'cold_open');
-  parsed.hostId = activeHost.id;
-  parsed.hostName = activeHost.name;
-  return parsed;
+function normalizeSeriesOptions(rawOptions) {
+  if (!Array.isArray(rawOptions) || !rawOptions.length) return [];
+  return rawOptions
+    .slice(0, 3)
+    .map((opt, idx) => {
+      if (!opt || typeof opt !== 'object') return null;
+      const title = cleanSpokenText(opt.title || '').slice(0, 24);
+      const query = cleanSpokenText(opt.query || opt.title || '').slice(0, 80);
+      if (!title || !query) return null;
+      return {
+        id: String(opt.id || `series_${idx + 1}`).trim(),
+        title,
+        subtitle: cleanSpokenText(opt.subtitle || '').slice(0, 48),
+        query,
+        arc: cleanSpokenText(opt.arc || '').slice(0, 80),
+      };
+    })
+    .filter(Boolean);
 }
 
 async function chatWithDJ({
@@ -832,6 +802,11 @@ async function chatWithDJ({
   recentMessages = [],
   recentPlays = [],
   mode = 'music',
+  suggestSeries = false,
+  themeAnchor = null,
+  candidateText = '',
+  discoveryPool = [],
+  callModel = callAgy,
 }) {
   const { contextText, time, activeHost, isEn } = buildSharedContext({
     host,
@@ -842,38 +817,60 @@ async function chatWithDJ({
     moodRules,
     recentPlays,
     recentMessages,
+    stripAnchors: !Boolean(mode === 'speech-only'),
   });
 
   const isSpeechOnly = mode === 'speech-only';
   const effectiveMoodQuads = moodQuads || state.getMoodQuads();
   const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, effectiveMoodQuads);
-  const songSample = isSpeechOnly
-    ? ''
-    : mood.promptBlock
-      ? sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 85, effectiveMoodQuads)
-      : sampleSongsForPrompt(songs, recentPlays, 85);
+  const songSample =
+    isSpeechOnly || suggestSeries
+      ? ''
+      : candidateText ||
+        buildFallbackCandidateText({
+          songs,
+          mood,
+          moodQuads: effectiveMoodQuads,
+          recentPlays,
+          discoveryMode: settings.discoveryMode || 'balanced',
+          discoveryPool,
+        });
 
-  const intentRule = isSpeechOnly
-    ? `【本轮模式：speech-only（只说话不换歌）】
+  const themeBlock = themeAnchor
+    ? `\n## 当前正在进行主题长专场\n主题：${themeAnchor.title}（${themeAnchor.query} · 当前阶段：${themeAnchor.phaseLabel || '进行中'}）\n如果听众想微调方向，请顺着当前专场语境自然回应并按新要求调整后续选曲。\n`
+    : '';
+
+  let intentRule;
+  if (suggestSeries) {
+    intentRule = `【本轮模式：series-suggest（给出 3 个可点选长专场提案）】
+- 听众一时拿不准想听什么，正在请你推荐几个不同氛围的系列/专场。
+- 必须设置 "action": "chat"，"tracks": []，并在 "seriesOptions" 中**严格返回 3 个**风格差异鲜明、贴合此刻时段/天气/听众品味的长专场提案。
+- 每个提案包含 id、title（6~12字精炼标题）、subtitle（简短风格标签）、query（可直接用于规划 12~18 首长歌单的场景描述）、arc（三段情绪走向简述）。
+- segmentType 选 "bridge"，parts 放 1~2 句自然口语（35~75 字），引导听众直接点下面三个方案之一或在底下告诉我新想法。`;
+  } else if (isSpeechOnly) {
+    intentRule = `【本轮模式：speech-only（只说话不换歌）】
 - 听众明确不想换歌，只是想听你聊聊当前播放的歌、测试声音或随便聊两句。
-- 必须设置 "action": "chat"，"tracks": []，绝不推荐或替换队列。
+- 必须设置 "action": "chat"，"tracks": []，"seriesOptions": []，绝不推荐或替换队列。
 - segmentType 选择 "quick_touch" 或 "bridge"，parts 放 1~2 句完整自然口语，${
-        isEn
-          ? 'keep total spoken text concise (20-55 English words), warm and direct.'
-          : '总字数控制在 30~90 字自然口语，直接有温度，可分享当前曲目的细节、天气或此刻感受。'
-      }`
-    : `【本轮模式：music（电台互动点播 / 氛围调频）】
-- 如果听众想听歌、要氛围、换歌、找 BGM、情绪表达或点播某类音乐：设置 "action": "play"，给出 3~4 首真实存在、高度契合品味与情绪规则的歌曲（避免刚播过的歌）。如果这是一次全新情绪转向，用 "cold_open"（parts 为 2~4 句，${
-        isEn ? '55-100 English words' : '80~150 字，带具体音乐锚点与画面感'
-      }）；否则用 "bridge"（parts 为 1~2 句，${isEn ? '25-55 English words' : '40~80 字'}）。
-- 如果听众纯粹在聊音乐、问这首歌的故事或聊天气而不要求换歌：设置 "action": "chat"，"tracks": []，segmentType 选 "quick_touch"（1 句）或 "bridge"（1~2 句）。`;
+      isEn
+        ? 'keep total spoken text concise (20-55 English words), warm and direct.'
+        : '总字数控制在 30~90 字自然口语，直接有温度，可分享当前曲目的细节、天气或此刻感受。'
+    }`;
+  } else {
+    intentRule = `【本轮模式：music（电台互动点播 / 氛围调频）】
+- 如果听众想听歌、要氛围、换歌、找 BGM、情绪表达或点播某类音乐：设置 "action": "play"，给出 3~4 首真实存在、高度契合品味与情绪规则的歌曲（避免刚播过的歌）。${CANDIDATE_SELECTION_RULE} 如果这是一次全新情绪转向，用 "cold_open"（parts 为 2~4 句，${
+      isEn ? '55-100 English words' : '80~150 字，带具体音乐锚点与画面感'
+    }）；否则用 "bridge"（parts 为 1~2 句，${isEn ? '25-55 English words' : '40~80 字'}）。
+- 如果听众纯粹在聊音乐、问这首歌的故事或聊天气而不要求换歌：设置 "action": "chat"，"tracks": []，segmentType 选 "quick_touch"（1 句）或 "bridge"（1~2 句）。
+- 只有当听众明显拿不准方向、希望你给出几个不同系列去挑时才填充 "seriesOptions"（严格 3 项）；其余情况 "seriesOptions" 必须返回 []。`;
+  }
 
   const prompt = `${contextText}
-${!isSpeechOnly && mood.promptBlock ? `\n${mood.promptBlock}\n` : ''}
+${!isSpeechOnly && mood.promptBlock ? `\n${mood.promptBlock}\n` : ''}${themeBlock}
 ## 当前播放状态
 正在播放：${nowPlaying ? `${nowPlaying.name} - ${nowPlaying.artist}${nowPlaying.album ? `（专辑：${nowPlaying.album}）` : ''}` : '暂无'}
 
-${songSample ? `## 听众网易云曲库参考\n${songSample}\n` : ''}## 听众刚刚发来一条 Call-in
+${songSample ? `${songSample}\n` : ''}## 听众刚刚发来一条 Call-in
 ${message}
 
 ${intentRule}
@@ -883,19 +880,30 @@ ${intentRule}
 只输出严格合法的 JSON，不要输出任何额外文字：
 {
   "segmentTitle": "2-5词的电台时刻标题",
-  "segmentType": "${isSpeechOnly ? 'quick_touch' : 'cold_open'}",
+  "segmentType": "${isSpeechOnly ? 'quick_touch' : suggestSeries ? 'bridge' : 'cold_open'}",
   "parts": ["第一句口播", "第二句口播"],
   "say": "电台语音串场词",
   "reply": "聊天框显示的文字",
-  "action": "${isSpeechOnly ? 'chat' : 'play'}",
-  "tracks": ${isSpeechOnly ? '[]' : '[{ "name": "歌名", "artist": "歌手", "reason": "一句话推荐理由" }]'}
+  "action": "${isSpeechOnly || suggestSeries ? 'chat' : 'play'}",
+  "tracks": ${isSpeechOnly || suggestSeries ? '[]' : '[{ "ref": "L07", "name": "歌名", "artist": "歌手", "reason": "一句话推荐理由" }]'},
+  "seriesOptions": ${
+    suggestSeries
+      ? '[{"id":"s1","title":"系列名","subtitle":"风格标签","query":"完整场景与风格描述","arc":"暖场→推高→回落"}]'
+      : '[]'
+  }
 }`;
 
-  const raw = await callAgy(prompt, { effort: 'low' });
+  const raw = await callModel(prompt, { effort: 'low' });
   const parsed = extractJson(raw);
-  const action = isSpeechOnly ? 'chat' : parsed.action === 'play' ? 'play' : 'chat';
-  const tracks = isSpeechOnly ? [] : Array.isArray(parsed.tracks) ? parsed.tracks : [];
-  const defaultType = isSpeechOnly ? 'quick_touch' : action === 'play' ? 'cold_open' : 'quick_touch';
+  const seriesOptions = normalizeSeriesOptions(parsed.seriesOptions);
+  const action =
+    isSpeechOnly || suggestSeries || seriesOptions.length === 3
+      ? 'chat'
+      : parsed.action === 'play'
+        ? 'play'
+        : 'chat';
+  const tracks = action === 'play' && Array.isArray(parsed.tracks) ? parsed.tracks : [];
+  const defaultType = isSpeechOnly ? 'quick_touch' : action === 'play' ? 'cold_open' : 'bridge';
   const segmentType = normalizeSegmentType(parsed.segmentType, defaultType);
   const rawSay = cleanSpokenText(parsed.say || parsed.reply || '');
   const parts = normalizeParts(parsed.parts, rawSay, segmentType, isEn);
@@ -912,6 +920,7 @@ ${intentRule}
     reply: String(parsed.reply || say).trim(),
     action,
     tracks,
+    seriesOptions: seriesOptions.length === 3 ? seriesOptions : [],
     hostId: activeHost.id,
     hostName: activeHost.name,
   };
@@ -928,6 +937,7 @@ async function generateBridge({
   settings = {},
   recentMessages = [],
   pacing = null,
+  themeAnchor = null,
   callModel = callAgy,
 }) {
   const { contextText, time, activeHost, isEn } = buildSharedContext({
@@ -945,22 +955,39 @@ async function generateBridge({
   const allowedTypes = pacingInfo.mustSpeak
     ? '"bridge" | "quick_touch" | "station_id"'
     : '"bridge" | "quick_touch" | "station_id" | "silence"';
+  const discoveryNote = nextTrack?.isDiscovery
+    ? isEn
+      ? '\n- Note: The upcoming track is a fresh discovery outside the listener\'s saved library. You may casually mention it as a new find, never using robotic phrases like "recommended for you".'
+      : '\n- 提示：下一首是歌单外新发现，可以自然提一句，不要说「为您推荐」。'
+    : '';
+  const themeNote = themeAnchor
+    ? `\n- 当前正处于主题长专场「${themeAnchor.title}」（${themeAnchor.query}），串场请自然紧扣当下氛围语境。`
+    : '';
+  const defaultSegue = nextTrack?.isDiscovery ? 'intro' : 'cross';
   const lengthRule = isEn
-    ? `- Designed to play smoothly over the final 15 seconds (outro) of the current track into the next song.\n- bridge: 1-2 tight English sentences (20-45 words total). quick_touch / station_id: 1 crisp sentence (10-22 words).${
+    ? `- Choose natural segueStyle ("tail" | "cross" | "intro"):
+  * "tail" (wrap up softly over outgoing outro): 20-45 words.
+  * "cross" (speak continuously from outgoing outro across incoming intro, great for mellow flow): 26-60 words.
+  * "intro" (speak gently over the new song's intro, preferred for discoveries or feature chapters): 28-68 words.
+- quick_touch / station_id: 1 crisp sentence (10-22 words).${
         pacingInfo.mustSpeak ? '' : ' silence: parts must be [] and say must be "".'
       }`
-    : `- 这段串场会在上一首歌最后 15 秒尾奏淡出时自然叠入并带出下一首歌。\n- bridge：1~2 句精炼中文（总计 28~65 字）；quick_touch / station_id：1 句轻巧口播（15~36 字）${
+    : `- 选择最贴合这两首歌节奏的串场方式 segueStyle（"tail" | "cross" | "intro"）：
+  * "tail"（尾奏轻收）：28~65 字，在上一首尾奏里利落收住。
+  * "cross"（尾奏跨前奏连讲，节奏舒缓时优先选用）：40~90 字，人声自然跨过切歌点不断线。
+  * "intro"（新歌前奏导赏，下一首是新歌或专题章节时优先选用）：40~100 字，铺在新歌前奏上讲述。
+- quick_touch / station_id：1 句轻巧口播（15~36 字）${
         pacingInfo.mustSpeak ? '；本轮必须开口，禁止 silence。' : '；silence：parts 必须为 []，say 必须为 ""。'
       }`;
 
   const prompt = `${contextText}
 
-## 15 秒尾奏无缝衔接节点 (Outro Bridge)
+## 曲间自然串场节点 (Track Segue)
 即将淡出的上一首歌：${prevTrack ? `${prevTrack.name} - ${prevTrack.artist}` : '上一首曲目'}
-紧接着切入的下一首歌：${nextTrack ? `${nextTrack.name} - ${nextTrack.artist}` : '下一首曲目'}
+紧接着切入的下一首歌：${nextTrack ? `${nextTrack.name} - ${nextTrack.artist}${nextTrack.isDiscovery ? ' [歌单外新发现]' : ''}` : '下一首曲目'}${discoveryNote}${themeNote}
 
 ${pacingInfo.hint}
-请决定这一处 15 秒尾奏缝隙是否开口（segmentType 只能是 ${allowedTypes}）：
+请决定这一处曲间缝隙是否开口（segmentType 只能是 ${allowedTypes}）及最自然的串场节奏（segueStyle）：
 ${lengthRule}
 - 绝不使用 Markdown、编号、Emoji 或 AI 套话。${
     pacingInfo.mustSpeak
@@ -971,6 +998,7 @@ ${lengthRule}
 只输出严格合法的 JSON，不要输出任何额外文字：
 {
   "segmentType": "bridge",
+  "segueStyle": "${defaultSegue}",
   "segmentTitle": "2-5词的时刻标题或空字符串",
   "parts": ["回扣上一首余味或此刻氛围", "轻声引出下一首"],
   "say": "完整串场词，或 silence 时为空字符串"
@@ -982,6 +1010,7 @@ ${lengthRule}
   let rawSay = rawType === 'silence' ? '' : cleanSpokenText(parsed.say || '');
   let parts = normalizeParts(parsed.parts, rawSay, rawType, isEn);
   let say = rawType === 'silence' ? '' : rawSay || joinSpeechParts(parts, isEn);
+  const segueStyle = normalizeSegueStyle(parsed.segueStyle, defaultSegue);
 
   if (pacingInfo.mustSpeak && (rawType === 'silence' || !parts.length || !say)) {
     rawType = 'quick_touch';
@@ -992,6 +1021,7 @@ ${lengthRule}
   if (rawType === 'silence' || !parts.length || !say) {
     return {
       segmentType: 'silence',
+      segueStyle: 'tail',
       segmentTitle: '',
       parts: [],
       say: '',
@@ -1006,6 +1036,7 @@ ${lengthRule}
 
   return {
     segmentType: rawType,
+    segueStyle,
     segmentTitle,
     parts,
     say,
@@ -1029,6 +1060,8 @@ async function generateTransition({
   recentMessages = [],
   needMoreTracks = false,
   pacing = null,
+  candidateText = '',
+  discoveryPool = [],
   callModel = callAgy,
 }) {
   const { contextText, time, activeHost, isEn } = buildSharedContext({
@@ -1040,6 +1073,7 @@ async function generateTransition({
     moodRules,
     recentPlays,
     recentMessages,
+    stripAnchors: needMoreTracks,
   });
 
   const pacingInfo = analyzeRecentPacing(recentMessages, pacing);
@@ -1049,15 +1083,21 @@ async function generateTransition({
   const effectiveMoodQuads = moodQuads || state.getMoodQuads();
   const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, effectiveMoodQuads);
   const songSample = needMoreTracks
-    ? mood.promptBlock
-      ? sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 75, effectiveMoodQuads)
-      : sampleSongsForPrompt(songs, recentPlays, 75)
+    ? candidateText ||
+      buildFallbackCandidateText({
+        songs,
+        mood,
+        moodQuads: effectiveMoodQuads,
+        recentPlays,
+        discoveryMode: settings.discoveryMode || 'balanced',
+        discoveryPool,
+      })
     : '';
   const lengthRule = isEn
-    ? `- bridge: 1-2 English sentences (25-55 words). quick_touch / station_id: 1 sentence (10-25 words).${
+    ? `- bridge: 1-2 English sentences (25-60 words). quick_touch / station_id: 1 sentence (10-25 words).${
         pacingInfo.mustSpeak ? '' : ' silence: parts must be [] and say must be "".'
       }`
-    : `- bridge：1~2 句自然中文（35~75 字）；quick_touch / station_id：1 句（15~40 字）${
+    : `- bridge：1~2 句自然中文（35~85 字）；quick_touch / station_id：1 句（15~40 字）${
         pacingInfo.mustSpeak ? '；本轮必须开口，禁止 silence。' : '；silence：parts 为 []，say 为 ""。'
       }`;
 
@@ -1067,13 +1107,14 @@ ${mood.promptBlock ? `\n${mood.promptBlock}\n` : ''}
 刚才播完的歌：${prevTrack ? `${prevTrack.name} - ${prevTrack.artist}` : '上一首曲目'}
 ${
   nextTrack
-    ? `即将切入的下一首歌：${nextTrack.name} - ${nextTrack.artist}`
+    ? `即将切入的下一首歌：${nextTrack.name} - ${nextTrack.artist}${nextTrack.isDiscovery ? ' [歌单外新发现]' : ''}`
     : '当前队列已播完，需要你顺着刚才的氛围与听众品味，自动续播 3 首新歌，并把第 1 首作为下一首自然接上。'
 }
-${songSample ? `\n## 听众曲库参考（用于续播选曲）\n${songSample}` : ''}
+${songSample ? `\n${songSample}` : ''}
 
 ${pacingInfo.hint}
-请决定这一处曲间缝隙的播报形式（segmentType 只能是 ${allowedTypes}）：
+${needMoreTracks ? CANDIDATE_SELECTION_RULE : ''}
+请决定这一处曲间缝隙的播报形式（segmentType 只能是 ${allowedTypes}）与 segueStyle（"tail" | "cross" | "intro"）：
 ${lengthRule}
 - 绝不使用 Markdown、编号、Emoji 或 AI 套话。${
     pacingInfo.mustSpeak
@@ -1084,12 +1125,13 @@ ${lengthRule}
 只输出严格合法的 JSON，不要输出任何额外文字：
 {
   "segmentType": "bridge",
+  "segueStyle": "cross",
   "segmentTitle": "2-5词的时刻标题或空字符串",
   "parts": ["过渡句1", "过渡句2"],
   "say": "两首歌之间的电台过渡串场词，或 silence 时为空字符串",
   "nextTracks": ${
     needMoreTracks
-      ? '[{ "name": "歌名", "artist": "歌手", "reason": "简短理由" }]'
+      ? '[{ "ref": "L07", "name": "歌名", "artist": "歌手", "reason": "简短理由" }]'
       : '[]'
   }
 }`;
@@ -1101,6 +1143,7 @@ ${lengthRule}
   let rawSay = rawType === 'silence' ? '' : cleanSpokenText(parsed.say || '');
   let parts = normalizeParts(parsed.parts, rawSay, rawType, isEn);
   let say = rawType === 'silence' ? '' : rawSay || joinSpeechParts(parts, isEn);
+  const segueStyle = normalizeSegueStyle(parsed.segueStyle, 'cross');
 
   if (pacingInfo.mustSpeak && (rawType === 'silence' || !parts.length || !say)) {
     rawType = 'quick_touch';
@@ -1115,6 +1158,7 @@ ${lengthRule}
   if (rawType === 'silence' || !parts.length || !say) {
     return {
       segmentType: 'silence',
+      segueStyle: 'tail',
       segmentTitle: '',
       parts: [],
       say: '',
@@ -1130,6 +1174,7 @@ ${lengthRule}
 
   return {
     segmentType: rawType,
+    segueStyle,
     segmentTitle,
     parts,
     say,
@@ -1153,6 +1198,8 @@ async function retuneByMood({
   recentPlays = [],
   recentMessages = [],
   nowPlaying = null,
+  candidateText = '',
+  discoveryPool = [],
   callModel = callAgy,
 }) {
   const { contextText, time, activeHost, isEn } = buildSharedContext({
@@ -1164,14 +1211,24 @@ async function retuneByMood({
     moodRules,
     recentPlays,
     recentMessages,
+    stripAnchors: true,
   });
 
   const effectiveMoodQuads = moodQuads || state.getMoodQuads();
   const mood = describeMoodCoord(x, y, effectiveMoodQuads);
-  const songSample = sampleSongsForMood(songs, mood.x, mood.y, recentPlays, 95, effectiveMoodQuads);
+  const songSample =
+    candidateText ||
+    buildFallbackCandidateText({
+      songs,
+      mood,
+      moodQuads: effectiveMoodQuads,
+      recentPlays,
+      discoveryMode: settings.discoveryMode || 'balanced',
+      discoveryPool,
+    });
   const lengthRule = isEn
-    ? `Write 1-2 effortless English sentences (20-45 words) smoothly pivoting the frequency toward "${mood.title}" (${mood.hint}) and introducing the first track. Sign naturally as ${activeHost.name} only if it flows.`
-    : `请用 1~2 句贴耳克制的自然中文口语（30~65 字），像顺手拧了一下电台旋钮那样把氛围带向「${mood.title}」（${mood.hint}），并轻声引出第 1 首歌。严禁报坐标数字、严禁 AI 客服腔或 Markdown。`;
+    ? `Write 1-2 effortless English sentences (20-50 words) smoothly pivoting the frequency toward "${mood.title}" (${mood.hint}) and introducing the first track. Sign naturally as ${activeHost.name} only if it flows.`
+    : `请用 1~2 句贴耳克制的自然中文口语（30~75 字），像顺手拧了一下电台旋钮那样把氛围带向「${mood.title}」（${mood.hint}），并轻声引出第 1 首歌。严禁报坐标数字、严禁 AI 客服腔或 Markdown。`;
 
   const prompt = `${contextText}
 
@@ -1180,22 +1237,23 @@ ${mood.promptBlock || `## 情绪坐标盘回到平衡点\n请按当下时段（$
 ## 当前播放状态
 正在播放：${nowPlaying ? `${nowPlaying.name} - ${nowPlaying.artist}` : '待机中'}
 
-## 听众网易云曲库参考（已按情绪象限优先抽取匹配歌单）
 ${songSample || '（请按听众品味自由挑选网易云高口碑曲目）'}
 
 ## 本次任务：情绪坐标盘实时调频
 听众刚刚在电台面板的二维点阵「情绪坐标盘」上把指针拨到了「${mood.title}」（${mood.hint}）。
 请立刻策展 **3~4 首**最精准贴合这一坐标方向的真实曲目（避免重复近期刚播过的歌），并写出简短自然的调频串场词。
+${CANDIDATE_SELECTION_RULE}
 ${lengthRule}
 
 只输出严格合法的 JSON，不要输出任何额外文字：
 {
   "segmentTitle": "2-5词的电台时刻标题",
   "segmentType": "bridge",
+  "segueStyle": "intro",
   "parts": ["顺手把氛围拧向这一象限的过渡句", "轻声引出第一首歌"],
   "say": "完整串场词",
   "tracks": [
-    { "name": "歌名", "artist": "歌手", "reason": "一句话选曲理由" }
+    { "ref": "L07", "name": "歌名", "artist": "歌手", "reason": "一句话选曲理由" }
   ]
 }`;
 
@@ -1213,6 +1271,7 @@ ${lengthRule}
   return {
     segmentTitle,
     segmentType: effectiveType,
+    segueStyle: normalizeSegueStyle(parsed.segueStyle, 'intro'),
     parts: parts.length ? parts : [say],
     say,
     tracks: Array.isArray(parsed.tracks) ? parsed.tracks.slice(0, 4) : [],
@@ -1233,6 +1292,10 @@ async function generateRefill({
   moodQuads = null,
   settings = {},
   songs = [],
+  candidateText = '',
+  discoveryPool = [],
+  themeAnchor = null,
+  callModel = callAgy,
 }) {
   const { contextText, time, activeHost } = buildSharedContext({
     host,
@@ -1243,39 +1306,49 @@ async function generateRefill({
     moodRules,
     recentPlays,
     recentMessages: [],
+    stripAnchors: true,
   });
 
-  const avoidAll = [...(recentPlays || []), ...(currentQueue || [])];
   const effectiveMoodQuads = moodQuads || state.getMoodQuads();
   const mood = describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, effectiveMoodQuads);
-  const songSample = mood.promptBlock
-    ? sampleSongsForMood(songs, mood.x, mood.y, avoidAll, 95, effectiveMoodQuads)
-    : sampleSongsForPrompt(songs, avoidAll, 95);
+  const songSample =
+    candidateText ||
+    buildFallbackCandidateText({
+      songs,
+      mood,
+      moodQuads: effectiveMoodQuads,
+      recentPlays: [...(recentPlays || []), ...(currentQueue || [])],
+      discoveryMode: settings.discoveryMode || 'balanced',
+      discoveryPool,
+    });
   const queueSummary = (currentQueue || [])
     .slice(-6)
     .map((t) => `- ${t.name}${t.artist ? ` - ${t.artist}` : ''}`)
     .join('\n');
+  const themeBlock = themeAnchor
+    ? `\n## 主题长专场锁定（必须严格延续此场景与流派）\n主题：${themeAnchor.title}\n要求：${themeAnchor.query}\n情绪弧线：${themeAnchor.arc || '平稳延展'}\n`
+    : '';
 
   const prompt = `${contextText}
-${mood.promptBlock ? `\n${mood.promptBlock}\n` : ''}
+${mood.promptBlock ? `\n${mood.promptBlock}\n` : ''}${themeBlock}
 ## 当前正在播放的队列尾段（严禁重复以下任何曲目）
 ${queueSummary || '（队列即将见底）'}
 
-## 候选曲库抽样（已过滤掉近期已播与当前队列）
 ${songSample || '（尚未同步曲库，请推荐网易云上真实存在且贴合此刻氛围的高口碑曲目）'}
 
 ## 本次任务：无感队列续播 (Endless Queue Refill)
 当前电台队列余量不足。请顺着此刻时间（${time.dayOfWeek} ${time.timeStr} · ${time.slot}）、窗外天气与队列尾段的情绪弧线，挑选 **3~4 首**绝不重复的新曲目接续播放，并附一句简短内部氛围备注（vibeNote）。
+${CANDIDATE_SELECTION_RULE}
 
 只输出严格合法的 JSON，不要输出任何额外文字：
 {
   "vibeNote": "一句话说明这批续播曲目的氛围走向",
   "tracks": [
-    { "name": "歌名", "artist": "歌手", "reason": "一句话选曲理由" }
+    { "ref": "L07", "name": "歌名", "artist": "歌手", "reason": "一句话选曲理由" }
   ]
 }`;
 
-  const raw = await callAgy(prompt, { effort: 'low' });
+  const raw = await callModel(prompt, { effort: 'low' });
   const parsed = extractJson(raw);
   const tracks = Array.isArray(parsed.tracks) ? parsed.tracks.slice(0, 4) : [];
   return {
@@ -1294,8 +1367,8 @@ async function generateHourlyCheck({
   routines,
   moodRules,
   settings = {},
-  songs = [],
   recentPlays = [],
+  callModel = callAgy,
 }) {
   const { contextText, time, activeHost, isEn } = buildSharedContext({
     host,
@@ -1308,55 +1381,44 @@ async function generateHourlyCheck({
     recentMessages: [],
   });
 
-  const songSample = sampleSongsForPrompt(songs, recentPlays, 75);
   const lengthRule = isEn
     ? '- station_id / bridge: 1-2 warm English sentences (15-45 words) noting the turn of the hour and any weather/light shift naturally. silence: parts [], say "".'
     : '- station_id / bridge：1~2 句自然中文（20~65 字），轻声报时并自然带过天色、日落或雨势变化；silence：parts 返回 []，say 返回 ""。';
 
   const prompt = `${contextText}
 
-## 整点氛围巡检 (Hourly Check · ${time.timeStr})
+## 整点报时与天色播报 (Hourly Station ID · ${time.timeStr})
 当前正在播放：${nowPlaying ? `${nowPlaying.name} - ${nowPlaying.artist}` : '空闲 / 刚播完'}
 
-## 听众曲库参考（若需要切换下一小时氛围，可从中挑选 3~4 首）
-${songSample || '（可按听众品味自由策展）'}
-
-## 本次任务：整点报时与时段氛围判断
-刚刚进入新的整点（${time.timeStr} · ${time.slot}）。
-1. 判断此刻是否需要切换节目氛围（例如从专注转午后、从傍晚入夜、或窗外突然起雨/雨停/日落）：设置 "shouldShift": true 或 false。
-2. 决定是否开口（segmentType 只能是 "station_id" | "bridge" | "silence"）：
+## 本次任务：轻声整点报时（只报时，不换歌）
+刚刚进入新的整点（${time.timeStr} · ${time.slot}）。请决定是否开口报时（segmentType 只能是 "station_id" | "bridge" | "silence"）：
 ${lengthRule}
-3. 若 "shouldShift" 为 true，在 "tracks" 返回 3~4 首适合新时段氛围的曲目；若为 false，"tracks" 返回 []。
 
 只输出严格合法的 JSON，不要输出任何额外文字：
 {
-  "shouldShift": false,
   "segmentType": "station_id",
   "segmentTitle": "2-5词的整点时刻标题或空字符串",
   "parts": ["轻声报时与窗外天色", "可选第二句"],
-  "say": "完整整点口播词，或 silence 时为空字符串",
-  "tracks": []
+  "say": "完整整点口播词，或 silence 时为空字符串"
 }`;
 
-  const raw = await callAgy(prompt, { effort: 'low' });
+  const raw = await callModel(prompt, { effort: 'low' });
   const parsed = extractJson(raw);
-  const shouldShift = Boolean(parsed.shouldShift);
   const allowedHourly = new Set(['station_id', 'bridge', 'silence']);
   const candidateType = normalizeSegmentType(parsed.segmentType, 'station_id');
   const segmentType = allowedHourly.has(candidateType) ? candidateType : 'station_id';
   const rawSay = segmentType === 'silence' ? '' : cleanSpokenText(parsed.say || '');
   const parts = normalizeParts(parsed.parts, rawSay, segmentType, isEn);
   const say = segmentType === 'silence' ? '' : rawSay || joinSpeechParts(parts, isEn);
-  const tracks = shouldShift && Array.isArray(parsed.tracks) ? parsed.tracks.slice(0, 4) : [];
 
   if (segmentType === 'silence' || !parts.length || !say) {
     return {
-      shouldShift,
+      shouldShift: false,
       segmentType: 'silence',
       segmentTitle: '',
       parts: [],
       say: '',
-      tracks,
+      tracks: [],
       hostId: activeHost.id,
       hostName: activeHost.name,
     };
@@ -1367,12 +1429,12 @@ ${lengthRule}
     defaultSegmentTitle(time, isEn, segmentType);
 
   return {
-    shouldShift,
+    shouldShift: false,
     segmentType,
     segmentTitle,
     parts,
     say,
-    tracks,
+    tracks: [],
     hostId: activeHost.id,
     hostName: activeHost.name,
   };
@@ -1380,6 +1442,7 @@ ${lengthRule}
 
 module.exports = {
   callAgy,
+  extractJson,
   PERSONA_PROMPTS,
   PERSONA_DOC_PATH,
   loadPersonaDoc,
@@ -1387,14 +1450,19 @@ module.exports = {
   resolveActiveHost,
   isEnglishPersona,
   cleanSpokenText,
+  joinSpeechParts,
   normalizeParts,
+  normalizeSegueStyle,
+  stripAnchorSection,
+  buildSharedContext,
+  defaultSegmentTitle,
   analyzeRecentPacing,
   DEFAULT_MOOD_QUADS,
   normalizeMoodQuads,
   describeMoodCoord,
-  sampleSongsForMood,
   getTimeContext,
   distillTaste,
+  generatePlanSlot,
   generateDailyPlan,
   openStation,
   chatWithDJ,

@@ -23,7 +23,13 @@ const FILES = {
   messages: path.join(DATA_DIR, 'messages.json'),
   settings: path.join(DATA_DIR, 'settings.json'),
   plays: path.join(DATA_DIR, 'plays.json'),
+  playStats: path.join(DATA_DIR, 'play-stats.json'),
+  discoveryDaily: path.join(DATA_DIR, 'discovery-daily.json'),
+  artistBios: path.join(DATA_DIR, 'artist-bios.json'),
 };
+
+const PLAY_HISTORY_LIMIT = 500;
+const VALID_DISCOVERY_MODES = new Set(['library_only', 'balanced', 'explore']);
 
 const VALID_WEATHER_FX = new Set([
   'auto',
@@ -40,7 +46,6 @@ const VALID_WEATHER_FX = new Set([
 ]);
 
 const VALID_HERO_LAYOUTS = new Set(['split', 'center']);
-const VALID_COVER_STYLES = new Set(['braille', 'hyper', 'subblock', 'ascii60']);
 
 const DEFAULT_SETTINGS = {
   radioName: 'ChrisFM',
@@ -60,14 +65,14 @@ const DEFAULT_SETTINGS = {
   weatherFxOverride: 'auto',
   weatherIntensity: 2,
   heroLayout: 'split',
-  coverStyle: 'braille',
-  coverTint: true,
   showLyricTranslation: false,
   musicVolume: 80,
   djVolume: 92,
   customSpeaker: '',
   theme: 'dark',
   moodCoord: { x: 0, y: 0 },
+  discoveryMode: 'balanced',
+  autoDriftEnabled: true,
   exitOnClose: false,
   closeToTrayTipShown: false,
 };
@@ -177,9 +182,11 @@ function normalizeSettings(raw = {}) {
     typeof raw.heroLayout === 'string' ? raw.heroLayout.trim().toLowerCase() : DEFAULT_SETTINGS.heroLayout;
   const heroLayout = VALID_HERO_LAYOUTS.has(heroLayoutRaw) ? heroLayoutRaw : DEFAULT_SETTINGS.heroLayout;
 
-  const coverStyleRaw =
-    typeof raw.coverStyle === 'string' ? raw.coverStyle.trim().toLowerCase() : DEFAULT_SETTINGS.coverStyle;
-  const coverStyle = VALID_COVER_STYLES.has(coverStyleRaw) ? coverStyleRaw : DEFAULT_SETTINGS.coverStyle;
+  const discoveryRaw =
+    typeof raw.discoveryMode === 'string' ? raw.discoveryMode.trim().toLowerCase() : DEFAULT_SETTINGS.discoveryMode;
+  const discoveryMode = VALID_DISCOVERY_MODES.has(discoveryRaw)
+    ? discoveryRaw
+    : DEFAULT_SETTINGS.discoveryMode;
 
   const rawWeatherIntensity =
     raw.weatherIntensity !== undefined && raw.weatherIntensity !== null && raw.weatherIntensity !== ''
@@ -216,8 +223,6 @@ function normalizeSettings(raw = {}) {
     weatherFxOverride,
     weatherIntensity,
     heroLayout,
-    coverStyle,
-    coverTint: raw.coverTint !== undefined ? Boolean(raw.coverTint) : DEFAULT_SETTINGS.coverTint,
     showLyricTranslation:
       raw.showLyricTranslation !== undefined
         ? Boolean(raw.showLyricTranslation)
@@ -227,6 +232,11 @@ function normalizeSettings(raw = {}) {
     customSpeaker,
     theme: raw.theme === 'light' ? 'light' : 'dark',
     moodCoord: normalizeMoodCoord(raw.moodCoord),
+    discoveryMode,
+    autoDriftEnabled:
+      raw.autoDriftEnabled !== undefined
+        ? Boolean(raw.autoDriftEnabled)
+        : DEFAULT_SETTINGS.autoDriftEnabled,
     exitOnClose:
       raw.exitOnClose !== undefined ? Boolean(raw.exitOnClose) : DEFAULT_SETTINGS.exitOnClose,
     closeToTrayTipShown:
@@ -236,10 +246,40 @@ function normalizeSettings(raw = {}) {
   };
 }
 
+function bootstrapPlayStatsFromPlays(plays) {
+  const tracks = {};
+  for (const p of Array.isArray(plays) ? plays : []) {
+    if (!p || p.id === undefined || p.id === null) continue;
+    const idStr = String(p.id);
+    const ts = Number(p.ts) || Date.now();
+    if (!tracks[idStr]) {
+      tracks[idStr] = { c: 1, t: ts };
+    } else {
+      tracks[idStr].c += 1;
+      if (ts > tracks[idStr].t) tracks[idStr].t = ts;
+    }
+  }
+  return { version: 1, tracks };
+}
+
+function getPlayStats() {
+  if (fs.existsSync(FILES.playStats)) {
+    const data = readJson(FILES.playStats, null);
+    if (data && typeof data === 'object' && data.tracks && typeof data.tracks === 'object') {
+      return { version: 1, tracks: data.tracks };
+    }
+  }
+  const initial = bootstrapPlayStatsFromPlays(readJson(FILES.plays, []));
+  writeJson(FILES.playStats, initial);
+  return initial;
+}
+
 module.exports = {
   DATA_DIR,
   TTS_DIR,
   FILES,
+  PLAY_HISTORY_LIMIT,
+  VALID_DISCOVERY_MODES,
   DEFAULT_SETTINGS,
   DEFAULT_ROUTINES,
   DEFAULT_MOOD_RULES,
@@ -294,11 +334,29 @@ module.exports = {
   clearMessages: () => writeJson(FILES.messages, []),
 
   getPlays: () => readJson(FILES.plays, []),
+  getPlayStats,
   recordPlay: (track) => {
+    if (!track || track.id === undefined || track.id === null) return;
+    const now = Number(track.ts) || Date.now();
+    const stats = getPlayStats();
     const list = readJson(FILES.plays, []);
-    list.push({ id: track.id, name: track.name, artist: track.artist, ts: Date.now() });
-    writeJson(FILES.plays, list.slice(-100));
+    list.push({ id: track.id, name: track.name, artist: track.artist, ts: now });
+    writeJson(FILES.plays, list.slice(-PLAY_HISTORY_LIMIT));
+
+    const idStr = String(track.id);
+    const prev = stats.tracks[idStr];
+    stats.tracks[idStr] = {
+      c: (Number(prev?.c) || 0) + 1,
+      t: Math.max(Number(prev?.t) || 0, now),
+    };
+    writeJson(FILES.playStats, stats);
   },
+
+  getDiscoveryDaily: () => readJson(FILES.discoveryDaily, null),
+  setDiscoveryDaily: (data) => writeJson(FILES.discoveryDaily, data),
+
+  getArtistBios: () => readJson(FILES.artistBios, { version: 1, artists: {} }),
+  setArtistBios: (data) => writeJson(FILES.artistBios, data),
 
   getSettings: () => {
     const raw = readJson(FILES.settings, {});

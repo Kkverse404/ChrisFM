@@ -4,6 +4,7 @@ const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 const state = require('./state');
 const netease = require('./netease');
+const rotation = require('./rotation');
 
 const AUDIO_CACHE_DIR = path.join(state.DATA_DIR, 'audio_cache');
 const MIN_AUDIO_BYTES = 16 * 1024;
@@ -148,7 +149,7 @@ async function fetchAudioStream(url) {
   }
 }
 
-async function downloadToCache(idStr, urlInfo, trackObj) {
+async function downloadToCache(idStr, urlInfo, trackObj, attempt = 0) {
   ensureCacheDir();
   const finalPath = getCacheFilePath(idStr);
   const tmpPath = path.join(
@@ -238,6 +239,24 @@ async function downloadToCache(idStr, urlInfo, trackObj) {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {
       // ignore cleanup error
+    }
+    const msg = String(err?.message || '');
+    const isTransientStreamDrop =
+      attempt < 1 &&
+      /terminated|aborted|ECONNRESET|ETIMEDOUT|socket|network|fetch failed/i.test(msg);
+    if (isTransientStreamDrop) {
+      if (fetched) {
+        fetched.cleanup();
+        fetched = null;
+      }
+      try {
+        const refreshed = await netease.getSongUrl(idStr, true);
+        if (refreshed?.url && !netease.isTrialOrUnavailable(refreshed, trackObj)) {
+          return await downloadToCache(idStr, refreshed, trackObj, attempt + 1);
+        }
+      } catch {
+        // fall through to failure result
+      }
     }
     return {
       ok: false,
@@ -477,73 +496,130 @@ function isNonMusicSong(song) {
   return pls.length > 0 && pls.every((p) => NON_MUSIC_PLAYLIST_RE.test(p));
 }
 
+function hasArtistCollision(track, blockedArtists) {
+  if (!blockedArtists || !(blockedArtists instanceof Set) || !blockedArtists.size) return false;
+  const tokens = rotation.splitArtists(track?.artist);
+  return tokens.some((a) => blockedArtists.has(a));
+}
+
 async function pickPlayableSubstitute({
   localSongs,
-  blockedIds,
-  targetArtist,
-  contextSong,
-  ownNames,
-  likedNames,
+  candidatePool = null,
+  blockedIds = new Set(),
+  blockedArtists = null,
+  targetArtist = '',
+  contextSong = null,
+  ownNames = null,
+  likedNames = null,
+  rotationCtx = null,
+  pool = 'library',
+  rng = Math.random,
+  isPlayableFn = isTrackPlayable,
 }) {
+  const effectiveBlocked = blockedIds instanceof Set ? blockedIds : new Set(Array.from(blockedIds || []).map(String));
+
+  // Discovery-only substitution pool (never leaks library tracks into discovery quota)
+  if (pool === 'discovery') {
+    const discList = Array.isArray(candidatePool) ? candidatePool : [];
+    const scored = [];
+    for (const s of discList) {
+      if (!s || !s.id) continue;
+      const idStr = String(s.id);
+      if (effectiveBlocked.has(idStr) || isMemoizedUnplayable(idStr) || isNonMusicSong(s)) continue;
+      if (hasArtistCollision(s, blockedArtists)) continue;
+      if (rotationCtx) {
+        if (rotation.isBlocked(rotationCtx, s)) continue;
+        if (rotation.artistFactor(rotationCtx, s) <= 0) continue;
+      }
+      const w = rotationCtx ? rotation.weightOf(s, rotationCtx) : 1.6;
+      scored.push({ song: s, score: w + rng() * 0.15 });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    for (let i = 0; i < Math.min(20, scored.length); i++) {
+      const cand = scored[i].song;
+      if (await isPlayableFn(cand)) return cand;
+    }
+    return null;
+  }
+
+  const library = Array.isArray(localSongs) ? localSongs : [];
+  const names = ownNames && likedNames ? { ownNames, likedNames } : getOwnPlaylistNames();
   const contextPlaylists = new Set(getSongPlaylists(contextSong));
   const contextScenePlaylists = new Set(
-    [...contextPlaylists].filter((p) => ownNames.has(p) && !likedNames.has(p))
+    [...contextPlaylists].filter((p) => names.ownNames.has(p) && !names.likedNames.has(p))
   );
-  const artistHint = targetArtist || contextSong?.artist || '';
 
-  const scored = [];
-  for (const s of localSongs) {
+  // Two-tier rotation-weighted substitute selection (ZERO cached/popularity/multi-playlist bias):
+  // Tier 1: same mood/scene playlist, not cooled; Tier 2: full library, not cooled.
+  const tier1 = [];
+  const tier2 = [];
+  const fallbackTier = [];
+
+  for (const s of library) {
     if (!s || !s.id) continue;
     const idStr = String(s.id);
-    if (blockedIds.has(idStr) || isMemoizedUnplayable(idStr) || isNonMusicSong(s)) continue;
+    if (effectiveBlocked.has(idStr) || isMemoizedUnplayable(idStr) || isNonMusicSong(s)) continue;
 
-    let score = 0;
-    if (artistHint && artistsOverlap(s.artist, artistHint)) {
-      score += 100;
+    const artistBlocked = hasArtistCollision(s, blockedArtists);
+    const cooled = rotationCtx && (rotation.isBlocked(rotationCtx, s) || rotation.artistFactor(rotationCtx, s) <= 0);
+    const weight = rotationCtx ? rotation.weightOf(s, rotationCtx) : 1.0;
+    const score = weight + rng() * 0.15;
+
+    if (cooled || artistBlocked) {
+      if (!artistBlocked) fallbackTier.push({ song: s, score });
+      continue;
     }
 
     const songPlaylists = getSongPlaylists(s);
-    if (songPlaylists.some((p) => contextScenePlaylists.has(p))) {
-      score += 65;
-    } else if (songPlaylists.some((p) => contextPlaylists.has(p))) {
-      score += 25;
-    }
+    const sameScene =
+      contextScenePlaylists.size > 0 && songPlaylists.some((p) => contextScenePlaylists.has(p));
+    const sameContext =
+      !sameScene && contextPlaylists.size > 0 && songPlaylists.some((p) => contextPlaylists.has(p));
 
-    if (songPlaylists.some((p) => ownNames.has(p))) {
-      score += 20;
+    if (sameScene || sameContext) {
+      tier1.push({ song: s, score: score + (sameScene ? 0.5 : 0.2) });
+    } else {
+      tier2.push({ song: s, score });
     }
-    if (songPlaylists.length >= 2) {
-      score += 14;
-    }
-    const pop = Number(s.pop || 0);
-    if (pop >= 85) score += 10;
-    else if (pop >= 65) score += 5;
-
-    if (getCachedFile(idStr)) {
-      score += 8;
-    }
-
-    // Gentle jitter so substitutions feel fresh across adjacent slots
-    score += Math.random() * 6;
-    scored.push({ song: s, score });
   }
 
-  scored.sort((a, b) => b.score - a.score);
+  tier1.sort((a, b) => b.score - a.score);
+  tier2.sort((a, b) => b.score - a.score);
+  fallbackTier.sort((a, b) => b.score - a.score);
 
-  const maxAttempts = Math.min(18, scored.length);
-  for (let i = 0; i < maxAttempts; i++) {
-    const candidate = scored[i].song;
-    if (await isTrackPlayable(candidate)) {
-      return candidate;
+  const ordered = [...tier1.slice(0, 10), ...tier2.slice(0, 14), ...fallbackTier.slice(0, 6)];
+  const tried = new Set();
+  for (const entry of ordered) {
+    const cand = entry.song;
+    const idStr = String(cand.id);
+    if (tried.has(idStr)) continue;
+    tried.add(idStr);
+    if (await isPlayableFn(cand)) {
+      return cand;
     }
   }
 
   return null;
 }
 
-async function resolvePlayableTracks(rawTracks, localSongsArg, avoidIds = []) {
+async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = []) {
   const localSongs = Array.isArray(localSongsArg) ? localSongsArg : state.getSongs();
-  const avoidSet = new Set(Array.from(avoidIds || []).map((id) => String(id)));
+  const isOpts = optsOrAvoidIds && !Array.isArray(optsOrAvoidIds) && typeof optsOrAvoidIds === 'object';
+  const opts = isOpts ? optsOrAvoidIds : { avoidIds: optsOrAvoidIds };
+
+  const rotationCtx = opts.rotationCtx || null;
+  const refMap = opts.refMap instanceof Map ? opts.refMap : null;
+  const pool = opts.pool === 'discovery' ? 'discovery' : 'library';
+  const candidatePool = Array.isArray(opts.candidatePool) ? opts.candidatePool : null;
+  const isPlayableFn = typeof opts.isPlayableFn === 'function' ? opts.isPlayableFn : isTrackPlayable;
+  const searchSongsFn = typeof opts.searchSongsFn === 'function' ? opts.searchSongsFn : netease.searchSongs;
+  const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+  const preload = opts.preload !== false;
+
+  const avoidSet = new Set(Array.from(opts.avoidIds || []).map((id) => String(id)));
+  if (rotationCtx?.blockedIds instanceof Set) {
+    for (const id of rotationCtx.blockedIds) avoidSet.add(String(id));
+  }
   const usedIds = new Set();
   const blockedIds = () => new Set([...avoidSet, ...usedIds]);
   const { ownNames, likedNames } = getOwnPlaylistNames();
@@ -551,19 +627,28 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, avoidIds = []) {
   const resolved = [];
 
   for (const item of rawTracks || []) {
-    const qName = String(item?.name || '').trim();
-    const qArtist = String(item?.artist || '').trim();
-    const rawId = item?.id ? String(item.id).trim() : '';
-    if (!qName && !rawId) continue;
+    const refCode = item?.ref ? String(item.ref).trim().toUpperCase() : '';
+    const refHit = refCode && refMap ? refMap.get(refCode) : null;
+    const qName = String(item?.name || refHit?.name || '').trim();
+    const qArtist = String(item?.artist || refHit?.artist || '').trim();
+    const rawId = item?.id ? String(item.id).trim() : refHit?.id ? String(refHit.id).trim() : '';
+    if (!qName && !rawId && !refHit) continue;
 
     const currentBlocked = blockedIds();
     let chosen = null;
-    let contextSong = null;
+    let contextSong = refHit || null;
+
+    // 0. Direct candidate ref resolution (exact track from buildCandidateSet)
+    if (refHit && !currentBlocked.has(String(refHit.id))) {
+      if (await isPlayableFn(refHit)) {
+        chosen = refHit;
+      }
+    }
 
     // 1. Direct ID or local library match
-    if (rawId) {
+    if (!chosen && rawId) {
       const localById = localSongs.find((s) => String(s.id) === rawId);
-      contextSong = localById || null;
+      contextSong = contextSong || localById || null;
       if (!currentBlocked.has(rawId)) {
         const directCand = localById || {
           id: normalizeTrackIdOut(rawId),
@@ -571,7 +656,7 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, avoidIds = []) {
           artist: qArtist || '未知歌手',
           durationMs: Number(item?.durationMs || 0),
         };
-        if (await isTrackPlayable(directCand)) {
+        if (await isPlayableFn(directCand)) {
           chosen = directCand;
         }
       }
@@ -580,8 +665,8 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, avoidIds = []) {
     if (!chosen && qName) {
       const localMatch = findLocalMatch(qName, qArtist, localSongs, new Set());
       if (localMatch) {
-        contextSong = localMatch;
-        if (!currentBlocked.has(String(localMatch.id)) && (await isTrackPlayable(localMatch))) {
+        contextSong = contextSong || localMatch;
+        if (!currentBlocked.has(String(localMatch.id)) && (await isPlayableFn(localMatch))) {
           chosen = localMatch;
         }
       }
@@ -590,7 +675,7 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, avoidIds = []) {
     // 2. Remote NetEase search when not matched locally (and no explicit rawId failed)
     if (!chosen && !rawId && qName && !contextSong) {
       try {
-        const found = await netease.searchSongs(`${qName} ${qArtist}`.trim(), 5);
+        const found = await searchSongsFn(`${qName} ${qArtist}`.trim(), 5);
         const matching = (found || []).filter((cand) => isReasonableSearchMatch(cand, qName));
         if (qArtist) {
           matching.sort(
@@ -600,7 +685,7 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, avoidIds = []) {
         }
         for (const cand of matching.slice(0, 3)) {
           if (!cand || !cand.id || currentBlocked.has(String(cand.id))) continue;
-          if (await isTrackPlayable(cand)) {
+          if (await isPlayableFn(cand)) {
             chosen = cand;
             break;
           }
@@ -620,14 +705,19 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, avoidIds = []) {
       continue;
     }
 
-    // 3. Silent substitution from local library when gray, 30s trial, or avoided
+    // 3. Silent substitution from pool when gray, 30s trial, or avoided
     const substitute = await pickPlayableSubstitute({
       localSongs,
+      candidatePool,
       blockedIds: blockedIds(),
       targetArtist: qArtist,
       contextSong,
       ownNames,
       likedNames,
+      rotationCtx,
+      pool,
+      rng,
+      isPlayableFn,
     });
 
     if (substitute) {
@@ -641,7 +731,7 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, avoidIds = []) {
   }
 
   // Kick off background preloading for the first 3 resolved tracks without blocking return
-  if (resolved.length) {
+  if (preload && resolved.length) {
     preloadTracks(resolved.slice(0, 3), 2);
   }
 
@@ -653,5 +743,11 @@ module.exports = {
   getCachedFile,
   preloadTrack,
   preloadTracks,
+  isTrackPlayable,
+  isNonMusicSong,
+  artistsOverlap,
+  findLocalMatch,
+  isReasonableSearchMatch,
+  pickPlayableSubstitute,
   resolvePlayableTracks,
 };

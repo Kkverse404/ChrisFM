@@ -64,13 +64,25 @@ async function fetchLoginStatus(cookieOverride) {
 }
 
 function normalizeSong(s) {
-  const artists = (s.ar || s.artists || []).map((a) => a.name).filter(Boolean);
+  const rawArtists = Array.isArray(s.ar || s.artists) ? s.ar || s.artists : [];
+  const artists = rawArtists.map((a) => a?.name).filter(Boolean);
+  const artistIds = rawArtists
+    .map((a) => a?.id)
+    .filter((id) => id !== undefined && id !== null && Number.isFinite(Number(id)) && Number(id) > 0)
+    .map((id) => Number(id));
   const al = s.al || s.album || {};
+  const rawAlbumId = al.id ?? s.albumId ?? null;
+  const albumId =
+    rawAlbumId !== null && rawAlbumId !== undefined && Number.isFinite(Number(rawAlbumId)) && Number(rawAlbumId) > 0
+      ? Number(rawAlbumId)
+      : null;
   return {
     id: s.id,
     name: s.name || '未知曲目',
     artist: artists.join(' / ') || '未知歌手',
+    artistIds,
     album: al.name || '',
+    albumId,
     cover: (al.picUrl || '').replace(/^http:/, 'https:'),
     durationMs: s.dt || s.duration || 0,
     pop: s.pop ?? 0,
@@ -276,6 +288,131 @@ async function getSongDetail(ids) {
   return (res.body?.songs || []).map(normalizeSong);
 }
 
+// --- Discovery & Artist/Album Encyclopedia APIs (concurrency <= 2 managed by callers) ---
+async function getSimilarSongs(id) {
+  const cookie = getCookie();
+  const res = await api.simi_song({ id: String(id), cookie });
+  return (res.body?.songs || []).map(normalizeSong);
+}
+
+async function getSimilarArtists(artistId) {
+  const cookie = getCookie();
+  const res = await api.simi_artist({ id: String(artistId), cookie });
+  return (res.body?.artists || []).map((a) => ({
+    id: a.id,
+    name: a.name || '',
+    alias: Array.isArray(a.alias) ? a.alias : [],
+    picUrl: (a.picUrl || a.img1v1Url || '').replace(/^http:/, 'https:'),
+  }));
+}
+
+async function getArtistTopSongs(artistId) {
+  const cookie = getCookie();
+  const res = await api.artist_top_song({ id: String(artistId), cookie });
+  return (res.body?.songs || []).map(normalizeSong);
+}
+
+async function getRecommendSongs() {
+  const cookie = getCookie();
+  const res = await api.recommend_songs({ cookie });
+  const list = res.body?.data?.dailySongs || res.body?.recommend || [];
+  return list.map(normalizeSong);
+}
+
+async function getPersonalFm() {
+  const cookie = getCookie();
+  const res = await api.personal_fm({ cookie });
+  return (res.body?.data || []).map(normalizeSong);
+}
+
+async function getArtistDesc(id) {
+  const cookie = getCookie();
+  const res = await api.artist_desc({ id: String(id), cookie });
+  return {
+    briefDesc: String(res.body?.briefDesc || '').trim(),
+    introduction: Array.isArray(res.body?.introduction)
+      ? res.body.introduction.map((item) => ({
+          ti: String(item?.ti || '').trim(),
+          txt: String(item?.txt || '').trim(),
+        }))
+      : [],
+  };
+}
+
+async function getArtistAlbums(id, { limit = 50, maxTotal = 100 } = {}) {
+  const cookie = getCookie();
+  const albums = [];
+  const seen = new Set();
+  for (let offset = 0; offset < maxTotal; offset += limit) {
+    const pageLimit = Math.min(limit, maxTotal - offset);
+    const res = await api.artist_album({ id: String(id), limit: pageLimit, offset, cookie });
+    const batch = res.body?.hotAlbums || [];
+    for (const al of batch) {
+      if (!al || !al.id || seen.has(al.id)) continue;
+      seen.add(al.id);
+      albums.push({
+        id: al.id,
+        name: al.name || '',
+        publishTime: Number(al.publishTime) || 0,
+        company: al.company || '',
+        size: Number(al.size) || 0,
+        type: al.type || '',
+        subType: al.subType || '',
+        picUrl: (al.picUrl || '').replace(/^http:/, 'https:'),
+      });
+    }
+    if (!res.body?.more || batch.length < pageLimit) break;
+  }
+  return albums;
+}
+
+async function getAlbum(id) {
+  const cookie = getCookie();
+  const res = await api.album({ id: String(id), cookie });
+  const al = res.body?.album || {};
+  return {
+    album: {
+      id: al.id ?? Number(id),
+      name: al.name || '',
+      artist: al.artist?.name || (al.artists || []).map((a) => a.name).filter(Boolean).join(' / '),
+      artistId: al.artist?.id ?? null,
+      publishTime: Number(al.publishTime) || 0,
+      company: String(al.company || '').trim(),
+      description: String(al.description || '').trim(),
+      picUrl: (al.picUrl || '').replace(/^http:/, 'https:'),
+    },
+    songs: (res.body?.songs || []).map(normalizeSong),
+  };
+}
+
+async function searchAlbums(keywords, limit = 8) {
+  const cookie = getCookie();
+  const res = await api.cloudsearch({ keywords, type: 10, limit, cookie });
+  return (res.body?.result?.albums || []).map((al) => ({
+    id: al.id,
+    name: al.name || '',
+    artist: al.artist?.name || (al.artists || []).map((a) => a.name).filter(Boolean).join(' / '),
+    artistId: al.artist?.id ?? null,
+    publishTime: Number(al.publishTime) || 0,
+    company: al.company || '',
+    size: Number(al.size) || 0,
+    picUrl: (al.picUrl || '').replace(/^http:/, 'https:'),
+  }));
+}
+
+async function searchArtists(keywords, limit = 8) {
+  const cookie = getCookie();
+  const res = await api.cloudsearch({ keywords, type: 100, limit, cookie });
+  return (res.body?.result?.artists || []).map((a) => ({
+    id: a.id,
+    name: a.name || '',
+    alias: Array.isArray(a.alias) ? a.alias : [],
+    albumSize: Number(a.albumSize) || 0,
+    musicSize: Number(a.musicSize) || 0,
+    picUrl: (a.picUrl || a.img1v1Url || '').replace(/^http:/, 'https:'),
+  }));
+}
+
 function parseLrc(lrcText) {
   if (!lrcText || typeof lrcText !== 'string') return [];
   const entries = [];
@@ -392,6 +529,7 @@ async function getSongLyric(id) {
 }
 
 module.exports = {
+  NON_MUSIC_PLAYLIST_RE,
   createQrLogin,
   checkQrLogin,
   fetchLoginStatus,
@@ -400,6 +538,16 @@ module.exports = {
   getSongUrl,
   isTrialOrUnavailable,
   getSongDetail,
+  getSimilarSongs,
+  getSimilarArtists,
+  getArtistTopSongs,
+  getRecommendSongs,
+  getPersonalFm,
+  getArtistDesc,
+  getArtistAlbums,
+  getAlbum,
+  searchAlbums,
+  searchArtists,
   getSongLyric,
   parseLrc,
   normalizeSong,

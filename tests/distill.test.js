@@ -53,7 +53,7 @@ async function run() {
     assert.strictEqual(typeof distill.distillDeepTaste, 'function');
   });
 
-  await test('normalizeSong preserves existing fields and adds pop & publishTime', () => {
+  await test('normalizeSong preserves existing fields and adds pop, publishTime, artistIds & albumId', () => {
     const s1 = netease.normalizeSong({
       id: 191316,
       name: '我爱你',
@@ -66,12 +66,24 @@ async function run() {
       id: 191316,
       name: '我爱你',
       artist: '王菲',
+      artistIds: [],
       album: '潜流',
+      albumId: null,
       cover: 'https://p3.music.126.net/a.jpg',
       durationMs: 310160,
       pop: 95,
       publishTime: 1233417600000,
     });
+
+    const s1WithIds = netease.normalizeSong({
+      id: 191317,
+      name: '带ID测试',
+      ar: [{ id: 9621, name: '王菲' }],
+      al: { id: 19232, name: '潜流', picUrl: 'http://p3.music.126.net/a.jpg' },
+      dt: 200000,
+    });
+    assert.deepStrictEqual(s1WithIds.artistIds, [9621]);
+    assert.strictEqual(s1WithIds.albumId, 19232);
 
     const s2 = netease.normalizeSong({
       id: 2,

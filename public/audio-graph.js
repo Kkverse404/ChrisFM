@@ -1,21 +1,13 @@
 /**
- * ChrisFM Audio Graph: Web Audio routing for music + host voice.
+ * [INPUT]: 依赖浏览器 Web Audio API（AudioContext/GainNode/AnalyserNode/BiquadFilterNode）与 HTMLMediaElement（musicEl/ttsEl）
+ * [OUTPUT]: 提供 window.ChrisAudioGraph.init(musicEl, ttsEl)，暴露独立双增益链路（musicFadeGain -> musicGain）及音量/包络/能量读取接口
+ * [POS]: 前端音频图谱底层，隔离淡入淡出包络与人声压低通道，确保两者永不相互覆盖
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  *
- *   musicEl -> musicGain -> musicAnalyser -> destination
- *                              \-> lowpass(160Hz) -> bass analyser -> silent sink
+ *   musicEl -> musicFadeGain -> musicGain -> musicAnalyser -> destination
+ *                                               \-> lowpass(160Hz) -> bass analyser -> silent sink
  *   ttsEl   -> voiceGain -> voiceAnalyser -> destination
  *                              \-> bandpass(voice) -> voice-band analyser -> silent sink
- *
- * Safety rules:
- * - Elements are only routed once the AudioContext is actually `running`, so a
- *   suspended context can never silence playback. Until then volume is driven
- *   directly through `el.volume`.
- * - `createMediaElementSource` is called at most once per element (WeakMap cache).
- * - Once routed, `el.volume` is pinned to 1 and loudness lives on the GainNode,
- *   so volume is never squared. Legacy writes to `el.volume` are transferred to
- *   the gain node automatically.
- * - Without Web Audio, every method degrades to direct `el.volume` control and
- *   energy getters return 0.
  */
 (function (globalScope) {
   const SOURCE_CACHE = new WeakMap();
@@ -63,12 +55,15 @@
     }
   }
 
-  function makeChannel(el, filterSetup) {
+  function makeChannel(el, filterSetup, { hasFadeStage = false } = {}) {
     return {
       el,
       volume: clamp01(el ? el.volume : 1),
+      fade: 1,
+      hasFadeStage: Boolean(hasFadeStage),
       expectedElVolume: el ? el.volume : 1,
       routed: false,
+      fadeGain: null,
       gain: null,
       analyser: null,
       bandAnalyser: null,
@@ -76,8 +71,13 @@
       smoothed: 0,
       lastSampleTs: 0,
       fallbackRamp: null,
+      fallbackFadeRamp: null,
       filterSetup,
     };
+  }
+
+  function effectiveFallbackVolume(ch) {
+    return clamp01(ch.volume * (ch.hasFadeStage ? ch.fade : 1));
   }
 
   // Every write we make is remembered so the volumechange shim can tell our own writes
@@ -99,6 +99,13 @@
     }
   }
 
+  function cancelFallbackFadeRamp(ch) {
+    if (ch.fallbackFadeRamp) {
+      clearInterval(ch.fallbackFadeRamp);
+      ch.fallbackFadeRamp = null;
+    }
+  }
+
   function routeChannel(g, ch) {
     if (!ch.el || ch.routed || !g.ctx || g.ctx.state !== 'running') return false;
     if (!isSameOriginSrc(ch.el)) return false;
@@ -111,6 +118,7 @@
         source = g.ctx.createMediaElementSource(ch.el);
         SOURCE_CACHE.set(ch.el, source);
       }
+      const fadeGain = ch.hasFadeStage ? g.ctx.createGain() : null;
       const gain = g.ctx.createGain();
       const analyser = g.ctx.createAnalyser();
       analyser.fftSize = 2048;
@@ -122,7 +130,12 @@
       bandAnalyser.fftSize = 1024;
       bandAnalyser.smoothingTimeConstant = 0;
 
-      source.connect(gain);
+      if (fadeGain) {
+        source.connect(fadeGain);
+        fadeGain.connect(gain);
+      } else {
+        source.connect(gain);
+      }
       gain.connect(analyser);
       analyser.connect(g.ctx.destination);
       analyser.connect(filter);
@@ -130,7 +143,10 @@
       bandAnalyser.connect(g.sink);
 
       cancelFallbackRamp(ch);
+      cancelFallbackFadeRamp(ch);
+      if (fadeGain) fadeGain.gain.value = ch.fade;
       gain.gain.value = ch.volume;
+      ch.fadeGain = fadeGain;
       ch.gain = gain;
       ch.analyser = analyser;
       ch.bandAnalyser = bandAnalyser;
@@ -154,13 +170,14 @@
       ch.gain.gain.setValueAtTime(vol, t);
       writeElVolume(ch, 1);
     } else {
-      writeElVolume(ch, vol);
+      writeElVolume(ch, effectiveFallbackVolume(ch));
     }
   }
 
   function rampChannelVolume(g, ch, target, durationSec) {
     const vol = clamp01(target);
     const dur = Math.max(0, Number(durationSec) || 0);
+    const startVol = ch.volume;
     ch.volume = vol;
     cancelFallbackRamp(ch);
     if (ch.routed) {
@@ -179,19 +196,78 @@
       return;
     }
     if (!ch.el) return;
-    // Fallback: timer-driven ramp (keeps progressing while rAF is paused / hidden).
-    const start = clamp01(ch.el.volume);
-    if (dur <= 0 || Math.abs(start - vol) < 0.004) {
-      writeElVolume(ch, vol);
+    // Fallback: timer-driven ramp mutating only `ch.volume`, preserving `ch.fade` independently.
+    if (dur <= 0 || Math.abs(startVol - vol) < 0.004) {
+      writeElVolume(ch, effectiveFallbackVolume(ch));
       return;
     }
     const t0 = nowMs();
     const durMs = dur * 1000;
+    ch.volume = startVol;
     ch.fallbackRamp = setInterval(() => {
       const p = Math.min(1, (nowMs() - t0) / durMs);
       const eased = 1 - Math.pow(1 - p, 3);
-      writeElVolume(ch, clamp01(start + (vol - start) * eased));
-      if (p >= 1) cancelFallbackRamp(ch);
+      ch.volume = clamp01(startVol + (vol - startVol) * eased);
+      writeElVolume(ch, effectiveFallbackVolume(ch));
+      if (p >= 1) {
+        ch.volume = vol;
+        writeElVolume(ch, effectiveFallbackVolume(ch));
+        cancelFallbackRamp(ch);
+      }
+    }, 30);
+  }
+
+  function setChannelFade(g, ch, v) {
+    const fade = clamp01(v);
+    ch.fade = fade;
+    cancelFallbackFadeRamp(ch);
+    if (ch.routed && ch.fadeGain) {
+      const t = g.ctx.currentTime;
+      ch.fadeGain.gain.cancelScheduledValues(t);
+      ch.fadeGain.gain.setValueAtTime(fade, t);
+      writeElVolume(ch, 1);
+    } else if (!ch.routed) {
+      writeElVolume(ch, effectiveFallbackVolume(ch));
+    }
+  }
+
+  function rampChannelFade(g, ch, target, durationSec) {
+    const fade = clamp01(target);
+    const dur = Math.max(0, Number(durationSec) || 0);
+    const startFade = ch.fade;
+    ch.fade = fade;
+    cancelFallbackFadeRamp(ch);
+    if (ch.routed && ch.fadeGain) {
+      const t = g.ctx.currentTime;
+      const param = ch.fadeGain.gain;
+      const current = param.value;
+      param.cancelScheduledValues(t);
+      param.setValueAtTime(current, t);
+      if (dur <= 0) {
+        param.setValueAtTime(fade, t);
+      } else {
+        param.linearRampToValueAtTime(fade, t + dur);
+      }
+      writeElVolume(ch, 1);
+      return;
+    }
+    if (!ch.el) return;
+    if (dur <= 0 || Math.abs(startFade - fade) < 0.004) {
+      writeElVolume(ch, effectiveFallbackVolume(ch));
+      return;
+    }
+    const t0 = nowMs();
+    const durMs = dur * 1000;
+    ch.fade = startFade;
+    ch.fallbackFadeRamp = setInterval(() => {
+      const p = Math.min(1, (nowMs() - t0) / durMs);
+      ch.fade = clamp01(startFade + (fade - startFade) * p);
+      writeElVolume(ch, effectiveFallbackVolume(ch));
+      if (p >= 1) {
+        ch.fade = fade;
+        writeElVolume(ch, effectiveFallbackVolume(ch));
+        cancelFallbackFadeRamp(ch);
+      }
     }, 30);
   }
 
@@ -229,11 +305,15 @@
     const g = {
       ctx: createAudioContext(),
       sink: null,
-      music: makeChannel(musicEl, (f) => {
-        f.type = 'lowpass';
-        f.frequency.value = 160;
-        f.Q.value = 0.7;
-      }),
+      music: makeChannel(
+        musicEl,
+        (f) => {
+          f.type = 'lowpass';
+          f.frequency.value = 160;
+          f.Q.value = 0.7;
+        },
+        { hasFadeStage: true }
+      ),
       voice: makeChannel(ttsEl, (f) => {
         f.type = 'bandpass';
         f.frequency.value = 1100;
@@ -332,6 +412,9 @@
     tryRouteAll(g);
 
     const api = {
+      get musicFadeGain() {
+        return g.music.fadeGain;
+      },
       get musicGain() {
         return g.music.gain;
       },
@@ -348,17 +431,26 @@
       setMusicVolume(v) {
         setChannelVolume(g, g.music, v);
       },
+      setMusicFade(v) {
+        setChannelFade(g, g.music, v);
+      },
       setVoiceVolume(v) {
         setChannelVolume(g, g.voice, v);
       },
       rampMusicVolume(target, durationSec) {
         rampChannelVolume(g, g.music, target, durationSec);
       },
+      rampMusicFade(target, durationSec) {
+        rampChannelFade(g, g.music, target, durationSec);
+      },
       rampVoiceVolume(target, durationSec) {
         rampChannelVolume(g, g.voice, target, durationSec);
       },
       getMusicVolume() {
         return g.music.volume;
+      },
+      getMusicFade() {
+        return g.music.fade;
       },
       getVoiceVolume() {
         return g.voice.volume;
@@ -377,7 +469,9 @@
         destroyed = true;
         while (listeners.length) listeners.pop()();
         cancelFallbackRamp(g.music);
+        cancelFallbackFadeRamp(g.music);
         cancelFallbackRamp(g.voice);
+        cancelFallbackFadeRamp(g.voice);
         // Routing stays alive: an element bound to a MediaElementSource can never be
         // unbound, so closing the context would silence it permanently.
         if (controller === api) controller = null;

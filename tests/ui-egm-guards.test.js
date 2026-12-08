@@ -103,8 +103,28 @@ async function runEgmGuards() {
   const audioGraphJs = fs.readFileSync(path.join(ROOT, 'public/audio-graph.js'), 'utf8');
   const hardwareWidgetsJs = fs.readFileSync(path.join(ROOT, 'public/hardware-widgets.js'), 'utf8');
   const weatherFxJs = fs.readFileSync(path.join(ROOT, 'public/weather-fx.js'), 'utf8');
+  const playbackDirectorJs = fs.readFileSync(path.join(ROOT, 'public/playback-director.js'), 'utf8');
+  const programClientJs = fs.readFileSync(path.join(ROOT, 'public/program-client.js'), 'utf8');
   const preloadJs = fs.readFileSync(path.join(ROOT, 'electron/preload.js'), 'utf8');
   const mainJs = fs.readFileSync(path.join(ROOT, 'electron/main.js'), 'utf8');
+  const serverIndexJs = fs.readFileSync(path.join(ROOT, 'server/index.js'), 'utf8');
+  const brainJsSrc = fs.readFileSync(path.join(ROOT, 'server/brain.js'), 'utf8');
+  const radioEngineJs = fs.readFileSync(path.join(ROOT, 'server/radio-engine.js'), 'utf8');
+  const djPersonaMd = fs.readFileSync(path.join(ROOT, 'prompts/dj-persona.md'), 'utf8');
+
+  const extractFnBody = (src, fnName) => {
+    const m = new RegExp(`(?:async\\s+)?function\\s+${fnName}\\s*\\([^)]*\\)\\s*\\{`).exec(src);
+    assert.ok(m, `Expected function ${fnName}()`);
+    let depth = 1;
+    let i = m.index + m[0].length;
+    while (i < src.length && depth > 0) {
+      if (src[i] === '{') depth++;
+      else if (src[i] === '}') depth--;
+      i++;
+    }
+    assert.strictEqual(depth, 0, `Unbalanced braces in ${fnName}()`);
+    return src.slice(m.index + m[0].length, i - 1);
+  };
 
   // OPT-01: Mobile media query scoping so Electron 540px desktop never hides .vol-wrap
   await test('OPT-01: @media (max-width: 580px) scopes mobile rules with body:not(.is-desktop) & protects .vol-wrap', () => {
@@ -166,29 +186,37 @@ async function runEgmGuards() {
     const missingIds = jsIds.filter((id) => !htmlIds.has(id));
     assert.deepStrictEqual(missingIds, [], `app.js references missing HTML IDs: ${missingIds.join(', ')}`);
 
+    const progIds = [...new Set([...programClientJs.matchAll(/\$\(['"]([^'"]+)['"]\)/g)].map((m) => m[1]))];
+    const missingProgIds = progIds.filter((id) => !htmlIds.has(id));
+    assert.deepStrictEqual(missingProgIds, [], `program-client.js references missing HTML IDs: ${missingProgIds.join(', ')}`);
+
     const scripts = [...indexHtml.matchAll(/<script\s+[^>]*src="([^"]+)"/g)].map((m) => m[1]);
     const idxAudio = scripts.indexOf('/audio-graph.js');
     const idxWeather = scripts.indexOf('/weather-fx.js');
     const idxHw = scripts.indexOf('/hardware-widgets.js');
+    const idxDirector = scripts.indexOf('/playback-director.js');
     const idxApp = scripts.indexOf('/app.js');
+    const idxProgram = scripts.indexOf('/program-client.js');
     assert.ok(idxAudio !== -1 && idxAudio < idxApp, '/audio-graph.js must load before /app.js');
     assert.ok(idxWeather !== -1 && idxWeather < idxApp, '/weather-fx.js must load before /app.js');
     assert.ok(idxHw !== -1 && idxHw < idxApp, '/hardware-widgets.js must load before /app.js');
+    assert.ok(idxDirector !== -1 && idxDirector < idxApp, '/playback-director.js must load before /app.js');
+    assert.ok(idxProgram !== -1 && idxProgram > idxApp, '/program-client.js must load after /app.js');
   });
 
-  // OPT-10: Single write site for onAirStatus.textContent & zero alert/console.log hygiene
-  await test('OPT-10: onAirStatus.textContent has strictly 1 write site & client files have zero alert/console.log', () => {
+  // OPT-10: Single write site for topStatusText.textContent & zero alert/console.log hygiene
+  await test('OPT-10: topStatusText.textContent has strictly 1 write site & client files have zero alert/console.log', () => {
     const writes = [];
     const lines = appJs.split(/\r?\n/);
     lines.forEach((line, idx) => {
-      if (/onAirStatus[^;\n]*\.textContent\s*=/.test(line)) {
+      if (/topStatusText[^;\n]*\.textContent\s*=/.test(line)) {
         writes.push({ line: idx + 1, text: line.trim() });
       }
     });
     assert.strictEqual(
       writes.length,
       1,
-      `Expected strictly 1 onAirStatus.textContent write site in public/app.js, found ${writes.length}: ${JSON.stringify(writes)}`
+      `Expected strictly 1 topStatusText.textContent write site in public/app.js, found ${writes.length}: ${JSON.stringify(writes)}`
     );
 
     assert.ok(!/\balert\s*\(/.test(appJs), 'public/app.js must not use blocking alert()');
@@ -199,6 +227,8 @@ async function runEgmGuards() {
       ['public/audio-graph.js', audioGraphJs],
       ['public/hardware-widgets.js', hardwareWidgetsJs],
       ['public/weather-fx.js', weatherFxJs],
+      ['public/playback-director.js', playbackDirectorJs],
+      ['public/program-client.js', programClientJs],
     ];
     for (const [name, src] of clientFiles) {
       assert.ok(!/\bconsole\.log\s*\(/.test(src), `Stray console.log() found in ${name}`);
@@ -335,11 +365,14 @@ async function runEgmGuards() {
     const mockMusic = { volume: 1 };
     const mockTts = { volume: 1 };
     const graph = sandbox.ChrisAudioGraph.init(mockMusic, mockTts);
-    for (const method of ['resume', 'setMusicVolume', 'rampMusicVolume', 'setVoiceVolume', 'getMusicEnergy', 'getVoiceEnergy', 'isActive']) {
+    for (const method of ['resume', 'setMusicVolume', 'rampMusicVolume', 'setMusicFade', 'rampMusicFade', 'getMusicFade', 'setVoiceVolume', 'getMusicEnergy', 'getVoiceEnergy', 'isActive']) {
       assert.strictEqual(typeof graph[method], 'function', `ChrisAudioGraph missing method ${method}`);
     }
     graph.setMusicVolume(0.42);
+    graph.setMusicFade(0.5);
     graph.setVoiceVolume(0.75);
+    assert.strictEqual(mockMusic.volume, 0.21);
+    graph.setMusicFade(1);
     assert.strictEqual(mockMusic.volume, 0.42);
     assert.strictEqual(mockTts.volume, 0.75);
     assert.strictEqual(graph.isActive(), false);
@@ -357,10 +390,6 @@ async function runEgmGuards() {
     assert.ok(
       /body\.queue-open\s+\.studio-bay\s*\{[^}]*display\s*:\s*none/i.test(cleanCss),
       'body.queue-open must collapse .studio-bay'
-    );
-    assert.ok(
-      /body\.queue-open\s+\.topbar-clock\s*\{[^}]*display\s*:\s*inline-flex/i.test(cleanCss),
-      'body.queue-open must reveal .topbar-clock'
     );
     assert.ok(
       /document\.body\.classList\.toggle\(\s*['"]queue-open['"]/.test(appJs),
@@ -420,12 +449,11 @@ async function runEgmGuards() {
   });
 
   // ASCII-02: Hyperstudio HTML wiring & CSS obsidian/blueprint hygiene
-  await test('ASCII-02: /ascii-type.js loads before /app.js, #miniCoverCanvas exists, --grain-opacity: 0 & zero teal tokens', () => {
+  await test('ASCII-02: /ascii-type.js loads before /app.js, --grain-opacity: 0 & zero teal tokens', () => {
     const scripts = [...indexHtml.matchAll(/<script\s+[^>]*src="([^"]+)"/g)].map((m) => m[1]);
     const idxAscii = scripts.indexOf('/ascii-type.js');
     const idxApp = scripts.indexOf('/app.js');
     assert.ok(idxAscii !== -1 && idxAscii < idxApp, '/ascii-type.js must load before /app.js');
-    assert.ok(/id\s*=\s*["']miniCoverCanvas["']/.test(indexHtml), '#miniCoverCanvas must exist in public/index.html');
 
     const cleanCss = stripCssComments(styleCss);
     const grainMatches = [...cleanCss.matchAll(/--grain-opacity\s*:\s*([^;]+);/g)];
@@ -653,11 +681,11 @@ async function runEgmGuards() {
     assert.ok(!/win:set-theme/.test(mainJs) && !/win:set-theme/.test(preloadJs), 'Dead win:set-theme IPC must be removed');
   });
 
-  // MINI-LAYOUT-01: Scoped mobile .keybank-b, non-collapsing #miniTrackWrap/#miniCover & Mini track sync
-  await test('MINI-LAYOUT-01: mobile .keybank-b stays scoped, #miniTrackWrap/#miniCover flex layout holds & app.js syncs Mini track meta', () => {
+  // MINI-LAYOUT-01: Scoped mobile .keybank-b & compact 540px Mini mode parity
+  await test('MINI-LAYOUT-01: mobile .keybank-b stays scoped & compact 540px Mini mode collapses 01/02 cleanly', () => {
     const cleanCss = stripCssComments(styleCss);
 
-    // Must never contain an unscoped `body:not(.is-desktop) .keybank-b` rule that collides with Mini controls
+    // Must never contain an unscoped `body:not(.is-desktop) .keybank-b` rule that collides with other decks
     assert.ok(
       !/body:not\(\.is-desktop\)\s+\.keybank-b\b/.test(cleanCss),
       'Unscoped `body:not(.is-desktop) .keybank-b` rule must not exist (must be scoped to `.transport-deck .keybank-b`)'
@@ -683,93 +711,21 @@ async function runEgmGuards() {
       'Expected scoped `body:not(.is-desktop) .transport-deck .keybank-b` rule inside @media (max-width: 580px)'
     );
 
-    const collectDecls = (selectorRe) => {
-      const chunks = [];
-      const rx = /([^{}@]+)\{([^{}]+)\}/g;
-      let m;
-      while ((m = rx.exec(cleanCss))) {
-        const sels = m[1].split(',').map((s) => s.trim());
-        if (sels.some((s) => selectorRe.test(s))) {
-          chunks.push(m[2]);
-        }
-      }
-      return chunks.join('\n');
-    };
-
-    const miniTrackDecls = collectDecls(/^(?:#miniTrackWrap|\.mini-track-wrap)$/);
+    // Compact 540px Mini mode collapses 01/02 bays while keeping topbar, deck, queue, on-air, dock
     assert.ok(
-      /\bmin-width\s*:\s*0\b/i.test(miniTrackDecls),
-      '#miniTrackWrap / .mini-track-wrap must declare `min-width: 0` so it never collapses or overflows'
+      /body\.is-mini\s+\.clock-window\s*\{[^}]*display\s*:\s*none/i.test(cleanCss) ||
+        /body\.is-mini\s+#seamHero\b[\s\S]*?display\s*:\s*none/i.test(cleanCss),
+      'Compact Mini mode must collapse 01/02 hero & studio sections'
     );
-    assert.ok(
-      /\bflex\s*:\s*1\b|\bflex-grow\s*:\s*1\b/i.test(miniTrackDecls),
-      '#miniTrackWrap / .mini-track-wrap must declare flex grow (`flex: 1 ...` or `flex-grow: 1`)'
-    );
-
-    const miniCoverDecls = collectDecls(/^(?:#miniCover|\.mini-cover)$/);
-    assert.ok(
-      /\bflex\s*:\s*0\s+0\s+36px\b|\bflex-shrink\s*:\s*0\b/i.test(miniCoverDecls),
-      '#miniCover / .mini-cover must stay non-shrinking (`flex: 0 0 36px` or `flex-shrink: 0`)'
-    );
-
-    // Verify app.js updates #miniTrackTitle, #miniTrackArtist & #miniTimeReadout on track display
-    const extractFnBody = (src, fnName) => {
-      const m = new RegExp(`function\\s+${fnName}\\s*\\([^)]*\\)\\s*\\{`).exec(src);
-      assert.ok(m, `Expected function ${fnName}() in public/app.js`);
-      let depth = 1;
-      let i = m.index + m[0].length;
-      while (i < src.length && depth > 0) {
-        if (src[i] === '{') depth++;
-        else if (src[i] === '}') depth--;
-        i++;
-      }
-      assert.strictEqual(depth, 0, `Unbalanced braces in ${fnName}()`);
-      return src.slice(m.index + m[0].length, i - 1);
-    };
-
-    const updateTrackBody = extractFnBody(appJs, 'updateTrackDisplay');
-    const syncMiniBody = extractFnBody(appJs, 'syncMiniTrackDisplay');
-    const updateMiniTimeBody = extractFnBody(appJs, 'updateMiniTimeReadout');
-
-    assert.ok(
-      /\bsyncMiniTrackDisplay\s*\(/.test(updateTrackBody),
-      'updateTrackDisplay() must invoke syncMiniTrackDisplay() to populate Mini track metadata'
-    );
-    assert.ok(
-      /\$\(['"]miniTrackTitle['"]\)[^;\n]*\.textContent\s*=/.test(syncMiniBody),
-      'syncMiniTrackDisplay() must update #miniTrackTitle textContent'
-    );
-    assert.ok(
-      /\$\(['"]miniTrackArtist['"]\)[^;\n]*\.textContent\s*=/.test(syncMiniBody),
-      'syncMiniTrackDisplay() must update #miniTrackArtist textContent'
-    );
-    assert.ok(
-      /\bupdateMiniTimeReadout\s*\(/.test(syncMiniBody) &&
-        /\$\(['"]miniTimeReadout['"]\)[^;\n]*\.textContent\s*=/.test(updateMiniTimeBody),
-      'syncMiniTrackDisplay() must update #miniTimeReadout via updateMiniTimeReadout()'
-    );
+    assert.ok(!/id\s*=\s*["']miniWidget["']/.test(indexHtml), 'Legacy 360px #miniWidget must be removed in favor of compact 540px Mini');
+    assert.ok(/\bMINI_WIDTH\s*=\s*540\b/.test(mainJs), 'electron/main.js MINI_WIDTH must be 540');
+    const miniHMatch = /\bMINI_HEIGHT\s*=\s*(\d+)/.exec(mainJs);
+    assert.ok(miniHMatch && Number(miniHMatch[1]) >= 280 && Number(miniHMatch[1]) <= 320, 'electron/main.js MINI_HEIGHT must be in [280, 320]');
   });
 
-  // OBSIDIAN-POLISH-01: Uniform BOX_DIGITS 4/7 baseline, weather z-index layering & restrained .mood-quad.active
-  await test('OBSIDIAN-POLISH-01: BOX_DIGITS 4/7 end row 2 with ╵, weather canvas sits behind .chassis-content & .mood-quad.active avoids solid white bg', () => {
-    // 1. Parse BOX_DIGITS literal from public/app.js and verify uniform bottom baseline on '4' and '7'
-    const boxMatch = /const\s+BOX_DIGITS\s*=\s*(\{[\s\S]*?\});/.exec(appJs);
-    assert.ok(boxMatch, 'Expected const BOX_DIGITS = { ... } in public/app.js');
-    const boxDigits = vm.runInNewContext(`(${boxMatch[1]})`);
-    for (const digit of ['4', '7']) {
-      assert.ok(Array.isArray(boxDigits[digit]) && boxDigits[digit].length === 3, `BOX_DIGITS['${digit}'] must have 3 rows`);
-      const row2 = String(boxDigits[digit][2]);
-      assert.ok(
-        row2.trimEnd().endsWith('╵'),
-        `BOX_DIGITS['${digit}'][2] must end with '╵' for uniform baseline, got ${JSON.stringify(row2)}`
-      );
-      assert.ok(
-        !row2.includes('│'),
-        `BOX_DIGITS['${digit}'][2] must never use protruding full-height '│', got ${JSON.stringify(row2)}`
-      );
-    }
-
-    // 2. Verify #fullWeatherCanvas (.full-weather-canvas, z-index: 1) sits strictly behind .chassis-content (z-index: 2)
+  // OBSIDIAN-POLISH-01: Field-Fusion canvas layering, borderless #playPauseBtn, pure (+) mood cursor & restrained .mood-quad.active
+  await test('OBSIDIAN-POLISH-01: Field-Fusion canvas behind .chassis-content, borderless #playPauseBtn, pure (+) mood cursor & restrained .mood-quad.active', () => {
+    // 1. Verify #fullWeatherCanvas (.full-weather-canvas, z-index: 1) sits strictly behind .chassis-content (z-index: 2)
     assert.ok(
       /<canvas\b[^>]*\bid\s*=\s*["']fullWeatherCanvas["'][^>]*\bclass\s*=\s*["'][^"']*\bfull-weather-canvas\b/.test(indexHtml),
       '#fullWeatherCanvas must carry class .full-weather-canvas in public/index.html'
@@ -798,55 +754,53 @@ async function runEgmGuards() {
     const contentZ = Number(contentZMatch[1]);
     assert.strictEqual(weatherZ, 1, `Expected #fullWeatherCanvas z-index: 1, got ${weatherZ}`);
     assert.strictEqual(contentZ, 2, `Expected .chassis-content z-index: 2, got ${contentZ}`);
-    assert.ok(weatherZ < contentZ, 'Ambient weather canvas must layer strictly behind .chassis-content');
+    assert.ok(weatherZ < contentZ, 'Ambient Field-Fusion canvas must layer strictly behind .chassis-content');
 
-    // 3. Verify .mood-quad.active does NOT use solid white background (preserving [ ❚❚ ] as sole solid-white CTA)
+    // 2. Verify .mood-quad.active does NOT use solid white background
     const activeQuadDecls = collectDecls(/^\.mood-quad\.(?:active|is-active)$/);
     assert.ok(activeQuadDecls.length > 0, 'Expected .mood-quad.active rule in public/style.css');
     assert.ok(
       !/\bbackground(?:-color)?\s*:\s*(?:var\(--text\)|#f3f3f3|#fff(?:fff)?|white)\b/i.test(activeQuadDecls),
-      `.mood-quad.active must not use solid white background (reserved for primary [ ❚❚ ] CTA), got: ${activeQuadDecls}`
+      `.mood-quad.active must not use solid white background, got: ${activeQuadDecls}`
     );
 
-    // 4. Verify .ascii-box-clock keeps line-height <= 1.0 (continuous vertical box-drawing strokes)
-    const clockDecls = collectDecls(/\.ascii-box-clock\b/);
-    const clockLineHeights = [...clockDecls.matchAll(/\bline-height\s*:\s*([0-9.]+)\s*;/gi)].map((m) => Number(m[1]));
-    assert.ok(clockLineHeights.length >= 1, 'Expected explicit line-height on .ascii-box-clock in public/style.css');
-    for (const lh of clockLineHeights) {
-      assert.ok(
-        Number.isFinite(lh) && lh > 0 && lh <= 1.0,
-        `.ascii-box-clock line-height must be <= 1.0 for continuous vertical strokes, got ${lh}`
-      );
-    }
+    // 3. Verify #playPauseBtn (.t-key.is-primary) is borderless & transparent at rest
+    const primaryKeyDecls = collectDecls(/\.t-key\.is-primary$/);
+    assert.ok(/\bborder(?:-color)?\s*:\s*(?:none|transparent)\b/i.test(primaryKeyDecls), '.t-key.is-primary must be borderless/transparent at rest');
+    assert.ok(/\bbackground\s*:\s*transparent\b/i.test(primaryKeyDecls), '.t-key.is-primary must have transparent background at rest');
 
-    // 5. Verify public/hardware-widgets.js keeps _miniDrawnKey staleness tracking for #miniCoverCanvas
+    // 4. Verify MoodXYPad renders pure (+) glyph without outer box strokeRect/fillRect
+    const moodPadSection = hardwareWidgetsJs.slice(hardwareWidgetsJs.indexOf('class MoodXYPad'));
+    assert.ok(moodPadSection.includes("ctx.fillText('(+)'"), 'MoodXYPad must draw pure (+) cursor glyph');
+    assert.ok(!/ctx\.(?:strokeRect|fillRect)\s*\(/.test(moodPadSection), 'MoodXYPad must not draw an outer rectangle around (+)');
+
+    // 5. Verify clock bay & legacy style switcher controls are removed from index.html, and .bracket-btn::after is never blanked
+    assert.ok(!/id\s*=\s*["']clockAsciiDisplay["']/.test(indexHtml), 'Removed #clockAsciiDisplay must not exist');
+    assert.ok(!/id\s*=\s*["']coverStyleSelect["']/.test(indexHtml), 'Removed #coverStyleSelect must not exist');
+    assert.ok(!/id\s*=\s*["']heroCenterBar["']/.test(indexHtml), 'Removed #heroCenterBar must not exist');
     assert.ok(
-      /\bthis\._miniDrawnKey\s*=\s*['"]['"]/.test(hardwareWidgetsJs),
-      'DotMatrixCoverEngine must initialize & invalidate this._miniDrawnKey'
-    );
-    assert.ok(
-      /\bthis\._miniDrawnKey\s*!==/.test(hardwareWidgetsJs),
-      'DotMatrixCoverEngine must check this._miniDrawnKey staleness on resize/visibility'
-    );
-    assert.ok(
-      /\bthis\._miniDrawnKey\s*=\s*(?!['"]['"])\w+/.test(hardwareWidgetsJs),
-      'DotMatrixCoverEngine must record this._miniDrawnKey after blitting #miniCoverCanvas'
+      !/\.bracket-btn::after\s*\{[^}]*content\s*:\s*["']["']/i.test(cleanCss),
+      'Mobile/responsive CSS must NEVER overwrite .bracket-btn::after closing "]" bracket with empty content'
     );
   });
 
-  // WEATHER-MOTION-01: WeatherFxEngine animates smoothly (never frozen by OS reduced-motion when enabled) & WaveformScrubber omits yellow outro cue
-  await test('WEATHER-MOTION-01: WeatherFxEngine animates fog/rain smoothly when enabled & WaveformScrubber has no yellow outro cue', () => {
+  // WEATHER-MOTION-01: Field-Fusion WeatherFxEngine animates smoothly & WaveformScrubber omits yellow outro cue
+  await test('WEATHER-MOTION-01: WeatherFxEngine animates fog/field smoothly when enabled & WaveformScrubber has no yellow outro cue', () => {
     const WeatherFxEngine = require(path.join(ROOT, 'public/weather-fx.js'));
+    const noopGrad = { addColorStop() {} };
     const noopCtx = {
       setTransform() {},
       clearRect() {},
+      fillRect() {},
       fillText() {},
       save() {},
       restore() {},
       beginPath() {},
+      arc() {},
       rect() {},
       roundRect() {},
       fill() {},
+      createRadialGradient: () => noopGrad,
     };
     const fakeCanvas = {
       width: 540,
@@ -864,24 +818,19 @@ async function runEgmGuards() {
     try {
       const fx = new WeatherFxEngine(fakeCanvas);
       fx.setWeather('fog');
-      fx.setReducedMotion(true);
-      assert.strictEqual(
-        fx._shouldAnimate(),
-        true,
-        'WeatherFxEngine must keep animating when explicitly enabled even if OS reduced-motion is set'
-      );
-      assert.ok(fx.particles.length >= 10, 'Fog mode must seed visible drifting mist ribbons');
-      const startXs = fx.particles.map((p) => p.x);
+      assert.strictEqual(fx._shouldRun(), true, 'WeatherFxEngine must animate smoothly when enabled');
+      assert.ok(fx.fogBands.length >= 10, 'Fog mode must seed visible drifting mist ribbons');
+      const startXs = fx.fogBands.map((p) => p.x);
       for (let i = 1; i <= 15; i++) {
-        fx._drawFrame(0.05, i * 50);
+        fx._renderFrame(0.05);
       }
-      const movedCount = fx.particles.filter((p, idx) => Math.abs(p.x - startXs[idx]) >= 6).length;
+      const movedCount = fx.fogBands.filter((p, idx) => Math.abs(p.x - startXs[idx]) >= 0.005).length;
       assert.ok(
-        movedCount >= Math.floor(fx.particles.length * 0.8),
-        `Expected >= 80% of fog ribbons to drift steadily, only ${movedCount}/${fx.particles.length} moved`
+        movedCount >= Math.floor(fx.fogBands.length * 0.8),
+        `Expected >= 80% of fog ribbons to drift steadily, only ${movedCount}/${fx.fogBands.length} moved`
       );
       fx.setWeather('off');
-      assert.strictEqual(fx._shouldAnimate(), false, 'WeatherFxEngine must stop animating when set to off');
+      assert.strictEqual(fx._shouldRun(), false, 'WeatherFxEngine must stop animating when set to off');
       fx.destroy();
     } finally {
       global.requestAnimationFrame = prevRaf;
@@ -892,6 +841,42 @@ async function runEgmGuards() {
       !/主播串场|OUTRO_MIN_AMP|_drawCueLabel|outroUnplayedInk/.test(hardwareWidgetsJs),
       'WaveformScrubber must not render the removed yellow outro cue marker'
     );
+  });
+
+  // G1–G6 Mechanical Architectural Guards
+  await test('G1-G6: Zero -15s hardcode, no early chat ducking, DEFAULT_SETTINGS allowlist, no stride sampling, no recentPlays.slice(-N)', () => {
+    // G1: Prompts & brain must not hardcode 15-second outro cue
+    for (const [name, src] of [
+      ['server/brain.js', brainJsSrc],
+      ['prompts/dj-persona.md', djPersonaMd],
+    ]) {
+      assert.ok(!/15\s*秒|15-second|最后\s*15/i.test(src), `G1 violation: hardcoded 15s cue found in ${name}`);
+    }
+
+    // G2: Frontend must not retain SEGUE_LEAD_S, in-outro, or outro cue marker
+    assert.ok(!/\bSEGUE_LEAD_S\b/.test(appJs), 'G2 violation: SEGUE_LEAD_S found in public/app.js');
+    assert.ok(!/in-outro/.test(appJs), 'G2 violation: in-outro found in public/app.js');
+    assert.ok(!/\.in-outro\b/.test(styleCss), 'G2 violation: .in-outro found in public/style.css');
+    assert.ok(!/主播串场\s*·\s*尾奏/.test(hardwareWidgetsJs), 'G2 violation: outro cue label found in hardware-widgets.js');
+
+    // G3: sendChat must NOT eagerly duck music or play call-in chime before TTS playback
+    const sendChatBody = extractFnBody(appJs, 'sendChat');
+    assert.ok(!/\bduckMusicSmooth\s*\(/.test(sendChatBody), 'G3 violation: sendChat must not eagerly call duckMusicSmooth()');
+    assert.ok(!/\bplayCallInChime\s*\(/.test(sendChatBody), 'G3 violation: sendChat must not call playCallInChime()');
+
+    // G4: /api/settings derives allowed keys from Object.keys(state.DEFAULT_SETTINGS)
+    assert.ok(
+      /Object\.keys\(\s*state\.DEFAULT_SETTINGS\s*\)/.test(serverIndexJs),
+      'G4 violation: /api/settings must derive allowed keys from Object.keys(state.DEFAULT_SETTINGS)'
+    );
+
+    // G5: server/brain.js must not use fixed-stride sampling or sampleSongsForPrompt
+    assert.ok(!/\bi\s*\+=\s*stride\b/.test(brainJsSrc), 'G5 violation: fixed stride loop found in server/brain.js');
+    assert.ok(!/\bsampleSongsForPrompt\b/.test(brainJsSrc), 'G5 violation: sampleSongsForPrompt found in server/brain.js');
+
+    // G6: server/index.js & server/radio-engine.js must not use recentPlays.slice(-N)
+    assert.ok(!/recentPlays\.slice\(\s*-/.test(serverIndexJs), 'G6 violation: recentPlays.slice(-N) found in server/index.js');
+    assert.ok(!/recentPlays\.slice\(\s*-/.test(radioEngineJs), 'G6 violation: recentPlays.slice(-N) found in server/radio-engine.js');
   });
 
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);

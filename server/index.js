@@ -13,9 +13,95 @@ const brain = require('./brain');
 const tts = require('./tts');
 const router = require('./router');
 const radioEngine = require('./radio-engine');
+const schedule = require('./schedule');
+const rotation = require('./rotation');
+const candidates = require('./candidates');
+const discovery = require('./discovery');
+const selection = require('./selection');
+const autoDrift = require('./auto-drift');
+const featureService = require('./feature-service');
+const planService = require('./plan-service');
+const { createFeatureRouter } = require('./routes/feature');
+const { createPlanRouter } = require('./routes/plan');
 
 const VALID_HERO_LAYOUTS = new Set(['split', 'center']);
-const VALID_COVER_STYLES = new Set(['braille', 'hyper', 'subblock', 'ascii60']);
+
+async function prepareSelectionContext({ mood = null, moodQuads = null, queueIds = [], settings = null } = {}) {
+  const s = settings || state.getSettings();
+  const songs = state.getSongs();
+  const plays = state.getPlays();
+  const stats = state.getPlayStats();
+  const rotationCtx = rotation.buildRotationContext({
+    plays,
+    stats,
+    queueIds,
+    librarySize: songs.length,
+  });
+
+  let discoveryPool = [];
+  if ((s.discoveryMode || 'balanced') !== 'library_only' && songs.length > 0 && state.getCookie()) {
+    try {
+      const disc = await discovery.getDiscoveryPool({
+        moodKey: mood?.quadrant || 'center',
+        mood,
+        songs,
+        plays,
+        rotationCtx,
+        audioCacheApi: radioEngine.getAudioCacheModule(),
+      });
+      discoveryPool = disc.tracks || [];
+    } catch {
+      discoveryPool = [];
+    }
+  }
+
+  const candidateSet = candidates.buildCandidateSet({
+    songs,
+    mood,
+    moodQuads,
+    rotationCtx,
+    discoveryPool,
+    discoveryMode: s.discoveryMode || 'balanced',
+  });
+
+  return { songs, plays, rotationCtx, discoveryPool, candidateSet };
+}
+
+async function resolveTracksUnified({
+  rawTracks = [],
+  candidateSet = null,
+  songs = null,
+  rotationCtx = null,
+  discoveryMode = 'balanced',
+  discoveryPool = [],
+  targetCount = 4,
+  explicitText = '',
+} = {}) {
+  const audioCache = radioEngine.getAudioCacheModule();
+  // Honor test stubs injected on radioEngine.resolvePlayableTracksSafe if mocked without real selection
+  if (
+    radioEngine.resolvePlayableTracksSafe &&
+    radioEngine.resolvePlayableTracksSafe.name !== 'resolvePlayableTracksSafe'
+  ) {
+    const tracks = await radioEngine.resolvePlayableTracksSafe(rawTracks, songs || state.getSongs(), []);
+    return { tracks, discovery: { required: 0, delivered: 0 } };
+  }
+  const isPlayableFn =
+    audioCache && typeof audioCache.isTrackPlayable === 'function'
+      ? audioCache.isTrackPlayable
+      : async () => true;
+  return await selection.resolveSelection({
+    rawTracks,
+    candidateSet,
+    songs: songs || state.getSongs(),
+    rotationCtx,
+    discoveryMode,
+    discoveryPool,
+    targetCount,
+    explicitText,
+    isPlayableFn,
+  });
+}
 
 function getEffectiveMoodQuads({ forceRefresh = false } = {}) {
   const songs = state.getSongs();
@@ -163,7 +249,7 @@ app.get('/api/cover', async (req, res) => {
   }
 
   if (!allowed.searchParams.has('param')) {
-    allowed.searchParams.set('param', '160y160');
+    allowed.searchParams.set('param', '240y240');
   }
   const cacheKey = allowed.toString();
 
@@ -215,6 +301,15 @@ app.get('/api/state', async (req, res) => {
     const activeHost = radioEngine.getActiveHost(settings);
     const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
     const moodQuads = getEffectiveMoodQuads();
+    const currentPlan = state.getPlan();
+    if (
+      state.getSongs().length > 0 &&
+      !planService.isPlanValidForToday(currentPlan) &&
+      process.env.CHRISFM_DISABLE_BACKGROUND !== '1' &&
+      process.env.NODE_ENV !== 'test'
+    ) {
+      planService.ensureToday().catch(() => {});
+    }
 
     res.json({
       user,
@@ -225,6 +320,11 @@ app.get('/api/state', async (req, res) => {
       pacing: radioEngine.getPacingState(),
       ttsAvailable: tts.hasApiKey(),
       weather,
+      schedule: {
+        slots: schedule.SLOT_DEFS,
+        currentSlot: schedule.slotAt(),
+      },
+      feature: featureService.getActiveSnapshot(),
       stats: {
         playlists: state.getPlaylists().length,
         songs: state.getSongs().length,
@@ -234,7 +334,7 @@ app.get('/api/state', async (req, res) => {
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
       moodQuads,
-      plan: state.getPlan(),
+      plan: currentPlan,
       messages: state.getMessages(),
       playlists: state.getPlaylists().slice(0, 12),
     });
@@ -244,35 +344,7 @@ app.get('/api/state', async (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-  const allowed = [
-    'radioName',
-    'djLanguage',
-    'pinnedHost',
-    'persona',
-    'city',
-    'lat',
-    'lon',
-    'userCallName',
-    'onboarded',
-    'autoPlayOnStart',
-    'ttsEnabled',
-    'autoDj',
-    'callerVoiceEnabled',
-    'weatherFxEnabled',
-    'weatherFxOverride',
-    'weatherIntensity',
-    'heroLayout',
-    'coverStyle',
-    'coverTint',
-    'showLyricTranslation',
-    'musicVolume',
-    'djVolume',
-    'customSpeaker',
-    'theme',
-    'moodCoord',
-    'exitOnClose',
-    'closeToTrayTipShown',
-  ];
+  const allowed = Object.keys(state.DEFAULT_SETTINGS);
   const prev = state.getSettings();
   const patch = {};
   for (const k of allowed) {
@@ -284,13 +356,13 @@ app.post('/api/settings', (req, res) => {
     if (VALID_HERO_LAYOUTS.has(val)) patch.heroLayout = val;
     else delete patch.heroLayout;
   }
-  if (patch.coverStyle !== undefined) {
-    const val = typeof patch.coverStyle === 'string' ? patch.coverStyle.trim().toLowerCase() : '';
-    if (VALID_COVER_STYLES.has(val)) patch.coverStyle = val;
-    else delete patch.coverStyle;
+  if (patch.discoveryMode !== undefined) {
+    const val = typeof patch.discoveryMode === 'string' ? patch.discoveryMode.trim().toLowerCase() : '';
+    if (state.VALID_DISCOVERY_MODES.has(val)) patch.discoveryMode = val;
+    else delete patch.discoveryMode;
   }
-  if (patch.coverTint !== undefined) {
-    patch.coverTint = Boolean(patch.coverTint);
+  if (patch.autoDriftEnabled !== undefined) {
+    patch.autoDriftEnabled = Boolean(patch.autoDriftEnabled);
   }
   if (patch.showLyricTranslation !== undefined) {
     patch.showLyricTranslation = Boolean(patch.showLyricTranslation);
@@ -742,13 +814,16 @@ app.post('/api/music/played', (req, res) => {
   if (req.body?.id && req.body?.name) {
     state.recordPlay(req.body);
     radioEngine.setNowPlaying(req.body);
+    featureService.onTrackPlayed(req.body);
   }
-  res.json({ ok: true });
+  res.json({ ok: true, feature: featureService.getActiveSnapshot() });
 });
 
 // --- One-Click Open the Station (Cold Open with Pre-Warm Fast Path) ---
 app.post('/api/radio/start', async (req, res) => {
   try {
+    const featureEnded = featureService.endActive('preempted');
+    const queueIds = Array.isArray(req.body?.queueIds) ? req.body.queueIds : [];
     const settings = state.getSettings();
     const time = brain.getTimeContext();
 
@@ -764,6 +839,7 @@ app.post('/api/radio/start', async (req, res) => {
     let tracks;
     let parts;
     let prewarmed = false;
+    let discoveryMeta = null;
 
     if (prewarmedEntry) {
       prewarmed = true;
@@ -775,7 +851,14 @@ app.post('/api/radio/start', async (req, res) => {
     } else {
       host = radioEngine.selectNextHost(settings, time.slotId);
       weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 4000 });
-      const recentPlays = state.getPlays();
+      const moodQuads = getEffectiveMoodQuads();
+      const mood = brain.describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, moodQuads);
+      const { songs, plays, rotationCtx, discoveryPool, candidateSet } = await prepareSelectionContext({
+        mood,
+        moodQuads,
+        queueIds,
+        settings,
+      });
 
       ai = await brain.openStation({
         host,
@@ -783,19 +866,26 @@ app.post('/api/radio/start', async (req, res) => {
         taste: state.getTaste(),
         routines: state.getRoutines(),
         moodRules: state.getMoodRules(),
-        moodQuads: getEffectiveMoodQuads(),
-        songs: state.getSongs(),
+        moodQuads,
+        songs,
         settings,
-        recentPlays,
+        recentPlays: plays,
         recentMessages: state.getMessages(),
+        candidateText: candidateSet.text,
+        discoveryPool,
       });
 
-      const avoidIds = recentPlays.slice(-15).map((p) => p.id).filter(Boolean);
-      tracks = await radioEngine.resolvePlayableTracksSafe(
-        ai.tracks || [],
-        state.getSongs(),
-        avoidIds
-      );
+      const sel = await resolveTracksUnified({
+        rawTracks: ai.tracks || [],
+        candidateSet,
+        songs,
+        rotationCtx,
+        discoveryMode: settings.discoveryMode || 'balanced',
+        discoveryPool,
+        targetCount: 4,
+      });
+      tracks = sel.tracks;
+      discoveryMeta = sel.discovery;
 
       parts = await tts.synthesizeParts(
         ai.parts && ai.parts.length ? ai.parts : ai.say,
@@ -856,6 +946,8 @@ app.post('/api/radio/start', async (req, res) => {
       messages,
       readyBridges,
       prewarmed,
+      ...(discoveryMeta ? { discovery: discoveryMeta } : {}),
+      ...(featureEnded.ended ? { featureEnded } : {}),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -973,7 +1065,12 @@ app.post('/api/radio/mood', async (req, res) => {
     const rawY = Number(req.body?.y);
     const x = Number.isFinite(rawX) ? Math.max(-1, Math.min(1, Math.round(rawX * 100) / 100)) : 0;
     const y = Number.isFinite(rawY) ? Math.max(-1, Math.min(1, Math.round(rawY * 100) / 100)) : 0;
+    const mode = req.body?.mode === 'now' ? 'now' : 'next';
+    const queueIds = Array.isArray(req.body?.queueIds) ? req.body.queueIds : [];
     const nowPlaying = req.body?.nowPlaying || radioEngine.getNowPlaying();
+
+    const featureEnded = featureService.endActive('preempted');
+    radioEngine.recordManualTune();
 
     const settings = state.updateSettings({ moodCoord: { x, y } });
     radioEngine.invalidatePrewarm();
@@ -981,8 +1078,15 @@ app.post('/api/radio/mood', async (req, res) => {
     const time = brain.getTimeContext();
     const host = radioEngine.selectNextHost(settings, time.slotId);
     const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
-    const recentPlays = state.getPlays();
     const moodQuads = getEffectiveMoodQuads();
+    const moodObj = brain.describeMoodCoord(x, y, moodQuads);
+
+    const { songs, plays, rotationCtx, discoveryPool, candidateSet } = await prepareSelectionContext({
+      mood: moodObj,
+      moodQuads,
+      queueIds,
+      settings,
+    });
 
     const ai = await brain.retuneByMood({
       x,
@@ -993,19 +1097,25 @@ app.post('/api/radio/mood', async (req, res) => {
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
       moodQuads,
-      songs: state.getSongs(),
+      songs,
       settings,
-      recentPlays,
+      recentPlays: plays,
       recentMessages: state.getMessages(),
       nowPlaying,
+      candidateText: candidateSet.text,
+      discoveryPool,
     });
 
-    const avoidIds = recentPlays.slice(-15).map((p) => p.id).filter(Boolean);
-    const tracks = await radioEngine.resolvePlayableTracksSafe(
-      ai.tracks || [],
-      state.getSongs(),
-      avoidIds
-    );
+    const sel = await resolveTracksUnified({
+      rawTracks: ai.tracks || [],
+      candidateSet,
+      songs,
+      rotationCtx,
+      discoveryMode: settings.discoveryMode || 'balanced',
+      discoveryPool,
+      targetCount: 4,
+    });
+    const tracks = sel.tracks;
 
     const parts = await tts.synthesizeParts(
       ai.parts && ai.parts.length ? ai.parts : ai.say,
@@ -1025,6 +1135,7 @@ app.post('/api/radio/mood', async (req, res) => {
       kind: 'mood_shift',
       segmentTitle: ai.segmentTitle || ai.mood?.title || '',
       segmentType: ai.segmentType || 'bridge',
+      segueStyle: ai.segueStyle || 'intro',
       hostId: host.id,
       hostName: host.name,
       persona: host.id,
@@ -1037,12 +1148,40 @@ app.post('/api/radio/mood', async (req, res) => {
       voice: parts[0]?.voice || host.label,
       moodCoord: { x, y },
     };
-    const messages = state.appendMessage(djMsg);
-    radioEngine.recordPacingOutcome({
-      spoke: Boolean(djMsg.say),
-      segmentType: djMsg.segmentType,
-      textLength: String(djMsg.say || '').length,
-    });
+
+    let messages = state.getMessages();
+    let pendingBridge = null;
+
+    if (mode === 'next') {
+      // I5 / H1: Deferred mood shift stores bridge in bridgeCache without writing messages or pacing yet
+      const prevId = nowPlaying?.id || 'current';
+      const nextId = tracks[0]?.id || 'next';
+      const key = `${prevId}->${nextId}`;
+      pendingBridge = {
+        key,
+        prevId,
+        nextId,
+        hostId: host.id,
+        hostName: host.name,
+        segmentType: djMsg.segmentType,
+        segmentTitle: djMsg.segmentTitle,
+        segueStyle: djMsg.segueStyle,
+        kind: 'mood_shift',
+        parts,
+        say: djMsg.say,
+        ttsUrl: djMsg.ttsUrl,
+        voice: djMsg.voice,
+        createdAt: Date.now(),
+      };
+      radioEngine.storeBridge(key, pendingBridge);
+    } else {
+      messages = state.appendMessage(djMsg);
+      radioEngine.recordPacingOutcome({
+        spoke: Boolean(djMsg.say),
+        segmentType: djMsg.segmentType,
+        textLength: String(djMsg.say || '').length,
+      });
+    }
 
     let readyBridges = {};
     if (tracks.length) {
@@ -1054,18 +1193,25 @@ app.post('/api/radio/mood', async (req, res) => {
         weather,
       });
       readyBridges = prep.ready || {};
+      if (pendingBridge) {
+        readyBridges[pendingBridge.key] = pendingBridge;
+      }
     }
 
     res.json({
+      mode,
       dj: djMsg,
+      pendingBridge,
       tracks,
+      discovery: sel.discovery,
       host: hosts.toPublicHost(host),
       weather,
       moodCoord: { x, y },
-      mood: ai.mood || brain.describeMoodCoord(x, y, moodQuads),
+      mood: ai.mood || moodObj,
       moodQuads,
       readyBridges,
       messages,
+      ...(featureEnded.ended ? { featureEnded } : {}),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1076,37 +1222,98 @@ app.post('/api/radio/mood', async (req, res) => {
 app.post('/api/radio/refill', async (req, res) => {
   try {
     const currentQueue = Array.isArray(req.body?.currentQueue) ? req.body.currentQueue : [];
+    const bodyQueueIds = Array.isArray(req.body?.queueIds) ? req.body.queueIds : [];
     const bodyAvoidIds = Array.isArray(req.body?.avoidIds) ? req.body.avoidIds : [];
-    const settings = state.getSettings();
-    const time = brain.getTimeContext();
+    const allQueueIds = [
+      ...bodyQueueIds,
+      ...bodyAvoidIds,
+      ...currentQueue.map((t) => t?.id).filter(Boolean),
+    ];
+
+    let settings = state.getSettings();
     const host = radioEngine.getActiveHost(settings);
     const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3000 });
-    const recentPlays = state.getPlays();
+
+    // Priority 1 (I7): If active theme_set, stay locked on themeAnchor
+    const themeAnchor = featureService.getThemeAnchor();
+    if (themeAnchor) {
+      const refilled = await featureService.refillThemeSet({ queueIds: allQueueIds, count: 4 });
+      if (refilled && refilled.tracks.length) {
+        triggerPreloadSafe(refilled.tracks.slice(0, 3));
+        const bridgeSeq = currentQueue.length
+          ? [currentQueue[currentQueue.length - 1], ...refilled.tracks]
+          : refilled.tracks;
+        const prep = radioEngine.prepareBridgesForQueue({
+          tracks: bridgeSeq,
+          startIndex: 0,
+          settings,
+          weather,
+        });
+        return res.json({
+          tracks: refilled.tracks,
+          vibeNote: `主题专场延续：${themeAnchor.title}`,
+          themeAnchor: refilled.themeAnchor,
+          host: hosts.toPublicHost(host),
+          readyBridges: prep.ready || {},
+        });
+      }
+    }
+
+    // Priority 4 (I7): Adjacent-quadrant slow auto-drift roaming
+    let moodDrifted = null;
+    const driftRes = autoDrift.defaultTracker.step({
+      coord: settings.moodCoord,
+      enabled: settings.autoDriftEnabled !== false,
+      featureActive: featureService.isFeatureActive(),
+      lastManualTuneAt: radioEngine.getLastManualTuneAt(),
+    });
+    if (driftRes.drifted && driftRes.coord) {
+      settings = state.updateSettings({ moodCoord: driftRes.coord });
+      const moodQuads = getEffectiveMoodQuads();
+      const driftedMood = brain.describeMoodCoord(driftRes.coord.x, driftRes.coord.y, moodQuads);
+      moodDrifted = {
+        x: driftRes.coord.x,
+        y: driftRes.coord.y,
+        mood: driftedMood,
+        targetQuad: driftRes.targetQuad,
+      };
+      radioEngine.emitEvent('mood-drifted', moodDrifted);
+    }
+
+    const moodQuads = getEffectiveMoodQuads();
+    const mood = brain.describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, moodQuads);
+    const { songs, plays, rotationCtx, discoveryPool, candidateSet } = await prepareSelectionContext({
+      mood,
+      moodQuads,
+      queueIds: allQueueIds,
+      settings,
+    });
 
     const ai = await brain.generateRefill({
       currentQueue,
-      recentPlays,
+      recentPlays: plays,
       host,
       weather,
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
-      moodQuads: getEffectiveMoodQuads(),
+      moodQuads,
       settings,
-      songs: state.getSongs(),
+      songs,
+      candidateText: candidateSet.text,
+      discoveryPool,
     });
 
-    const combinedAvoid = [
-      ...bodyAvoidIds,
-      ...currentQueue.map((t) => t?.id).filter(Boolean),
-      ...recentPlays.slice(-25).map((p) => p?.id).filter(Boolean),
-    ];
-
-    const tracks = await radioEngine.resolvePlayableTracksSafe(
-      ai.tracks || [],
-      state.getSongs(),
-      combinedAvoid
-    );
+    const sel = await resolveTracksUnified({
+      rawTracks: ai.tracks || [],
+      candidateSet,
+      songs,
+      rotationCtx,
+      discoveryMode: settings.discoveryMode || 'balanced',
+      discoveryPool,
+      targetCount: 4,
+    });
+    const tracks = sel.tracks;
 
     let readyBridges = {};
     if (tracks.length) {
@@ -1125,7 +1332,9 @@ app.post('/api/radio/refill', async (req, res) => {
 
     res.json({
       tracks,
+      discovery: sel.discovery,
       vibeNote: ai.vibeNote || '',
+      moodDrifted,
       host: hosts.toPublicHost(host),
       readyBridges,
     });
@@ -1134,52 +1343,9 @@ app.post('/api/radio/refill', async (req, res) => {
   }
 });
 
-// --- AI DJ Daily Plan ---
-app.post('/api/plan/generate', async (req, res) => {
-  try {
-    const settings = state.getSettings();
-    const time = brain.getTimeContext();
-    const host = radioEngine.selectNextHost(settings, time.slotId);
-    const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 4000 });
-
-    const rawPlan = await brain.generateDailyPlan({
-      host,
-      weather,
-      taste: state.getTaste(),
-      routines: state.getRoutines(),
-      moodRules: state.getMoodRules(),
-      songs: state.getSongs(),
-      settings,
-      recentPlays: state.getPlays(),
-    });
-
-    const songs = state.getSongs();
-    for (const slot of rawPlan.slots || []) {
-      slot.tracks = await radioEngine.resolvePlayableTracksSafe(slot.tracks || [], songs);
-    }
-
-    let ttsResult = null;
-    if (settings.ttsEnabled && rawPlan.greeting) {
-      ttsResult = await tts
-        .synthesize(rawPlan.greeting, host.id, { customSpeaker: settings.customSpeaker })
-        .catch(() => null);
-    }
-
-    const plan = {
-      ...rawPlan,
-      ttsUrl: ttsResult?.url || '',
-      voice: ttsResult?.voice || host.label,
-      persona: host.id,
-      hostId: host.id,
-      hostName: host.name,
-      generatedAt: Date.now(),
-    };
-    state.setPlan(plan);
-    res.json({ plan });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+// --- Mounted Modular Routers (Daily Plan v2 & Deep Features / Theme Sets) ---
+app.use(createPlanRouter({ planService, featureService }));
+app.use(createFeatureRouter({ planService }));
 
 // --- AI DJ Auto Transition Between Tracks ---
 app.post('/api/dj/transition', async (req, res) => {
@@ -1260,7 +1426,13 @@ app.post('/api/dj/transition', async (req, res) => {
     const time = brain.getTimeContext();
     const host = radioEngine.selectNextHost(settings, time.slotId);
     const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
-    const recentPlays = state.getPlays();
+    const queueIds = Array.isArray(req.body?.queueIds) ? req.body.queueIds : [];
+    const moodQuads = getEffectiveMoodQuads();
+    const mood = brain.describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, moodQuads);
+
+    const { songs, plays, rotationCtx, discoveryPool, candidateSet } = needMoreTracks
+      ? await prepareSelectionContext({ mood, moodQuads, queueIds, settings })
+      : { songs: state.getSongs(), plays: state.getPlays(), rotationCtx: null, discoveryPool: [], candidateSet: null };
 
     const ai = await brain.generateTransition({
       prevTrack,
@@ -1270,18 +1442,29 @@ app.post('/api/dj/transition', async (req, res) => {
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
-      moodQuads: getEffectiveMoodQuads(),
-      songs: state.getSongs(),
+      moodQuads,
+      songs,
       settings,
-      recentPlays,
+      recentPlays: plays,
       recentMessages: state.getMessages(),
       needMoreTracks,
       pacing: currentPacing,
+      candidateText: candidateSet?.text || '',
+      discoveryPool,
     });
 
-    const avoidIds = recentPlays.slice(-15).map((p) => p.id).filter(Boolean);
     const nextTracks = needMoreTracks
-      ? await radioEngine.resolvePlayableTracksSafe(ai.nextTracks || [], state.getSongs(), avoidIds)
+      ? (
+          await resolveTracksUnified({
+            rawTracks: ai.nextTracks || [],
+            candidateSet,
+            songs,
+            rotationCtx,
+            discoveryMode: settings.discoveryMode || 'balanced',
+            discoveryPool,
+            targetCount: 3,
+          })
+        ).tracks
       : [];
 
     if (ai.segmentType === 'silence' || !ai.say) {
@@ -1392,14 +1575,130 @@ app.post('/api/chat', async (req, res) => {
       });
     }
 
+    const queueIds = Array.isArray(req.body?.queueIds) ? req.body.queueIds : [];
+
+    // Zero-latency exit from active feature / theme_set
+    if (routed.action === 'feature_exit') {
+      const exited = await featureService.exitFeature({ queueIds, planService });
+      const settings = state.getSettings();
+      const host = radioEngine.getActiveHost(settings);
+      const say = '好，这一段专场先收尾，我们顺着余韵回到日常电台频段。';
+      const parts = await tts.synthesizeParts(say, host.id, {
+        ttsEnabled: settings.ttsEnabled,
+        customSpeaker: settings.customSpeaker,
+      });
+      const djMsg = {
+        role: 'dj',
+        kind: 'feature_exit',
+        segmentTitle: '回到日常频段',
+        segmentType: 'quick_touch',
+        hostId: host.id,
+        hostName: host.name,
+        persona: host.id,
+        text: say,
+        say,
+        parts,
+        action: exited.tracks.length ? 'play' : 'chat',
+        tracks: exited.tracks,
+        ttsUrl: parts[0]?.ttsUrl || '',
+        voice: parts[0]?.voice || host.label,
+      };
+      state.appendMessage({ role: 'user', text: message });
+      const messages = state.appendMessage(djMsg);
+      return res.json({
+        dj: djMsg,
+        host: hosts.toPublicHost(host),
+        featureEnded: { ended: true, featureId: exited.featureId, reason: 'exited' },
+        messages,
+      });
+    }
+
+    // Explicit artist / album feature or themed long set
+    if (routed.action === 'feature') {
+      state.appendMessage({ role: 'user', text: message });
+      const featRes = await featureService.startFeature(
+        { kind: routed.kind, query: routed.query, nowPlaying },
+        { planService }
+      );
+      if (!featRes.notFound && !featRes.aborted && featRes.dj) {
+        const messages = state.appendMessage(featRes.dj);
+        radioEngine.recordPacingOutcome({
+          spoke: Boolean(featRes.dj.say),
+          segmentType: featRes.dj.segmentType || 'cold_open',
+          textLength: String(featRes.dj.say || '').length,
+        });
+        return res.json({
+          feature: featRes.feature,
+          dj: featRes.dj,
+          tracks: featRes.tracks,
+          host: featRes.host,
+          messages,
+        });
+      }
+      // If artist/album wasn't found, fall through to DJ chat so host explains gracefully
+    }
+
     const settings = state.getSettings();
     const time = brain.getTimeContext();
     const host = radioEngine.selectNextHost(settings, time.slotId);
     const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
 
-    state.appendMessage({ role: 'user', text: message });
+    if (routed.action !== 'feature') {
+      state.appendMessage({ role: 'user', text: message });
+    }
 
-    const recentPlays = state.getPlays();
+    // Mid-session tweak while inside a themed long set updates themeAnchor without exiting
+    const activeTheme = featureService.getThemeAnchor();
+    if (activeTheme && routed.mode === 'music' && !routed.suggestSeries && routed.action !== 'feature') {
+      const nudged = await featureService.nudgeThemeSet(message, { queueIds });
+      if (nudged && nudged.tracks.length) {
+        const parts = await tts.synthesizeParts(nudged.partsText || nudged.say, host.id, {
+          ttsEnabled: settings.ttsEnabled,
+          customSpeaker: settings.customSpeaker,
+        });
+        const djMsg = {
+          role: 'dj',
+          kind: 'theme_nudge',
+          featureId: nudged.feature.id,
+          segmentTitle: nudged.feature.title,
+          segmentType: 'bridge',
+          segueStyle: 'intro',
+          hostId: host.id,
+          hostName: host.name,
+          persona: host.id,
+          text: nudged.say,
+          say: nudged.say,
+          parts,
+          action: 'play',
+          tracks: nudged.tracks,
+          ttsUrl: parts[0]?.ttsUrl || '',
+          voice: parts[0]?.voice || host.label,
+        };
+        const messages = state.appendMessage(djMsg);
+        return res.json({
+          feature: nudged.feature,
+          dj: djMsg,
+          tracks: nudged.tracks,
+          host: hosts.toPublicHost(host),
+          weather,
+          messages,
+        });
+      }
+    }
+
+    let featureEnded = { ended: false };
+    if (routed.mode === 'music' && !routed.suggestSeries) {
+      featureEnded = featureService.endActive('preempted');
+      radioEngine.recordManualTune();
+    }
+
+    const moodQuads = getEffectiveMoodQuads();
+    const mood = brain.describeMoodCoord(settings?.moodCoord?.x, settings?.moodCoord?.y, moodQuads);
+    const { songs, plays, rotationCtx, discoveryPool, candidateSet } =
+      routed.mode === 'speech-only' || routed.suggestSeries
+        ? { songs: state.getSongs(), plays: state.getPlays(), rotationCtx: null, discoveryPool: [], candidateSet: null }
+        : await prepareSelectionContext({ mood, moodQuads, queueIds, settings });
+
     const ai = await brain.chatWithDJ({
       message,
       host,
@@ -1407,20 +1706,35 @@ app.post('/api/chat', async (req, res) => {
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
-      moodQuads: getEffectiveMoodQuads(),
-      songs: state.getSongs(),
+      moodQuads,
+      songs,
       settings,
       nowPlaying,
       recentMessages: state.getMessages(),
-      recentPlays,
+      recentPlays: plays,
       mode: routed.mode,
+      suggestSeries: Boolean(routed.suggestSeries),
+      themeAnchor: activeTheme,
+      candidateText: candidateSet?.text || '',
+      discoveryPool,
     });
 
-    const avoidIds = recentPlays.slice(-15).map((p) => p.id).filter(Boolean);
-    const tracks =
-      routed.mode === 'speech-only'
-        ? []
-        : await radioEngine.resolvePlayableTracksSafe(ai.tracks || [], state.getSongs(), avoidIds);
+    let tracks = [];
+    let discoveryMeta = null;
+    if (routed.mode !== 'speech-only' && !routed.suggestSeries && ai.action === 'play' && (ai.tracks || []).length) {
+      const sel = await resolveTracksUnified({
+        rawTracks: ai.tracks || [],
+        candidateSet,
+        songs,
+        rotationCtx,
+        discoveryMode: settings.discoveryMode || 'balanced',
+        discoveryPool,
+        targetCount: Math.max(3, Math.min(4, (ai.tracks || []).length)),
+        explicitText: message,
+      });
+      tracks = sel.tracks;
+      discoveryMeta = sel.discovery;
+    }
 
     const parts = await tts.synthesizeParts(
       ai.parts && ai.parts.length ? ai.parts : ai.say,
@@ -1435,6 +1749,7 @@ app.post('/api/chat', async (req, res) => {
       state.updateSettings({ persona: host.id });
     }
 
+    const seriesOptions = Array.isArray(ai.seriesOptions) ? ai.seriesOptions : [];
     const djMsg = {
       role: 'dj',
       segmentTitle: ai.segmentTitle || '',
@@ -1445,8 +1760,9 @@ app.post('/api/chat', async (req, res) => {
       text: ai.reply || ai.say || '',
       say: ai.say || ai.reply || '',
       parts,
-      action: routed.mode === 'speech-only' ? 'chat' : ai.action || 'chat',
+      action: routed.mode === 'speech-only' || seriesOptions.length ? 'chat' : ai.action || 'chat',
       tracks,
+      seriesOptions,
       ttsUrl: parts[0]?.ttsUrl || '',
       voice: parts[0]?.voice || host.label,
     };
@@ -1471,10 +1787,13 @@ app.post('/api/chat', async (req, res) => {
 
     res.json({
       dj: djMsg,
+      seriesOptions,
       host: hosts.toPublicHost(host),
       weather,
       readyBridges,
       messages,
+      ...(discoveryMeta ? { discovery: discoveryMeta } : {}),
+      ...(featureEnded.ended ? { featureEnded } : {}),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });

@@ -1,0 +1,582 @@
+/**
+ * [INPUT]: 依赖 server/schedule.js、server/state.js、server/hosts.js、server/brain.js、server/rotation.js、server/candidates.js、server/discovery.js、server/selection.js、server/tts.js、server/netease.js、server/artist-bio.js、server/radio-engine.js
+ * [OUTPUT]: 提供 PLAN_VERSION / isPlaceholderText / isPlanValidForToday / ensureToday / generateDay / rerollSlot / listenSlot / handoverTick / getCurrentSlotTracks / getPendingHandoverSlotId
+ * [POS]: 24 小时 5 档今日节目表（version 2）唯一服务层，掌管单飞生成、单档重排、延迟合成开场语音与整点时段交接
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
+
+const state = require('./state');
+const hosts = require('./hosts');
+const schedule = require('./schedule');
+const brain = require('./brain');
+const tts = require('./tts');
+const netease = require('./netease');
+const rotation = require('./rotation');
+const candidates = require('./candidates');
+const discovery = require('./discovery');
+const selection = require('./selection');
+const artistBio = require('./artist-bio');
+const radioEngine = require('./radio-engine');
+
+const PLAN_VERSION = 2;
+const MANUAL_COURTESY_MS = 20 * 60 * 1000;
+
+const PLACEHOLDER_TEXT_RE =
+  /^(一句话选曲理由|简短理由|一句氛围描述|真实的氛围描述|真实具体的选曲理由|本档专属栏目名|歌名|歌手|一句话推荐理由|氛围描述|TBD|placeholder)$/i;
+
+let ensureInFlight = null;
+let lastSeenSlotId = '';
+let pendingHandoverSlotId = '';
+
+function localDateStr(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function isPlaceholderText(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return true;
+  if (PLACEHOLDER_TEXT_RE.test(clean)) return true;
+  if (/一句话选曲理由|简短理由|一句氛围描述/.test(clean)) return true;
+  return false;
+}
+
+function isPlanValidForToday(plan, dateStr = localDateStr()) {
+  if (!plan || typeof plan !== 'object') return false;
+  if (Number(plan.version) !== PLAN_VERSION) return false;
+  if (plan.date !== dateStr) return false;
+  if (!Array.isArray(plan.slots) || plan.slots.length !== schedule.SLOT_DEFS.length) return false;
+  return true;
+}
+
+function extractRoutineExcerpt(routines, slotDef) {
+  const lines = String(routines || '').split(/\r?\n/);
+  const matched = lines.filter((l) => l.includes(slotDef.title) || l.includes(slotDef.start));
+  return matched.length ? matched.join('\n') : String(routines || '').slice(0, 600);
+}
+
+async function verifySpecialProposal(rawSpecial, neteaseApi = netease) {
+  if (!rawSpecial || typeof rawSpecial !== 'object') return null;
+  const kind = String(rawSpecial.kind || 'artist').trim().toLowerCase() === 'album' ? 'album' : 'artist';
+  const name = brain.cleanSpokenText(rawSpecial.name || '').trim();
+  const pitch = brain.cleanSpokenText(rawSpecial.pitch || '').trim();
+  if (!name) return null;
+
+  try {
+    if (kind === 'album' && typeof neteaseApi.searchAlbums === 'function') {
+      const found = await neteaseApi.searchAlbums(name, 5);
+      const hit = (found || [])[0];
+      if (!hit || !hit.id) return null;
+      const year = hit.publishTime ? new Date(hit.publishTime).getUTCFullYear() : undefined;
+      return {
+        kind: 'album',
+        id: hit.id,
+        name: hit.name || name,
+        artist: hit.artist || rawSpecial.artist || '',
+        year: year && year >= 1900 ? year : undefined,
+        pitch: isPlaceholderText(pitch) ? `今晚特别企划：《${hit.name || name}》整张精听` : pitch,
+      };
+    }
+    if (typeof neteaseApi.searchArtists === 'function') {
+      const found = await neteaseApi.searchArtists(name, 5);
+      const hit = (found || [])[0];
+      if (!hit || !hit.id) return null;
+      return {
+        kind: 'artist',
+        id: hit.id,
+        name: hit.name || name,
+        pitch: isPlaceholderText(pitch) ? `今晚特别企划：走进 ${hit.name || name} 的声音脉络` : pitch,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function sanitizeSlotOutput(raw, slotDef, resolvedTracks) {
+  const title = isPlaceholderText(raw?.title) ? slotDef.title : String(raw.title).trim();
+  const vibe = isPlaceholderText(raw?.vibe) ? slotDef.defaultVibe : String(raw.vibe).trim();
+  const openingSay = isPlaceholderText(raw?.openingSay)
+    ? `这里是 ChrisFM ${slotDef.title}时段，顺着此刻的空气，先听这一组歌。`
+    : String(raw.openingSay).trim();
+  const tracks = (resolvedTracks || []).map((t) => ({
+    ...t,
+    reason: isPlaceholderText(t.reason) ? '' : String(t.reason || '').trim(),
+  }));
+  return { title, vibe, openingSay, tracks };
+}
+
+async function buildSingleSlot({
+  slotDef,
+  host,
+  weather,
+  dayTone = '',
+  excludeIds = [],
+  songs = [],
+  plays = [],
+  playStats = {},
+  settings = {},
+  discoveryPool = [],
+  deps = {},
+}) {
+  const callModel = deps.callModel || brain.callAgy;
+  const neteaseApi = deps.netease || netease;
+  const isPlayableFn = deps.isPlayableFn;
+  const rng = deps.rng || Math.random;
+
+  const rotationCtx = rotation.buildRotationContext({
+    plays,
+    stats: playStats,
+    queueIds: excludeIds,
+    librarySize: songs.length,
+  });
+  const candidateSet = candidates.buildCandidateSet({
+    songs,
+    mood: null,
+    rotationCtx,
+    discoveryPool,
+    discoveryMode: settings.discoveryMode || 'balanced',
+    rng,
+  });
+
+  const specialCandidates = slotDef.id === 'evening' ? artistBio.rankTopArtists(songs, 30) : [];
+  const raw = await brain.generatePlanSlot({
+    slotDef,
+    host,
+    weather,
+    taste: state.getTaste(),
+    routines: extractRoutineExcerpt(state.getRoutines(), slotDef),
+    moodRules: state.getMoodRules(),
+    settings,
+    dayTone,
+    candidateText: candidateSet.text,
+    specialCandidates,
+    callModel,
+  });
+
+  const sel = await selection.resolveSelection({
+    rawTracks: raw.tracks || [],
+    candidateSet,
+    songs,
+    rotationCtx,
+    discoveryMode: settings.discoveryMode || 'balanced',
+    discoveryPool,
+    targetCount: 4,
+    isPlayableFn,
+    searchSongsFn: neteaseApi.searchSongs,
+    rng,
+    preload: false,
+  });
+
+  const cleaned = sanitizeSlotOutput(raw, slotDef, sel.tracks);
+  const special = slotDef.id === 'evening' ? await verifySpecialProposal(raw.special, neteaseApi) : null;
+
+  return {
+    id: slotDef.id,
+    start: slotDef.start,
+    end: slotDef.end,
+    baseTitle: slotDef.title,
+    title: cleaned.title,
+    vibe: cleaned.vibe,
+    hostId: host.id,
+    hostName: host.name,
+    openingSay: cleaned.openingSay,
+    openingParts: null,
+    tracks: cleaned.tracks,
+    status: 'ready',
+    ...(special ? { special } : {}),
+  };
+}
+
+async function generateDay({ dayTone = '', date = new Date() } = {}, deps = {}) {
+  const stateApi = deps.stateApi || state;
+  const neteaseApi = deps.netease || netease;
+  const settings = stateApi.getSettings();
+  const songs = stateApi.getSongs();
+  const plays = stateApi.getPlays();
+  const playStats = stateApi.getPlayStats();
+  const weather = deps.weather !== undefined ? deps.weather : await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
+  const todayStr = localDateStr(date);
+  const tone = String(dayTone || '').trim();
+
+  // Pull discovery pool once for the whole day generation
+  let discoveryPool = [];
+  if (settings.discoveryMode !== 'library_only' && deps.discoveryPool === undefined) {
+    try {
+      const disc = await discovery.getDiscoveryPool({
+        moodKey: 'center',
+        songs,
+        plays,
+        api: neteaseApi,
+        stateApi,
+      });
+      discoveryPool = disc.tracks || [];
+    } catch {
+      discoveryPool = [];
+    }
+  } else if (Array.isArray(deps.discoveryPool)) {
+    discoveryPool = deps.discoveryPool;
+  }
+
+  // Skeleton plan with 5 pending slots so UI renders progressively
+  let prevHostId = radioEngine.getLastHostId();
+  const slotHosts = schedule.SLOT_DEFS.map((def) => {
+    const h = hosts.pickHost({
+      djLanguage: settings.djLanguage || 'zh',
+      pinnedHost: settings.pinnedHost || '',
+      lastHostId: prevHostId,
+      slot: def.id,
+    });
+    prevHostId = h.id;
+    return h;
+  });
+
+  const plan = {
+    version: PLAN_VERSION,
+    date: todayStr,
+    dayTone: tone,
+    generatedAt: Date.now(),
+    weatherBrief: weather?.radioBrief || '',
+    slots: schedule.SLOT_DEFS.map((def, idx) => ({
+      id: def.id,
+      start: def.start,
+      end: def.end,
+      baseTitle: def.title,
+      title: def.title,
+      vibe: def.defaultVibe,
+      hostId: slotHosts[idx].id,
+      hostName: slotHosts[idx].name,
+      openingSay: '',
+      openingParts: null,
+      tracks: [],
+      status: 'pending',
+    })),
+  };
+
+  stateApi.setPlan(plan);
+  radioEngine.emitEvent('plan-updated', { plan });
+
+  const usedAcrossSlots = [];
+  let eveningSpecialArtist = '';
+
+  for (let i = 0; i < schedule.SLOT_DEFS.length; i++) {
+    const def = schedule.SLOT_DEFS[i];
+    const slotHost = slotHosts[i];
+    const built = await buildSingleSlot({
+      slotDef: def,
+      host: slotHost,
+      weather,
+      dayTone: tone,
+      excludeIds: usedAcrossSlots,
+      songs,
+      plays,
+      playStats,
+      settings,
+      discoveryPool,
+      deps,
+    });
+
+    for (const tr of built.tracks || []) {
+      if (tr?.id) usedAcrossSlots.push(String(tr.id));
+    }
+    if (def.id === 'evening' && built.special) {
+      eveningSpecialArtist = built.special.kind === 'artist' ? built.special.name : built.special.artist || '';
+    }
+
+    plan.slots[i] = built;
+    plan.generatedAt = Date.now();
+    stateApi.setPlan(plan);
+    radioEngine.emitEvent('plan-updated', { plan, updatedSlotId: def.id });
+  }
+
+  // Silently preload 1-2 artist bios (tonight's special priority + top library artists)
+  if (deps.preloadBios !== false && process.env.CHRISFM_DISABLE_BACKGROUND !== '1' && process.env.NODE_ENV !== 'test') {
+    artistBio
+      .preloadDaily({
+        songs,
+        specialArtist: eveningSpecialArtist,
+        limit: 2,
+        stateApi,
+      })
+      .catch(() => {});
+  }
+
+  return plan;
+}
+
+async function ensureToday({ date = new Date(), dayTone = '' } = {}, deps = {}) {
+  const stateApi = deps.stateApi || state;
+  const todayStr = localDateStr(date);
+  const existing = stateApi.getPlan();
+  if (isPlanValidForToday(existing, todayStr)) {
+    return existing;
+  }
+
+  if (ensureInFlight) {
+    return ensureInFlight;
+  }
+
+  ensureInFlight = (async () => {
+    try {
+      return await generateDay({ dayTone, date }, deps);
+    } finally {
+      ensureInFlight = null;
+    }
+  })();
+
+  return ensureInFlight;
+}
+
+async function rerollSlot(slotId, deps = {}) {
+  const stateApi = deps.stateApi || state;
+  const def = schedule.getSlotById(slotId);
+  if (!def) throw new Error(`未知节目时段: ${slotId}`);
+
+  const todayStr = localDateStr(deps.date || new Date());
+  let plan = stateApi.getPlan();
+  if (!isPlanValidForToday(plan, todayStr)) {
+    plan = await generateDay({}, deps);
+  }
+
+  const slotIdx = plan.slots.findIndex((s) => s.id === def.id);
+  const otherTrackIds = [];
+  for (let i = 0; i < plan.slots.length; i++) {
+    if (i === slotIdx) continue;
+    for (const tr of plan.slots[i]?.tracks || []) {
+      if (tr?.id) otherTrackIds.push(String(tr.id));
+    }
+  }
+
+  const settings = stateApi.getSettings();
+  const songs = stateApi.getSongs();
+  const plays = stateApi.getPlays();
+  const playStats = stateApi.getPlayStats();
+  const weather = deps.weather !== undefined ? deps.weather : await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3000 });
+  const prevSlotHost = slotIdx > 0 ? plan.slots[slotIdx - 1]?.hostId : '';
+  const host = hosts.pickHost({
+    djLanguage: settings.djLanguage || 'zh',
+    pinnedHost: settings.pinnedHost || '',
+    lastHostId: prevSlotHost || plan.slots[slotIdx]?.hostId || '',
+    slot: def.id,
+  });
+
+  let discoveryPool = Array.isArray(deps.discoveryPool) ? deps.discoveryPool : [];
+  if (!discoveryPool.length && settings.discoveryMode !== 'library_only' && deps.discoveryPool === undefined) {
+    try {
+      const disc = await discovery.getDiscoveryPool({
+        moodKey: 'center',
+        songs,
+        plays,
+        api: deps.netease || netease,
+        stateApi,
+      });
+      discoveryPool = disc.tracks || [];
+    } catch {
+      discoveryPool = [];
+    }
+  }
+
+  const rebuilt = await buildSingleSlot({
+    slotDef: def,
+    host,
+    weather,
+    dayTone: plan.dayTone || '',
+    excludeIds: otherTrackIds,
+    songs,
+    plays,
+    playStats,
+    settings,
+    discoveryPool,
+    deps,
+  });
+
+  plan.slots[slotIdx] = rebuilt;
+  plan.generatedAt = Date.now();
+  stateApi.setPlan(plan);
+  radioEngine.emitEvent('plan-updated', { plan, updatedSlotId: def.id });
+
+  return { plan, slot: rebuilt };
+}
+
+async function listenSlot(slotId, { queueIds = [] } = {}, deps = {}) {
+  const stateApi = deps.stateApi || state;
+  const def = schedule.getSlotById(slotId);
+  if (!def) throw new Error(`未知节目时段: ${slotId}`);
+
+  const plan = await ensureToday({}, deps);
+  const slotIdx = plan.slots.findIndex((s) => s.id === def.id);
+  const slot = plan.slots[slotIdx];
+  const settings = stateApi.getSettings();
+  const songs = stateApi.getSongs();
+  const plays = stateApi.getPlays();
+  const playStats = stateApi.getPlayStats();
+
+  const rotationCtx = rotation.buildRotationContext({
+    plays,
+    stats: playStats,
+    queueIds,
+    librarySize: songs.length,
+  });
+
+  const sel = await selection.resolveSelection({
+    rawTracks: slot.tracks || [],
+    songs,
+    rotationCtx,
+    discoveryMode: settings.discoveryMode || 'balanced',
+    discoveryPool: Array.isArray(deps.discoveryPool) ? deps.discoveryPool : [],
+    targetCount: Math.max(4, (slot.tracks || []).length),
+    isPlayableFn: deps.isPlayableFn,
+    preload: deps.preload !== false,
+  });
+
+  const host = hosts.getHost(slot.hostId);
+  let openingParts = Array.isArray(slot.openingParts) && slot.openingParts.length ? slot.openingParts : null;
+  if (!openingParts && slot.openingSay) {
+    openingParts = await tts.synthesizeParts(slot.openingSay, host.id, {
+      ttsEnabled: settings.ttsEnabled,
+      customSpeaker: settings.customSpeaker,
+    });
+    slot.openingParts = openingParts;
+    plan.slots[slotIdx] = slot;
+    stateApi.setPlan(plan);
+  }
+
+  const dj = {
+    role: 'dj',
+    kind: 'plan_slot',
+    segmentTitle: slot.title || def.title,
+    segmentType: 'cold_open',
+    segueStyle: 'intro',
+    hostId: host.id,
+    hostName: host.name,
+    persona: host.id,
+    text: slot.openingSay || '',
+    say: slot.openingSay || '',
+    parts: openingParts || [],
+    action: 'play',
+    tracks: sel.tracks,
+    ttsUrl: openingParts?.[0]?.ttsUrl || '',
+    voice: openingParts?.[0]?.voice || host.label,
+  };
+
+  return {
+    slot,
+    dj,
+    tracks: sel.tracks,
+    host: hosts.toPublicHost(host),
+  };
+}
+
+function getCurrentSlotTracks(date = new Date(), stateApi = state) {
+  const plan = stateApi.getPlan();
+  const todayStr = localDateStr(date);
+  if (!isPlanValidForToday(plan, todayStr)) return [];
+  const targetId = pendingHandoverSlotId || schedule.slotAt(date).id;
+  pendingHandoverSlotId = '';
+  const slot = plan.slots.find((s) => s.id === targetId);
+  return Array.isArray(slot?.tracks) ? slot.tracks : [];
+}
+
+function getPendingHandoverSlotId() {
+  return pendingHandoverSlotId;
+}
+
+function resetHandoverState() {
+  lastSeenSlotId = '';
+  pendingHandoverSlotId = '';
+  ensureInFlight = null;
+}
+
+async function handoverTick(
+  {
+    now = Date.now(),
+    sseClientsCount = radioEngine.getClientCount(),
+    featureActive = false,
+    lastManualTuneAt = 0,
+    nowPlaying = radioEngine.getNowPlaying(),
+  } = {},
+  deps = {}
+) {
+  const currentSlotDef = schedule.slotAt(new Date(now));
+  if (!lastSeenSlotId) {
+    lastSeenSlotId = currentSlotDef.id;
+    return { action: 'init', slotId: currentSlotDef.id };
+  }
+
+  if (currentSlotDef.id === lastSeenSlotId) {
+    return { action: 'unchanged', slotId: currentSlotDef.id };
+  }
+
+  lastSeenSlotId = currentSlotDef.id;
+  if (!sseClientsCount) {
+    return { action: 'no_clients', slotId: currentSlotDef.id };
+  }
+
+  // Strict I7 priority: Feature > Manual tune within 20min > Slot handover
+  if (featureActive) {
+    pendingHandoverSlotId = currentSlotDef.id;
+    return { action: 'deferred', slotId: currentSlotDef.id };
+  }
+
+  if (lastManualTuneAt && now - Number(lastManualTuneAt) < MANUAL_COURTESY_MS) {
+    return { action: 'skipped_manual', slotId: currentSlotDef.id };
+  }
+
+  try {
+    const listened = await listenSlot(currentSlotDef.id, {}, deps);
+    const firstTrack = listened.tracks[0];
+    let pendingBridge = null;
+
+    if (nowPlaying?.id && firstTrack?.id) {
+      const key = `${nowPlaying.id}->${firstTrack.id}`;
+      pendingBridge = {
+        key,
+        prevId: nowPlaying.id,
+        nextId: firstTrack.id,
+        hostId: listened.host.id,
+        hostName: listened.host.name,
+        segmentType: 'bridge',
+        segmentTitle: listened.slot.title,
+        parts: listened.dj.parts,
+        say: listened.dj.say,
+        ttsUrl: listened.dj.ttsUrl,
+        voice: listened.dj.voice,
+        segueStyle: 'intro',
+        kind: 'slot_handover',
+        createdAt: now,
+      };
+      radioEngine.storeBridge(key, pendingBridge);
+    }
+
+    radioEngine.emitEvent('slot-handover', {
+      slot: listened.slot,
+      tracks: listened.tracks,
+      pendingBridge,
+      host: listened.host,
+    });
+
+    return {
+      action: 'handed_over',
+      slotId: currentSlotDef.id,
+      tracks: listened.tracks,
+      pendingBridge,
+    };
+  } catch (err) {
+    return { action: 'error', slotId: currentSlotDef.id, error: err?.message || 'handover_failed' };
+  }
+}
+
+module.exports = {
+  PLAN_VERSION,
+  isPlaceholderText,
+  isPlanValidForToday,
+  ensureToday,
+  generateDay,
+  rerollSlot,
+  listenSlot,
+  handoverTick,
+  getCurrentSlotTracks,
+  getPendingHandoverSlotId,
+  resetHandoverState,
+};
