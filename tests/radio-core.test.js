@@ -1,0 +1,826 @@
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const { execFileSync } = require('child_process');
+
+const ROOT = path.join(__dirname, '..');
+
+const EXPECTED_HOSTS = [
+  ['linwan', '林晚', '林晚 · 微醺女声', '林晚', 'zh', 'zh_female_meilinvyou_uranus_bigtts', -7, ['evening', 'night']],
+  ['hean', '何安', '何安 · 温柔小何', '何安', 'zh', 'zh_female_xiaohe_uranus_bigtts', -6, ['morning', 'afternoon', 'night']],
+  ['shencan', '沈灿', '沈灿 · 知性灿灿', '沈灿', 'zh', 'zh_female_cancan_uranus_bigtts', -4, ['morning', 'focus', 'afternoon']],
+  ['luyunzhou', '陆云舟', '陆云舟 · 深夜云舟', '陆云舟', 'zh', 'zh_male_m191_uranus_bigtts', -8, ['evening', 'night', 'focus']],
+  ['guyichen', '顾逸辰', '顾逸辰 · 书卷逸辰', '顾逸辰', 'zh', 'zh_male_ruyayichen_uranus_bigtts', -5, ['morning', 'focus', 'afternoon', 'evening']],
+  ['tim', 'Tim', 'Tim · 伦敦深夜', 'Tim', 'en', 'en_male_tim_uranus_bigtts', -6, ['evening', 'night']],
+  ['stokie', 'Stokie', 'Stokie · 纽约唱片店', 'Stokie', 'en', 'en_female_stokie_uranus_bigtts', -6, ['focus', 'evening', 'night']],
+  ['dacey', 'Dacey', 'Dacey · 加州午后', 'Dacey', 'en', 'en_female_dacey_uranus_bigtts', -4, ['morning', 'afternoon']],
+];
+
+const EXPECTED_LEGACY_MAP = [
+  ['late_night_female', 'hean'],
+  ['yunzhou_night', 'luyunzhou'],
+  ['meili_tipsy', 'linwan'],
+  ['cancan_focus', 'shencan'],
+  ['ruya_yichen', 'guyichen'],
+  ['bilingual_fm', 'tim'],
+  ['stokie_indie', 'stokie'],
+  ['dacey_breeze', 'dacey'],
+];
+
+async function runTests() {
+  let passed = 0;
+  const test = async (name, fn) => {
+    await fn();
+    passed++;
+    console.log(`  [PASS] ${name}`);
+  };
+
+  console.log('Running radio-core test suite...');
+
+  await test('node --check passes on all owned JS modules', () => {
+    const files = [
+      'server/hosts.js',
+      'server/tts.js',
+      'server/brain.js',
+      'server/state.js',
+      'server/radio-engine.js',
+      'server/index.js',
+      'public/hardware-widgets.js',
+      'public/app.js',
+      'electron/main.js',
+      'tests/radio-core.test.js',
+    ];
+    for (const rel of files) {
+      execFileSync(process.execPath, ['--check', path.join(ROOT, rel)], { stdio: 'pipe' });
+    }
+  });
+
+  await test('hosts.js defines exact 8 curated hosts (5 zh + 3 en) with complete metadata', () => {
+    const hosts = require('../server/hosts');
+    const allIds = Object.keys(hosts.HOSTS);
+    assert.strictEqual(allIds.length, 8, 'HOSTS must contain exactly 8 hosts');
+    assert.strictEqual(hosts.HOST_LIST.length, 8, 'HOST_LIST must contain exactly 8 hosts');
+
+    const zhHosts = hosts.getHostsByLanguage('zh');
+    const enHosts = hosts.getHostsByLanguage('en');
+    assert.strictEqual(zhHosts.length, 5, 'Chinese pool must have 5 hosts');
+    assert.strictEqual(enHosts.length, 3, 'English pool must have 3 hosts');
+
+    for (const [id, name, label, shortLabel, language, speaker, speechRate, preferredSlots] of EXPECTED_HOSTS) {
+      const h = hosts.HOSTS[id];
+      assert.ok(h, `Missing host ${id}`);
+      assert.strictEqual(h.id, id);
+      assert.strictEqual(h.name, name);
+      assert.strictEqual(h.label, label);
+      assert.strictEqual(h.shortLabel, shortLabel);
+      assert.strictEqual(h.language, language);
+      assert.strictEqual(h.speaker, speaker);
+      assert.strictEqual(h.speechRate, speechRate);
+      assert.deepStrictEqual(h.preferredSlots, preferredSlots);
+      assert.ok(h.desc && h.desc.length >= 10, `${id} desc too short`);
+      assert.ok(h.personaPrompt && h.personaPrompt.includes(name), `${id} personaPrompt must mention ${name}`);
+      assert.ok(h.stylePrompt && h.stylePrompt.length >= 20, `${id} missing stylePrompt`);
+      assert.ok(
+        h.sampleText && h.sampleText.includes('ChrisFM') && h.sampleText.includes(name),
+        `${id} sampleText must mention ChrisFM and ${name}`
+      );
+    }
+  });
+
+  await test('hosts.js mapLegacyPersona & getHost migrate all legacy IDs cleanly', () => {
+    const hosts = require('../server/hosts');
+    for (const [legacy, modern] of EXPECTED_LEGACY_MAP) {
+      assert.strictEqual(hosts.mapLegacyPersona(legacy), modern, `Legacy ${legacy} -> ${modern}`);
+      assert.strictEqual(hosts.getHost(legacy).id, modern);
+    }
+    for (const [id] of EXPECTED_HOSTS) {
+      assert.strictEqual(hosts.mapLegacyPersona(id), id);
+      assert.strictEqual(hosts.getHost(id).id, id);
+    }
+    assert.strictEqual(hosts.mapLegacyPersona(''), '');
+    assert.strictEqual(hosts.mapLegacyPersona('nonexistent_id'), '');
+    assert.strictEqual(hosts.getHost('nonexistent_id').id, 'luyunzhou');
+  });
+
+  await test('hosts.js pickHost respects pinnedHost and rotates without repeating lastHostId', () => {
+    const hosts = require('../server/hosts');
+
+    // Pinned host always wins (including legacy alias)
+    assert.strictEqual(hosts.pickHost({ djLanguage: 'zh', pinnedHost: 'linwan', lastHostId: 'linwan' }).id, 'linwan');
+    assert.strictEqual(hosts.pickHost({ djLanguage: 'en', pinnedHost: 'bilingual_fm', lastHostId: 'tim' }).id, 'tim');
+
+    // Chinese rotation: 60 consecutive picks must stay in zh pool and NEVER repeat back-to-back
+    let lastZh = '';
+    const seenZh = new Set();
+    for (let i = 0; i < 60; i++) {
+      const picked = hosts.pickHost({ djLanguage: 'zh', pinnedHost: '', lastHostId: lastZh, slot: 'night' });
+      assert.strictEqual(picked.language, 'zh');
+      assert.notStrictEqual(picked.id, lastZh, `zh host repeated back-to-back: ${picked.id}`);
+      seenZh.add(picked.id);
+      lastZh = picked.id;
+    }
+    assert.ok(seenZh.size >= 3, `Expected variety in zh pool, got ${Array.from(seenZh).join(',')}`);
+
+    // English rotation: 40 consecutive picks must stay in en pool and NEVER repeat back-to-back
+    let lastEn = '';
+    const seenEn = new Set();
+    for (let i = 0; i < 40; i++) {
+      const picked = hosts.pickHost({ djLanguage: 'en', pinnedHost: '', lastHostId: lastEn, slot: 'evening' });
+      assert.strictEqual(picked.language, 'en');
+      assert.notStrictEqual(picked.id, lastEn, `en host repeated back-to-back: ${picked.id}`);
+      seenEn.add(picked.id);
+      lastEn = picked.id;
+    }
+    assert.strictEqual(seenEn.size, 3, `Expected all 3 en hosts to appear, got ${Array.from(seenEn).join(',')}`);
+  });
+
+  await test('tts.js wires VOICE_PRESETS from hosts.js, splits speech parts cleanly, and exposes caller/parts APIs', async () => {
+    const tts = require('../server/tts');
+    const hosts = require('../server/hosts');
+
+    assert.strictEqual(tts.VOICE_PRESETS, hosts.HOSTS);
+    assert.strictEqual(tts.listVoicePresets().length, 8);
+    assert.strictEqual(tts.getPreset('meili_tipsy').id, 'linwan');
+    assert.strictEqual(typeof tts.synthesizeParts, 'function');
+    assert.strictEqual(typeof tts.synthesizeCaller, 'function');
+    assert.strictEqual(tts.CALLER_VOICES.zh.speaker, 'zh_male_taocheng_uranus_bigtts');
+    assert.strictEqual(tts.CALLER_VOICES.en.speaker, 'en_male_tim_uranus_bigtts');
+
+    // Empty text -> []
+    assert.deepStrictEqual(tts.splitSpeechParts('   '), []);
+
+    // Multi-sentence Chinese with tiny 2-char fragments merged cleanly
+    const zhNarration =
+      '好。夜深了，这里是 ChrisFM，我是林晚。窗外上海的小雨大概还有一小时就会停下来，空气凉得很舒服。把灯光调暗一点，先听这张 1998 年的旧唱片。嗯。';
+    const zhParts = tts.splitSpeechParts(zhNarration);
+    assert.ok(zhParts.length >= 2 && zhParts.length <= 5, `Expected 2-5 zh parts, got ${zhParts.length}`);
+    for (const p of zhParts) {
+      assert.ok(p.length >= 6, `Found tiny zh fragment: "${p}"`);
+    }
+
+    // English with decimal temperature and abbreviations must NOT break inside 16.6 or p.m.
+    const enNarration =
+      "It's 16.6 degrees outside in Shanghai right now. Rain should taper off around 9 p.m. tonight. This dusty 1997 record still carries the whole room. Let's roll right into it.";
+    const enParts = tts.splitSpeechParts(enNarration);
+    assert.ok(enParts.length >= 2 && enParts.length <= 5, `Expected 2-5 en parts, got ${enParts.length}`);
+    assert.ok(enParts.some((p) => p.includes('16.6')), 'Decimal 16.6 must stay intact');
+    assert.ok(enParts.some((p) => p.includes('9 p.m.')), 'Abbreviation p.m. must stay intact');
+
+    // Very many sentences cap at 5 breath units
+    const manySentences = Array.from(
+      { length: 9 },
+      (_, i) => `第${i + 1}句关于午夜黑胶和城市霓虹的电台旁白。`
+    ).join('');
+    const capped = tts.splitSpeechParts(manySentences);
+    assert.ok(capped.length <= 5 && capped.length >= 2, `Expected capped 2-5 parts, got ${capped.length}`);
+
+    // synthesizeParts with ttsEnabled: false returns structured part objects with host info
+    const silentParts = await tts.synthesizeParts(zhNarration, 'linwan', { ttsEnabled: false });
+    assert.strictEqual(silentParts.length, zhParts.length);
+    for (const item of silentParts) {
+      assert.strictEqual(item.hostId, 'linwan');
+      assert.strictEqual(item.hostName, '林晚');
+      assert.strictEqual(item.ttsUrl, '');
+      assert.ok(item.text.length >= 6);
+      assert.ok(item.voice.includes('林晚'));
+    }
+  });
+
+  await test('prompts/dj-persona.md and brain.js expose weather/host awareness and new generators', () => {
+    const brain = require('../server/brain');
+    const personaDoc = brain.loadPersonaDoc();
+    assert.ok(personaDoc.length > 700, 'prompts/dj-persona.md should be detailed');
+    for (const token of [
+      'Anchor',
+      'Heart',
+      'Turn',
+      'Image',
+      'Invitation',
+      'cold_open',
+      'bridge',
+      'quick_touch',
+      'station_id',
+      'silence',
+      '为您推荐',
+      'Weather',
+      'parts',
+    ]) {
+      assert.ok(personaDoc.includes(token), `prompts/dj-persona.md missing token "${token}"`);
+    }
+
+    for (const fn of [
+      'openStation',
+      'chatWithDJ',
+      'generateTransition',
+      'generateBridge',
+      'generateRefill',
+      'generateHourlyCheck',
+      'generateDailyPlan',
+      'normalizeParts',
+      'getTimeContext',
+    ]) {
+      assert.strictEqual(typeof brain[fn], 'function', `brain.${fn} must be a function`);
+    }
+
+    assert.strictEqual(brain.resolvePersonaId('bilingual_fm'), 'tim');
+    assert.strictEqual(brain.isEnglishPersona('tim'), true);
+    assert.strictEqual(brain.isEnglishPersona('bilingual_fm'), true);
+    assert.strictEqual(brain.isEnglishPersona('linwan'), false);
+
+    const time = brain.getTimeContext(new Date(2026, 11, 7, 23, 15));
+    assert.strictEqual(time.slotId, 'night');
+    assert.strictEqual(brain.getTimeContext(new Date(2026, 11, 7, 8, 0)).slotId, 'morning');
+    assert.strictEqual(brain.getTimeContext(new Date(2026, 11, 7, 11, 0)).slotId, 'focus');
+    assert.strictEqual(brain.getTimeContext(new Date(2026, 11, 7, 15, 0)).slotId, 'afternoon');
+    assert.strictEqual(brain.getTimeContext(new Date(2026, 11, 7, 19, 30)).slotId, 'evening');
+
+    assert.deepStrictEqual(brain.normalizeParts(['一句话'], '一句话', 'silence', false), []);
+    const norm = brain.normalizeParts([], '这里是 ChrisFM。今晚风刚好。', 'bridge', false);
+    assert.ok(norm.length >= 1 && norm.length <= 2);
+  });
+
+  await test('router.js instant transport & speech-only intents remain intact', () => {
+    const router = require('../server/router');
+    assert.deepStrictEqual(router.route('下一首'), { action: 'next' });
+    assert.deepStrictEqual(router.route('暂停'), { action: 'pause' });
+    assert.deepStrictEqual(router.route('继续'), { action: 'resume' });
+    assert.deepStrictEqual(router.route('大声点'), { action: 'volume', delta: 10 });
+    assert.deepStrictEqual(router.route('quieter'), { action: 'volume', delta: -10 });
+    assert.strictEqual(router.isTransportCommand(router.route('next')), true);
+    assert.strictEqual(router.route('不要换歌，介绍一下这首歌').mode, 'speech-only');
+    assert.strictEqual(router.route('来点深夜爵士').mode, 'music');
+  });
+
+  await test('state.js new DEFAULT_SETTINGS fields, normalization, and legacy migration', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-core-state-'));
+    const prevEnv = process.env.CHRISFM_DATA_DIR;
+    process.env.CHRISFM_DATA_DIR = tmpDir;
+
+    const statePath = require.resolve('../server/state');
+    const prevCached = require.cache[statePath];
+    delete require.cache[statePath];
+
+    try {
+      const freshState = require('../server/state');
+      const d = freshState.getSettings();
+      assert.strictEqual(d.radioName, 'ChrisFM');
+      assert.strictEqual(d.djLanguage, 'zh');
+      assert.strictEqual(d.pinnedHost, '');
+      assert.strictEqual(d.persona, 'luyunzhou');
+      assert.strictEqual(d.city, '');
+      assert.strictEqual(d.lat, null);
+      assert.strictEqual(d.lon, null);
+      assert.strictEqual(d.userCallName, '');
+      assert.strictEqual(d.onboarded, false);
+      assert.strictEqual(d.autoPlayOnStart, true);
+      assert.strictEqual(d.ttsEnabled, true);
+      assert.strictEqual(d.autoDj, true);
+      assert.strictEqual(d.callerVoiceEnabled, false);
+      assert.strictEqual(d.weatherFxEnabled, true);
+      assert.strictEqual(d.weatherFxOverride, 'auto');
+      assert.strictEqual(d.musicVolume, 80);
+      assert.strictEqual(d.djVolume, 92);
+      assert.strictEqual(d.customSpeaker, '');
+      assert.strictEqual(d.theme, 'dark');
+
+      // Legacy persona auto-migrates in normalizeSettings
+      const migrated = freshState.normalizeSettings({ persona: 'bilingual_fm' });
+      assert.strictEqual(migrated.persona, 'tim');
+      assert.strictEqual(migrated.djLanguage, 'en');
+
+      const updated = freshState.updateSettings({
+        djLanguage: 'en',
+        pinnedHost: 'stokie_indie',
+        city: '上海',
+        lat: 31.23,
+        lon: 121.47,
+        userCallName: 'Chris',
+        onboarded: true,
+        callerVoiceEnabled: true,
+        weatherFxOverride: 'rain',
+        musicVolume: 150,
+        djVolume: -10,
+      });
+      assert.strictEqual(updated.djLanguage, 'en');
+      assert.strictEqual(updated.pinnedHost, 'stokie');
+      assert.strictEqual(updated.city, '上海');
+      assert.strictEqual(updated.lat, 31.23);
+      assert.strictEqual(updated.lon, 121.47);
+      assert.strictEqual(updated.userCallName, 'Chris');
+      assert.strictEqual(updated.onboarded, true);
+      assert.strictEqual(updated.callerVoiceEnabled, true);
+      assert.strictEqual(updated.weatherFxOverride, 'rain');
+      assert.strictEqual(updated.musicVolume, 100);
+      assert.strictEqual(updated.djVolume, 0);
+    } finally {
+      delete require.cache[statePath];
+      if (prevCached) require.cache[statePath] = prevCached;
+      if (prevEnv === undefined) delete process.env.CHRISFM_DATA_DIR;
+      else process.env.CHRISFM_DATA_DIR = prevEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('server/index.js serves /api/state, /api/settings, /api/events SSE, /api/onboarding/complete, /api/music/preload, /api/radio/bridges, and cached MP3 Range 206', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-core-http-'));
+    const prevDataEnv = process.env.CHRISFM_DATA_DIR;
+    const prevBgEnv = process.env.CHRISFM_DISABLE_BACKGROUND;
+    process.env.CHRISFM_DATA_DIR = tmpDir;
+    process.env.CHRISFM_DISABLE_BACKGROUND = '1';
+
+    const modPaths = [
+      '../server/state',
+      '../server/tts',
+      '../server/brain',
+      '../server/radio-engine',
+      '../server/index',
+    ].map((m) => require.resolve(m));
+    const savedCache = new Map();
+    for (const id of modPaths) {
+      savedCache.set(id, require.cache[id]);
+      delete require.cache[id];
+    }
+
+    // Create a mock cached MP3 file to test HTTP 206 Range serving
+    const mockMp3Path = path.join(tmpDir, 'mock_999001.mp3');
+    const mockBytes = Buffer.alloc(4096, 0x41);
+    for (let i = 0; i < 64; i++) mockBytes[i] = i;
+    fs.writeFileSync(mockMp3Path, mockBytes);
+
+    // Inject mock audio-cache in require.cache if not present or temporarily stub getCachedFile
+    let audioCacheResolvePath = null;
+    try {
+      audioCacheResolvePath = require.resolve('../server/audio-cache');
+    } catch {
+      audioCacheResolvePath = null;
+    }
+    const prevAudioCacheMod = audioCacheResolvePath ? require.cache[audioCacheResolvePath] : undefined;
+
+    let server;
+    try {
+      const radioEngine = require('../server/radio-engine');
+      const origGetAudioCache = radioEngine.getAudioCacheModule;
+      const preloadedIds = [];
+      radioEngine.getAudioCacheModule = () => ({
+        getCachedFile: (id) => (String(id) === '999001' ? mockMp3Path : null),
+        preloadTrack: async (t) => {
+          preloadedIds.push(t.id);
+          return { ok: true };
+        },
+        preloadTracks: (tracks) => {
+          for (const t of tracks || []) preloadedIds.push(t.id || t);
+        },
+        resolvePlayableTracks: async (raw) => raw,
+      });
+
+      const { app, startServer } = require('../server/index');
+      assert.ok(app && typeof startServer === 'function');
+
+      server = await new Promise((resolve) => {
+        const srv = startServer(0);
+        srv.on('listening', () => resolve(srv));
+      });
+      const port = server.address().port;
+      const base = `http://127.0.0.1:${port}`;
+
+      // 1. GET /api/state
+      const stateRes = await fetch(`${base}/api/state`).then((r) => r.json());
+      assert.strictEqual(stateRes.hosts.length, 8);
+      assert.strictEqual(stateRes.voicePresets.length, 8);
+      assert.ok(stateRes.activeHost && stateRes.activeHost.id);
+      assert.strictEqual(stateRes.settings.djLanguage, 'zh');
+      assert.strictEqual(stateRes.settings.onboarded, false);
+
+      // 2. POST /api/settings (language switch clears cross-language pin)
+      const s1 = await fetch(`${base}/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pinnedHost: 'linwan', callerVoiceEnabled: true, weatherFxOverride: 'snow' }),
+      }).then((r) => r.json());
+      assert.strictEqual(s1.settings.pinnedHost, 'linwan');
+      assert.strictEqual(s1.settings.callerVoiceEnabled, true);
+      assert.strictEqual(s1.settings.weatherFxOverride, 'snow');
+      assert.strictEqual(s1.activeHost.id, 'linwan');
+
+      const s2 = await fetch(`${base}/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ djLanguage: 'en' }),
+      }).then((r) => r.json());
+      assert.strictEqual(s2.settings.djLanguage, 'en');
+      assert.strictEqual(s2.settings.pinnedHost, '');
+      assert.strictEqual(s2.activeHost.language, 'en');
+
+      // 3. POST /api/onboarding/complete
+      const ob = await fetch(`${base}/api/onboarding/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userCallName: 'Chris', djLanguage: 'zh', pinnedHost: 'hean' }),
+      }).then((r) => r.json());
+      assert.strictEqual(ob.settings.onboarded, true);
+      assert.strictEqual(ob.settings.userCallName, 'Chris');
+      assert.strictEqual(ob.settings.pinnedHost, 'hean');
+
+      // 4. POST /api/music/preload
+      const pre = await fetch(`${base}/api/music/preload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tracks: [{ id: 101 }, { id: 102 }] }),
+      }).then((r) => r.json());
+      assert.strictEqual(pre.ok, true);
+      assert.strictEqual(pre.queued, 2);
+      assert.ok(preloadedIds.includes(101) && preloadedIds.includes(102));
+
+      // 5. POST /api/radio/bridges
+      const br = await fetch(`${base}/api/radio/bridges`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tracks: [
+            { id: 101, name: 'Song A', artist: 'Artist A' },
+            { id: 102, name: 'Song B', artist: 'Artist B' },
+          ],
+        }),
+      }).then((r) => r.json());
+      assert.strictEqual(br.ok, true);
+      assert.ok(Array.isArray(br.pending) && br.pending.includes('101->102'));
+
+      // 6. GET /api/music/stream/999001 with HTTP Range 206
+      const rangeRes = await fetch(`${base}/api/music/stream/999001`, {
+        headers: { Range: 'bytes=10-29' },
+      });
+      assert.strictEqual(rangeRes.status, 206);
+      assert.strictEqual(rangeRes.headers.get('content-range'), 'bytes 10-29/4096');
+      assert.strictEqual(rangeRes.headers.get('x-chrisfm-cache'), 'HIT');
+      const chunkBuf = Buffer.from(await rangeRes.arrayBuffer());
+      assert.strictEqual(chunkBuf.length, 20);
+      assert.strictEqual(chunkBuf[0], 10);
+      assert.strictEqual(chunkBuf[19], 29);
+
+      // 7. GET /api/events SSE stream receives emitted events
+      const sseReceived = await new Promise((resolve, reject) => {
+        const req = http.get(`${base}/api/events`, (res) => {
+          assert.strictEqual(res.statusCode, 200);
+          assert.ok(String(res.headers['content-type']).includes('text/event-stream'));
+          let buf = '';
+          res.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes(': connected') && !buf.includes('bridge-ready')) {
+              radioEngine.emitEvent('bridge-ready', { key: '101->102', hostId: 'hean' });
+            }
+            if (buf.includes('event: bridge-ready') && buf.includes('"101->102"')) {
+              req.destroy();
+              resolve(buf);
+            }
+          });
+        });
+        req.on('error', (err) => {
+          if (err.code !== 'ECONNRESET') reject(err);
+        });
+        setTimeout(() => {
+          req.destroy();
+          reject(new Error('SSE timeout'));
+        }, 3000);
+      });
+      assert.ok(sseReceived.includes('event: bridge-ready'));
+
+      // 8. Instant router on POST /api/chat
+      const chatCtrl = await fetch(`${base}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: '下一首' }),
+      }).then((r) => r.json());
+      assert.deepStrictEqual(chatCtrl.control, { action: 'next' });
+
+      // 9. Live POST /api/location & GET /api/weather integration with server/weather.js
+      const locRes = await fetch(`${base}/api/location`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ city: '上海' }),
+      }).then((r) => r.json());
+      assert.ok(locRes.location && Number.isFinite(locRes.location.lat));
+      assert.ok(locRes.weather && locRes.weather.radioBrief && locRes.weather.fxKind);
+      assert.strictEqual(locRes.settings.city, locRes.location.city);
+
+      const weatherRes = await fetch(`${base}/api/weather`).then((r) => r.json());
+      assert.strictEqual(weatherRes.configured, true);
+      assert.ok(weatherRes.weather && weatherRes.weather.radioBrief);
+
+      // 10. Pre-warm fast-path on POST /api/radio/start (< 200ms)
+      const brainMod = require('../server/brain');
+      const hostsMod = require('../server/hosts');
+      const slotId = brainMod.getTimeContext().slotId;
+      const origConsume = radioEngine.consumePrewarmed;
+      radioEngine.consumePrewarmed = ({ djLanguage, pinnedHost, slotId: reqSlot }) => {
+        if (djLanguage === 'zh' && pinnedHost === 'hean' && reqSlot === slotId) {
+          return {
+            host: hostsMod.HOSTS.hean,
+            weather: locRes.weather,
+            ai: {
+              segmentTitle: '预热测试夜色',
+              segmentType: 'cold_open',
+              say: '晚上好，这里是 ChrisFM，我是何安。先听这首歌。',
+              reply: '晚上好，这里是 ChrisFM，我是何安。先听这首歌。',
+              parts: ['晚上好，这里是 ChrisFM，我是何安。', '先听这首歌。'],
+            },
+            tracks: [{ id: 999001, name: 'Mock Song', artist: 'Mock Artist' }],
+            parts: [
+              { text: '晚上好，这里是 ChrisFM，我是何安。', ttsUrl: '', voice: hostsMod.HOSTS.hean.label, hostId: 'hean', hostName: '何安' },
+              { text: '先听这首歌。', ttsUrl: '', voice: hostsMod.HOSTS.hean.label, hostId: 'hean', hostName: '何安' },
+            ],
+          };
+        }
+        return null;
+      };
+
+      const t0 = Date.now();
+      const startRes = await fetch(`${base}/api/radio/start`, { method: 'POST' }).then((r) => r.json());
+      const elapsed = Date.now() - t0;
+      radioEngine.consumePrewarmed = origConsume;
+
+      assert.strictEqual(startRes.prewarmed, true);
+      assert.ok(elapsed < 200, `Expected prewarmed start < 200ms, took ${elapsed}ms`);
+      assert.strictEqual(startRes.host.id, 'hean');
+      assert.strictEqual(startRes.dj.hostName, '何安');
+      assert.strictEqual(startRes.dj.parts.length, 2);
+      assert.strictEqual(startRes.tracks.length, 1);
+
+      // 11. Active-host stability regression: background bridge pre-synthesis & auto-rotation settings save must NOT desync activeHost
+      await fetch(`${base}/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ djLanguage: 'zh', pinnedHost: '' }),
+      });
+      radioEngine.setLastHostId('shencan');
+      assert.strictEqual(radioEngine.getActiveHost().id, 'shencan');
+
+      // Saving unrelated settings (with stale persona) while in auto-rotation must keep activeHost === shencan
+      const saveFx = await fetch(`${base}/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          djLanguage: 'zh',
+          pinnedHost: '',
+          persona: 'linwan',
+          weatherFxOverride: 'rain',
+        }),
+      }).then((r) => r.json());
+      assert.strictEqual(saveFx.settings.weatherFxOverride, 'rain');
+      assert.strictEqual(saveFx.activeHost.id, 'shencan');
+      assert.strictEqual(radioEngine.getLastHostId(), 'shencan');
+
+      // Background bridge pre-synthesis picks a rotating future host WITHOUT mutating global lastHostId
+      const origGenerateBridge = brainMod.generateBridge;
+      brainMod.generateBridge = async ({ host }) => ({
+        segmentType: 'bridge',
+        segmentTitle: '尾奏过渡',
+        parts: ['下一首来了。'],
+        say: '下一首来了。',
+        hostId: host.id,
+        hostName: host.name,
+      });
+      try {
+        const b1 = await radioEngine.generateAndStoreSingleBridge({
+          prevTrack: { id: 7001, name: 'Track 1', artist: 'A' },
+          nextTrack: { id: 7002, name: 'Track 2', artist: 'B' },
+          settings: { ...saveFx.settings, ttsEnabled: false },
+          seedHostId: 'shencan',
+        });
+        assert.notStrictEqual(b1.hostId, 'shencan', 'Future bridge should rotate away from current host');
+        assert.strictEqual(
+          radioEngine.getLastHostId(),
+          'shencan',
+          'Background bridge pre-synthesis must NOT mutate global lastHostId'
+        );
+        const stateAfterBridge = await fetch(`${base}/api/state`).then((r) => r.json());
+        assert.strictEqual(stateAfterBridge.activeHost.id, 'shencan');
+
+        // 12. Bridge payload contract guard: cached bridge is returned in BOTH ready and bridges
+        const cachedBr = await fetch(`${base}/api/radio/bridges`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tracks: [
+              { id: 7001, name: 'Track 1', artist: 'A' },
+              { id: 7002, name: 'Track 2', artist: 'B' },
+            ],
+          }),
+        }).then((r) => r.json());
+        assert.ok(cachedBr.ready && cachedBr.ready['7001->7002'], 'POST /api/radio/bridges must return ready map');
+        assert.ok(cachedBr.bridges && cachedBr.bridges['7001->7002'], 'POST /api/radio/bridges must expose bridges alias');
+      } finally {
+        brainMod.generateBridge = origGenerateBridge;
+      }
+
+      // 13. Silence pacing deadlock regression guard:
+      // Recording a silent bridge advances consecutiveSilentTracks, forcing the next transition to speak even if a cached silence exists
+      radioEngine.resetPacingState();
+      const silentAired = await fetch(`${base}/api/radio/bridge-aired`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: '8001->8002',
+          prevId: 8001,
+          nextId: 8002,
+          segmentType: 'silence',
+          silent: true,
+        }),
+      }).then((r) => r.json());
+      assert.strictEqual(silentAired.ok, true);
+      assert.strictEqual(silentAired.pacing.consecutiveSilentTracks, 1);
+
+      const origGenerateTransition = brainMod.generateTransition;
+      let capturedPacing = null;
+      brainMod.generateTransition = async (opts) => {
+        capturedPacing = opts.pacing;
+        return origGenerateTransition({
+          ...opts,
+          callModel: async () => JSON.stringify({ segmentType: 'silence', segmentTitle: '', parts: [], say: '', nextTracks: [] }),
+        });
+      };
+      try {
+        const forcedTrans = await fetch(`${base}/api/dj/transition`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prevTrack: { id: 8002, name: '夏夜晚风', artist: 'deca joins' },
+            nextTrack: { id: 8003, name: 'Candlelight', artist: '落日飞车' },
+            needMoreTracks: false,
+          }),
+        }).then((r) => r.json());
+        assert.ok(capturedPacing && capturedPacing.consecutiveSilentTracks >= 1);
+        assert.notStrictEqual(
+          forcedTrans.transition.segmentType,
+          'silence',
+          'Must NEVER emit two consecutive silences even if model returns silence'
+        );
+        assert.ok(forcedTrans.transition.say && forcedTrans.transition.say.includes('Candlelight'));
+        assert.strictEqual(radioEngine.getPacingState().consecutiveSilentTracks, 0);
+      } finally {
+        brainMod.generateTransition = origGenerateTransition;
+      }
+
+      // Spoken bridge-aired appends to messages and deduplicates same key within 60s
+      const msgCountBefore = (await fetch(`${base}/api/state`).then((r) => r.json())).messages.length;
+      const spokenAired1 = await fetch(`${base}/api/radio/bridge-aired`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: '8003->8004',
+          prevId: 8003,
+          nextId: 8004,
+          hostId: 'linwan',
+          hostName: '林晚',
+          segmentType: 'bridge',
+          segmentTitle: '微醺换碟',
+          say: '尾音刚好散开，换下一首。',
+          parts: [{ text: '尾音刚好散开，换下一首。', ttsUrl: '' }],
+        }),
+      }).then((r) => r.json());
+      assert.strictEqual(spokenAired1.ok, true);
+      assert.strictEqual(spokenAired1.pacing.consecutiveSilentTracks, 0);
+      assert.strictEqual(spokenAired1.messages.length, msgCountBefore + 1);
+
+      const spokenAiredDup = await fetch(`${base}/api/radio/bridge-aired`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: '8003->8004',
+          hostId: 'linwan',
+          hostName: '林晚',
+          segmentType: 'bridge',
+          say: '尾音刚好散开，换下一首。',
+        }),
+      }).then((r) => r.json());
+      assert.strictEqual(spokenAiredDup.messages.length, msgCountBefore + 1, 'Duplicate bridge-aired key must be deduped');
+
+      // 14. GET /api/cover SSRF allowlist guard
+      const coverMissing = await fetch(`${base}/api/cover`);
+      assert.strictEqual(coverMissing.status, 400);
+      const coverForbidden = await fetch(`${base}/api/cover?url=${encodeURIComponent('http://127.0.0.1:3789/secret')}`);
+      assert.strictEqual(coverForbidden.status, 403);
+      const coverExtForbidden = await fetch(`${base}/api/cover?url=${encodeURIComponent('https://example.com/a.jpg')}`);
+      assert.strictEqual(coverExtForbidden.status, 403);
+
+      // 15. POST /api/radio/mood persists moodCoord and returns mood-curated tracks & DJ intro
+      await fetch(`${base}/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ttsEnabled: false }),
+      });
+      const origRetuneByMood = brainMod.retuneByMood;
+      const origResolvePlayable = radioEngine.resolvePlayableTracksSafe;
+      brainMod.retuneByMood = async ({ x, y, host }) => ({
+        segmentTitle: '深夜微醺',
+        segmentType: 'bridge',
+        parts: ['灯光调暗一点，先听落日飞车。'],
+        say: '灯光调暗一点，先听落日飞车。',
+        tracks: [{ id: 999001, name: 'Candlelight', artist: '落日飞车', reason: '微醺象限' }],
+        mood: brainMod.describeMoodCoord(x, y),
+        hostId: host.id,
+        hostName: host.name,
+      });
+      radioEngine.resolvePlayableTracksSafe = async (raw) => raw;
+      try {
+        const moodRes = await fetch(`${base}/api/radio/mood`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ x: -0.75, y: -0.65 }),
+        }).then((r) => r.json());
+        assert.deepStrictEqual(moodRes.moodCoord, { x: -0.75, y: -0.65 });
+        assert.strictEqual(moodRes.mood.quadrant, 'tipsy');
+        assert.strictEqual(moodRes.tracks.length, 1);
+        assert.ok(moodRes.dj && moodRes.dj.say.includes('落日飞车'));
+        const afterMoodState = await fetch(`${base}/api/state`).then((r) => r.json());
+        assert.deepStrictEqual(afterMoodState.settings.moodCoord, { x: -0.75, y: -0.65 });
+      } finally {
+        brainMod.retuneByMood = origRetuneByMood;
+        radioEngine.resolvePlayableTracksSafe = origResolvePlayable;
+      }
+
+      // Switching djLanguage while unpinned DOES transition activeHost into the new language pool
+      const switchEn = await fetch(`${base}/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ djLanguage: 'en', pinnedHost: '' }),
+      }).then((r) => r.json());
+      assert.strictEqual(switchEn.activeHost.language, 'en');
+
+      radioEngine.getAudioCacheModule = origGetAudioCache;
+    } finally {
+      if (server) {
+        await new Promise((resolve) => server.close(resolve));
+      }
+      if (audioCacheResolvePath) {
+        if (prevAudioCacheMod) require.cache[audioCacheResolvePath] = prevAudioCacheMod;
+        else delete require.cache[audioCacheResolvePath];
+      }
+      for (const id of modPaths) {
+        delete require.cache[id];
+        if (savedCache.get(id)) require.cache[id] = savedCache.get(id);
+      }
+      if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;
+      else process.env.CHRISFM_DATA_DIR = prevDataEnv;
+      if (prevBgEnv === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+      else process.env.CHRISFM_DISABLE_BACKGROUND = prevBgEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('brain pacing anti-deadlock & XY mood sampling + hardware-widgets quadrant parity', async () => {
+    const brain = require('../server/brain');
+    const hw = require('../public/hardware-widgets');
+
+    // Even after a long cold_open, once consecutiveSilentTracks >= 1, mustSpeak MUST be true
+    const longColdOpen = [{ role: 'dj', segmentType: 'cold_open', say: '一段超过一百字的深夜电台开播词'.repeat(12) }];
+    const pacingMust = brain.analyzeRecentPacing(longColdOpen, { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 });
+    assert.strictEqual(pacingMust.mustSpeak, true);
+    assert.ok(pacingMust.hint.includes('严禁返回 "silence"'));
+
+    // Hard guard in generateBridge enforces spoken fallback when mustSpeak is true
+    const forcedBridge = await brain.generateBridge({
+      prevTrack: { id: 1, name: 'Ladyfingers', artist: 'Herb Alpert' },
+      nextTrack: { id: 2, name: '夏夜晚风', artist: 'deca joins' },
+      host: 'linwan',
+      recentMessages: longColdOpen,
+      pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
+      callModel: async () => JSON.stringify({ segmentType: 'silence', segmentTitle: '', parts: [], say: '' }),
+    });
+    assert.notStrictEqual(forcedBridge.segmentType, 'silence');
+    assert.ok(forcedBridge.parts.length >= 1 && forcedBridge.say.includes('夏夜晚风'));
+
+    // Mood coordinate quadrant parity between server/brain.js and public/hardware-widgets.js
+    const samples = [
+      [0, 0, 'center'],
+      [-0.8, 0.7, 'surge'],
+      [0.8, 0.7, 'drive'],
+      [-0.8, -0.7, 'tipsy'],
+      [0.8, -0.7, 'zen'],
+    ];
+    for (const [x, y, expected] of samples) {
+      assert.strictEqual(brain.describeMoodCoord(x, y).quadrant, expected);
+      assert.strictEqual(hw.describeMoodCoordClient(x, y).quadrant, expected);
+    }
+
+    // sampleSongsForMood prioritizes matching playlist DNA
+    const mockSongs = [
+      { id: 1, name: '但', artist: '草东没有派对', fromPlaylists: ['呐喊'] },
+      { id: 2, name: '治本', artist: '鱼条', fromPlaylists: ['呐喊'] },
+      { id: 3, name: 'Rose', artist: 'Ruben Wan', fromPlaylists: ['peace'] },
+      { id: 4, name: 'Im Blau', artist: 'Mildlife', fromPlaylists: ['Rose'] },
+    ];
+    const surgeSample = brain.sampleSongsForMood(mockSongs, -0.9, 0.9, [], 2);
+    assert.ok(surgeSample.includes('草东没有派对') && surgeSample.includes('鱼条'));
+    const zenSample = brain.sampleSongsForMood(mockSongs, 0.9, -0.9, [], 2);
+    assert.ok(zenSample.includes('Ruben Wan') && zenSample.includes('Mildlife'));
+  });
+
+  console.log(`\nAll ${passed} radio-core tests passed!`);
+}
+
+runTests().catch((err) => {
+  console.error('\n[FAIL]', err);
+  process.exit(1);
+});

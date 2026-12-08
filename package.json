@@ -1,0 +1,41 @@
+{
+  "name": "chris-fm",
+  "version": "1.0.0",
+  "description": "ChrisFM · 私人 AI 网易云电台（硬件美学副屏电台）",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "desktop": "electron .",
+    "build:win": "electron-builder --win dir",
+    "test": "node tests/radio-core.test.js && node tests/weather-preload.test.js && node tests/distill.test.js"
+  },
+  "build": {
+    "appId": "cc.kverse.chrisfm",
+    "productName": "ChrisFM",
+    "asar": false,
+    "files": [
+      "electron/**/*",
+      "server/**/*",
+      "public/**/*",
+      "prompts/**/*",
+      "package.json",
+      "node_modules/**/*"
+    ],
+    "win": {
+      "target": [
+        "dir"
+      ],
+      "icon": "electron/icon.ico"
+    }
+  },
+  "dependencies": {
+    "@neteasecloudmusicapienhanced/api": "^4.29.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  },
+  "devDependencies": {
+    "electron": "^43.6.0",
+    "electron-builder": "^26.18.0"
+  }
+}
