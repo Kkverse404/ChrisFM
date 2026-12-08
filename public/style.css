@@ -4872,16 +4872,28 @@ body.is-listener #authBtn,
 body.is-listener #miniModeBtn,
 body.is-listener #slimbarModeBtn,
 body.is-listener #autoDriftBtn,
-body.is-listener #featureBtn,
-body.is-listener #reopenBtn,
+body.is-listener #specialBtn,
+body.is-listener #retuneBtn,
+body.is-listener .dock-sep,
+body.is-listener .dock-actions,
+body.is-listener #featureExitBtn,
+body.is-listener #liveStripActionBtn,
+body.is-listener #liveStripUndoBtn,
+body.is-listener #sleepTimerCancelBtn,
 body.is-listener #playlistExitBtn,
 body.is-listener #tunerPrevBtn,
 body.is-listener #tunerNextBtn,
 body.is-listener #generatePlanBtn,
 body.is-listener .plan-tone-bar,
 body.is-listener .plan-slot-actions,
+body.is-listener .quick-chips,
+body.is-listener [data-profile-tab="console"],
 body.is-listener [data-drawer-tab="fav"] {
   display: none !important;
+}
+
+body.is-listener .topbar-actions {
+  gap: 10px;
 }
 
 body.is-listener #tunerAsciiCanvas,

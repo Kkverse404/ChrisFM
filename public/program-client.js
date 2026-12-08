@@ -245,6 +245,7 @@
   }
 
   $('specialBtn')?.addEventListener('click', () => {
+    if (document.body.classList.contains('is-listener')) return;
     if (clientState.activeFeature && clientState.activeFeature.status !== 'idle') {
       exitFeature();
     } else {
@@ -253,6 +254,7 @@
   });
 
   $('featureExitBtn')?.addEventListener('click', () => {
+    if (document.body.classList.contains('is-listener')) return;
     exitFeature();
   });
 

@@ -3053,6 +3053,7 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (e.key === 'ArrowRight') {
+    if (isPublicListener()) return;
     e.preventDefault();
     if (e.shiftKey) advanceNextManual();
     else seekByDelta(5);
@@ -3060,6 +3061,7 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (e.key === 'ArrowLeft') {
+    if (isPublicListener()) return;
     e.preventDefault();
     seekByDelta(-5);
     return;
@@ -5341,7 +5343,10 @@ async function startRadioStation({ auto = false } = {}) {
   }
 }
 
-$('retuneBtn')?.addEventListener('click', () => startRadioStation({ auto: false }));
+$('retuneBtn')?.addEventListener('click', () => {
+  if (isPublicListener()) return;
+  startRadioStation({ auto: false });
+});
 
 function syncSendBtnState() {
   const hasText = Boolean(($('chatInput')?.value || '').trim());
