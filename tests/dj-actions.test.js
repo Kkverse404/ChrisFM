@@ -945,6 +945,31 @@ async function run() {
       assert.ok(!/recentPlays\.slice\(\s*-/.test(engineSrc), 'G6: server/radio-engine.js must not use recentPlays.slice(-N)');
       assert.ok(!/落日飞车|deca joins|Drewkey5000|草东|Ruben Wan|小酌|大酌/i.test(brainSrc), 'No hardcoded personal artists in brain.js');
     });
+
+    // D8: memory.isConflictingMemory keeps complementary same-scene preferences & formatMemoryForPrompt ranks by scene relevance
+    await test('D8: memory keeps complementary same-scene items & prioritizes scene-relevant items in prompt', () => {
+      memory.clearMemory(state);
+      memory.addMemory({ category: 'vibe', text: '深夜喜欢听爵士', createdAt: 1000 }, state);
+      memory.addMemory({ category: 'vibe', text: '深夜喜欢听纯钢琴', createdAt: 2000 }, state);
+      memory.addMemory({ category: 'vibe', text: '深夜别放重金属', createdAt: 3000 }, state);
+      const vibes = memory.listMemory(state).filter((i) => i.category === 'vibe');
+      assert.strictEqual(vibes.length, 3, 'Complementary same-scene memories must coexist without overwriting each other');
+
+      // Explicit replacement cue ("改听") or polarity flip on same subject still overwrites cleanly
+      memory.addMemory({ category: 'vibe', text: '深夜不喜欢爵士', createdAt: 4000 }, state);
+      const afterFlip = memory.listMemory(state).filter((i) => i.category === 'vibe');
+      assert.strictEqual(afterFlip.length, 3, 'Polarity flip on 爵士 replaces only 深夜喜欢听爵士');
+      assert.ok(afterFlip.some((i) => i.text.includes('纯钢琴')) && afterFlip.some((i) => i.text.includes('重金属')));
+
+      // Relevance-prioritized prompt selection under tight character budget
+      memory.clearMemory(state);
+      memory.addMemory({ category: 'vibe', text: '清晨通勤时喜欢清脆的民谣木吉他', createdAt: 1000 }, state);
+      for (let i = 0; i < 12; i++) {
+        memory.addMemory({ category: 'habit', text: `深夜加班测试记录条目编号${i + 1}偏好低频电子音乐`, createdAt: 2000 + i * 100 }, state);
+      }
+      const morningPrompt = memory.formatMemoryForPrompt(state, 260, { slotId: 'morning', slotTitle: '清晨唤醒' });
+      assert.ok(morningPrompt.includes('清晨通勤时喜欢清脆的民谣木吉他'), 'Scene-relevant morning memory must be prioritized over newer night entries');
+    });
   } finally {
     for (const id of modsToReset) delete require.cache[id];
     if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;

@@ -25,6 +25,8 @@ const MAX_BRIDGE_CACHE = 60;
 const MAX_RECENT_TOPICS = 6;
 const MAX_RECENT_SKIPS = 10;
 const SSE_HEARTBEAT_MS = 25 * 1000;
+const SSE_MAX_BUFFER_BYTES = 512 * 1024;
+const SSE_MAX_STALLED_WRITES = 3;
 
 const sseClients = new Set();
 const prewarmCache = new Map();
@@ -45,6 +47,8 @@ let lastWeatherSummary = null;
 let recentTopics = [];
 let recentSkips = [];
 let quietUntilTs = 0;
+let timedTalkFrequency = null; // 'less' | 'silent' | null
+let timedTalkUntilTs = 0;
 let sleepTimerState = {
   active: false,
   mode: null,
@@ -67,7 +71,7 @@ let lastHourlyKey = '';
 let hourlyInFlight = false;
 
 const WEATHER_MENTION_RE =
-  /(?:下雨|小雨|中雨|大雨|暴雨|阵雨|雷雨|停雨|雨停|毛毛雨|雨点|雨水|降雨|下雪|降雪|小雪|大雪|雪花|雾气|大雾|起雾|薄雾|雾霾|阴天|阴沉|多云|放晴|转晴|晴天|晴夜|气温|温度|微风|晚风|大风|寒风|湿冷|闷热|降温|回暖|窗外的雨|窗外.*雪|窗外.*风|天气|\b(?:rain|raining|rainy|drizzle|storm|thunder|snow|snowing|fog|foggy|mist|overcast|cloudy|sunny|clear\s+sky|windy|chilly|degrees|weather|rainfall)\b)/i;
+  /(?:下雨|小雨|中雨|大雨|暴雨|阵雨|雷雨|停雨|雨停|毛毛雨|雨点|雨水|降雨|午夜的雨|飘雨|夜雨|细雨|雨声|雨幕|雨丝|骤雨|雷声|下雪|降雪|小雪|大雪|雪花|雾气|大雾|起雾|薄雾|冷雾|晨雾|雾霭|雾霾|阴天|阴沉|阴云|冬阴|多云|薄云|放晴|转晴|晴天|晴夜|气温|温度|微风|晚风|秋风|大风|寒风|湿冷|微凉|微冷|凉意|清凉|潮湿|湿气|寒意|春寒|闷热|暑气|降温|回暖|日落|夕阳|晚霞|窗外的雨|窗外.*雪|窗外.*风|天气|\b(?:rain|raining|rainy|drizzle|downpour|storm|thunder|snow|snowing|frost|fog|foggy|mist|misty|overcast|cloudy|sunny|clear\s+sky|windy|breeze|chilly|humid|damp|sunset|twilight|degrees|weather|rainfall)\b)/i;
 
 function getWeatherModule() {
   try {
@@ -219,6 +223,34 @@ function shouldSuppressWeather(currentWeather = null, now = Date.now()) {
   return true;
 }
 
+function hydrateWeatherMentionFromMessages(stateApi = state, now = Date.now()) {
+  if (lastWeatherMentionAt > 0) return lastWeatherMentionAt;
+  try {
+    const messages = typeof stateApi?.getMessages === 'function' ? stateApi.getMessages() : [];
+    if (!Array.isArray(messages) || !messages.length) return 0;
+    const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!m || m.role !== 'dj') continue;
+      const text = String(m.say || m.text || '').trim();
+      if (!text) continue;
+      const rawTs = m.createdAt ?? m.ts ?? m.timestamp;
+      const ts = typeof rawTs === 'number' ? rawTs : Date.parse(String(rawTs || ''));
+      if (!Number.isFinite(ts) || ts <= 0) continue;
+      if (nowTs - ts > WEATHER_COOLDOWN_MS) break;
+      if (ts > nowTs + 60 * 1000) continue;
+      if (detectWeatherMentionInText(text)) {
+        lastWeatherMentionAt = ts;
+        lastWeatherSummary = extractWeatherFingerprint(text);
+        return lastWeatherMentionAt;
+      }
+    }
+  } catch {
+    // non-fatal cold-start recovery
+  }
+  return 0;
+}
+
 function recordTopic(topic) {
   const clean = String(topic || '')
     .replace(/\r?\n+/g, ' ')
@@ -253,27 +285,64 @@ function recordManualSkip(entry) {
   return recentSkips.map((s) => ({ ...s }));
 }
 
-function setQuietWindow(minutes, now = Date.now()) {
+function setTimedTalkMode(frequency, minutes, now = Date.now()) {
   const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const freq = String(frequency || '').trim().toLowerCase();
   const num = Number(minutes);
-  if (!Number.isFinite(num) || num <= 0) {
+  if (!Number.isFinite(num) || num <= 0 || !freq || freq === 'normal') {
+    timedTalkFrequency = null;
+    timedTalkUntilTs = 0;
     quietUntilTs = 0;
-    return 0;
+    return { mode: null, frequency: null, untilTs: 0 };
   }
   const clamped = Math.max(1, Math.min(480, Math.round(num)));
-  quietUntilTs = nowTs + clamped * 60 * 1000;
-  return quietUntilTs;
+  const untilTs = nowTs + clamped * 60 * 1000;
+  if (freq === 'less') {
+    timedTalkFrequency = 'less';
+    timedTalkUntilTs = untilTs;
+    quietUntilTs = 0;
+    return { mode: 'less', frequency: 'less', untilTs };
+  }
+  timedTalkFrequency = 'silent';
+  timedTalkUntilTs = untilTs;
+  quietUntilTs = untilTs;
+  return { mode: 'silent', frequency: 'silent', untilTs };
+}
+
+function setQuietWindow(minutes, nowOrMode = Date.now()) {
+  if (typeof nowOrMode === 'string') {
+    return setTimedTalkMode(nowOrMode, minutes).untilTs;
+  }
+  if (nowOrMode && typeof nowOrMode === 'object') {
+    return setTimedTalkMode(nowOrMode.frequency || 'silent', minutes, nowOrMode.now).untilTs;
+  }
+  const res = setTimedTalkMode('silent', minutes, nowOrMode);
+  return res.untilTs;
+}
+
+function getEffectiveTalkFrequency(settings = null, now = Date.now()) {
+  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const s = settings || state.getSettings();
+  if (s && s.talkFrequency === 'silent') return 'silent';
+  if (timedTalkUntilTs > 0) {
+    if (nowTs < timedTalkUntilTs) {
+      return timedTalkFrequency || 'silent';
+    }
+    timedTalkFrequency = null;
+    timedTalkUntilTs = 0;
+    if (quietUntilTs <= nowTs) quietUntilTs = 0;
+  }
+  if (quietUntilTs > 0) {
+    if (nowTs < quietUntilTs) return 'silent';
+    quietUntilTs = 0;
+  }
+  const configured = String(s?.talkFrequency || 'normal').trim().toLowerCase();
+  if (configured === 'less' || configured === 'silent') return configured;
+  return 'normal';
 }
 
 function isQuietActive(settings = null, now = Date.now()) {
-  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
-  const s = settings || state.getSettings();
-  if (s && s.talkFrequency === 'silent') return true;
-  if (quietUntilTs > 0) {
-    if (nowTs < quietUntilTs) return true;
-    quietUntilTs = 0;
-  }
-  return false;
+  return getEffectiveTalkFrequency(settings, now) === 'silent';
 }
 
 function setSleepTimerState(patch = {}) {
@@ -339,9 +408,29 @@ function isSleepStopped(now = Date.now()) {
   return false;
 }
 
+function decrementSleepSongs() {
+  if (
+    sleepTimerState.active &&
+    sleepTimerState.mode === 'songs' &&
+    sleepTimerState.songsLeft !== null &&
+    Number.isFinite(Number(sleepTimerState.songsLeft))
+  ) {
+    const nextLeft = Math.max(0, Math.floor(Number(sleepTimerState.songsLeft)) - 1);
+    sleepTimerState = {
+      ...sleepTimerState,
+      songsLeft: nextLeft,
+      stopped: nextLeft <= 0 ? true : sleepTimerState.stopped,
+      active: nextLeft <= 0 ? false : sleepTimerState.active,
+    };
+  }
+  return { ...sleepTimerState };
+}
+
 function getShortTermContext(currentWeather = null, settings = null, now = Date.now()) {
   const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
-  const quietActive = isQuietActive(settings, nowTs);
+  const effectiveTalkFrequency = getEffectiveTalkFrequency(settings, nowTs);
+  const quietActive = effectiveTalkFrequency === 'silent';
+  const activeTimedUntil = timedTalkUntilTs > nowTs ? timedTalkUntilTs : 0;
   return {
     lastWeatherMentionAt,
     lastWeatherSummary: lastWeatherSummary ? { ...lastWeatherSummary } : null,
@@ -350,6 +439,9 @@ function getShortTermContext(currentWeather = null, settings = null, now = Date.
     recentSkips: recentSkips.map((s) => ({ ...s })),
     quietUntilTs: quietUntilTs > nowTs ? quietUntilTs : 0,
     quietActive,
+    timedTalkFrequency: activeTimedUntil ? timedTalkFrequency : null,
+    timedTalkUntilTs: activeTimedUntil,
+    effectiveTalkFrequency,
     sleepTimerState: { ...sleepTimerState },
     sleepStopped: isSleepStopped(nowTs),
   };
@@ -361,6 +453,8 @@ function resetShortTermState() {
   recentTopics = [];
   recentSkips = [];
   quietUntilTs = 0;
+  timedTalkFrequency = null;
+  timedTalkUntilTs = 0;
   sleepTimerState = {
     active: false,
     mode: null,
@@ -376,28 +470,97 @@ function invalidateForBlocklist() {
 }
 
 // --- SSE Hub ---
-function addSseClient(res, { onClose } = {}) {
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+function writeSseChunk(client, chunk) {
+  const res = client?.res;
+  if (!res || res.destroyed || res.writableEnded) {
+    return false;
+  }
+  const buffered = Number(res.writableLength) || 0;
+  if (buffered > SSE_MAX_BUFFER_BYTES) {
+    return false;
+  }
+  const ok = res.write(chunk);
+  if (ok === false) {
+    client.stalledWrites = (client.stalledWrites || 0) + 1;
+    if (client.stalledWrites >= SSE_MAX_STALLED_WRITES) {
+      return false;
+    }
+  } else {
+    client.stalledWrites = 0;
+  }
+  return true;
+}
+
+function addSseClient(res, { onClose, req } = {}) {
+  const noop = () => {};
+  if (!res || res.destroyed || res.writableEnded) {
+    return { ok: false, cleanup: noop };
+  }
+
+  try {
+    const sock = req?.socket || res.socket;
+    if (sock && typeof sock.setKeepAlive === 'function') {
+      sock.setKeepAlive(true, 30000);
+    }
+  } catch {
+    // non-fatal
+  }
+
+  try {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  } catch {
+    return { ok: false, cleanup: noop };
+  }
 
   const client = {
     res,
     heartbeat: null,
     cleanup: null,
+    stalledWrites: 0,
   };
 
   try {
-    res.write(': connected\n\n');
+    const wrote = res.write(': connected\n\n');
+    if (wrote === false) {
+      client.stalledWrites = 1;
+    }
   } catch {
-    return () => {};
+    return { ok: false, cleanup: noop };
   }
+
+  let closed = false;
+  function cleanup() {
+    if (closed) return;
+    closed = true;
+    if (client.heartbeat) clearInterval(client.heartbeat);
+    client.heartbeat = null;
+    sseClients.delete(client);
+    if (typeof res.off === 'function') {
+      res.off('close', cleanup);
+      res.off('finish', cleanup);
+      res.off('error', cleanup);
+      res.off('drain', onDrain);
+    }
+    if (typeof onClose === 'function') {
+      try {
+        onClose();
+      } catch {}
+    }
+  }
+  function onDrain() {
+    client.stalledWrites = 0;
+  }
+  client.cleanup = cleanup;
 
   client.heartbeat = setInterval(() => {
     try {
-      res.write(': ping\n\n');
+      if (!writeSseChunk(client, ': ping\n\n')) {
+        cleanup();
+      }
     } catch {
       cleanup();
     }
@@ -406,24 +569,11 @@ function addSseClient(res, { onClose } = {}) {
 
   sseClients.add(client);
 
-  let closed = false;
-  function cleanup() {
-    if (closed) return;
-    closed = true;
-    if (client.heartbeat) clearInterval(client.heartbeat);
-    sseClients.delete(client);
-    if (typeof onClose === 'function') {
-      try {
-        onClose();
-      } catch {}
-    }
-  }
-  client.cleanup = cleanup;
-
   res.on('close', cleanup);
   res.on('finish', cleanup);
   res.on('error', cleanup);
-  return cleanup;
+  res.on('drain', onDrain);
+  return { ok: true, cleanup };
 }
 
 function emitEvent(type, payload) {
@@ -432,7 +582,10 @@ function emitEvent(type, payload) {
   let delivered = 0;
   for (const client of Array.from(sseClients)) {
     try {
-      client.res.write(serialized);
+      if (!writeSseChunk(client, serialized)) {
+        if (typeof client.cleanup === 'function') client.cleanup();
+        continue;
+      }
       delivered++;
     } catch {
       if (typeof client.cleanup === 'function') {
@@ -599,16 +752,26 @@ async function fetchWeatherSafe(settings = null, { forceRefresh = false, timeout
     return cachedWeather;
   }
 
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
   try {
     const fetchPromise = weatherMod.getWeather({
       city: s.city,
       lat: s.lat,
       lon: s.lon,
       forceRefresh,
+      ...(controller ? { signal: controller.signal } : {}),
     });
     const timeoutPromise = new Promise((_, reject) => {
-      const t = setTimeout(() => reject(new Error('weather timeout')), timeoutMs);
-      if (typeof t.unref === 'function') t.unref();
+      timer = setTimeout(() => {
+        if (controller) {
+          try {
+            controller.abort();
+          } catch {}
+        }
+        reject(new Error('weather timeout'));
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
     });
     const result = await Promise.race([fetchPromise, timeoutPromise]);
     if (result) {
@@ -617,6 +780,8 @@ async function fetchWeatherSafe(settings = null, { forceRefresh = false, timeout
     }
   } catch {
     // Fall back to last cached weather if available
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   return getCachedWeather(s) || null;
 }
@@ -643,6 +808,15 @@ function isBackgroundAllowed() {
 
 function isPublicModeIdle() {
   return access.isPublicModeEnabled() && sseClients.size === 0;
+}
+
+function isPublicPausedAdmin() {
+  try {
+    const broadcastMod = require('./broadcast');
+    return broadcastMod?.defaultBroadcast?.status === 'paused_admin';
+  } catch {
+    return false;
+  }
 }
 
 async function prewarmOpeningSet({ force = false } = {}) {
@@ -739,6 +913,10 @@ async function prewarmOpeningSet({ force = false } = {}) {
       blocklist,
     });
 
+    if (!force && (isPublicModeIdle() || isSleepStopped())) {
+      return null;
+    }
+
     const ai = await brain.openStation({
       host,
       weather,
@@ -771,6 +949,12 @@ async function prewarmOpeningSet({ force = false } = {}) {
     if (!tracks.length) {
       return null;
     }
+
+    // Secondary Zero-Idle guard: abort before paid TTS if all public listeners disconnected during LLM
+    if (!force && (isPublicModeIdle() || isSleepStopped())) {
+      return null;
+    }
+
     const parts = await tts.synthesizeParts(
       ai.parts && ai.parts.length ? ai.parts : ai.say,
       host.id,
@@ -956,6 +1140,7 @@ async function generateAndStoreSingleBridge({
   nextTrack,
   settings,
   weather,
+  station = null,
   seedHostId = '',
   pacing = null,
   draftContext = null,
@@ -989,7 +1174,8 @@ async function generateAndStoreSingleBridge({
   }
 
   const effectivePacing = pacing || getPacingState();
-  const lessMode = s.talkFrequency === 'less';
+  const effectiveFreq = getEffectiveTalkFrequency(s);
+  const lessMode = effectiveFreq === 'less';
   const mustSpeak = Boolean(featureContext)
     ? true
     : lessMode
@@ -1056,11 +1242,25 @@ async function generateAndStoreSingleBridge({
       activeThemeAnchor = null;
     }
 
+    let resolvedStation = station || null;
+    if (!resolvedStation) {
+      const stationsMod = getStationsModule();
+      if (stationsMod && typeof stationsMod.getEffectiveStations === 'function') {
+        try {
+          const stId = stationsMod.isValidStationId(s.activeStationId) ? s.activeStationId : 'now';
+          resolvedStation = stationsMod.findStationById(stationsMod.getEffectiveStations({ stateApi: state }), stId);
+        } catch {
+          resolvedStation = null;
+        }
+      }
+    }
+
     const ai = await brain.generateBridge({
       prevTrack,
       nextTrack,
       host,
       weather: liveWeather,
+      station: resolvedStation,
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
@@ -1074,6 +1274,11 @@ async function generateAndStoreSingleBridge({
       draftContext: mergedDraftContext,
       ...(typeof callModel === 'function' ? { callModel } : {}),
     });
+
+    // Secondary Zero-Idle / quiet guard before paid TTS synthesis
+    if (isPublicModeIdle() || isSleepStopped() || isQuietActive(state.getSettings())) {
+      return null;
+    }
 
     let parts = [];
     if (ai.segmentType !== 'silence' && ((ai.parts && ai.parts.length) || ai.say)) {
@@ -1129,13 +1334,14 @@ async function generateBridgeBatch({
   pairs = [],
   settings = null,
   weather = null,
+  station = null,
   seedHostId = '',
   initialPacing = null,
   callModel = undefined,
 } = {}) {
   const s = settings || state.getSettings();
   if (!Array.isArray(pairs) || !pairs.length) return [];
-  if (isQuietActive(s) || isSleepStopped()) return [];
+  if (isQuietActive(s) || isSleepStopped() || isPublicModeIdle()) return [];
 
   const liveWeather = weather || getCachedWeather(s);
   let chainHostId = seedHostId || getLastHostId();
@@ -1147,7 +1353,7 @@ async function generateBridgeBatch({
 
   for (const pair of pairs) {
     if (!pair?.prevTrack?.id || !pair?.nextTrack?.id) continue;
-    if (isQuietActive(s) || isSleepStopped()) break;
+    if (isQuietActive(s) || isSleepStopped() || isPublicModeIdle()) break;
     try {
       const effectivePairPacing = pair.pacing || { ...chainPacing };
       const bridge = await generateAndStoreSingleBridge({
@@ -1155,6 +1361,7 @@ async function generateBridgeBatch({
         nextTrack: pair.nextTrack,
         settings: s,
         weather: liveWeather,
+        station: pair.station || station,
         seedHostId: chainHostId,
         pacing: effectivePairPacing,
         draftContext: {
@@ -1164,6 +1371,7 @@ async function generateBridgeBatch({
         },
         callModel,
       });
+      if (!bridge) continue;
 
       results.push(bridge);
       if (bridge?.hostId) chainHostId = bridge.hostId;
@@ -1211,7 +1419,7 @@ async function generateBridgeBatch({
   return results;
 }
 
-function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, weather = null } = {}) {
+function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, weather = null, station = null } = {}) {
   const s = settings || state.getSettings();
   const ready = {};
   const pendingPairs = [];
@@ -1221,13 +1429,14 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
   }
 
   // Quiet / silent mode or sleep-stopped: skip all background bridge pre-generation
-  if (isQuietActive(s) || isSleepStopped()) {
+  if (isQuietActive(s) || isSleepStopped() || isPublicModeIdle()) {
     return { ready, pending: [] };
   }
 
   const start = Math.max(0, Number(startIndex) || 0);
   const end = Math.min(tracks.length - 2, start + 2); // Prepare up to 3 upcoming seams
   let simPacing = getPacingState();
+  const isLess = getEffectiveTalkFrequency(s) === 'less';
 
   for (let i = start; i <= end; i++) {
     const prevTrack = tracks[i];
@@ -1245,7 +1454,7 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
       const cachedSilent =
         cached.segmentType === 'silence' ||
         (!(cached.parts && cached.parts.length) && !String(cached.say || '').trim());
-      if (cachedSilent && simPacing.consecutiveSilentTracks >= 1 && s.talkFrequency !== 'less') {
+      if (cachedSilent && simPacing.consecutiveSilentTracks >= 1 && !isLess) {
         bridgeCache.delete(key);
         if (s.autoDj !== false) {
           pendingPairs.push({ key, prevTrack, nextTrack, pacing: { ...simPacing, forceSpeak: true } });
@@ -1272,6 +1481,7 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
       pairs: pendingPairs,
       settings: s,
       weather,
+      station,
       seedHostId: getLastHostId(),
       initialPacing: simPacing,
     }).catch(() => {});
@@ -1289,7 +1499,7 @@ async function runHourlyCheck({ force = false } = {}) {
 
   const settings = state.getSettings();
   if (isSleepStopped() || isQuietActive(settings)) return null;
-  if (!force && !sseClients.size) return null;
+  if (!force && (!sseClients.size || isPublicModeIdle() || isPublicPausedAdmin())) return null;
 
   hourlyInFlight = true;
   try {
@@ -1298,8 +1508,11 @@ async function runHourlyCheck({ force = false } = {}) {
       emitEvent('weather-update', weather);
     }
 
-    // Re-check sleep/quiet guards after async weather fetch
+    // Re-check sleep/quiet/idle/admin-pause guards after async weather fetch
     if (isSleepStopped() || isQuietActive(state.getSettings())) {
+      return null;
+    }
+    if (!force && (!sseClients.size || isPublicModeIdle() || isPublicPausedAdmin())) {
       return null;
     }
 
@@ -1318,6 +1531,14 @@ async function runHourlyCheck({ force = false } = {}) {
       settings,
       recentPlays,
     });
+
+    // Secondary Zero-Idle guard before paid TTS synthesis
+    if (isSleepStopped() || isQuietActive(state.getSettings())) {
+      return null;
+    }
+    if (!force && (!sseClients.size || isPublicModeIdle() || isPublicPausedAdmin())) {
+      return null;
+    }
 
     let parts = [];
     if (ai.segmentType !== 'silence' && ((ai.parts && ai.parts.length) || ai.say)) {
@@ -1388,40 +1609,62 @@ async function runHourlyCheck({ force = false } = {}) {
 function startBackgroundLoops() {
   if (!isBackgroundAllowed()) return;
 
+  // Cold-start recovery of recent weather mention cooldown from persisted messages.json
+  hydrateWeatherMentionFromMessages(state);
+
   if (!hourlyTimer) {
+    let loopTickInFlight = false;
     hourlyTimer = setInterval(() => {
-      if (isSleepStopped()) return;
+      if (loopTickInFlight) return;
+      loopTickInFlight = true;
+      (async () => {
+        if (isSleepStopped() || isPublicPausedAdmin()) return;
 
-      const now = new Date();
-      // Check 24h daily plan slot handover every 30s (lazy require avoids circular dependency)
-      try {
-        const planService = require('./plan-service');
-        const featureService = require('./feature-service');
-        if (sseClients.size && !isSleepStopped(now.getTime())) {
-          planService
-            .handoverTick({
-              now: now.getTime(),
-              sseClientsCount: sseClients.size,
-              featureActive: featureService.isFeatureActive(),
-              lastManualTuneAt,
-              nowPlaying: currentNowPlaying,
-            })
-            .catch(() => {});
-        }
-        if (state.getSongs().length > 0 && !isPublicModeIdle() && !planService.isPlanValidForToday(state.getPlan())) {
-          planService.ensureToday().catch(() => {});
-        }
-      } catch {
-        // non-fatal
-      }
+        const now = new Date();
+        const hourKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${now.getHours()}`;
+        let handoverAiredThisTick = false;
 
-      if (now.getMinutes() !== 0) return;
-      const key = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${now.getHours()}`;
-      if (lastHourlyKey === key) return;
-      if (!sseClients.size) return;
-      if (isSleepStopped(now.getTime()) || isQuietActive(state.getSettings(), now.getTime())) return;
-      lastHourlyKey = key;
-      runHourlyCheck().catch(() => {});
+        // Check 24h daily plan slot handover every 30s (lazy require avoids circular dependency)
+        try {
+          const planService = require('./plan-service');
+          const featureService = require('./feature-service');
+          if (sseClients.size && !isSleepStopped(now.getTime()) && !isPublicPausedAdmin()) {
+            const ho = await planService
+              .handoverTick({
+                now: now.getTime(),
+                sseClientsCount: sseClients.size,
+                featureActive: featureService.isFeatureActive(),
+                lastManualTuneAt,
+                nowPlaying: currentNowPlaying,
+              })
+              .catch(() => null);
+            if (ho && ho.action === 'handed_over') {
+              handoverAiredThisTick = true;
+            }
+          }
+          if (state.getSongs().length > 0 && !isPublicModeIdle() && !planService.isPlanValidForToday(state.getPlan())) {
+            planService.ensureToday().catch(() => {});
+          }
+        } catch {
+          // non-fatal
+        }
+
+        if (now.getMinutes() !== 0) return;
+        if (handoverAiredThisTick) {
+          // Slot handover already announced the new hour boundary; skip duplicate top-of-hour check
+          lastHourlyKey = hourKey;
+          return;
+        }
+        if (lastHourlyKey === hourKey) return;
+        if (!sseClients.size || isPublicPausedAdmin()) return;
+        if (isSleepStopped(now.getTime()) || isQuietActive(state.getSettings(), now.getTime())) return;
+        lastHourlyKey = hourKey;
+        runHourlyCheck().catch(() => {});
+      })()
+        .catch(() => {})
+        .finally(() => {
+          loopTickInFlight = false;
+        });
     }, 30 * 1000);
     if (typeof hourlyTimer.unref === 'function') hourlyTimer.unref();
   }
@@ -1452,6 +1695,11 @@ function stopBackgroundLoops() {
   }
 }
 
+// Attempt cold-start weather cooldown recovery from messages.json when not in test env
+if (process.env.NODE_ENV !== 'test') {
+  hydrateWeatherMentionFromMessages(state);
+}
+
 module.exports = {
   PREWARM_TTL_MS,
   WEATHER_COOLDOWN_MS,
@@ -1461,6 +1709,7 @@ module.exports = {
   emitEvent,
   getClientCount,
   isPublicModeIdle,
+  isPublicPausedAdmin,
   getLastHostId,
   setLastHostId,
   getActiveHost,
@@ -1475,11 +1724,16 @@ module.exports = {
   detectWeatherMentionInText,
   recordWeatherMention,
   shouldSuppressWeather,
+  hydrateWeatherMentionFromMessages,
   recordTopic,
   recordManualSkip,
   setQuietWindow,
+  setTimedTalkMode,
+  setTimedTalkFrequency: setTimedTalkMode,
+  getEffectiveTalkFrequency,
   isQuietActive,
   setSleepTimerState,
+  decrementSleepSongs,
   isSleepStopped,
   getShortTermContext,
   resetShortTermState,

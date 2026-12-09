@@ -177,14 +177,18 @@ function isConflictingMemory(existing, incoming) {
     }
   }
 
-  // 4. Same time/scene anchor with explicit replacement cue or music-vibe overwrite (guarding numbered items)
+  // 4. Same time/scene anchor: overwrite ONLY on explicit replacement cue ("改听/换成") OR polarity flip on overlapping subject core.
+  // Complementary preferences in the same scene (e.g. "深夜喜欢爵士" + "深夜喜欢纯钢琴" or "深夜别放金属") MUST coexist!
   const sceneOld = extractSceneAnchor(existing.text);
   const sceneNew = extractSceneAnchor(incoming.text);
   if (sceneOld && sceneOld === sceneNew && !hasDistinctNumberTag(existing.text, incoming.text)) {
     if (REPLACE_CUE_RE.test(incoming.text)) return true;
-    if (polOld !== 0 && polNew !== 0 && polOld !== polNew) return true;
-    if (polOld !== 0 && polNew !== 0 && existing.text.length <= 36 && incoming.text.length <= 36) {
-      return true;
+    const subOld = extractCoreSubject(String(existing.text || '').replace(SCENE_ANCHOR_RE, ''));
+    const subNew = extractCoreSubject(String(incoming.text || '').replace(SCENE_ANCHOR_RE, ''));
+    if (polOld !== 0 && polNew !== 0 && polOld !== polNew && subOld.length >= 2 && subNew.length >= 2) {
+      if (subOld === subNew || subOld.includes(subNew) || subNew.includes(subOld) || bigramDice(subOld, subNew) >= 0.35) {
+        return true;
+      }
     }
   }
 
@@ -279,7 +283,57 @@ function sanitizePromptLineText(text) {
     .trim();
 }
 
-function formatMemoryForPrompt(stateApi, maxChars = DEFAULT_PROMPT_MAX_CHARS) {
+const SLOT_RELEVANCE_RE = {
+  morning: /清晨|早晨|早上|起床|唤醒|通勤|上班|morning|wake/i,
+  focus: /上午|专注|工作|学习|写代码|编程|阅读|自习|focus|work|study/i,
+  afternoon: /午后|下午|午休|松弛|散步|咖啡|afternoon/i,
+  evening: /傍晚|下班|开车|夜驾|晚间|落日|跑步|运动|健身|evening|drive/i,
+  night: /深夜|午夜|凌晨|晚上|睡前|熬夜|微醺|失眠|晚安|night|bedtime|sleep/i,
+};
+
+function scoreMemoryRelevance(item, context) {
+  if (!context || typeof context !== 'object') return 0;
+  let score = 0;
+  const text = String(item?.text || '');
+  const lower = text.toLowerCase();
+
+  // Host & schedule preferences carry baseline relevance across all sessions
+  if (item.category === 'host') score += 15;
+  if (item.category === 'schedule') score += 10;
+
+  // Time-slot relevance
+  const slotId = String(context.slotId || '').trim().toLowerCase();
+  if (slotId && SLOT_RELEVANCE_RE[slotId] && SLOT_RELEVANCE_RE[slotId].test(text)) {
+    score += 40;
+  } else if (context.slotTitle && text.includes(String(context.slotTitle))) {
+    score += 35;
+  }
+
+  // Station / mood name overlap
+  const stationName = String(context.stationName || '').trim().toLowerCase();
+  if (stationName && stationName.length >= 2 && lower.includes(stationName)) {
+    score += 30;
+  }
+
+  // Explicit user call-in keyword overlap
+  const msg = String(context.message || '').trim();
+  if (msg.length >= 2) {
+    const coreItem = extractCoreSubject(text);
+    const coreMsg = extractCoreSubject(msg);
+    if (coreItem.length >= 2 && coreMsg.length >= 2) {
+      if (coreMsg.includes(coreItem) || coreItem.includes(coreMsg)) {
+        score += 45;
+      } else {
+        const dice = bigramDice(coreItem, coreMsg);
+        if (dice >= 0.25) score += Math.round(dice * 50);
+      }
+    }
+  }
+
+  return score;
+}
+
+function formatMemoryForPrompt(stateApi, maxChars = DEFAULT_PROMPT_MAX_CHARS, context = null) {
   const items = listMemory(stateApi);
   if (!items.length) return '';
 
@@ -292,15 +346,16 @@ function formatMemoryForPrompt(stateApi, maxChars = DEFAULT_PROMPT_MAX_CHARS) {
     return `${MEMORY_START_MARKER}\n${MEMORY_END_MARKER}`.slice(0, ceiling);
   }
 
-  // Prefer newest memories first when hitting budget, then render in chronological order
-  const orderedNewest = items
-    .slice()
-    .sort((a, b) => b.createdAt - a.createdAt);
+  // Rank by scene/context relevance first, with newest createdAt as tiebreaker
+  const ordered = items
+    .map((item) => ({ item, score: scoreMemoryRelevance(item, context) }))
+    .sort((a, b) => b.score - a.score || b.item.createdAt - a.item.createdAt)
+    .map((x) => x.item);
 
   const chosen = [];
   let usedLen = 0;
 
-  for (const item of orderedNewest) {
+  for (const item of ordered) {
     if (containsPromptInjection(item.text)) continue;
     const safeText = sanitizePromptLineText(item.text);
     if (!safeText) continue;
@@ -516,6 +571,7 @@ module.exports = {
   MEMORY_START_MARKER,
   MEMORY_END_MARKER,
   containsPromptInjection,
+  isConflictingMemory,
   normalizeArtistName,
   splitTrackArtists,
   addMemory,

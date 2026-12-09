@@ -254,8 +254,9 @@ async function run() {
     for (const id of allIds) {
       assert.ok(id < 200, `Study/collected song ${id} must not enter fallback distillation`);
     }
+    const smallFloor = Math.max(3, Math.floor(res.poolCount / 8));
     for (const st of personal) {
-      assert.ok(st.trackIds.length >= 7, `Small library proportional floor (>=7) violated on ${st.id}: ${st.trackIds.length}`);
+      assert.ok(st.trackIds.length >= smallFloor, `Small library floor (>=${smallFloor}) violated on ${st.id}: ${st.trackIds.length}`);
       assert.ok(stations.isValidStationName(st.name));
     }
   });
@@ -505,8 +506,8 @@ async function run() {
 
       // 4. Sequence-guarded concurrent POST /api/radio/tune-station
       const origRetune = brainMod.retuneByMood;
-      brainMod.retuneByMood = async ({ moodQuads, host }) => {
-        const isSlow = moodQuads?.bl?.quadrant === 's2';
+      brainMod.retuneByMood = async ({ station, moodQuads, host }) => {
+        const isSlow = (station?.id || moodQuads?.bl?.quadrant) === 's2';
         await new Promise((r) => setTimeout(r, isSlow ? 140 : 15));
         return {
           segmentTitle: isSlow ? '慢响应s2' : '最新s4',
@@ -569,6 +570,53 @@ async function run() {
       else process.env.CHRISFM_DISABLE_BACKGROUND = prevBgEnv;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  // T9: Word-boundary NON_MUSIC regex, tagged classical piano not pulled into s5 by "rage", energy stratification & small-library floor
+  await test('T9: Intoxicated survives NON_MUSIC filter, tagged piano ignores title "rage", s2 avoids 0.05-0.96 mix, small library uses floor n/8', async () => {
+    assert.strictEqual(stations.isNonMusicSong({ name: 'Intoxicated', artist: 'Martin Solveig' }), false, 'Intoxicated must NOT match TED');
+    assert.strictEqual(stations.isNonMusicSong({ name: 'Dedicated To You', artist: 'John Coltrane' }), false);
+    assert.strictEqual(stations.isNonMusicSong({ name: 'TED Talk Ep 1', artist: 'Speaker' }), true);
+    assert.strictEqual(stations.isNonMusicSong({ name: 'BBC News Daily', artist: 'BBC' }), true);
+
+    // Pure classical piano track with "Rage" in title MUST land in low-energy s1/s2, NEVER s5
+    const songs = [];
+    const trackTags = { version: 1, tracks: {} };
+    const playlists = [{ id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true }];
+    const pianoRageId = 99001;
+    songs.push({ id: pianoRageId, name: 'Rage Over a Lost Penny (Piano)', artist: 'Beethoven', isLiked: true, fromPlaylists: ['我喜欢的音乐'] });
+    trackTags.tracks[String(pianoRageId)] = { genres: ['古典', '钢琴'], energy: 0.16, clusterHint: 'ambient_classical' };
+
+    const archetypes = [
+      { clusterHint: 'ambient_classical', genres: ['古典', '钢琴'], energy: 0.16, artist: 'CalmPiano' },
+      { clusterHint: 'jazz_soul', genres: ['爵士'], energy: 0.36, artist: 'WarmJazz' },
+      { clusterHint: 'city_pop_retro', genres: ['城市流行'], energy: 0.56, artist: 'CityGroove' },
+      { clusterHint: 'indie_rock', genres: ['独立摇滚'], energy: 0.74, artist: 'IndieLive' },
+      { clusterHint: 'rock_punk_metal', genres: ['朋克', '摇滚'], energy: 0.91, artist: 'PunkWall' },
+    ];
+    let idCursor = 99100;
+    for (let aIdx = 0; aIdx < archetypes.length; aIdx++) {
+      const arch = archetypes[aIdx];
+      // Deliberately skewed counts for a small 40-song library (<75) so floor = max(3, floor(40/8)) = 5 allows natural sizes!
+      const countForArch = aIdx === 0 ? 5 : aIdx === 4 ? 12 : 8;
+      for (let k = 0; k < countForArch; k++) {
+        const id = idCursor++;
+        songs.push({ id, name: `${arch.artist} Track ${k}`, artist: `${arch.artist} ${k % 3}`, isLiked: true, fromPlaylists: ['我喜欢的音乐'] });
+        trackTags.tracks[String(id)] = { genres: arch.genres, energy: arch.energy, clusterHint: arch.clusterHint };
+      }
+    }
+
+    const res = await stations.distillLikedStations({ songs, playlists, trackTags, persist: false, emitEvent: null });
+    const s1 = res.stations.find((s) => s.id === 's1');
+    const s2 = res.stations.find((s) => s.id === 's2');
+    const s5 = res.stations.find((s) => s.id === 's5');
+    assert.ok(!s5.trackIds.includes(pianoRageId), 'Classical piano piece with "Rage" in title must NOT land in s5');
+    assert.ok(s1.trackIds.includes(pianoRageId) || s2.trackIds.includes(pianoRageId), 'Piano piece should land in s1/s2');
+
+    // Verify s2 does not mix extreme 0.16 and 0.91 energy tracks together
+    const s2Energies = s2.trackIds.map((id) => trackTags.tracks[String(id)]?.energy).filter(Number.isFinite);
+    const s2Spread = Math.max(...s2Energies) - Math.min(...s2Energies);
+    assert.ok(s2Spread < 0.5, `s2 energy spread should stay stratified, got ${s2Spread.toFixed(2)}`);
   });
 
   console.log(`\nAll ${passed} stations tests passed!`);

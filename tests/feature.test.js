@@ -291,14 +291,16 @@ async function run() {
             }),
           };
         }
+        const mTitle = /titles=([^&]+)/.exec(u);
+        const reqTitle = mTitle ? decodeURIComponent(mTitle[1]).trim() : 'TestArtist';
         return {
           ok: true,
           json: async () => ({
             query: {
               pages: {
                 '2': {
-                  title: 'TestArtist',
-                  extract: '这是一支成立于2014年的独立乐队，2018年发行首张专辑并广受乐迷喜爱。',
+                  title: reqTitle,
+                  extract: `${reqTitle} 是一支成立于2014年的独立乐队，2018年推出首张专辑并广受乐迷喜爱。`,
                 },
               },
             },
@@ -516,6 +518,99 @@ async function run() {
         'Chapter 2 prompt must carry Chapter 1 story beat so the host continues the same narrative arc'
       );
       await featureService.exitFeature();
+    });
+
+    // F11: artist-bio strong entity validation, dirty cache eviction, noise filter & feature-service live clock + English prompt branch
+    await test('F11: artist-bio blocks noisy/dirty bios (在->BTS, victor butzelaar->锈湖系列) & feature-service injects live clock + English narration', async () => {
+      // 1. rankTopArtists filters <2 char, numeric, DJ noise, and prefers liked/user-created music playlists
+      const ranked = artistBio.rankTopArtists(
+        [
+          { id: 1, artist: '在', isLiked: true, fromPlaylists: ['我喜欢的音乐'] },
+          { id: 2, artist: '12345', isLiked: true, fromPlaylists: ['我喜欢的音乐'] },
+          { id: 3, artist: 'DJ慢摇串烧', isLiked: true, fromPlaylists: ['我喜欢的音乐'] },
+          { id: 4, artist: 'Collected Pop Star', isLiked: false, fromPlaylists: ['路人收藏歌单'] },
+          { id: 5, artist: 'Collected Pop Star', isLiked: false, fromPlaylists: ['路人收藏歌单'] },
+          { id: 6, artist: '落日飞车', isLiked: true, fromPlaylists: ['我喜欢的音乐'] },
+        ],
+        10,
+        {
+          playlists: [
+            { id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true },
+            { id: 2, name: '路人收藏歌单', isLiked: false, isUserCreated: false },
+          ],
+        }
+      );
+      assert.deepStrictEqual(ranked, ['落日飞车'], 'rankTopArtists must filter noisy artists and non-liked collected playlists');
+
+      // 2. ZH_MUSIC_CONTEXT_RE no longer accepts bare "发行", and isEntityMatch blocks game-franchise / unrelated pages
+      assert.strictEqual(artistBio.hasMusicContext('这是一款2015年发行的解谜游戏系列。', 'zh'), false);
+      assert.strictEqual(
+        artistBio.isEntityMatch('Victor Butzelaar', '锈湖系列', '《锈湖》是由荷兰独立游戏工作室开发的解谜游戏系列，2015年推出。'),
+        false
+      );
+      assert.strictEqual(artistBio.isEntityMatch('在', '防弹少年团', '防弹少年团（BTS）是韩国男子乐队。'), false);
+
+      // 3. Dirty pre-existing entries in artist-bios.json are automatically rejected on read & omitted from listPreloadedArtists
+      const nowTs = Date.now();
+      state.setArtistBios({
+        version: 1,
+        lastPreloadDate: '',
+        dailyCount: 0,
+        artists: {
+          '在': { name: '在', title: '防弹少年团', summary: '防弹少年团是韩国男子流行乐队。', years: [2013], source: 'zhwiki', fetchedAt: nowTs },
+          'victor butzelaar': {
+            name: 'Victor Butzelaar',
+            title: '锈湖系列',
+            summary: '《锈湖》是荷兰独立游戏工作室推出的解谜游戏系列，包含游戏原声音乐专辑。',
+            years: [2015],
+            source: 'zhwiki',
+            fetchedAt: nowTs,
+          },
+          'clean band': {
+            name: 'Clean Band',
+            title: 'Clean Band',
+            summary: 'Clean Band is an indie rock band formed in 2016 releasing their debut album in 2018.',
+            years: [2016, 2018],
+            source: 'enwiki',
+            fetchedAt: nowTs,
+          },
+        },
+      });
+      assert.strictEqual(await artistBio.getArtistBio('在', { stateApi: state, allowNetwork: false }), null);
+      assert.strictEqual(await artistBio.getArtistBio('Victor Butzelaar', { stateApi: state, allowNetwork: false }), null);
+      const cleanList = artistBio.listPreloadedArtists({ stateApi: state, now: nowTs });
+      assert.deepStrictEqual(cleanList.map((e) => e.name), ['Clean Band']);
+
+      // 4. feature-service injects live studio clock AND uses English prompt branch for English hosts
+      state.updateSettings({ djLanguage: 'en', pinnedHost: 'tim', ttsEnabled: false });
+      let capturedEnPrompt = '';
+      const enRes = await featureService.startFeature(
+        { kind: 'album', id: 77701, query: 'Morning Glass' },
+        {
+          stateApi: state,
+          runBackground: false,
+          isPlayableFn: async () => true,
+          netease: {
+            getAlbum: async () => ({
+              album: { id: 77701, name: 'Morning Glass', artist: 'Clean Band', publishTime: Date.UTC(2018, 4, 1) },
+              songs: [{ id: 77711, name: 'Daylight', artist: 'Clean Band', album: 'Morning Glass', publishTime: Date.UTC(2018, 4, 1) }],
+            }),
+          },
+          callModel: async (prompt) => {
+            capturedEnPrompt = prompt;
+            return JSON.stringify({
+              segmentTitle: 'Morning Glass Opening',
+              parts: ['Recorded in 2018, Clean Band opened Morning Glass with Daylight.'],
+              say: 'Recorded in 2018, Clean Band opened Morning Glass with Daylight.',
+            });
+          },
+        }
+      );
+      assert.ok(enRes && enRes.feature);
+      assert.ok(capturedEnPrompt.includes('Live Studio Clock'), 'English feature prompt must inject live studio clock');
+      assert.ok(capturedEnPrompt.includes('Output strictly valid JSON only'), 'English host must use English feature prompt branch');
+      await featureService.exitFeature();
+      state.updateSettings({ djLanguage: 'zh', pinnedHost: '', ttsEnabled: false });
     });
   } finally {
     for (const id of modsToReset) delete require.cache[id];

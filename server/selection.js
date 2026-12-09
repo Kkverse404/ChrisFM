@@ -47,6 +47,9 @@ function isExplicitlyRequested(track, explicitText) {
 }
 
 function normalizeOutputTrack(track, { reason = '', substituted = false, isDiscovery = false, discoverySource = '' } = {}) {
+  const isSub = Boolean(substituted);
+  // Substituted tracks must NEVER inherit the original replaced track's reason (prevents mismatched reasons)
+  const resolvedReason = isSub ? String(reason || '').trim() : String(reason || track.reason || '').trim();
   const out = {
     id: track.id,
     name: track.name || '未知曲目',
@@ -58,8 +61,8 @@ function normalizeOutputTrack(track, { reason = '', substituted = false, isDisco
     durationMs: Number(track.durationMs) || 0,
     pop: Number(track.pop) || 0,
     publishTime: Number(track.publishTime) || 0,
-    reason: String(reason || track.reason || '').trim(),
-    substituted: Boolean(substituted),
+    reason: resolvedReason,
+    substituted: isSub,
     isDiscovery: Boolean(isDiscovery),
   };
   if (out.isDiscovery) {
@@ -394,7 +397,7 @@ async function resolveSelection({
       if (!allowDuplicateArtists) addArtistsToSet(usedArtists, chosen);
       resolved.push(
         normalizeOutputTrack(chosen, {
-          reason: item?.reason || '',
+          reason: substituted ? '' : item?.reason || '',
           substituted,
           isDiscovery: isDisc,
           discoverySource: isDisc ? chosen.discoverySource || hit?.discoverySource || 'similar' : '',
@@ -477,7 +480,7 @@ async function resolveSelection({
       }
       usedIds.add(String(discSub.id));
       resolved[i] = normalizeOutputTrack(discSub, {
-        reason: resolved[i].reason || '',
+        reason: '',
         substituted: true,
         isDiscovery: true,
         discoverySource: discSub.discoverySource || 'similar',

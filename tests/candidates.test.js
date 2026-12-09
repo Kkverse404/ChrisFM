@@ -185,6 +185,37 @@ async function run() {
     assert.ok(freshSet.discovery.every((e) => e.track.id >= 9100));
   });
 
+  await test('C6: keeps Intoxicated, obeys suppressWeather, and omits duplicate ## 当前频点 header by default', () => {
+    const songs = [
+      { id: 1, name: 'Intoxicated', artist: 'Martin Solveig', pop: 90, isLiked: true },
+      { id: 2, name: 'TED Talk English', artist: 'TED', pop: 50, isLiked: true },
+    ];
+    const setDefault = candidates.buildCandidateSet({
+      songs,
+      activeStationId: 'now',
+      weather: { radioBrief: '窗外下着小雨' },
+      suppressWeather: true,
+      discoveryMode: 'library_only',
+      rng: makeRng(3),
+    });
+    assert.strictEqual(setDefault.library.length, 1);
+    assert.strictEqual(setDefault.library[0].track.name, 'Intoxicated');
+    assert.ok(!setDefault.text.includes('## 当前频点'), 'Default candidate text should not duplicate ## 当前频点 header');
+    assert.ok(!setDefault.text.includes('窗外下着小雨'), 'suppressWeather must suppress weather text');
+
+    const setWithHeader = candidates.buildCandidateSet({
+      songs,
+      activeStationId: 'now',
+      weather: { radioBrief: '窗外下着小雨' },
+      suppressWeather: true,
+      includeStationHeader: true,
+      discoveryMode: 'library_only',
+      rng: makeRng(3),
+    });
+    assert.ok(setWithHeader.text.includes('## 当前频点'));
+    assert.ok(!setWithHeader.text.includes('窗外下着小雨'), 'includeStationHeader must still honor suppressWeather');
+  });
+
   console.log(`\nAll ${passed} candidates tests passed!`);
 }
 

@@ -249,6 +249,38 @@ async function run() {
     assert.strictEqual(picked.id, unplayedSong.id, 'Substitute must pick unplayed track over recently played track');
   });
 
+  await test('S8: substituted tracks clear replaced track reason to prevent mismatched narration', async () => {
+    const songs = [
+      { id: 1, name: 'Soft Bedroom Ambient', artist: 'Calm Artist', pop: 80 },
+      { id: 2, name: 'Hard Rap Anthem', artist: 'Rap Artist', pop: 90 },
+      { id: 3, name: 'Mid Track', artist: 'Mid Artist', pop: 75 },
+    ];
+    const discPool = [
+      { id: 8801, name: 'Fresh Discovery Song', artist: 'New Indie', isDiscovery: true, discoverySource: 'similar' },
+    ];
+    const res = await selection.resolveSelection({
+      rawTracks: [
+        { id: 1, name: 'Soft Bedroom Ambient', artist: 'Calm Artist', reason: '卧室舒缓纯音乐' },
+        { id: 3, name: 'Mid Track', artist: 'Mid Artist', reason: '午后轻柔推进' },
+      ],
+      songs,
+      discoveryPool: discPool,
+      discoveryMode: 'balanced',
+      targetCount: 2,
+      // Track 1 is unplayable -> substituted by Track 2; Track 3 swapped for discovery quota
+      isPlayableFn: async (t) => Number(t.id) !== 1,
+      preload: false,
+    });
+    assert.strictEqual(res.tracks.length, 2);
+    const subFirst = res.tracks[0];
+    assert.strictEqual(subFirst.substituted, true);
+    assert.strictEqual(subFirst.reason, '', 'Substituted library track must NOT inherit original track reason');
+    const subDisc = res.tracks[1];
+    assert.strictEqual(subDisc.isDiscovery, true);
+    assert.strictEqual(subDisc.substituted, true);
+    assert.strictEqual(subDisc.reason, '', 'Discovery quota substitute must NOT inherit replaced track reason');
+  });
+
   console.log(`\nAll ${passed} selection tests passed!`);
 }
 

@@ -18,14 +18,16 @@ const selection = require('./selection');
 const artistBio = require('./artist-bio');
 const radioEngine = require('./radio-engine');
 const memory = require('./memory');
+const stationsMod = require('./stations');
 
 const PLAN_VERSION = 2;
 const MANUAL_COURTESY_MS = 20 * 60 * 1000;
 
 const PLACEHOLDER_TEXT_RE =
-  /^(一句话选曲理由|简短理由|一句氛围描述|真实的氛围描述|真实具体的选曲理由|本档专属栏目名|歌名|歌手|一句话推荐理由|氛围描述|TBD|placeholder)$/i;
+  /^(一句话选曲理由|简短理由|一句氛围描述|真实的氛围描述|真实具体的选曲理由|本档专属栏目名|歌名|歌手|一句话推荐理由|氛围描述|TBD|placeholder|Evocative Slot Show Title|Real atmospheric description|Concrete one-line curation note)$/i;
 
 let ensureInFlight = null;
+let ensureInFlightTone = null;
 let lastSeenSlotId = '';
 let pendingHandoverSlotId = '';
 
@@ -56,7 +58,7 @@ function extractRoutineExcerpt(routines, slotDef) {
   return matched.length ? matched.join('\n') : String(routines || '').slice(0, 600);
 }
 
-async function verifySpecialProposal(rawSpecial, neteaseApi = netease) {
+async function verifySpecialProposal(rawSpecial, neteaseApi = netease, { isEn = false } = {}) {
   if (!rawSpecial || typeof rawSpecial !== 'object') return null;
   const kind = String(rawSpecial.kind || 'artist').trim().toLowerCase() === 'album' ? 'album' : 'artist';
   const name = brain.cleanSpokenText(rawSpecial.name || '').trim();
@@ -75,7 +77,11 @@ async function verifySpecialProposal(rawSpecial, neteaseApi = netease) {
         name: hit.name || name,
         artist: hit.artist || rawSpecial.artist || '',
         year: year && year >= 1900 ? year : undefined,
-        pitch: isPlaceholderText(pitch) ? `今晚特别企划：《${hit.name || name}》整张精听` : pitch,
+        pitch: isPlaceholderText(pitch)
+          ? isEn
+            ? `Tonight's special: full album listening session for "${hit.name || name}".`
+            : `今晚特别企划：《${hit.name || name}》整张精听`
+          : pitch,
       };
     }
     if (typeof neteaseApi.searchArtists === 'function') {
@@ -86,7 +92,11 @@ async function verifySpecialProposal(rawSpecial, neteaseApi = netease) {
         kind: 'artist',
         id: hit.id,
         name: hit.name || name,
-        pitch: isPlaceholderText(pitch) ? `今晚特别企划：走进 ${hit.name || name} 的声音脉络` : pitch,
+        pitch: isPlaceholderText(pitch)
+          ? isEn
+            ? `Tonight's special: stepping inside the sonic world of ${hit.name || name}.`
+            : `今晚特别企划：走进 ${hit.name || name} 的声音脉络`
+          : pitch,
       };
     }
   } catch {
@@ -95,11 +105,14 @@ async function verifySpecialProposal(rawSpecial, neteaseApi = netease) {
   return null;
 }
 
-function sanitizeSlotOutput(raw, slotDef, resolvedTracks) {
-  const title = isPlaceholderText(raw?.title) ? slotDef.title : String(raw.title).trim();
+function sanitizeSlotOutput(raw, slotDef, resolvedTracks, { isEn = false } = {}) {
+  const fallbackTitle = isEn ? slotDef.titleEn || slotDef.title : slotDef.title;
+  const title = isPlaceholderText(raw?.title) ? fallbackTitle : String(raw.title).trim();
   const vibe = isPlaceholderText(raw?.vibe) ? slotDef.defaultVibe : String(raw.vibe).trim();
   const openingSay = isPlaceholderText(raw?.openingSay)
-    ? `这里是 ChrisFM ${slotDef.title}时段，顺着此刻的空气，先听这一组歌。`
+    ? isEn
+      ? `You're tuned to ChrisFM for ${slotDef.titleEn || slotDef.title} — easing into this set now.`
+      : `这里是 ChrisFM ${slotDef.title}时段，顺着此刻的空气，先听这一组歌。`
     : String(raw.openingSay).trim();
   const tracks = (resolvedTracks || []).map((t) => ({
     ...t,
@@ -113,8 +126,12 @@ async function buildSingleSlot({
   host,
   weather,
   dayTone = '',
+  date = new Date(),
   excludeIds = [],
   songs = [],
+  playlists = null,
+  trackTags = null,
+  stationsData = null,
   plays = [],
   playStats = {},
   settings = {},
@@ -127,9 +144,29 @@ async function buildSingleSlot({
   const isPlayableFn = deps.isPlayableFn;
   const rng = deps.rng || Math.random;
   const blocklist = deps.blocklist || memory.getBlocklist(stateApi);
+  const isEn = host?.language === 'en';
+
+  const resolvedPlaylists = Array.isArray(playlists)
+    ? playlists
+    : typeof stateApi.getPlaylists === 'function'
+      ? stateApi.getPlaylists()
+      : [];
+  const resolvedTrackTags =
+    trackTags !== null && trackTags !== undefined
+      ? trackTags
+      : typeof stateApi.getTrackTags === 'function'
+        ? stateApi.getTrackTags()
+        : null;
+  const resolvedStations =
+    stationsData ||
+    (typeof stationsMod.getEffectiveStations === 'function'
+      ? stationsMod.getEffectiveStations({ stateApi })
+      : null);
 
   const unblockedSongs = memory.filterBlockedTracks(songs, blocklist);
   const unblockedDiscovery = memory.filterBlockedTracks(discoveryPool, blocklist);
+  const slotTimeContext =
+    typeof brain.buildTimeContextForSlot === 'function' ? brain.buildTimeContextForSlot(slotDef, date) : null;
 
   const rotationCtx = rotation.buildRotationContext({
     plays,
@@ -139,7 +176,13 @@ async function buildSingleSlot({
   });
   const candidateSet = candidates.buildCandidateSet({
     songs: unblockedSongs,
-    mood: null,
+    activeStationId: 'now',
+    stations: resolvedStations,
+    playlists: resolvedPlaylists,
+    plays,
+    trackTags: resolvedTrackTags,
+    timeContext: slotTimeContext,
+    weather,
     rotationCtx,
     discoveryPool: unblockedDiscovery,
     discoveryMode: settings.discoveryMode || 'balanced',
@@ -150,7 +193,7 @@ async function buildSingleSlot({
   const specialCandidates =
     slotDef.id === 'evening'
       ? artistBio
-          .rankTopArtists(unblockedSongs, 30)
+          .rankTopArtists(unblockedSongs, 30, { playlists: resolvedPlaylists })
           .filter((ar) => !memory.isTrackBlocked({ artist: ar }, blocklist))
       : [];
   const raw = await brain.generatePlanSlot({
@@ -162,6 +205,7 @@ async function buildSingleSlot({
     moodRules: stateApi.getMoodRules(),
     settings,
     dayTone,
+    date,
     candidateText: candidateSet.text,
     specialCandidates,
     callModel,
@@ -183,8 +227,8 @@ async function buildSingleSlot({
   });
 
   const filteredTracks = memory.filterBlockedTracks(sel.tracks || [], blocklist);
-  const cleaned = sanitizeSlotOutput(raw, slotDef, filteredTracks);
-  let special = slotDef.id === 'evening' ? await verifySpecialProposal(raw.special, neteaseApi) : null;
+  const cleaned = sanitizeSlotOutput(raw, slotDef, filteredTracks, { isEn });
+  let special = slotDef.id === 'evening' ? await verifySpecialProposal(raw.special, neteaseApi, { isEn }) : null;
   if (special) {
     const specialArtist = special.kind === 'artist' ? special.name : special.artist || '';
     if (specialArtist && memory.isTrackBlocked({ artist: specialArtist }, blocklist)) {
@@ -209,11 +253,15 @@ async function buildSingleSlot({
   };
 }
 
-async function generateDay({ dayTone = '', date = new Date() } = {}, deps = {}) {
+async function generateDayInternal({ dayTone = '', date = new Date() } = {}, deps = {}) {
   const stateApi = deps.stateApi || state;
   const neteaseApi = deps.netease || netease;
   const settings = stateApi.getSettings();
   const songs = stateApi.getSongs();
+  const playlists = typeof stateApi.getPlaylists === 'function' ? stateApi.getPlaylists() : [];
+  const trackTags = typeof stateApi.getTrackTags === 'function' ? stateApi.getTrackTags() : null;
+  const stationsData =
+    typeof stationsMod.getEffectiveStations === 'function' ? stationsMod.getEffectiveStations({ stateApi }) : null;
   const plays = stateApi.getPlays();
   const playStats = stateApi.getPlayStats();
   const weather = deps.weather !== undefined ? deps.weather : await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
@@ -225,7 +273,9 @@ async function generateDay({ dayTone = '', date = new Date() } = {}, deps = {}) 
   if (settings.discoveryMode !== 'library_only' && deps.discoveryPool === undefined) {
     try {
       const disc = await discovery.getDiscoveryPool({
-        moodKey: 'center',
+        stationId: 'now',
+        stations: stationsData,
+        playlists,
         songs,
         plays,
         api: neteaseApi,
@@ -263,7 +313,7 @@ async function generateDay({ dayTone = '', date = new Date() } = {}, deps = {}) 
       start: def.start,
       end: def.end,
       baseTitle: def.title,
-      title: def.title,
+      title: slotHosts[idx]?.language === 'en' ? def.titleEn || def.title : def.title,
       vibe: def.defaultVibe,
       hostId: slotHosts[idx].id,
       hostName: slotHosts[idx].name,
@@ -288,8 +338,12 @@ async function generateDay({ dayTone = '', date = new Date() } = {}, deps = {}) 
       host: slotHost,
       weather,
       dayTone: tone,
+      date,
       excludeIds: usedAcrossSlots,
       songs,
+      playlists,
+      trackTags,
+      stationsData,
       plays,
       playStats,
       settings,
@@ -325,6 +379,34 @@ async function generateDay({ dayTone = '', date = new Date() } = {}, deps = {}) 
   return plan;
 }
 
+async function generateDay({ dayTone = '', date = new Date() } = {}, deps = {}) {
+  const tone = String(dayTone || '').trim();
+  // Coalesce concurrent plan generation through ensureInFlight to prevent concurrent state overwrites
+  if (ensureInFlight) {
+    if (!tone || tone === ensureInFlightTone) {
+      return ensureInFlight;
+    }
+    // Different explicit dayTone requested while generation is running: wait for in-flight to settle cleanly first
+    try {
+      await ensureInFlight;
+    } catch {
+      // proceed with fresh run
+    }
+  }
+
+  ensureInFlightTone = tone;
+  ensureInFlight = (async () => {
+    try {
+      return await generateDayInternal({ dayTone: tone, date }, deps);
+    } finally {
+      ensureInFlight = null;
+      ensureInFlightTone = null;
+    }
+  })();
+
+  return ensureInFlight;
+}
+
 async function ensureToday({ date = new Date(), dayTone = '' } = {}, deps = {}) {
   const stateApi = deps.stateApi || state;
   const todayStr = localDateStr(date);
@@ -337,15 +419,7 @@ async function ensureToday({ date = new Date(), dayTone = '' } = {}, deps = {}) 
     return ensureInFlight;
   }
 
-  ensureInFlight = (async () => {
-    try {
-      return await generateDay({ dayTone, date }, deps);
-    } finally {
-      ensureInFlight = null;
-    }
-  })();
-
-  return ensureInFlight;
+  return generateDay({ dayTone, date }, deps);
 }
 
 async function rerollSlot(slotId, deps = {}) {
@@ -433,7 +507,32 @@ async function listenSlot(slotId, { queueIds = [] } = {}, deps = {}) {
   const plays = stateApi.getPlays();
   const playStats = stateApi.getPlayStats();
   const slotTracks = memory.filterBlockedTracks(slot.tracks || [], blocklist);
-  const discPool = memory.filterBlockedTracks(Array.isArray(deps.discoveryPool) ? deps.discoveryPool : [], blocklist);
+  let rawDiscPool = Array.isArray(deps.discoveryPool) ? deps.discoveryPool : [];
+  if (
+    deps.discoveryPool === undefined &&
+    (settings.discoveryMode || 'balanced') !== 'library_only' &&
+    typeof stateApi.getCookie === 'function' &&
+    stateApi.getCookie()
+  ) {
+    try {
+      const playlists = typeof stateApi.getPlaylists === 'function' ? stateApi.getPlaylists() : [];
+      const stationsData =
+        typeof stationsMod.getEffectiveStations === 'function' ? stationsMod.getEffectiveStations({ stateApi }) : null;
+      const disc = await discovery.getDiscoveryPool({
+        stationId: 'now',
+        stations: stationsData,
+        playlists,
+        songs,
+        plays,
+        api: deps.netease || netease,
+        stateApi,
+      });
+      rawDiscPool = disc?.tracks || [];
+    } catch {
+      rawDiscPool = [];
+    }
+  }
+  const discPool = memory.filterBlockedTracks(rawDiscPool, blocklist);
 
   const rotationCtx = rotation.buildRotationContext({
     plays,
@@ -512,6 +611,7 @@ function resetHandoverState() {
   lastSeenSlotId = '';
   pendingHandoverSlotId = '';
   ensureInFlight = null;
+  ensureInFlightTone = null;
 }
 
 async function handoverTick(

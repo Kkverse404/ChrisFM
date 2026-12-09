@@ -408,7 +408,9 @@ async function run() {
     assert.strictEqual(res.results['2000'].clusterHint, 'indie_rock');
     assert.strictEqual(res.results['2000'].energy, 0.74);
     assert.strictEqual(res.results['2000'].lyricHint, '在雨夜里奔跑');
-    assert.strictEqual(res.results['2035'].taggedBy, 'fallback');
+    assert.strictEqual(res.results['2035'].taggedBy, 'review_failed');
+    assert.strictEqual(res.results['2035'].reviewRetryable, true);
+    assert.strictEqual(res.retryableIds.length, 35);
   });
 
   await test('startBackgroundEnrichment: liked-only default excludes non-liked tracks (preserving existing tags), clear Tier 1 skips artist_desc, and lyrics sample only when wiki+bio blank', async () => {
@@ -792,6 +794,69 @@ async function run() {
       assert.strictEqual(statusSnap.status, 'done');
       assert.strictEqual(statusSnap.done, 35);
       assert.strictEqual(statusSnap.percent, 100);
+    });
+  });
+
+  await test('startBackgroundEnrichment: backfills missing artistIds via getSongDetail for artistBrief & retries failed LLM batches', async () => {
+    const enrich = require(path.join(ROOT, 'server', 'enrich.js'));
+
+    await withIsolatedState(async (st) => {
+      st.setPlaylists([{ id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true }]);
+      // Songs intentionally lack artistIds!
+      st.setSongs([
+        { id: 8001, name: 'Mystery Indie', artist: 'Hidden Band', pop: 30, fromPlaylists: ['我喜欢的音乐'] },
+      ]);
+
+      let detailCalls = 0;
+      let artistDescCalls = 0;
+      let llmAttempt = 0;
+
+      const neteaseMock = {
+        getSongDetail: async (ids) => {
+          detailCalls += 1;
+          return ids.map((id) => ({ id, artistIds: [777], albumId: 888 }));
+        },
+        getSongWikiSummary: async () => ({ genres: [], bpm: null, tags: [], language: '英语', similarSongs: [] }),
+        getArtistDesc: async (aid) => {
+          artistDescCalls += 1;
+          return { briefDesc: `Artist #${aid} shoegaze dream band.` };
+        },
+        getLyricSnippet: async () => '',
+      };
+
+      // Run 1: LLM batch fails -> marks review_failed (retryable), NOT permanently done!
+      const run1 = await enrich.startBackgroundEnrichment({
+        stateApi: st,
+        neteaseApi: neteaseMock,
+        delayRangeMs: [0, 0],
+        sleepFn: async () => {},
+        emitEvent: () => {},
+        callModel: async () => {
+          llmAttempt += 1;
+          throw new Error('transient LLM outage');
+        },
+      });
+      assert.strictEqual(detailCalls, 1, 'Missing artistIds must be backfilled via getSongDetail');
+      assert.strictEqual(artistDescCalls, 1, 'Backfilled artistIds must activate artistBrief fetch');
+      assert.strictEqual(st.getTrackTags().tracks['8001'].taggedBy, 'review_failed');
+      assert.strictEqual(st.getTrackTags().tracks['8001'].artistBrief, 'Artist #777 shoegaze dream band.');
+      assert.strictEqual(run1.done, 0, 'Failed LLM batch must not count as finalized done');
+
+      // Run 2: automatically retries the review_failed track and succeeds with tolerant JSON!
+      const run2 = await enrich.startBackgroundEnrichment({
+        stateApi: st,
+        neteaseApi: neteaseMock,
+        delayRangeMs: [0, 0],
+        sleepFn: async () => {},
+        emitEvent: () => {},
+        callModel: async () => {
+          llmAttempt += 1;
+          return '{"tracks":{"8001":{"genres":["自赏",],"sceneTags":["深夜"],"language":"en","energy":0.42,"clusterHint":"rnb_chill",}}}';
+        },
+      });
+      assert.strictEqual(llmAttempt, 2, 'Next enrichment run must automatically retry review_failed track');
+      assert.strictEqual(st.getTrackTags().tracks['8001'].taggedBy, 'llm');
+      assert.strictEqual(run2.done, 1);
     });
   });
 

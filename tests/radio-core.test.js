@@ -527,19 +527,45 @@ async function runTests() {
       }).then((r) => r.json());
       assert.deepStrictEqual(chatCtrl.control, { action: 'next' });
 
-      // 9. Live POST /api/location & GET /api/weather integration with server/weather.js
-      const locRes = await fetch(`${base}/api/location`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ city: '上海' }),
-      }).then((r) => r.json());
-      assert.ok(locRes.location && Number.isFinite(locRes.location.lat));
-      assert.ok(locRes.weather && locRes.weather.radioBrief && locRes.weather.fxKind);
-      assert.strictEqual(locRes.settings.city, locRes.location.city);
+      // 9. POST /api/location & GET /api/weather integration (mocked offline so tests never hang on external API)
+      const weatherMod = require('../server/weather');
+      const origGeocode = weatherMod.geocodeCity;
+      const origGetWeather = weatherMod.getWeather;
+      weatherMod.geocodeCity = async (city) => ({
+        city: city || '上海',
+        lat: 31.2304,
+        lon: 121.4737,
+        displayName: '上海',
+      });
+      weatherMod.getWeather = async () => ({
+        city: '上海',
+        lat: 31.2304,
+        lon: 121.4737,
+        skycon: 'CLOUDY',
+        skyconLabel: '多云',
+        temperature: 18,
+        fxKind: 'cloudy',
+        radioBrief: '上海此刻微凉多云',
+        fetchedAt: Date.now(),
+      });
+      let locRes;
+      try {
+        locRes = await fetch(`${base}/api/location`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ city: '上海' }),
+        }).then((r) => r.json());
+        assert.ok(locRes.location && Number.isFinite(locRes.location.lat));
+        assert.ok(locRes.weather && locRes.weather.radioBrief && locRes.weather.fxKind);
+        assert.strictEqual(locRes.settings.city, locRes.location.city);
 
-      const weatherRes = await fetch(`${base}/api/weather`).then((r) => r.json());
-      assert.strictEqual(weatherRes.configured, true);
-      assert.ok(weatherRes.weather && weatherRes.weather.radioBrief);
+        const weatherRes = await fetch(`${base}/api/weather`).then((r) => r.json());
+        assert.strictEqual(weatherRes.configured, true);
+        assert.ok(weatherRes.weather && weatherRes.weather.radioBrief);
+      } finally {
+        weatherMod.geocodeCity = origGeocode;
+        weatherMod.getWeather = origGetWeather;
+      }
 
       // 10. Pre-warm fast-path on POST /api/radio/start (< 200ms)
       const brainMod = require('../server/brain');
@@ -928,6 +954,227 @@ async function runTests() {
     });
     const quietArtists = quietSet.library.map((c) => c.track.artist);
     assert.ok(quietArtists.includes('Piano Solo A') && quietArtists.includes('Ambient Trio B'));
+  });
+
+  await test('brain hardening: tolerant extractJson, stripAnchorSection, budgeted prompt, generateRefill lean prompt, deterministic silence, forceSpeak & callAgy semaphore', async () => {
+    const EventEmitter = require('events');
+    const brain = require('../server/brain');
+    const radioEngine = require('../server/radio-engine');
+
+    // 1. Tolerant extractJson repairs raw unescaped newlines inside strings & trailing commas
+    const messyJson = '```json\n{"segmentTitle": "夜色",\n"say": "第一行\n第二行",\n"parts": ["一句",],\n}\n```';
+    const parsed = brain.extractJson(messyJson);
+    assert.strictEqual(parsed.segmentTitle, '夜色');
+    assert.ok(parsed.say.includes('第一行') && parsed.say.includes('第二行'));
+    assert.deepStrictEqual(parsed.parts, ['一句']);
+
+    // 2. stripAnchorSection matches both old & new anchor headings and preserves trailing 主播播报语气法则
+    const tasteDoc = [
+      '# 音乐品味档案',
+      '## 核心标签',
+      '独立摇滚, 爵士',
+      '## 代表艺人坐标与锚点曲目',
+      '- 某乐队 - 锚点歌',
+      '## 主播播报语气法则',
+      '保持克制温暖，深夜降低语速。',
+    ].join('\n');
+    const stripped = brain.stripAnchorSection(tasteDoc);
+    assert.ok(!stripped.includes('锚点歌'), 'Anchor section must be stripped');
+    assert.ok(stripped.includes('主播播报语气法则') && stripped.includes('深夜降低语速'), 'Tail voice rules must be preserved');
+
+    // 3. Budgeted prompt assembler NEVER chops pinned tail instructions / JSON schema when context exceeds 28KB
+    const hugeCandidates = Array.from({ length: 600 }, (_, i) => `L${i} | Track Title ${i} - Artist ${i} | 独立摇滚`).join('\n');
+    const tailSchema = '## 本次任务：必须保留\n{"tracks":[]}';
+    const assembled = brain.assembleBudgetedPrompt({
+      sections: [
+        { key: 'head', text: '## Host\n林晚', pinned: true },
+        { key: 'candidates', text: hugeCandidates, pinned: false, trimOrder: 10, minChars: 200, mode: 'candidates' },
+        { key: 'task', text: tailSchema, pinned: true },
+      ],
+      maxChars: 3000,
+    });
+    assert.ok(assembled.length <= 3000, `Assembled prompt must respect budget, got ${assembled.length}`);
+    assert.ok(assembled.endsWith(tailSchema), 'Pinned task instruction and JSON schema at tail must NEVER be truncated');
+
+    // 4. generateRefill omits full prompts/dj-persona.md
+    let refillPrompt = '';
+    await brain.generateRefill({
+      songs: [{ id: 1, name: 'A', artist: 'B' }],
+      callModel: async (p) => {
+        refillPrompt = p;
+        return JSON.stringify({ vibeNote: 'ok', tracks: [] });
+      },
+    });
+    assert.ok(!refillPrompt.includes('The Five-Part Story Arc'), 'Pure selection generateRefill must not inject full dj-persona.md');
+
+    // 5. Deterministic silence skips LLM after 3 consecutive spoken breaks in normal mode (and after 1 in less mode)
+    let llmCalls = 0;
+    const silentNormal = await brain.generateBridge({
+      prevTrack: { id: 1, name: 'A', artist: 'X' },
+      nextTrack: { id: 2, name: 'B', artist: 'Y' },
+      host: 'linwan',
+      pacing: { consecutiveSpokenTracks: 3, consecutiveSilentTracks: 0 },
+      settings: { talkFrequency: 'normal' },
+      callModel: async () => {
+        llmCalls += 1;
+        return '{}';
+      },
+    });
+    assert.strictEqual(silentNormal.segmentType, 'silence');
+    assert.strictEqual(llmCalls, 0, 'Deterministic silence must skip LLM call');
+
+    // Feature continuity sets forceSpeak: true so it ALWAYS speaks even after 3 spoken tracks
+    let featurePrompt = '';
+    const featBridge = await brain.generateBridge({
+      prevTrack: { id: 1, name: 'A', artist: 'X' },
+      nextTrack: { id: 2, name: 'B', artist: 'Y' },
+      host: 'linwan',
+      pacing: { consecutiveSpokenTracks: 3, consecutiveSilentTracks: 0 },
+      featureContext: { bandName: 'Test Band', chapterIndex: 1, totalTracks: 3, previousBeats: ['early days'] },
+      callModel: async (p) => {
+        featurePrompt = p;
+        return JSON.stringify({ segmentType: 'silence', parts: [], say: '' });
+      },
+    });
+    assert.notStrictEqual(featBridge.segmentType, 'silence', 'featureContext must forceSpeak: true');
+    assert.ok(featurePrompt.includes('严禁返回 "silence"'));
+
+    // 6. chatWithDJ renders skipped vs executed actionResults truthfully & obeys allowActions: false
+    let actionPrompt = '';
+    const chatRes = await brain.chatWithDJ({
+      message: '帮我拉黑这首歌',
+      host: 'hean',
+      allowActions: true,
+      actionResults: [
+        { type: 'ban_track', name: 'Bad Song', status: 'skipped', reason: '未匹配到可拉黑曲目' },
+      ],
+      callModel: async (p) => {
+        actionPrompt = p;
+        return JSON.stringify({ segmentTitle: '说明', segmentType: 'quick_touch', parts: ['没找到这首歌。'], say: '没找到这首歌。', action: 'chat', tracks: [] });
+      },
+    });
+    assert.ok(actionPrompt.includes('未能执行') && actionPrompt.includes('未匹配到可拉黑曲目'));
+    assert.strictEqual(chatRes.action, 'chat');
+
+    // 7. callAgy concurrency semaphore (max 2) + interactive priority + 1 retry + 2MB output cap
+    const order = [];
+    let running = 0;
+    let peak = 0;
+    const makeFakeSpawn = (behavior) => (_cmd, _args) => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.killed = false;
+      child.pid = 99999;
+      child.kill = () => {
+        child.killed = true;
+      };
+      behavior(child);
+      return child;
+    };
+
+    const prevMax = brain.getAgyConcurrencyState().max;
+    brain.setAgyMaxConcurrency(2);
+    try {
+      const tasks = ['bg1', 'bg2', 'bg3', 'interactive1'].map((tag) =>
+        brain.callAgy(tag, {
+          priority: tag === 'interactive1' ? 'interactive' : 'background',
+          retries: 0,
+          spawnFn: makeFakeSpawn((child) => {
+            running += 1;
+            peak = Math.max(peak, running);
+            order.push(tag);
+            setTimeout(() => {
+              running -= 1;
+              child.stdout.emit('data', Buffer.from(JSON.stringify({ response: tag })));
+              child.emit('close', 0);
+            }, 30);
+          }),
+        })
+      );
+      await Promise.all(tasks);
+      assert.ok(peak <= 2, `callAgy concurrency must not exceed 2, saw ${peak}`);
+      assert.strictEqual(order[2], 'interactive1', 'Interactive callAgy request must preempt queued background task');
+
+      // 2MB output cap rejects immediately
+      let capFailed = false;
+      try {
+        await brain.callAgy('big', {
+          retries: 0,
+          maxOutputBytes: 128,
+          killEscalationMs: 10,
+          spawnFn: makeFakeSpawn((child) => {
+            setImmediate(() => {
+              child.stdout.emit('data', Buffer.alloc(256, 'a'));
+            });
+          }),
+        });
+      } catch (err) {
+        capFailed = /2MB/.test(err.message);
+      }
+      assert.strictEqual(capFailed, true, 'callAgy must abort when output exceeds byte limit');
+    } finally {
+      brain.setAgyMaxConcurrency(prevMax);
+    }
+
+    // 8. radio-engine: addSseClient first-write error returns { ok: false, cleanup }, timed 'less' != silent, expanded weather regex + cold-start hydration, AbortSignal on weather timeout
+    const badRes = new EventEmitter();
+    badRes.setHeader = () => {};
+    badRes.flushHeaders = () => {};
+    badRes.write = () => {
+      throw new Error('EPIPE');
+    };
+    let closedCalled = false;
+    const failedSse = radioEngine.addSseClient(badRes, {
+      onClose: () => {
+        closedCalled = true;
+      },
+    });
+    assert.strictEqual(failedSse.ok, false);
+    assert.strictEqual(typeof failedSse.cleanup, 'function');
+    assert.strictEqual(closedCalled, false, 'Failed initial SSE write must not register client or fire onClose');
+
+    radioEngine.resetShortTermState();
+    const lessRes = radioEngine.setTimedTalkMode('less', 60);
+    assert.strictEqual(lessRes.mode, 'less');
+    assert.strictEqual(radioEngine.isQuietActive({ talkFrequency: 'normal' }), false, 'Timed less mode must NOT silence the host');
+    assert.strictEqual(radioEngine.getEffectiveTalkFrequency({ talkFrequency: 'normal' }), 'less');
+    radioEngine.setTimedTalkMode('normal', 0);
+
+    assert.strictEqual(radioEngine.detectWeatherMentionInText('午夜的雨轻轻敲在玻璃上'), true);
+    assert.strictEqual(radioEngine.detectWeatherMentionInText('空气有点微凉又潮湿'), true);
+    assert.strictEqual(radioEngine.detectWeatherMentionInText('冬阴天的冷雾散得很慢'), true);
+
+    radioEngine.resetShortTermState();
+    const nowTs = Date.now();
+    radioEngine.hydrateWeatherMentionFromMessages(
+      {
+        getMessages: () => [
+          { role: 'dj', say: '傍晚日落前的光线刚好。', createdAt: nowTs - 10 * 60 * 1000 },
+        ],
+      },
+      nowTs
+    );
+    assert.strictEqual(radioEngine.shouldSuppressWeather(null, nowTs), true, 'Cold-start must hydrate weather cooldown from messages.json');
+    radioEngine.resetShortTermState();
+
+    // AbortController cancels weather fetch on timeout
+    const weatherMod = require('../server/weather');
+    const origGetWeather = weatherMod.getWeather;
+    let signalAborted = false;
+    weatherMod.getWeather = ({ signal }) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          signalAborted = true;
+          reject(new Error('aborted'));
+        });
+      });
+    try {
+      await radioEngine.fetchWeatherSafe({ city: '杭州' }, { forceRefresh: true, timeoutMs: 40 });
+      assert.strictEqual(signalAborted, true, 'fetchWeatherSafe timeout must abort AbortSignal');
+    } finally {
+      weatherMod.getWeather = origGetWeather;
+    }
   });
 
   console.log(`\nAll ${passed} radio-core tests passed!`);

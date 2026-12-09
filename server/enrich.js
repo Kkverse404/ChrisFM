@@ -448,6 +448,14 @@ function classifyTrackRule(track, wiki = null, artistBrief = '', options = {}) {
 }
 
 function extractJsonFlexible(text) {
+  try {
+    const brain = require('./brain');
+    if (brain && typeof brain.extractJson === 'function') {
+      return brain.extractJson(text, { allowArray: true });
+    }
+  } catch {
+    // fall through to local parser
+  }
   const raw = String(text || '').trim();
   const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : raw;
@@ -561,12 +569,13 @@ async function reviewAmbiguousBatch(items = [], deps = {}) {
   const list = Array.isArray(items) ? items : [];
   const results = {};
   const errors = [];
+  const retryableIds = [];
   let llmCalls = 0;
   let reviewedCount = 0;
   let fallbackCount = 0;
 
   if (!list.length) {
-    return { results, llmCalls, reviewedCount, fallbackCount, errors };
+    return { results, retryableIds, llmCalls, reviewedCount, fallbackCount, errors };
   }
 
   const batchSize = Math.max(1, Math.floor(Number(deps.batchSize) || LLM_BATCH_SIZE));
@@ -586,13 +595,24 @@ async function reviewAmbiguousBatch(items = [], deps = {}) {
     const chunk = normalized.slice(i, i + batchSize);
     const prompt = buildBatchReviewPrompt(chunk);
     let modelMap = new Map();
+    let batchFailed = false;
 
     try {
       llmCalls++;
-      const raw = await callModel(prompt, { effort, timeoutMs, batchIndex: Math.floor(i / batchSize), items: chunk });
+      const raw = await callModel(prompt, {
+        effort,
+        timeoutMs,
+        priority: 'background',
+        batchIndex: Math.floor(i / batchSize),
+        items: chunk,
+      });
       const parsed = typeof raw === 'string' ? extractJsonFlexible(raw) : raw;
       modelMap = parseBatchModelMap(parsed);
+      if (modelMap.size === 0) {
+        batchFailed = true;
+      }
     } catch (err) {
+      batchFailed = true;
       errors.push(String(err?.message || err));
     }
 
@@ -631,6 +651,19 @@ async function reviewAmbiguousBatch(items = [], deps = {}) {
           updatedAt: ts,
         };
         reviewedCount++;
+      } else if (batchFailed) {
+        // Mark retryable failure state instead of permanently freezing as finalized 'fallback'
+        results[entry.idStr] = {
+          ...fb,
+          simiArtists: entry.simiArtists,
+          artistBrief: entry.artistBrief,
+          lyricHint: entry.lyricHint,
+          taggedBy: 'review_failed',
+          reviewRetryable: true,
+          updatedAt: ts,
+        };
+        retryableIds.push(entry.idStr);
+        fallbackCount++;
       } else {
         results[entry.idStr] = {
           ...fb,
@@ -645,7 +678,7 @@ async function reviewAmbiguousBatch(items = [], deps = {}) {
     }
   }
 
-  return { results, llmCalls, reviewedCount, fallbackCount, errors };
+  return { results, retryableIds, llmCalls, reviewedCount, fallbackCount, errors };
 }
 
 function getSongPlaylists(song) {
@@ -839,11 +872,12 @@ function startBackgroundEnrichment(options = {}) {
 
       const { ordered, likedIds, likedArtistFreq } = orderTracksForEnrichment(songs, playlists, { likedOnly });
       const total = ordered.length;
+      const isFinalizedTag = (tg) => Boolean(tg && tg.taggedBy !== 'review_failed' && !tg.reviewRetryable);
       const pendingTracks = force
         ? ordered
         : ordered.filter(
             (t) =>
-              !trackTags.tracks[String(t.id)] &&
+              !isFinalizedTag(trackTags.tracks[String(t.id)]) &&
               (Number(failedIds[String(t.id)]) || 0) < MAX_TRACK_FAIL_ATTEMPTS
           );
 
@@ -868,7 +902,7 @@ function startBackgroundEnrichment(options = {}) {
       let llmChain = Promise.resolve();
 
       const buildStatus = (status, phase) => {
-        const done = ordered.filter((t) => Boolean(trackTags.tracks[String(t.id)])).length;
+        const done = ordered.filter((t) => isFinalizedTag(trackTags.tracks[String(t.id)])).length;
         const snapshot = {
           version: 1,
           status,
@@ -996,7 +1030,11 @@ function startBackgroundEnrichment(options = {}) {
         fallbackCount += reviewRes.fallbackCount;
         for (const [idStr, tag] of Object.entries(reviewRes.results)) {
           trackTags.tracks[idStr] = tag;
-          delete failedIds[idStr];
+          if (tag && (tag.taggedBy === 'review_failed' || tag.reviewRetryable)) {
+            failedIds[idStr] = (Number(failedIds[idStr]) || 0) + 1;
+          } else {
+            delete failedIds[idStr];
+          }
           sinceLastCheckpoint++;
         }
         saveCheckpoint(job.stopRequested ? 'stopped' : 'running', 'review');
@@ -1020,6 +1058,45 @@ function startBackgroundEnrichment(options = {}) {
       const initialStatus = buildStatus('running', 'fetch');
       emitProgressEvent(initialStatus, customEmit);
       if (onProgress) onProgress(initialStatus);
+
+      // Batch backfill missing artistIds via netease.getSongDetail so artistBrief pipeline never idles at 0%
+      const missingArtistIdTracks = pendingTracks.filter(
+        (t) => !Array.isArray(t.artistIds) || t.artistIds.length === 0 || !Number(t.artistIds[0])
+      );
+      if (missingArtistIdTracks.length > 0 && typeof neteaseApi.getSongDetail === 'function') {
+        const detailChunkSize = 50;
+        let songsMutated = false;
+        const byId = new Map(songs.map((s) => [String(s?.id), s]));
+        for (let i = 0; i < missingArtistIdTracks.length && !job.stopRequested; i += detailChunkSize) {
+          const chunk = missingArtistIdTracks.slice(i, i + detailChunkSize);
+          try {
+            const detailRes = await callWithBackoff(
+              () => neteaseApi.getSongDetail(chunk.map((t) => t.id)),
+              { retries: 1 }
+            );
+            if (detailRes.aborted) break;
+            for (const d of Array.isArray(detailRes.value) ? detailRes.value : []) {
+              if (!d || d.id === undefined || d.id === null) continue;
+              if (!Array.isArray(d.artistIds) || d.artistIds.length === 0) continue;
+              const target = byId.get(String(d.id));
+              if (target) {
+                target.artistIds = d.artistIds.slice();
+                if (!target.albumId && d.albumId) target.albumId = d.albumId;
+                songsMutated = true;
+              }
+            }
+          } catch {
+            // Non-fatal: continue enrichment even if batch song detail fails
+          }
+        }
+        if (songsMutated && !Array.isArray(options.songs) && typeof stateApi.setSongs === 'function') {
+          try {
+            stateApi.setSongs(songs);
+          } catch {
+            // non-fatal
+          }
+        }
+      }
 
       let cursor = 0;
       const processOneTrack = async (track) => {
@@ -1204,9 +1281,10 @@ function getEnrichStatus(stateApi = state) {
   const playlists = stateApi.getPlaylists();
   const { ordered } = orderTracksForEnrichment(songs, playlists, { likedOnly: true });
   const total = ordered.length || progress.total || songs.length;
+  const isFinalizedTag = (tg) => Boolean(tg && tg.taggedBy !== 'review_failed' && !tg.reviewRetryable);
   const done = ordered.length
-    ? ordered.filter((t) => Boolean(tags.tracks?.[String(t.id)])).length
-    : Object.keys(tags.tracks || {}).length;
+    ? ordered.filter((t) => isFinalizedTag(tags.tracks?.[String(t.id)])).length
+    : Object.values(tags.tracks || {}).filter(isFinalizedTag).length;
   // Never falsely report 'running' when no activeJob is executing in memory
   const effectiveStatus =
     total > 0 && done >= total

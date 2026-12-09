@@ -16,6 +16,9 @@ const FRESH_DISCOVERY_LIMIT = 36;
 const MAX_PER_ARTIST = 2;
 const MAX_CANDIDATE_TEXT_CHARS = 14000;
 
+const NON_MUSIC_PLAYLIST_RE =
+  /英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z])|听力|有声书|白噪音|助眠雨声/i;
+
 function getSongPlaylists(song) {
   const list = [];
   if (Array.isArray(song?.fromPlaylists)) list.push(...song.fromPlaylists);
@@ -25,8 +28,9 @@ function getSongPlaylists(song) {
 
 function isNonMusicSong(song) {
   const pls = getSongPlaylists(song);
-  if (pls.length > 0 && pls.every((p) => netease.NON_MUSIC_PLAYLIST_RE.test(p))) return true;
-  if (song?.name && netease.NON_MUSIC_PLAYLIST_RE.test(song.name)) return true;
+  if (pls.length > 0 && pls.every((p) => NON_MUSIC_PLAYLIST_RE.test(p))) return true;
+  if (song?.name && NON_MUSIC_PLAYLIST_RE.test(String(song.name))) return true;
+  if (typeof stations.isNonMusicSong === 'function') return stations.isNonMusicSong(song);
   return false;
 }
 
@@ -239,6 +243,8 @@ function buildCandidateSet({
   trackTags = null,
   timeContext = null,
   weather = null,
+  suppressWeather = false,
+  includeStationHeader = false,
   rotationCtx = null,
   discoveryPool = [],
   discoveryMode = 'balanced',
@@ -393,10 +399,15 @@ function buildCandidateSet({
     return { ref, track: normalized };
   });
 
-  // 4. Render prompt text respecting length ceiling
+  // 4. Render prompt text respecting length ceiling (suppress duplicate ## 当前频点 header by default; obey suppressWeather)
   const sections = [];
-  if (effectiveStation) {
-    sections.push(`## 当前频点\n${stations.describeStationForPrompt(effectiveStation, { timeContext, weather })}`);
+  if (includeStationHeader && effectiveStation) {
+    sections.push(
+      `## 当前频点\n${stations.describeStationForPrompt(effectiveStation, {
+        timeContext,
+        weather: suppressWeather ? null : weather,
+      })}`
+    );
   }
   if (library.length) {
     const lines = library.map(({ ref, track }) => formatLibraryLine(ref, track, ctx, trackTagsMap));

@@ -487,6 +487,7 @@ async function generateChapterNarration({
   const host = session.host;
   const settings = session.settings;
   const isEn = host.language === 'en';
+  const time = brain.getTimeContext();
   const factBlock = formatFactsForPrompt({
     kind: session.kind,
     title: session.title,
@@ -499,18 +500,57 @@ async function generateChapterNarration({
   });
   const continuityBlock = formatStoryContinuityForPrompt(session.storyBeats);
 
-  let taskText;
-  if (isOpening) {
-    taskText = `写一段约 100~140 字的开篇口播（2~3 句 parts），像深夜电台老友一样从真实的乐队/艺人幕后故事、成团渊源、录音室轶事或专辑创作趣闻切入，埋下故事线索并自然引出第一轨 ${chapter.tracks.map((t) => `《${t.name}》`).join('、')}。严禁出现「已切入预加载特辑」「为您开启专题」「进入专题模式」等任何暴露系统机制的话术。所有年份与《》书名号只能来自上方资料表。`;
-  } else if (isClosing) {
-    taskText = `本场特辑刚刚播完最后一轨，写一段 55~95 字的温柔收尾口播（1~2 句 parts），顺着前面几章讲完的乐队/专辑故事线收束余韵，不重复前文桥段，把频道自然带回日常${
-      nextDailyTrack ? `并轻递进下一首日常曲目《${nextDailyTrack.name}》` : ''
-    }。`;
-  } else {
-    taskText = `写一段 65~110 字的章节续讲口播（1~2 句 parts），铺在本章第一轨前奏上。**必须紧接着前序章节的故事线继续往下推进**（比如顺着上一章刚讲完的时期，继续聊乐队八卦、成员互动、录音室或巡演趣闻、创作转折），自然引出 ${chapter.tracks.map((t) => `《${t.name}》`).join('、')}，绝不重复前面已经讲过的内容。所有年份与《》书名号必须严格来自上方资料表。`;
-  }
+  const trackListZh = chapter.tracks.map((t) => `《${t.name}》`).join('、');
+  const trackListEn = chapter.tracks.map((t) => `"${t.name}"`).join(', ');
 
-  const prompt = `${host.personaPrompt}
+  let prompt;
+  if (isEn) {
+    let taskTextEn;
+    if (isOpening) {
+      taskTextEn = `Write a 65-105 word English opening narration (2-3 breathable sentences in "parts"). Talk like a knowledgeable music-friend radio host, starting from a real band/album backstory, formation spark, studio anecdote, or sonic detail, and hand smoothly into ${trackListEn}. Never reveal system mechanics (no "feature mode started"). Every 4-digit year and quoted title MUST come strictly from the verified fact sheet above.`;
+    } else if (isClosing) {
+      taskTextEn = `This feature just finished its final track. Write a 35-65 word warm English closing narration (1-2 sentences in "parts") wrapping up the story arc without repeating earlier chapters, bringing the dial back to regular programming${
+        nextDailyTrack ? ` and leading naturally into "${nextDailyTrack.name}"` : ''
+      }.`;
+    } else {
+      taskTextEn = `Write a 45-80 word English continuation narration (1-2 sentences in "parts") spoken over the intro of this chapter's first track. Pick up directly where the previous chapter left off (next studio quirk, lineup chemistry, creative shift, or live story) and introduce ${trackListEn} without repeating earlier beats. Every 4-digit year and quoted title MUST come strictly from the verified fact sheet above.`;
+    }
+
+    prompt = `${host.personaPrompt}
+
+## Live Studio Clock
+${time.dateStr} ${time.dayOfWeekEn} ${time.timeStr} · Slot: ${time.slotEn}
+Keep all time-of-day references strictly accurate to this live clock (never say "tonight" or "late night" during daytime).
+
+## Verified Fact Sheet (Sole Factual Source — never invent years or track/album titles)
+${factBlock}${continuityBlock}
+
+## Spoken Task
+${taskTextEn}
+
+Output strictly valid JSON only:
+{
+  "segmentTitle": "2-5 word English moment title",
+  "parts": ["Sentence 1", "Sentence 2"],
+  "say": "Complete spoken English narration ready for TTS"
+}`;
+  } else {
+    let taskText;
+    if (isOpening) {
+      taskText = `写一段约 100~140 字的开篇口播（2~3 句 parts），像懂音乐的电台老友一样从真实的乐队/艺人幕后故事、成团渊源、录音室轶事或专辑创作趣闻切入，埋下故事线索并自然引出第一轨 ${trackListZh}。时间称呼必须符合上方当前现场时间（白天严禁说「今晚」「深夜」）。严禁出现「已切入预加载特辑」「为您开启专题」「进入专题模式」等任何暴露系统机制的话术。所有年份与《》书名号只能来自上方资料表。`;
+    } else if (isClosing) {
+      taskText = `本场特辑刚刚播完最后一轨，写一段 55~95 字的温柔收尾口播（1~2 句 parts），顺着前面几章讲完的乐队/专辑故事线收束余韵，不重复前文桥段，把频道自然带回日常${
+        nextDailyTrack ? `并轻递进下一首日常曲目《${nextDailyTrack.name}》` : ''
+      }。`;
+    } else {
+      taskText = `写一段 65~110 字的章节续讲口播（1~2 句 parts），铺在本章第一轨前奏上。**必须紧接着前序章节的故事线继续往下推进**（比如顺着上一章刚讲完的时期，继续聊乐队八卦、成员互动、录音室或巡演趣闻、创作转折），自然引出 ${trackListZh}，绝不重复前面已经讲过的内容。所有年份与《》书名号必须严格来自上方资料表。`;
+    }
+
+    prompt = `${host.personaPrompt}
+
+## 当前现场时间
+${time.dateStr} ${time.dayOfWeek} ${time.timeStr} · 时段：${time.slot}（${time.slotEn}）
+时间指代必须严格贴合当前现场时间（例如上午/午后严禁说出「今晚第一首歌」「深夜」等错位时间词）。
 
 ## 真实资料表（唯一事实来源，严禁编造表外年份或曲名/专辑名）
 ${factBlock}${continuityBlock}
@@ -524,22 +564,29 @@ ${taskText}
   "parts": ["第1句口播", "第2句口播"],
   "say": "完整适合语音朗读的口播"
 }`;
+  }
 
   const raw = await callModel(prompt, { effort: 'low' });
   const parsed = brain.extractJson(raw);
   const rawSay = brain.cleanSpokenText(parsed.say || (Array.isArray(parsed.parts) ? parsed.parts.join(' ') : ''));
 
   const guarded = await sanitizeWithFactGuard(rawSay, session.facts, async (badText, violations) => {
-    const vioList = violations.map((v) => `${v.type}:${v.value}`).join('、');
-    const fixPrompt = `刚才的口播稿包含资料表里不存在的事实（${vioList}）。请重写这一段口播，删除或修正这些未证实的年份或书名号，保持自然电台口语，严禁编造新事实。\n原稿：${badText}\n只输出重写后的纯文本：`;
+    const vioList = violations.map((v) => `${v.type}:${v.value}`).join(', ');
+    const fixPrompt = isEn
+      ? `The draft narration contains unverified facts (${vioList}) not present in the fact sheet. Rewrite it in natural spoken English removing those unverified years or titles without inventing new facts.\nDraft: ${badText}\nOutput only the rewritten plain text:`
+      : `刚才的口播稿包含资料表里不存在的事实（${vioList}）。请重写这一段口播，删除或修正这些未证实的年份或书名号，保持自然电台口语，严禁编造新事实。\n原稿：${badText}\n只输出重写后的纯文本：`;
     return brain.cleanSpokenText(await callModel(fixPrompt, { effort: 'low' }));
   });
 
   const finalSay =
     guarded.text ||
-    (isClosing
-      ? `这一段音乐旅程慢慢落下帷幕，顺着余韵，我们回到日常频段。`
-      : `把灯光放暗一点，听听 ${session.title} 里这首《${chapter?.tracks?.[0]?.name || ''}》的声音质感。`);
+    (isEn
+      ? isClosing
+        ? `That wraps up our journey through ${session.title} — easing gently back into the regular dial.`
+        : `Letting the music speak first — here is "${chapter?.tracks?.[0]?.name || ''}" from ${session.title}.`
+      : isClosing
+        ? `这一段音乐旅程慢慢落下帷幕，顺着余韵，我们回到日常频段。`
+        : `顺着此刻的空气，听听 ${session.title} 里这首《${chapter?.tracks?.[0]?.name || ''}》的声音质感。`);
   if (!Array.isArray(session.storyBeats)) session.storyBeats = [];
   if (!isClosing && finalSay) {
     session.storyBeats.push({
@@ -849,19 +896,26 @@ async function pickRandomSpecialTarget({ songs = [], stateApi = state, blocklist
   const bl = blocklist || memory.getBlocklist(stateApi);
   const preloaded = artistBio
     .listPreloadedArtists({ stateApi })
-    .filter((p) => p && !memory.isTrackBlocked({ artist: p.name }, bl));
+    .filter(
+      (p) =>
+        p &&
+        p.name &&
+        !artistBio.isNoisyArtistName(p.name) &&
+        !memory.isTrackBlocked({ artist: p.name }, bl)
+    );
   if (preloaded.length) {
     const pick = preloaded[Math.floor(Math.random() * preloaded.length)];
     return { kind: 'artist', query: pick.name };
   }
+  const playlists = typeof stateApi?.getPlaylists === 'function' ? stateApi.getPlaylists() : null;
   const topArtists = artistBio
-    .rankTopArtists(memory.filterBlockedTracks(songs, bl), 20)
-    .filter((ar) => !memory.isTrackBlocked({ artist: ar }, bl));
+    .rankTopArtists(memory.filterBlockedTracks(songs, bl), 20, { playlists })
+    .filter((ar) => !artistBio.isNoisyArtistName(ar) && !memory.isTrackBlocked({ artist: ar }, bl));
   if (topArtists.length) {
     const pick = topArtists[Math.floor(Math.random() * Math.min(12, topArtists.length))];
     return { kind: 'artist', query: pick };
   }
-  return { kind: 'theme_set', query: '深夜黑胶与城市慢拍长专场' };
+  return { kind: 'theme_set', query: '黑胶与城市慢拍长专场' };
 }
 
 async function startFeature(

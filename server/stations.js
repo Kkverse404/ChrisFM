@@ -8,7 +8,8 @@
 const state = require('./state');
 const rotation = require('./rotation');
 
-const NON_MUSIC_PLAYLIST_RE = /英语磨耳朵|英语演讲|BBC|TED|听力|有声书|白噪音|助眠雨声/i;
+const NON_MUSIC_PLAYLIST_RE =
+  /英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z])|听力|有声书|白噪音|助眠雨声/i;
 const EXTRA_NON_MUSIC_RE = /播客|有声小说|相声|评书|脱口秀|英语学习|四六级|考研|新闻/i;
 const LIKED_PLAYLIST_NAME_RE =
   /喜欢的音乐$|^(我喜欢的音乐|红心歌单|红心|liked\s*songs?|my\s*favorites?|favorites?)$/i;
@@ -590,15 +591,25 @@ function extractTrackFeature(song, tag) {
   let energyPriorSum = 0;
   let energyPriorWeight = 0;
 
-  // 1. Apply clusterHint prior
   const hintInfo = CLUSTER_HINT_MAP[clusterHint];
+  const tagEnergyRaw = Number(tag?.energy);
+  const hasTagEnergy = Number.isFinite(tagEnergyRaw) && tagEnergyRaw >= 0 && tagEnergyRaw <= 1;
+  const hasStructuredTag = Boolean(hintInfo && hasTagEnergy);
+  const hasStrongMeta = Boolean(hintInfo || genres.length > 0 || hasTagEnergy);
+
+  // 1. Apply clusterHint prior
   if (hintInfo) {
-    axes[hintInfo.axis] += 1.0;
-    energyPriorSum += hintInfo.energy * 1.4;
-    energyPriorWeight += 1.4;
+    axes[hintInfo.axis] += 1.25;
+    energyPriorSum += hintInfo.energy * 1.5;
+    energyPriorWeight += 1.5;
   }
 
   // 2. Match tag genres / sceneTags / artistBrief (strongest signal)
+  // When track already carries structured track-tags (clusterHint + energy), heavily downweight
+  // broad song-title regexes (e.g., "rage" in a classical piano title) and reject energy-clashing title hits.
+  const songTextWeight = hasStructuredTag ? 0.06 : hasStrongMeta ? 0.14 : 0.45;
+  const refEnergy = hasTagEnergy ? tagEnergyRaw : hintInfo ? hintInfo.energy : null;
+
   for (let i = 0; i < STYLE_AXES.length; i++) {
     const ax = STYLE_AXES[i];
     if (metaText.trim() && ax.re.test(metaText)) {
@@ -607,9 +618,12 @@ function extractTrackFeature(song, tag) {
       energyPriorWeight += 1.1;
     }
     if (ax.re.test(songText)) {
-      axes[i] += 0.45;
-      energyPriorSum += ax.energyPrior * 0.45;
-      energyPriorWeight += 0.45;
+      const energyConflict = refEnergy !== null && Math.abs(ax.energyPrior - refEnergy) > 0.35;
+      if (!(hasStrongMeta && energyConflict)) {
+        axes[i] += songTextWeight;
+        energyPriorSum += ax.energyPrior * songTextWeight;
+        energyPriorWeight += songTextWeight;
+      }
     }
   }
 
@@ -623,11 +637,11 @@ function extractTrackFeature(song, tag) {
 
   // 3. Determine track energy (0..1)
   let energy;
-  const tagEnergy = Number(tag?.energy);
+  const tagEnergy = tagEnergyRaw;
   const bpm = Number(tag?.bpm);
   const bpmEnergy = Number.isFinite(bpm) && bpm > 30 && bpm < 240 ? clamp((bpm - 58) / 112, 0.10, 0.96) : null;
 
-  if (Number.isFinite(tagEnergy) && tagEnergy >= 0 && tagEnergy <= 1) {
+  if (hasTagEnergy) {
     energy = bpmEnergy !== null ? tagEnergy * 0.85 + bpmEnergy * 0.15 : tagEnergy;
   } else if (energyPriorWeight > 0) {
     const prior = energyPriorSum / energyPriorWeight;
@@ -649,9 +663,9 @@ function extractTrackFeature(song, tag) {
   const langEast = lang === 'zh' ? 1 : lang === 'ja' || lang === 'ko' ? 0.65 : 0;
   const langWest = lang === 'en' ? 1 : 0;
 
-  // Weighted feature vector: energy + 7 style axes + subtle language circle
+  // Weighted feature vector: strong energy stratification (prevents mixed 0.05..0.96 catch-all bins) + 7 style axes
   const vec = [
-    energy * 2.4,
+    energy * 3.4,
     axes[0] * 1.35, // acoustic_ambient
     axes[1] * 1.35, // mellow_soul_jazz
     axes[2] * 1.25, // pop_retro_groove
@@ -659,8 +673,8 @@ function extractTrackFeature(song, tag) {
     axes[4] * 1.35, // electronic_dance
     axes[5] * 1.25, // indie_alt_band
     axes[6] * 1.45, // heavy_punk_raw
-    langEast * 0.35,
-    langWest * 0.35,
+    langEast * 0.3,
+    langWest * 0.3,
   ];
 
   return {
@@ -865,10 +879,18 @@ function runKMeansWithFloor(items, initialCentroids, minSize) {
     let bestDonorC = -1;
     let bestCost = Infinity;
 
+    const needyMeanE = buckets[needyC].length
+      ? buckets[needyC].reduce((s, idx) => s + items[idx].energy, 0) / buckets[needyC].length
+      : centroids[needyC][0] / 3.4;
+
     for (let donorC = 0; donorC < k; donorC++) {
       if (donorC === needyC || buckets[donorC].length <= effectiveFloor) continue;
       for (const idx of buckets[donorC]) {
-        const cost = sqDist(items[idx].vec, centroids[needyC]) - sqDist(items[idx].vec, centroids[donorC]) * 0.5;
+        const energyPenalty = Math.abs(items[idx].energy - needyMeanE) * 2.0;
+        const cost =
+          sqDist(items[idx].vec, centroids[needyC]) +
+          energyPenalty -
+          sqDist(items[idx].vec, centroids[donorC]) * 0.5;
         if (cost < bestCost) {
           bestCost = cost;
           bestItemIdx = idx;
@@ -891,7 +913,7 @@ function runKMeansWithFloor(items, initialCentroids, minSize) {
     );
   }
 
-  // Compute quality score: maximize inter-centroid separation while keeping clusters tight
+  // Compute quality score: maximize inter-centroid separation while keeping clusters tight and energy-stratified
   let interDistSum = 0;
   let pairCount = 0;
   for (let a = 0; a < k; a++) {
@@ -908,10 +930,23 @@ function runKMeansWithFloor(items, initialCentroids, minSize) {
   }
   const meanIntra = items.length ? intraDistSum / items.length : 0;
 
+  let energySpreadSum = 0;
+  for (let c = 0; c < k; c++) {
+    if (!buckets[c].length) continue;
+    let minE = 1;
+    let maxE = 0;
+    for (const idx of buckets[c]) {
+      if (items[idx].energy < minE) minE = items[idx].energy;
+      if (items[idx].energy > maxE) maxE = items[idx].energy;
+    }
+    energySpreadSum += maxE - minE;
+  }
+  const meanEnergySpread = energySpreadSum / k;
+
   return {
     buckets,
     centroids,
-    score: meanInter - 0.45 * meanIntra,
+    score: meanInter - 0.45 * meanIntra - 0.85 * meanEnergySpread,
   };
 }
 
@@ -931,7 +966,10 @@ function clusterItemsIntoFive(items) {
     if (items[i].energy > items[maxEnergyIdx].energy) maxEnergyIdx = i;
   }
 
-  const minSize = items.length >= LARGE_LIBRARY_THRESHOLD ? MIN_CLUSTER_TRACKS_LARGE : Math.floor(items.length / k);
+  const minSize =
+    items.length >= LARGE_LIBRARY_THRESHOLD
+      ? MIN_CLUSTER_TRACKS_LARGE
+      : Math.max(3, Math.floor(items.length / 8));
 
   const candidateSeedSets = [
     buildFarthestFirstSeeds(items, k, minEnergyIdx),
@@ -950,6 +988,49 @@ function clusterItemsIntoFive(items) {
 
   const clusters = best.buckets.map((indices) => indices.map((idx) => items[idx]));
   // Order strictly low-to-high average energy
+  clusters.sort((a, b) => {
+    const eA = a.length ? a.reduce((s, x) => s + x.energy, 0) / a.length : 0.5;
+    const eB = b.length ? b.reduce((s, x) => s + x.energy, 0) / b.length : 0.5;
+    return eA - eB;
+  });
+
+  // Post-pass outlier energy guard: relocate extreme-energy misfits into energy-nearest cluster
+  // without breaking the minimum cluster floor (prevents s2 from holding 0.05..0.96 mixes)
+  const effectiveFloor = Math.min(minSize, Math.floor(items.length / k));
+  const clusterMeans = () =>
+    clusters.map((cl, idx) =>
+      cl.length ? cl.reduce((s, x) => s + x.energy, 0) / cl.length : DEFAULT_PERSONAL_STATIONS[idx].energy
+    );
+  for (let pass = 0; pass < 2; pass++) {
+    const means = clusterMeans();
+    let moved = false;
+    for (let c = 0; c < k; c++) {
+      if (clusters[c].length <= effectiveFloor) continue;
+      for (let j = clusters[c].length - 1; j >= 0; j--) {
+        if (clusters[c].length <= effectiveFloor) break;
+        const item = clusters[c][j];
+        const curDiff = Math.abs(item.energy - means[c]);
+        if (curDiff <= 0.28) continue;
+        let targetC = c;
+        let bestDiff = curDiff;
+        for (let t = 0; t < k; t++) {
+          const d = Math.abs(item.energy - means[t]);
+          if (d + 0.14 < bestDiff) {
+            bestDiff = d;
+            targetC = t;
+          }
+        }
+        if (targetC !== c) {
+          clusters[c].splice(j, 1);
+          clusters[targetC].push(item);
+          moved = true;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+
+  // Re-sort low-to-high after outlier cleanup
   clusters.sort((a, b) => {
     const eA = a.length ? a.reduce((s, x) => s + x.energy, 0) / a.length : 0.5;
     const eB = b.length ? b.reduce((s, x) => s + x.energy, 0) / b.length : 0.5;
@@ -1096,14 +1177,24 @@ function pickDeterministicStationName(summary, slotIndex, usedNames) {
 function parseModelStationNames(rawText) {
   const raw = String(rawText || '').trim();
   if (!raw) return [];
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : raw;
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start === -1 || end <= start) return [];
-
   try {
-    const parsed = JSON.parse(candidate.slice(start, end + 1));
+    let parsed = null;
+    try {
+      const brainMod = require('./brain');
+      if (typeof brainMod?.extractJson === 'function') {
+        parsed = brainMod.extractJson(raw);
+      }
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+      const candidate = fenced ? fenced[1].trim() : raw;
+      const start = candidate.indexOf('{');
+      const end = candidate.lastIndexOf('}');
+      if (start === -1 || end <= start) return [];
+      parsed = JSON.parse(candidate.slice(start, end + 1));
+    }
     if (Array.isArray(parsed.names)) {
       return parsed.names.map((n) => String(n || '').trim());
     }
@@ -1375,6 +1466,7 @@ function describeStationForPrompt(station, { timeContext = null, weather = null 
 }
 
 module.exports = {
+  NON_MUSIC_PLAYLIST_RE,
   MIN_LIKED_ONLY_COUNT,
   MIN_CLUSTER_TRACKS_LARGE,
   PERSONAL_STATION_IDS,

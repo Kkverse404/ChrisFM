@@ -19,6 +19,59 @@ const MIN_DURATION_MS = 60 * 1000;
 const TARGET_POOL_SIZE = 36;
 const API_CONCURRENCY = 2;
 
+const NON_MUSIC_PLAYLIST_RE =
+  /英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z])|听力|有声书|白噪音|助眠雨声/i;
+const HIGH_ENERGY_POLLUTANT_RE =
+  /重金属|金属|朋克|硬核|说唱|嘻哈|蹦迪|夜店|电音|狂躁|战歌|炸裂|摇滚现场|土嗨|DJ版|\b(metal|heavy\s*metal|punk|hardcore|rap|hip[- ]?hop|trap|drill|edm|dubstep|techno|hardstyle|club|rave|remix|rage|screamo|rock)\b/i;
+const LOW_ENERGY_CALM_RE =
+  /助眠|纯音乐|冥想|催眠|古典钢琴|轻音乐|摇篮曲|白噪音|\b(sleep|meditation|lullaby|nocturne|ambient|minimal|classical|piano\s+solo)\b/i;
+
+function isPersonalStationId(stationId, stationObj = null) {
+  if (stationObj?.kind === 'personal') return true;
+  return /^s[1-5]$/.test(String(stationId || '').trim().toLowerCase());
+}
+
+function estimateDiscoveryTrackEnergy(track, trackTagsMap = null) {
+  const tag = trackTagsMap && (trackTagsMap[String(track?.id)] || trackTagsMap[track?.id]);
+  if (tag && Number.isFinite(Number(tag.energy))) {
+    return Number(tag.energy);
+  }
+  const text = `${track?.name || ''} ${track?.artist || ''} ${track?.album || ''}`;
+  if (HIGH_ENERGY_POLLUTANT_RE.test(text)) return 0.86;
+  if (LOW_ENERGY_CALM_RE.test(text)) return 0.20;
+  return null;
+}
+
+function passesStationVibeGate(track, stationObj, trackTagsMap = null) {
+  if (!stationObj || stationObj.kind !== 'personal') return true;
+  const stationEnergy = Number(stationObj.energy);
+  if (!Number.isFinite(stationEnergy)) return true;
+
+  const text = `${track?.name || ''} ${track?.artist || ''} ${track?.album || ''}`;
+  const tag = trackTagsMap && (trackTagsMap[String(track?.id)] || trackTagsMap[track?.id]);
+  const estEnergy = estimateDiscoveryTrackEnergy(track, trackTagsMap);
+
+  // Protect low-energy calm stations (s1/s2, energy <= 0.45) from high-energy pollutants
+  if (stationEnergy <= 0.45) {
+    if (estEnergy !== null && estEnergy - stationEnergy > 0.30) return false;
+    if (HIGH_ENERGY_POLLUTANT_RE.test(text)) return false;
+    if (tag && /^(rock_punk_metal|hiphop_rap|electronic_groove)$/.test(String(tag.clusterHint || ''))) return false;
+  }
+
+  // Protect high-energy stations (s5, energy >= 0.80) from sleep/classical lullabies
+  if (stationEnergy >= 0.80) {
+    if (estEnergy !== null && stationEnergy - estEnergy > 0.45) return false;
+    if (LOW_ENERGY_CALM_RE.test(text)) return false;
+  }
+
+  // General energy band check when explicit energy tag is known
+  if (tag && Number.isFinite(Number(tag.energy)) && Math.abs(Number(tag.energy) - stationEnergy) > 0.35) {
+    return false;
+  }
+
+  return true;
+}
+
 const stationSimilarCache = new Map(); // stationId -> { ts, tracks }
 const freshUsedSeedIds = new Set();
 let fmCache = { ts: 0, tracks: [] };
@@ -406,7 +459,7 @@ function filterDiscoveryTracks(
       if (rotation.artistFactor(rotationCtx, t) <= 0) continue;
     }
 
-    if (netease.NON_MUSIC_PLAYLIST_RE.test(`${t.name || ''} ${t.album || ''} ${t.fromPlaylist || ''}`)) {
+    if (NON_MUSIC_PLAYLIST_RE.test(`${t.name || ''} ${t.album || ''} ${t.fromPlaylist || ''}`)) {
       continue;
     }
 
@@ -420,13 +473,13 @@ function filterDiscoveryTracks(
   return out;
 }
 
-function mixWeightedPools(simi, daily, fm, targetTotal, rng) {
+function mixWeightedPools(simi, daily, fm, targetTotal, rng, { isPersonalStation = false } = {}) {
   const sPool = rotation.shuffle(simi, rng);
   const dPool = rotation.shuffle(daily, rng);
   const fPool = rotation.shuffle(fm, rng);
 
-  const qSimi = Math.round(targetTotal * 0.6);
-  const qDaily = Math.round(targetTotal * 0.3);
+  const qSimi = Math.round(targetTotal * (isPersonalStation ? 0.80 : 0.60));
+  const qDaily = Math.round(targetTotal * (isPersonalStation ? 0.15 : 0.30));
   const qFm = Math.max(1, targetTotal - qSimi - qDaily);
 
   const picked = [
@@ -504,9 +557,22 @@ async function getDiscoveryPool({
   const seenKeys = new Set();
 
   const filterOpts = { libraryIds, libraryNameArtists, allPlayedIds, blocklist, rotationCtx: ctx, seenIds, seenKeys };
+  const resolvedStationObj =
+    station || resolveStationsArray(stationsArg).find((s) => s && s.id === effectiveStationId) || null;
+  const personalStation = isPersonalStationId(effectiveStationId, resolvedStationObj);
+  const rawTrackTags = typeof stateApi?.getTrackTags === 'function' ? stateApi.getTrackTags() : null;
+  const trackTagsMap = rawTrackTags?.tracks && typeof rawTrackTags.tracks === 'object' ? rawTrackTags.tracks : rawTrackTags;
+
   let simi = filterDiscoveryTracks(rawSimi, filterOpts);
-  const daily = filterDiscoveryTracks(rawDaily, filterOpts);
+  let daily = filterDiscoveryTracks(rawDaily, filterOpts);
   let fm = filterDiscoveryTracks(rawFm, filterOpts);
+
+  // On personal stations (s1..s5), gate generic daily/fm recommendations by energy & style so
+  // high-energy pollutants never contaminate calm stations
+  if (personalStation && resolvedStationObj) {
+    daily = daily.filter((t) => passesStationVibeGate(t, resolvedStationObj, trackTagsMap));
+    fm = fm.filter((t) => passesStationVibeGate(t, resolvedStationObj, trackTagsMap));
+  }
 
   // Dynamic liked-seed rotation for 108.0 新声 when remaining unplayed discovery pool < 12
   let rotated = false;
@@ -534,7 +600,9 @@ async function getDiscoveryPool({
     fm = [...fm, ...filterDiscoveryTracks(extraRawFm, filterOpts)];
   }
 
-  const tracks = mixWeightedPools(simi, daily, fm, TARGET_POOL_SIZE, rng);
+  const tracks = mixWeightedPools(simi, daily, fm, TARGET_POOL_SIZE, rng, {
+    isPersonalStation: personalStation,
+  });
 
   // Non-blocking background playability pre-check on top 8 candidates
   if (

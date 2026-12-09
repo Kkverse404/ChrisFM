@@ -267,6 +267,94 @@ async function run() {
     assert.strictEqual(featRes.reason, 'feature_active');
   });
 
+  // P8: Target-slot time context, stripping short-horizon rain hints, playlists/trackTags passed, English host branch & concurrent generateDay dedup
+  await test('P8: generatePlanSlot uses target slot clock & strips short-horizon rain; concurrent generateDay coalesces via ensureInFlight; supports English host', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-plan-p8-'));
+    const prevDataEnv = process.env.CHRISFM_DATA_DIR;
+    const prevBgEnv = process.env.CHRISFM_DISABLE_BACKGROUND;
+    process.env.CHRISFM_DATA_DIR = tmpDir;
+    process.env.CHRISFM_DISABLE_BACKGROUND = '1';
+
+    const mods = ['../server/state', '../server/plan-service', '../server/brain', '../server/radio-engine'];
+    for (const m of mods) delete require.cache[require.resolve(m)];
+
+    try {
+      const state = require('../server/state');
+      const planService = require('../server/plan-service');
+      planService.resetHandoverState();
+      state.setPlaylists([
+        { id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true },
+        { id: 2, name: '英语磨耳朵BBC', isLiked: false, isUserCreated: false },
+      ]);
+      state.setSongs(
+        Array.from({ length: 24 }, (_, i) => ({
+          id: 500 + i,
+          name: `Clean Track ${i}`,
+          artist: `Clean Artist ${i}`,
+          isLiked: true,
+          fromPlaylists: ['我喜欢的音乐'],
+          pop: 80,
+        }))
+      );
+      state.updateSettings({ djLanguage: 'en', pinnedHost: 'tim', discoveryMode: 'library_only', ttsEnabled: false });
+
+      const capturedPrompts = [];
+      let callCount = 0;
+      const deps = {
+        stateApi: state,
+        weather: {
+          city: '上海',
+          skycon: 'CLOUDY',
+          skyconLabel: '多云',
+          temperature: 20,
+          hourlyRainHint: '预计2小时后转小雨',
+          radioBrief: '上海多云，预计2小时后转小雨',
+        },
+        discoveryPool: [],
+        preloadBios: false,
+        isPlayableFn: async () => true,
+        callModel: async (prompt) => {
+          callCount += 1;
+          capturedPrompts.push(prompt);
+          await new Promise((r) => setTimeout(r, 15));
+          return JSON.stringify({
+            title: `English Show ${callCount}`,
+            vibe: 'Warm laid-back indie acoustics for the slot',
+            openingSay: 'Welcome back to ChrisFM with a calm set.',
+            tracks: [
+              { ref: 'L01', reason: 'Crisp acoustic opening' },
+              { ref: 'L02', reason: 'Smooth mid-tempo carry' },
+              { ref: 'L03', reason: 'Mellow electric texture' },
+              { ref: 'L04', reason: 'Warm closing chord' },
+            ],
+          });
+        },
+      };
+
+      // Concurrent generateDay calls coalesce into a single 5-slot run (no clobbering writes)
+      const [plan1, plan2] = await Promise.all([
+        planService.generateDay({ dayTone: 'calm focus' }, deps),
+        planService.generateDay({ dayTone: 'calm focus' }, deps),
+      ]);
+      assert.strictEqual(callCount, 5, `Concurrent generateDay must coalesce via ensureInFlight, got ${callCount}`);
+      assert.strictEqual(plan1.slots.length, 5);
+      assert.strictEqual(plan2.slots.length, 5);
+
+      // Night slot prompt must reflect target slot clock (23:30 / Late Night), strip "2小时后转小雨", and use English instructions
+      const nightPrompt = capturedPrompts[4];
+      assert.ok(nightPrompt.includes('23:30') && nightPrompt.includes('Late Night'), 'Night slot must inject target slot time context');
+      assert.ok(!nightPrompt.includes('2小时后转小雨'), 'Plan slot prompt must strip short-horizon rain forecast');
+      assert.ok(nightPrompt.includes('Output strictly valid JSON only'), 'English host must trigger English generatePlanSlot prompt');
+    } finally {
+      for (const m of mods) delete require.cache[require.resolve(m)];
+      if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;
+      else process.env.CHRISFM_DATA_DIR = prevDataEnv;
+      if (prevBgEnv === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+      else process.env.CHRISFM_DISABLE_BACKGROUND = prevBgEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\nAll ${passed} plan & auto-drift tests passed!`);
 }
 

@@ -223,6 +223,59 @@ async function run() {
       const playedIdSet = new Set(playedList.map((p) => p.id));
       assert.ok(second.tracks.every((t) => !playedIdSet.has(t.id)), 'Rotated fresh pool must exclude all played tracks');
     });
+
+    await test('N6: keeps Intoxicated, raises similar ratio on s1..s5, and filters high-energy daily/fm pollutants out of calm s1', async () => {
+      discovery.clearDiscoveryCaches();
+      const s1 = { id: 's1', kind: 'personal', energy: 0.2, trackIds: [1] };
+      const songs = [{ id: 1, name: 'Quiet Piano', artist: 'Calm Pianist', artistIds: [10] }];
+      const api = {
+        getSimilarSongs: async () =>
+          Array.from({ length: 30 }, (_, i) => ({
+            id: 5000 + i,
+            name: i === 0 ? 'Intoxicated' : `Calm Simi ${i}`,
+            artist: `Simi Artist ${i}`,
+            durationMs: 210000,
+          })),
+        getSimilarArtists: async () => [],
+        getArtistTopSongs: async () => [],
+        getRecommendSongs: async () => [
+          { id: 6001, name: 'Death Metal Rage (EDM Remix)', artist: 'Loud DJ', durationMs: 200000 },
+          { id: 6002, name: 'Hardcore Trap Club', artist: 'Hype MC', durationMs: 200000 },
+          { id: 6003, name: 'Soft Acoustic Breeze', artist: 'Folk Duo', durationMs: 210000 },
+        ],
+        getPersonalFm: async () => [
+          { id: 7001, name: 'Heavy Metal Punk Riot', artist: 'Noise Band', durationMs: 200000 },
+          { id: 7002, name: 'Gentle Strings', artist: 'Chamber Trio', durationMs: 210000 },
+        ],
+      };
+      const fakeState = {
+        getDiscoveryDaily: () => null,
+        setDiscoveryDaily: () => {},
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+      };
+
+      const res = await discovery.getDiscoveryPool({
+        stationId: 's1',
+        station: s1,
+        stations: [s1],
+        songs,
+        plays: [],
+        api,
+        stateApi: fakeState,
+        rng: () => 0.4,
+      });
+      const ids = new Set(res.tracks.map((t) => t.id));
+      assert.ok(ids.has(5000), 'Intoxicated must NOT be filtered out by word-boundary TED regex');
+      assert.ok(
+        !ids.has(6001) && !ids.has(6002) && !ids.has(7001),
+        'High-energy metal/trap/EDM daily & FM tracks must be gated out of calm s1'
+      );
+      const simiCount = res.tracks.filter((t) => t.discoverySource === 'similar').length;
+      assert.ok(
+        simiCount / res.tracks.length >= 0.75,
+        `Expected higher similar ratio on s1..s5, got ${simiCount}/${res.tracks.length}`
+      );
+    });
   } finally {
     delete require.cache[statePath];
     delete require.cache[discPath];

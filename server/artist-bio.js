@@ -7,6 +7,7 @@
 
 const state = require('./state');
 const rotation = require('./rotation');
+const stations = require('./stations');
 
 const HIT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MISS_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -15,9 +16,18 @@ const DEFAULT_TIMEOUT_MS = 5000;
 const DAILY_PRELOAD_LIMIT = 2;
 
 const ZH_MUSIC_CONTEXT_RE =
-  /乐队|樂隊|樂團|乐团|歌手|音乐人|音樂人|专辑|專輯|单曲|單曲|唱片|主唱|吉他手|词曲|詞曲|摇滚|搖滾|民谣|民謠|说唱|說唱|嘻哈|爵士|流行音乐|發行|发行|演唱|作曲家|钢琴家|鋼琴家/;
+  /乐队|樂隊|樂團|乐团|歌手|音乐人|音樂人|音乐家|音樂家|专辑|專輯|单曲|單曲|唱片|主唱|吉他手|贝斯手|鼓手|词曲|詞曲|摇滚|搖滾|民谣|民謠|说唱|說唱|嘻哈|爵士|流行音乐|流行音樂|演唱|作曲家|钢琴家|鋼琴家|曲风|曲風|巡演|录音室|錄音室/;
 const EN_MUSIC_CONTEXT_RE =
   /\b(band|singer|musician|songwriter|album|discography|vocalist|guitarist|rapper|record\s+label|rock|jazz|indie|hip[- ]hop|composer|pianist|producer|debut\s+album|studio\s+album|ep|lp)\b/i;
+
+const NOISY_ARTIST_EXACT_RE =
+  /^(?:未知歌手|未知艺人|unknown|various\s+artists|va|群星|华语群星|网络歌手|纯音乐|bgm|dj)$/i;
+const NOISY_ARTIST_PATTERN_RE =
+  /(?:^dj[\s._\-]|[\s._\-]dj$|^dj[^a-z0-9]|dj版|慢摇|串烧|喊麦|土嗨|热歌|抖音|快手|助眠|白噪音|背景音乐|有声书|英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z]))/i;
+const NON_MUSIC_FRANCHISE_RE =
+  /(?:电子游戏|電子遊戲|游戏系列|遊戲系列|解谜游戏|解謎遊戲|动作游戏|角色扮演游戏|电视剧|電視劇|电影系列|漫畫系列|漫画系列|小说系列|\bvideo\s+game\b|\bgame\s+series\b|\btelevision\s+series\b|\bfilm\s+series\b)/i;
+const PERSON_MUSICIAN_LEAD_RE =
+  /(?:歌手|乐队|樂隊|樂團|乐团|音乐人|音樂人|音乐家|音樂家|作曲家|词曲|唱作人|钢琴家|吉他手|制作人|組合|组合|\b(?:singer|band|musician|composer|songwriter|rapper|pianist|guitarist|duo|trio|quartet|group|producer)\b)/i;
 
 const WIKI_HEADERS = {
   'User-Agent': 'ChrisFM/1.0 (private personal radio; Node.js)',
@@ -29,6 +39,88 @@ function normArtistKey(name) {
     .trim()
     .toLowerCase()
     .replace(/\s+/g, ' ');
+}
+
+function normCompactEntity(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/\s*[\(（][^)）]*[\)）]\s*$/g, '')
+    .replace(/[\s·•.,，。!！?？:：;；\-—–_'""《》「」『』()（）\[\]【】]+/g, '')
+    .trim();
+}
+
+function isNoisyArtistName(name) {
+  const clean = String(name || '').trim();
+  if (!clean) return true;
+  if (clean.length < 2) return true;
+  if (/^\d+$/.test(clean)) return true;
+  if (NOISY_ARTIST_EXACT_RE.test(clean)) return true;
+  if (NOISY_ARTIST_PATTERN_RE.test(clean)) return true;
+  return false;
+}
+
+function isEntityMatch(artistName, title, summary) {
+  if (isNoisyArtistName(artistName)) return false;
+  const cleanArtist = String(artistName || '').trim();
+  const cleanTitle = String(title || '').trim();
+  const cleanSummary = String(summary || '').trim();
+  if (!cleanTitle || !cleanSummary) return false;
+
+  const lead = cleanSummary.slice(0, 180);
+  const firstSentence = cleanSummary.split(/[。！？!?\n]/, 1)[0] || lead;
+
+  // Reject video game / film / book franchise pages masquerading as musician bios
+  if (NON_MUSIC_FRANCHISE_RE.test(`${cleanTitle} ${firstSentence}`) && !PERSON_MUSICIAN_LEAD_RE.test(`${cleanTitle} ${firstSentence}`)) {
+    return false;
+  }
+
+  const artistCompact = normCompactEntity(cleanArtist);
+  const titleCompact = normCompactEntity(cleanTitle);
+  const leadCompact = normCompactEntity(lead);
+
+  if (artistCompact.length < 2) return false;
+
+  // 1. Direct or containment title match
+  if (titleCompact && (titleCompact === artistCompact || titleCompact.includes(artistCompact))) {
+    return true;
+  }
+  if (titleCompact.length >= 2 && artistCompact.includes(titleCompact)) {
+    return true;
+  }
+
+  // 2. Multi-word Latin artist: require all significant tokens in title or lead sentence
+  const latinTokens = cleanArtist
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2);
+  if (latinTokens.length >= 2) {
+    const titleLower = cleanTitle.toLowerCase();
+    const leadLower = lead.toLowerCase();
+    const allInTitle = latinTokens.every((t) => titleLower.includes(t));
+    const allInLead = latinTokens.every((t) => leadLower.includes(t));
+    if (allInTitle || allInLead) return true;
+    return false;
+  }
+
+  // 3. Alias / translated title match strictly inside lead sentence (e.g., zh query -> en/zh redirect alias)
+  if (leadCompact.includes(artistCompact)) {
+    return true;
+  }
+
+  return false;
+}
+
+function isValidCachedBio(artistName, entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.source === 'none') return true;
+  if (isNoisyArtistName(artistName)) return false;
+  const summary = String(entry.summary || '').trim();
+  const title = String(entry.title || '').trim();
+  if (!summary || summary.length < 24) return false;
+  const lang = entry.source === 'enwiki' ? 'en' : 'zh';
+  if (!hasMusicContext(summary, lang)) return false;
+  if (!isEntityMatch(artistName, title || artistName, summary)) return false;
+  return true;
 }
 
 function localDateKey(ts = Date.now()) {
@@ -115,12 +207,14 @@ async function queryWikipedia(artistName, lang, fetchFn, timeoutMs) {
     const extractData = await fetchJsonWithTimeout(extractUrl, fetchFn, timeoutMs);
     const pages = extractData?.query?.pages || {};
     const page = Object.values(pages)[0];
+    const pageTitle = page?.title || title;
     const summary = cleanWikiExtract(page?.extract || '');
     if (!summary || summary.length < 24) continue;
     if (!hasMusicContext(summary, lang)) continue;
+    if (!isEntityMatch(artistName, pageTitle, summary)) continue;
 
     return {
-      title: page?.title || title,
+      title: pageTitle,
       summary,
       years: extractYears(summary),
       source: lang === 'en' ? 'enwiki' : 'zhwiki',
@@ -155,12 +249,20 @@ async function getArtistBio(
 ) {
   const cleanName = String(artistName || '').trim();
   const key = normArtistKey(cleanName);
-  if (!key) return null;
+  if (!key || isNoisyArtistName(cleanName)) return null;
 
   const store = readBioStore(stateApi);
   const cached = store.artists[key];
   if (cached && isCacheFresh(cached, now)) {
-    return cached.source === 'none' ? null : cached;
+    if (cached.source === 'none') return null;
+    if (isValidCachedBio(cleanName, cached)) {
+      return cached;
+    }
+    // Dirty legacy cache entry detected (e.g. wrong entity or non-music franchise): invalidate & fall through
+    delete store.artists[key];
+    if (typeof stateApi?.setArtistBios === 'function') {
+      stateApi.setArtistBios(store);
+    }
   }
 
   if (!allowNetwork || typeof fetchFn !== 'function') {
@@ -225,15 +327,47 @@ async function getArtistBio(
   return record.source === 'none' ? null : record;
 }
 
-function rankTopArtists(songs = [], maxCount = 50) {
+function rankTopArtists(songs = [], maxCount = 50, { playlists = null, user = null } = {}) {
+  const list = Array.isArray(songs) ? songs : [];
+  if (!list.length) return [];
+
+  // Restrict to liked + user-created music playlists when playlist/liked metadata is present
+  let pool = list.filter((s) => s && !stations.isNonMusicSong(s));
+  const hasLikedFlag = pool.some((s) => s.isLiked === true);
+  const hasPlaylists = Array.isArray(playlists) && playlists.length > 0;
+  if (hasPlaylists || hasLikedFlag) {
+    const liked = stations.getLikedSongs(pool, playlists || [], user);
+    const ownPlaylistNames = new Set(
+      (Array.isArray(playlists) ? playlists : [])
+        .filter((p) => p && p.name && p.isUserCreated === true && !stations.isNonMusicSong({ fromPlaylists: [p.name] }))
+        .map((p) => p.name)
+    );
+    const seenIds = new Set(liked.map((s) => String(s.id)));
+    const curated = [...liked];
+    if (ownPlaylistNames.size > 0) {
+      for (const s of pool) {
+        if (seenIds.has(String(s.id))) continue;
+        const pls = Array.isArray(s.fromPlaylists) ? s.fromPlaylists : s.fromPlaylist ? [s.fromPlaylist] : [];
+        if (pls.some((p) => ownPlaylistNames.has(p))) {
+          seenIds.add(String(s.id));
+          curated.push(s);
+        }
+      }
+    }
+    if (curated.length > 0) {
+      pool = curated;
+    }
+  }
+
   const freq = new Map();
   const displayNames = new Map();
-  for (const s of Array.isArray(songs) ? songs : []) {
+  for (const s of pool) {
     const primary = String(s?.artist || '')
       .split(/\s*\/\s*/)[0]
       .trim();
+    if (isNoisyArtistName(primary)) continue;
     const key = normArtistKey(primary);
-    if (!key || key === '未知歌手' || key === 'unknown' || key === '群星') continue;
+    if (!key) continue;
     freq.set(key, (freq.get(key) || 0) + 1);
     if (!displayNames.has(key)) displayNames.set(key, primary);
   }
@@ -278,8 +412,9 @@ async function preloadDaily({
     queue.push(clean);
   };
 
-  if (specialArtist) pushCandidate(specialArtist);
-  for (const ar of rankTopArtists(songs, 50)) {
+  if (specialArtist && !isNoisyArtistName(specialArtist)) pushCandidate(specialArtist);
+  const playlists = typeof stateApi?.getPlaylists === 'function' ? stateApi.getPlaylists() : null;
+  for (const ar of rankTopArtists(songs, 50, { playlists })) {
     pushCandidate(ar);
   }
 
@@ -303,10 +438,13 @@ async function preloadDaily({
 function listPreloadedArtists({ stateApi = state, now = Date.now() } = {}) {
   const store = readBioStore(stateApi);
   const list = [];
-  for (const entry of Object.values(store.artists)) {
-    if (entry && entry.source && entry.source !== 'none' && entry.summary && isCacheFresh(entry, now)) {
-      list.push(entry);
+  for (const [key, entry] of Object.entries(store.artists)) {
+    if (!entry || !entry.source || entry.source === 'none' || !entry.summary || !isCacheFresh(entry, now)) {
+      continue;
     }
+    const artistName = entry.name || key;
+    if (!isValidCachedBio(artistName, entry)) continue;
+    list.push(entry);
   }
   return list;
 }
@@ -317,6 +455,9 @@ module.exports = {
   MAX_SUMMARY_CHARS,
   DAILY_PRELOAD_LIMIT,
   normArtistKey,
+  isNoisyArtistName,
+  isEntityMatch,
+  isValidCachedBio,
   extractYears,
   hasMusicContext,
   rankTopArtists,
