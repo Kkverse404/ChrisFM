@@ -38,6 +38,9 @@ async function run() {
   let voiceAssets = null;
   let audioCache = null;
   let origPreloadTracks = null;
+  let radioEngine = null;
+  let hadOrigGetOrCreateStinger = false;
+  let origGetOrCreateStinger = undefined;
 
   try {
     process.env.CHRISFM_DATA_DIR = tmpDir;
@@ -50,7 +53,11 @@ async function run() {
     audioCache = require(path.join(ROOT, 'server', 'audio-cache.js'));
     origPreloadTracks = audioCache.preloadTracks;
     audioCache.preloadTracks = () => {};
-    const radioEngine = require(path.join(ROOT, 'server', 'radio-engine.js'));
+    radioEngine = require(path.join(ROOT, 'server', 'radio-engine.js'));
+    hadOrigGetOrCreateStinger = Object.prototype.hasOwnProperty.call(radioEngine, 'getOrCreateStinger');
+    origGetOrCreateStinger = radioEngine.getOrCreateStinger;
+    // Keep offline chapter tests deterministic when radioEngine.getOrCreateStinger is present (F13 overrides with explicit spy)
+    radioEngine.getOrCreateStinger = async () => null;
     const featureService = require(path.join(ROOT, 'server', 'feature-service.js'));
     const { createFeatureRouter } = require(path.join(ROOT, 'server', 'routes', 'feature.js'));
     const artistBio = require(path.join(ROOT, 'server', 'artist-bio.js'));
@@ -1713,6 +1720,13 @@ async function run() {
       }
     });
   } finally {
+    if (radioEngine) {
+      if (hadOrigGetOrCreateStinger) {
+        radioEngine.getOrCreateStinger = origGetOrCreateStinger;
+      } else {
+        delete radioEngine.getOrCreateStinger;
+      }
+    }
     if (audioCache && origPreloadTracks) {
       audioCache.preloadTracks = origPreloadTracks;
     }
