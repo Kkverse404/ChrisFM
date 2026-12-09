@@ -642,8 +642,12 @@ body[data-voice="speaking"] .topbar-live-label {
 }
 
 .cap-btn:disabled {
-  opacity: 0.42;
+  opacity: 0.64;
   cursor: not-allowed;
+}
+
+.cap-btn.danger:disabled {
+  opacity: 0.72;
 }
 
 /* Bracketed Terminal Action Buttons ([SLIM], [MINI], [PLAN], [Chris ⚙], [播报卡], [历史]) */
@@ -4083,6 +4087,7 @@ body[data-voice="speaking"] .slimbar-ticker {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-height: 22px;
 }
 
 .p3-panel-title {
@@ -4178,13 +4183,16 @@ body[data-voice="speaking"] .slimbar-ticker {
 
 #voiceAssetsPanel .voice-assets-title {
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: baseline;
+  gap: 8px;
   min-width: 0;
 }
 
 #voiceAssetsSizeBadge {
   font-size: 10.5px;
-  color: var(--text-muted);
+  line-height: 1;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
   white-space: nowrap;
 }
@@ -4198,12 +4206,9 @@ body[data-voice="speaking"] .slimbar-ticker {
 }
 
 #voiceAssetsSummary {
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--text-2);
-  padding: 5px 7px;
-  background: rgba(255, 255, 255, 0.02);
-  border: 1px solid var(--line-soft);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   word-break: break-word;
 }
@@ -4954,23 +4959,33 @@ body[data-voice="speaking"] .slimbar-ticker {
     grid-template-columns: 1fr;
   }
   body:not(.is-desktop) #voiceAssetsPanel .voice-assets-head {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 7px;
+    display: contents;
   }
   body:not(.is-desktop) #voiceAssetsPanel .voice-assets-title {
+    order: 1;
     justify-content: space-between;
+    align-items: baseline;
     width: 100%;
   }
+  body:not(.is-desktop) #voiceAssetsPanel #voiceAssetsSummary {
+    order: 2;
+  }
+  body:not(.is-desktop) #voiceAssetsPanel #voiceAssetsNote {
+    order: 3;
+  }
   body:not(.is-desktop) #voiceAssetsPanel .voice-assets-actions {
+    order: 4;
     width: 100%;
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 8px;
+    margin-top: 2px;
   }
   body:not(.is-desktop) #voiceAssetsPanel .voice-assets-actions .cap-btn {
     flex: 1 1 auto;
     min-width: 0;
+    min-height: 30px;
+    padding: 6px 10px;
   }
   body:not(.is-desktop) .ob-stepper {
     padding: 9px 12px;
