@@ -563,14 +563,38 @@ class LiveBroadcastController {
     }
     if (this._startingPromise) return this._startingPromise;
     this._startingPromise = (async () => {
-      const tracks = await this._fetchStationTracks(6);
+      const re = this.deps.radioEngine;
+      const settings = this.deps.state.getSettings();
+      let prewarmed = null;
+      let tracks = [];
+      if (this.autoStationDj && settings.autoDj !== false && typeof re.consumePrewarmed === 'function') {
+        const slotId =
+          typeof this.deps.brain?.getTimeContext === 'function' ? this.deps.brain.getTimeContext().slotId : undefined;
+        const candidate = re.consumePrewarmed({
+          djLanguage: settings.djLanguage || 'zh',
+          pinnedHost: settings.pinnedHost || '',
+          slotId,
+        });
+        if (candidate && Array.isArray(candidate.tracks) && candidate.tracks.length) {
+          const normalizedPre = candidate.tracks
+            .map((t) => normalizeLiveTrack(t, { origin: 'station' }))
+            .filter(Boolean);
+          if (normalizedPre.length) {
+            prewarmed = candidate;
+            tracks = normalizedPre;
+          }
+        }
+      }
+      if (!tracks.length) {
+        tracks = await this._fetchStationTracks(6);
+      }
       if (!tracks.length) return this.getSnapshot();
       const first = tracks.shift();
       this.currentTrack = first;
       this.queue = tracks;
       this.pausedOffsetSec = 0;
       this.currentTrackOutroFired = false;
-      this.deps.radioEngine.setNowPlaying(first);
+      re.setNowPlaying(first);
       if (this.listeners.size > 0) {
         this.status = 'playing';
         this.trackStartedAtMs = this._now();
@@ -580,7 +604,7 @@ class LiveBroadcastController {
       }
       this._preloadAhead();
       this._broadcastState();
-      this._prepareOpeningBroadcast(first).catch(() => {});
+      this._prepareOpeningBroadcast(first, prewarmed).catch(() => {});
       this._prepareNextStationBridge().catch(() => {});
       return this.getSnapshot();
     })().finally(() => {
@@ -677,7 +701,7 @@ class LiveBroadcastController {
     return payload;
   }
 
-  async _prepareOpeningBroadcast(firstTrack) {
+  async _prepareOpeningBroadcast(firstTrack, prewarmed = null) {
     if (!this.autoStationDj || !firstTrack || this._openingInFlight) return;
     if (this.listeners.size === 0 || this.activeBroadcast) return;
     const re = this.deps.radioEngine;
@@ -690,27 +714,23 @@ class LiveBroadcastController {
 
     this._openingInFlight = true;
     try {
-      const host = re.getActiveHost(settings);
+      const host = (prewarmed?.host && prewarmed.host.id ? prewarmed.host : null) || re.getActiveHost(settings);
       const publicHost = hostMod.toPublicHost(host);
       let parts = [];
       let audioUrls = [];
       let segmentTitle = '';
       let sayText = '';
 
-      if (typeof re.consumePrewarmed === 'function') {
-        const slotId = typeof this.deps.brain?.getTimeContext === 'function' ? this.deps.brain.getTimeContext().slotId : undefined;
-        const pre = re.consumePrewarmed({
-          djLanguage: settings.djLanguage || 'zh',
-          pinnedHost: settings.pinnedHost || '',
-          slotId,
-        });
-        if (pre?.ai && (pre.ai.say || (Array.isArray(pre.parts) && pre.parts.length))) {
-          const norm = normalizeBroadcastPartsAndUrls(pre.parts, [], pre.ai.say || pre.ai.reply || '');
-          parts = norm.parts;
-          audioUrls = norm.audioUrls;
-          sayText = String(pre.ai.say || parts.join(' ')).trim();
-          segmentTitle = pre.ai.segmentTitle || '';
-        }
+      if (prewarmed?.ai && (prewarmed.ai.say || (Array.isArray(prewarmed.parts) && prewarmed.parts.length))) {
+        const norm = normalizeBroadcastPartsAndUrls(
+          prewarmed.parts,
+          [],
+          prewarmed.ai.say || prewarmed.ai.reply || ''
+        );
+        parts = norm.parts;
+        audioUrls = norm.audioUrls;
+        sayText = String(prewarmed.ai.say || parts.join(' ')).trim();
+        segmentTitle = prewarmed.ai.segmentTitle || '';
       }
 
       if (!parts.length && typeof this.deps.brain?.openStation === 'function') {
