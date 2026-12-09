@@ -801,11 +801,60 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle 
               .catch(() => {});
           }
         },
-        onComplete() {
+        onComplete(summary) {
           const latestSongs = state.getSongs();
           const latestPlaylists = state.getPlaylists();
           const latestTags = getTrackTagsSafe();
           const latestUser = state.getUser();
+          const currentSaved = typeof state.getStations === 'function' ? state.getStations() : null;
+          const processed = Number(summary?.processedThisRun) || 0;
+          const summaryTotal = Number(summary?.total) || 0;
+          const summaryDone = Number(summary?.done) || 0;
+          const alreadyFinalStations =
+            !forceProvisional &&
+            processed === 0 &&
+            summaryTotal > 0 &&
+            currentSaved &&
+            !currentSaved.isProvisional &&
+            Array.isArray(currentSaved.stations) &&
+            currentSaved.stations.length === 7 &&
+            Number(currentSaved.likedCount) === summaryTotal &&
+            Number(currentSaved.taggedCount) >= summaryDone;
+
+          const finishAfterStations = async () => {
+            let tasteUpdated = false;
+            if (!String(state.getTaste() || '').trim()) {
+              const res = await distill.distillDeepTaste({
+                user: latestUser,
+                playlists: latestPlaylists,
+                songs: latestSongs,
+                trackTags: latestTags,
+                callAgy: brain.callAgy,
+                likedOnly: true,
+              });
+              if (res.taste) {
+                state.setTaste(res.taste);
+                tasteUpdated = true;
+              }
+              if (res.routines) {
+                state.setRoutines(res.routines);
+                tasteUpdated = true;
+              }
+              if (res.moodRules) {
+                state.setMoodRules(res.moodRules);
+                tasteUpdated = true;
+              }
+            }
+            if (!alreadyFinalStations || tasteUpdated) {
+              radioEngine.invalidatePrewarm();
+            }
+          };
+
+          if (alreadyFinalStations) {
+            finishAfterStations().catch(() => {});
+            return;
+          }
+
           stations
             .distillLikedStations({
               songs: latestSongs,
@@ -816,22 +865,7 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle 
               stateApi: state,
               emitEvent: radioEngine.emitEvent,
             })
-            .then(async () => {
-              if (!String(state.getTaste() || '').trim()) {
-                const res = await distill.distillDeepTaste({
-                  user: latestUser,
-                  playlists: latestPlaylists,
-                  songs: latestSongs,
-                  trackTags: latestTags,
-                  callAgy: brain.callAgy,
-                  likedOnly: true,
-                });
-                if (res.taste) state.setTaste(res.taste);
-                if (res.routines) state.setRoutines(res.routines);
-                if (res.moodRules) state.setMoodRules(res.moodRules);
-              }
-              radioEngine.invalidatePrewarm();
-            })
+            .then(finishAfterStations)
             .catch(() => {});
         },
       })
