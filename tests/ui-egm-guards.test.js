@@ -1085,6 +1085,70 @@ async function runEgmGuards() {
     assert.strictEqual(typeof brainMod.buildFeatureContinuityBlock, 'function', 'server/brain.js must export buildFeatureContinuityBlock');
   });
 
+  // SLIMBAR-UX-01: Slimbar vertical centering, relative horizontal speech auto-scroll (even under reducedMotion), and magnetic edge snap
+  await test('SLIMBAR-UX-01: Slimbar proportions, relative horizontal speech auto-scroll & magnetic edge snap', () => {
+    const cleanCss = stripCssComments(styleCss);
+    assert.ok(
+      /body\.is-desktop\.is-slimbar:not\(\.is-slimbar-expanded\)\s+\.slimbar-shell\b[\s\S]*?height\s*:\s*100vh/i.test(cleanCss),
+      'Desktop slimbar shell must fill 100vh to eliminate bottom dead gap under OS min-height'
+    );
+    assert.ok(
+      /\.slimbar-ticker\b[\s\S]*?position\s*:\s*relative[\s\S]*?text-overflow\s*:\s*clip/i.test(cleanCss),
+      '.slimbar-ticker must use position: relative and text-overflow: clip so horizontal scroll is not truncated by ellipsis'
+    );
+
+    const asciiTypeMod = require(path.join(ROOT, 'public/ascii-type.js'));
+    assert.strictEqual(typeof asciiTypeMod.AsciiTypewriter.prototype.refreshScroll, 'function', 'AsciiTypewriter must expose refreshScroll()');
+
+    // Simulate offsetParent !== _innerEl (200px left offset) and verify relative scroll under reducedMotion
+    const fakeInner = { offsetLeft: 200, style: { transform: '' } };
+    const fakeContainer = { clientWidth: 220 };
+    const makeSpan = (relX, w = 14) => ({
+      offsetParent: null,
+      offsetLeft: 200 + relX,
+      offsetWidth: w,
+    });
+    const typer = Object.create(asciiTypeMod.AsciiTypewriter.prototype);
+    typer.mode = 'slimbar';
+    typer.reducedMotion = true;
+    typer.cursorState = 'typing';
+    typer.container = fakeContainer;
+    typer._innerEl = fakeInner;
+    typer.spans = [makeSpan(40), makeSpan(240)];
+
+    typer.headIndex = 0;
+    typer._updateScroll();
+    assert.strictEqual(fakeInner.style.transform, '', 'Short text at relX=40 inside 220px viewport must not scroll prematurely');
+
+    typer.headIndex = 1;
+    typer._updateScroll();
+    assert.ok(
+      /^translateX\(-\d+px\)$/.test(fakeInner.style.transform),
+      `Long text at relX=240 inside 220px viewport must scroll horizontally even with reducedMotion=true, got "${fakeInner.style.transform}"`
+    );
+
+    assert.ok(/\bEDGE_SNAP_THRESHOLD_PX\s*=\s*\d+/.test(mainJs), 'electron/main.js must define EDGE_SNAP_THRESHOLD_PX');
+    const snapFnMatch = /function\s+computeEdgeSnapBounds\s*\([\s\S]*?\n\}/.exec(mainJs);
+    assert.ok(snapFnMatch, 'electron/main.js must define computeEdgeSnapBounds');
+    const thresholdMatch = /const\s+EDGE_SNAP_THRESHOLD_PX\s*=\s*(\d+)/.exec(mainJs);
+    const snapSandbox = { EDGE_SNAP_THRESHOLD_PX: Number(thresholdMatch[1]) };
+    vm.runInNewContext(`${snapFnMatch[0]}; this.computeEdgeSnapBounds = computeEdgeSnapBounds;`, snapSandbox);
+    const computeEdgeSnapBounds = snapSandbox.computeEdgeSnapBounds;
+
+    const workArea = { x: 0, y: 0, width: 1920, height: 1040 };
+    const rightSnap = computeEdgeSnapBounds({ x: 1365, y: 120, width: 540, height: 38 }, workArea);
+    assert.ok(rightSnap && rightSnap.x === 1380 && rightSnap.y === 120, `Expected right-edge snap to x=1380, got ${JSON.stringify(rightSnap)}`);
+
+    const leftTopSnap = computeEdgeSnapBounds({ x: 10, y: 10, width: 540, height: 38 }, workArea);
+    assert.ok(leftTopSnap && leftTopSnap.x === 0 && leftTopSnap.y === 0, `Expected left-top snap to (0,0), got ${JSON.stringify(leftTopSnap)}`);
+
+    const rightBottomSnap = computeEdgeSnapBounds({ x: 1370, y: 995, width: 540, height: 38 }, workArea);
+    assert.ok(rightBottomSnap && rightBottomSnap.x === 1380 && rightBottomSnap.y === 1002, `Expected right-bottom snap to (1380,1002), got ${JSON.stringify(rightBottomSnap)}`);
+
+    const midNoSnap = computeEdgeSnapBounds({ x: 500, y: 400, width: 540, height: 38 }, workArea);
+    assert.strictEqual(midNoSnap, null, 'Center drag must not snap');
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }

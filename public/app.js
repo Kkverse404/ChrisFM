@@ -609,7 +609,12 @@ function renderVoiceMeters(energy01, speaking, { force = false } = {}) {
   if (slimWave) {
     slimWave.classList.toggle('hidden', !isSpk);
     if (isSpk) {
-      slimWave.textContent = res?.waveText || '[ ▁▂▃▄▂▁ ]';
+      if (rm) {
+        slimWave.textContent = '[AIR]';
+      } else {
+        const inner = String(res?.waveText || '').replace(/[\[\]\s]/g, '');
+        slimWave.textContent = inner ? `[${inner.slice(0, 4)}]` : '[▁▂▃▄]';
+      }
     }
   }
 }
@@ -679,7 +684,7 @@ function syncSlimbarUI({ force = false } = {}) {
   const trackEl = $('slimbarTrack');
   if (trackEl) {
     if (speaking) {
-      trackEl.textContent = isEnHost ? `${hostName} · AIR` : `${hostName} · 播报`;
+      trackEl.textContent = hostName;
       trackEl.title = `${hostName} 正在口播`;
     } else {
       trackEl.textContent = curTrack?.name || appState.settings.radioName || 'CHRIS.FM';
@@ -3354,6 +3359,10 @@ function applyWindowModeUI(mode) {
         fmTuner?.redraw?.();
       }
     });
+  } else {
+    requestAnimationFrame(() => {
+      slimbarTyper?.refreshScroll?.();
+    });
   }
 }
 
@@ -3483,6 +3492,12 @@ $('slimbarShell')?.addEventListener('dblclick', (e) => {
     return;
   }
   setWindowMode('normal');
+});
+
+window.addEventListener('resize', () => {
+  if (appState.isSlimbar) {
+    slimbarTyper?.refreshScroll?.();
+  }
 });
 
 window.addEventListener('blur', () => {

@@ -41,6 +41,8 @@ const SLIMBAR_EXPANDED_HEIGHT = 86;
 
 const TOP_SNAP_THRESHOLD_PX = 8;
 const TOP_SNAP_DEBOUNCE_MS = 180;
+const EDGE_SNAP_THRESHOLD_PX = 28;
+const EDGE_SNAP_DEBOUNCE_MS = 120;
 const RESTORE_SNAP_OFFSET_PX = 40;
 const RESTORE_SNAP_COOLDOWN_MS = 900;
 const RESIZE_MOVE_GUARD_MS = 400;
@@ -55,6 +57,7 @@ let isMiniMode = false;
 let normalBounds = null;
 let slimbarWidth = SLIMBAR_DEFAULT_WIDTH;
 let slimbarExpanded = false;
+let slimbarBottomDocked = false;
 let preFloatPin = false;
 let isApplyingBounds = false;
 let topSnapTimer = null;
@@ -770,31 +773,99 @@ function emitWindowModeChange() {
   mainWindow.webContents.send('mini-mode-changed', windowMode === 'mini');
 }
 
+function computeEdgeSnapBounds(bounds, workArea, { thresholdPx = EDGE_SNAP_THRESHOLD_PX, snapTop = true } = {}) {
+  if (!bounds || !workArea) return null;
+  const width = Math.round(bounds.width);
+  const height = Math.round(bounds.height);
+  const x = Math.round(bounds.x);
+  const y = Math.round(bounds.y);
+  const minX = Math.round(workArea.x);
+  const maxX = Math.round(workArea.x + Math.max(0, workArea.width - width));
+  const minY = Math.round(workArea.y);
+  const maxY = Math.round(workArea.y + Math.max(0, workArea.height - height));
+
+  let targetX = x;
+  let targetY = y;
+  const edges = [];
+
+  if (x <= minX + thresholdPx) {
+    targetX = minX;
+    edges.push('left');
+  } else if (x >= maxX - thresholdPx) {
+    targetX = maxX;
+    edges.push('right');
+  }
+
+  if (snapTop && y <= minY + thresholdPx) {
+    targetY = minY;
+    edges.push('top');
+  } else if (y >= maxY - thresholdPx) {
+    targetY = maxY;
+    edges.push('bottom');
+  }
+
+  if (targetX === x && targetY === y) return null;
+  return {
+    x: targetX,
+    y: targetY,
+    width,
+    height,
+    snappedEdge: edges.join('-'),
+  };
+}
+
 function scheduleTopSnapCheck() {
   clearTopSnapTimer();
-  if (windowMode !== 'normal' || isApplyingBounds) return;
+  if (isApplyingBounds) return;
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || !mainWindow.isVisible()) return;
-  if (Date.now() < suppressTopSnapUntil) return;
+  if (windowMode === 'normal' && Date.now() < suppressTopSnapUntil) return;
   if (Date.now() - lastResizeAt < RESIZE_MOVE_GUARD_MS) return;
 
+  const debounceMs = windowMode === 'normal' ? TOP_SNAP_DEBOUNCE_MS : EDGE_SNAP_DEBOUNCE_MS;
   topSnapTimer = setTimeout(() => {
     topSnapTimer = null;
-    if (windowMode !== 'normal' || isApplyingBounds) return;
+    if (isApplyingBounds) return;
     if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || !mainWindow.isVisible()) return;
-    if (Date.now() < suppressTopSnapUntil) return;
+    if (windowMode === 'normal' && Date.now() < suppressTopSnapUntil) return;
     if (Date.now() - lastResizeAt < RESIZE_MOVE_GUARD_MS) return;
 
     const bounds = mainWindow.getBounds();
     if (!isValidBounds(bounds)) return;
     const workArea = getDisplayWorkArea(bounds);
 
-    if (bounds.y <= workArea.y + TOP_SNAP_THRESHOLD_PX) {
-      normalBounds = captureSafeNormalBounds(bounds, { forceOffsetBelowSnap: true });
-      setWindowMode('slimbar', { fromTopSnap: true, anchorBounds: bounds });
-    } else {
-      normalBounds = captureSafeNormalBounds(bounds);
+    if (windowMode === 'normal') {
+      if (bounds.y <= workArea.y + TOP_SNAP_THRESHOLD_PX) {
+        normalBounds = captureSafeNormalBounds(bounds, { forceOffsetBelowSnap: true });
+        setWindowMode('slimbar', { fromTopSnap: true, anchorBounds: bounds });
+      } else {
+        const snapped = computeEdgeSnapBounds(bounds, workArea, {
+          thresholdPx: EDGE_SNAP_THRESHOLD_PX,
+          snapTop: false,
+        });
+        if (snapped) {
+          const snappedRect = { x: snapped.x, y: snapped.y, width: snapped.width, height: snapped.height };
+          applyWindowBounds(snappedRect);
+          normalBounds = captureSafeNormalBounds(snappedRect);
+        } else {
+          normalBounds = captureSafeNormalBounds(bounds);
+        }
+      }
+      return;
     }
-  }, TOP_SNAP_DEBOUNCE_MS);
+
+    if (windowMode === 'slimbar' || windowMode === 'mini') {
+      const snapped = computeEdgeSnapBounds(bounds, workArea, {
+        thresholdPx: EDGE_SNAP_THRESHOLD_PX,
+        snapTop: true,
+      });
+      if (snapped) {
+        applyWindowBounds({ x: snapped.x, y: snapped.y, width: snapped.width, height: snapped.height });
+      }
+      const effectiveY = snapped ? snapped.y : bounds.y;
+      slimbarBottomDocked =
+        windowMode === 'slimbar' && effectiveY + bounds.height >= workArea.y + workArea.height - 2;
+    }
+  }, debounceMs);
 }
 
 function setAlwaysOnTop(nextState) {
@@ -855,6 +926,7 @@ function setWindowMode(mode, options = {}) {
 
   windowMode = nextMode;
   isMiniMode = windowMode === 'mini';
+  slimbarBottomDocked = false;
 
   if (nextMode === 'mini') {
     const miniBounds = computeMiniBounds(normalBounds || currentBounds);
@@ -862,12 +934,14 @@ function setWindowMode(mode, options = {}) {
     mainWindow.setAlwaysOnTop(true, 'floating');
   } else if (nextMode === 'slimbar') {
     slimbarExpanded = false;
+    slimbarBottomDocked = false;
     const anchorBounds = isValidBounds(options.anchorBounds) ? options.anchorBounds : currentBounds;
     const slimbarBounds = computeSlimbarBounds(anchorBounds);
     applyModeBoundsAndConstraints('slimbar', slimbarBounds);
     mainWindow.setAlwaysOnTop(true, 'floating');
   } else {
     slimbarExpanded = false;
+    slimbarBottomDocked = false;
     isPinned = preFloatPin;
     suppressTopSnapUntil = Date.now() + RESTORE_SNAP_COOLDOWN_MS;
     const restoredBounds = computeRestoredNormalBounds(normalBounds, currentBounds, {
@@ -896,6 +970,7 @@ function setSlimbarExpanded(expanded) {
   const want = Boolean(expanded);
   if (windowMode !== 'slimbar') {
     slimbarExpanded = false;
+    slimbarBottomDocked = false;
     return false;
   }
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -910,12 +985,19 @@ function setSlimbarExpanded(expanded) {
   const workArea = getDisplayWorkArea(curBounds);
   slimbarExpanded = want;
   const nextHeight = getTargetSlimbarHeight(workArea);
-  if (Math.abs(curBounds.height - nextHeight) <= 1) {
+  let nextY = Math.round(curBounds.y);
+  if (want && curBounds.y + nextHeight > workArea.y + workArea.height) {
+    slimbarBottomDocked = true;
+    nextY = Math.max(workArea.y, workArea.y + workArea.height - nextHeight);
+  } else if (!want && slimbarBottomDocked) {
+    nextY = Math.max(workArea.y, workArea.y + workArea.height - nextHeight);
+  }
+  if (Math.abs(curBounds.height - nextHeight) <= 1 && Math.abs(curBounds.y - nextY) <= 1) {
     return slimbarExpanded;
   }
   applyModeBoundsAndConstraints('slimbar', {
     x: Math.round(curBounds.x),
-    y: Math.round(curBounds.y),
+    y: Math.round(nextY),
     width: Math.round(curBounds.width),
     height: Math.round(nextHeight),
   });
@@ -1202,6 +1284,7 @@ function createMainWindow(port) {
     windowMode = 'normal';
     isMiniMode = false;
     slimbarExpanded = false;
+    slimbarBottomDocked = false;
     normalBounds = null;
     preFloatPin = false;
     isApplyingBounds = false;

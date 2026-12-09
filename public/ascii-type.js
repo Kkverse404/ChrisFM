@@ -156,9 +156,9 @@
     const style = document.createElement('style');
     style.id = SLIMBAR_STYLE_ID;
     style.textContent = [
-      '[data-mode="slimbar"] { display: block; white-space: nowrap; overflow: hidden; }',
-      '[data-mode="slimbar"] .ascii-type-inner { display: inline-block; white-space: nowrap; will-change: transform; }',
-      '[data-mode="slimbar"][data-reduced-motion="true"] .ascii-type-inner { transform: none !important; }',
+      '[data-mode="slimbar"] { display: block; position: relative; white-space: nowrap; overflow: hidden; text-overflow: clip; }',
+      '[data-mode="slimbar"] .ascii-type-inner { display: inline-block; position: relative; white-space: nowrap; will-change: transform; transition: transform 0.12s linear; }',
+      '[data-mode="slimbar"][data-reduced-motion="true"] .ascii-type-inner { transition: none !important; }',
     ].join('\n');
     if (document.head.firstChild) {
       document.head.insertBefore(style, document.head.firstChild);
@@ -420,6 +420,10 @@
       this._updateScroll();
     }
 
+    refreshScroll() {
+      this._updateScroll();
+    }
+
     clear() {
       this._stopTimedLoop();
       this._stopDecodeLoop();
@@ -640,16 +644,21 @@
         this._innerEl.style.transform =
           shiftLines > 0 ? `translateY(-${Math.round(shiftLines * lineH)}px)` : '';
       } else if (this.mode === 'mini' || this.mode === 'slimbar') {
-        if (this.cursorState === 'idle' || this.reducedMotion) {
+        if (this.cursorState === 'idle' || (this.mode === 'mini' && this.reducedMotion)) {
           this._innerEl.style.transform = '';
           return;
         }
         const viewW = Number(this.container.clientWidth) || 0;
         if (viewW <= 0) return;
-        const headRight = (Number(head.offsetLeft) || 0) + (Number(head.offsetWidth) || 0);
-        const padFactor = this.mode === 'slimbar' ? 0.08 : 0.1;
-        const minPad = this.mode === 'slimbar' ? 12 : 16;
-        const maxPad = this.mode === 'slimbar' ? 24 : 28;
+        const baseLeft =
+          head.offsetParent === this._innerEl ? 0 : Number(this._innerEl.offsetLeft) || 0;
+        const headRight = Math.max(
+          0,
+          (Number(head.offsetLeft) || 0) - baseLeft + (Number(head.offsetWidth) || 0)
+        );
+        const padFactor = this.mode === 'slimbar' ? 0.06 : 0.1;
+        const minPad = this.mode === 'slimbar' ? 10 : 16;
+        const maxPad = this.mode === 'slimbar' ? 20 : 28;
         const rightPad = Math.min(maxPad, Math.max(minPad, Math.round(viewW * padFactor)));
         const shiftX = Math.max(0, Math.round(headRight - (viewW - rightPad)));
         this._innerEl.style.transform = shiftX > 0 ? `translateX(-${shiftX}px)` : '';
