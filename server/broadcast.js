@@ -85,6 +85,13 @@ function normalizeLiveTrack(raw, meta = {}) {
     requester: meta.requester ?? raw.requester ?? '',
     featureGroupId: meta.featureGroupId ?? raw.featureGroupId ?? null,
     featureLabel: meta.featureLabel ?? raw.featureLabel ?? '',
+    featureBand: meta.featureBand ?? raw.featureBand ?? '',
+    featureIndex: Number.isFinite(Number(meta.featureIndex ?? raw.featureIndex))
+      ? Number(meta.featureIndex ?? raw.featureIndex)
+      : null,
+    featureTotal: Number.isFinite(Number(meta.featureTotal ?? raw.featureTotal))
+      ? Number(meta.featureTotal ?? raw.featureTotal)
+      : null,
     pendingOutro: meta.pendingOutro ?? raw.pendingOutro ?? null,
     pendingIntro: meta.pendingIntro ?? raw.pendingIntro ?? null,
   };
@@ -150,15 +157,19 @@ function detectBandOrFeatureRequest(message, localSongs = []) {
   }
 
   // 2. Explicit band/artist feature phrasing: "做一期XX特辑" / "想听XX乐队" / "来点XX的歌" / "听听XX"
+  // Supports both Chinese names and multi-word English band names with spaces (e.g. "Pink Floyd 乐队特辑").
   const explicitPatterns = [
-    /(?:做一期|来一期|播一期|放一期|来个|做个)\s*[《「]?([^，。！？,.!?\s《》「」]{2,24}?)[》」]?\s*(?:乐队|歌手|艺人)?(?:的)?(?:特辑|专场|合集|精选)/i,
-    /(?:想听|要听|听听|来点|放点|播点|点播|安排(?:一下|点)?)\s*[《「]?([^，。！？,.!?\s《》「」]{2,24}?)[》」]?\s*(?:乐队|组合|主唱)(?:的歌|特辑|专场)?/i,
-    /[《「]?([^，。！？,.!?\s《》「」]{2,20}?)[》」]?\s*乐队(?:特辑|专场|的歌)?/i,
+    /(?:做一期|来一期|播一期|放一期|来个|做个)\s*[《「]?([^，。！？,.!?《》「」\r\n]{2,32}?)[》」]?\s*(?:乐队|歌手|艺人)?(?:的)?(?:特辑|专场|合集|精选)/i,
+    /(?:想听|要听|听听|来点|放点|播点|点播|安排(?:一下|点)?)\s*[《「]?([^，。！？,.!?《》「」\r\n]{2,32}?)[》」]?\s*(?:乐队|组合|主唱)(?:的歌|特辑|专场)?/i,
+    /[《「]?([^，。！？,.!?《》「」\r\n]{2,28}?)[》」]?\s*乐队(?:特辑|专场|的歌)?/i,
   ];
   for (const re of explicitPatterns) {
     const m = text.match(re);
     if (m && m[1]) {
-      const q = m[1].replace(/(?:的歌|的曲子|的音乐|吧|啊|呀|呢)$/g, '').trim();
+      const q = m[1]
+        .replace(/^(?:想听|要听|听听|来点|放点|播点|点播|做一期|来一期|播一期|放一期|安排(?:一下|点)?)\s*/i, '')
+        .replace(/(?:的歌|的曲子|的音乐|吧|啊|呀|呢)$/g, '')
+        .trim();
       if (q && q.length >= 2) {
         return { kind: 'band_feature', query: q, explicitFeature: true };
       }
@@ -286,6 +297,7 @@ class LiveBroadcastController {
     this.broadcastSeq = 0;
     this.hotlineSeq = 0;
     this.stateRevision = 0;
+    this.featureStoryMemory = new Map();
 
     this._idleTimer = null;
     this._tickTimer = null;
@@ -788,8 +800,21 @@ class LiveBroadcastController {
     const prevTrack = this.currentTrack;
     const nextTrack = this.queue[0];
     if (!prevTrack?.id || !nextTrack?.id) return;
-    // Never overwrite hotline/feature or already-prepared broadcasts
-    if (nextTrack.pendingOutro || nextTrack.pendingIntro || isProtectedQueueItem(nextTrack)) return;
+    // Never overwrite already-prepared broadcasts
+    if (nextTrack.pendingOutro || nextTrack.pendingIntro) return;
+
+    // Detect ongoing band-feature continuation or closing transition
+    const isFeatureContinuation = Boolean(
+      nextTrack.featureGroupId &&
+      nextTrack.origin === 'feature_hotline' &&
+      Number(nextTrack.featureIndex) > 0
+    );
+    const isFeatureClosing = Boolean(
+      !isProtectedQueueItem(nextTrack) &&
+      prevTrack.featureGroupId &&
+      prevTrack.featureGroupId !== nextTrack.featureGroupId
+    );
+    if (isProtectedQueueItem(nextTrack) && !isFeatureContinuation) return;
 
     const re = this.deps.radioEngine;
     if (typeof re.generateAndStoreSingleBridge !== 'function') return;
@@ -804,6 +829,32 @@ class LiveBroadcastController {
     if (this._preparingBridgeKeys.has(key)) return;
     this._preparingBridgeKeys.add(key);
 
+    let featureContext = null;
+    let activeFeatureGroupId = null;
+    if (isFeatureContinuation) {
+      activeFeatureGroupId = nextTrack.featureGroupId;
+      const mem = this.featureStoryMemory.get(activeFeatureGroupId);
+      featureContext = {
+        bandName: nextTrack.featureBand || mem?.bandName || nextTrack.artist || '',
+        chapterIndex: Number(nextTrack.featureIndex) || 1,
+        totalTracks: Number(nextTrack.featureTotal) || mem?.totalTracks || 0,
+        previousBeats: mem ? [...mem.beats] : [],
+        isClosing: false,
+      };
+    } else if (isFeatureClosing) {
+      activeFeatureGroupId = prevTrack.featureGroupId;
+      const mem = this.featureStoryMemory.get(activeFeatureGroupId);
+      if (mem) {
+        featureContext = {
+          bandName: prevTrack.featureBand || mem.bandName || prevTrack.artist || '',
+          chapterIndex: mem.totalTracks || 1,
+          totalTracks: mem.totalTracks || 0,
+          previousBeats: [...mem.beats],
+          isClosing: true,
+        };
+      }
+    }
+
     try {
       const weather = re.getCachedWeather(settings);
       const bridge = await re.generateAndStoreSingleBridge({
@@ -811,6 +862,7 @@ class LiveBroadcastController {
         nextTrack,
         settings,
         weather,
+        ...(featureContext ? { featureContext } : {}),
       });
       if (!bridge) return;
       const isSilence =
@@ -830,6 +882,16 @@ class LiveBroadcastController {
       const { parts, audioUrls } = normalizeBroadcastPartsAndUrls(bridge.parts, [], bridge.say);
       if (!parts.length) return;
 
+      if (activeFeatureGroupId && this.featureStoryMemory.has(activeFeatureGroupId)) {
+        const mem = this.featureStoryMemory.get(activeFeatureGroupId);
+        if (isFeatureClosing) {
+          this.featureStoryMemory.delete(activeFeatureGroupId);
+        } else {
+          mem.beats.push(String(bridge.say || parts.join(' ')).slice(0, 160));
+          if (mem.beats.length > 6) mem.beats.shift();
+        }
+      }
+
       const hostObj =
         (bridge.hostId && typeof this.deps.hosts?.getHost === 'function'
           ? this.deps.hosts.toPublicHost(this.deps.hosts.getHost(bridge.hostId))
@@ -837,11 +899,12 @@ class LiveBroadcastController {
 
       const { outro, intro } = splitBroadcastIntoOutroAndIntro({
         host: hostObj,
-        segmentTitle: bridge.segmentTitle || '',
+        segmentTitle: bridge.segmentTitle || (featureContext ? `特辑续讲 · ${featureContext.bandName}` : ''),
         text: bridge.say || parts.join(' '),
         parts,
         audioUrls,
         isHotline: false,
+        featureLabel: isFeatureContinuation ? liveNext.featureLabel || '' : '',
       });
       liveNext.pendingOutro = outro;
       liveNext.pendingIntro = intro;
@@ -1362,7 +1425,7 @@ class LiveBroadcastController {
       try {
         if (typeof brainMod.chatWithDJ === 'function' && process.env.CHRISFM_DISABLE_HOTLINE_LLM !== '1') {
           const ai = await brainMod.chatWithDJ({
-            message: `听众「${entry.username}」发来电台热线：「${entry.message}」。请用 2 句自然电台口播回应这位听众（第 1 句在上一首尾奏里点名问候，第 2 句在特辑开场引出 ${bandIntent.query} 的《${firstTrack.name}》等 ${bandTracks.length} 首连播特辑）。`,
+            message: `听众「${entry.username}」发来电台热线：「${entry.message}」。请用 2 句自然电台口播回应这位听众（第 1 句在上一首尾奏里点名问候，第 2 句在特辑开场顺手抛出一个关于 ${bandIntent.query} 的真实乐队故事或幕后趣闻，为后面连续 ${bandTracks.length} 首特辑埋下故事线并引出《${firstTrack.name}》；严禁编造虚假年份或绯闻）。`,
             songs: bandTracks,
             settings,
             weather,
@@ -1403,11 +1466,24 @@ class LiveBroadcastController {
             requester: entry.username,
             featureGroupId,
             featureLabel,
+            featureBand: bandIntent.query,
+            featureIndex: idx,
+            featureTotal: bandTracks.length,
             pendingOutro: idx === 0 ? outro : null,
             pendingIntro: idx === 0 ? intro : null,
           })
         )
         .filter(Boolean);
+
+      this.featureStoryMemory.set(featureGroupId, {
+        bandName: bandIntent.query,
+        totalTracks: bandTracks.length,
+        beats: [parts.join(' ').slice(0, 160)],
+      });
+      if (this.featureStoryMemory.size > 12) {
+        const oldestKey = this.featureStoryMemory.keys().next().value;
+        if (oldestKey) this.featureStoryMemory.delete(oldestKey);
+      }
 
       // Strictly append AFTER any existing protected hotlines / band features
       const insertAt = findHotlineInsertIndex(this.queue);

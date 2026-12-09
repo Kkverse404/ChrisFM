@@ -15,6 +15,7 @@ const selection = require('./selection');
 const candidates = require('./candidates');
 const autoDrift = require('./auto-drift');
 const memory = require('./memory');
+const artistBio = require('./artist-bio');
 
 const PREWARM_TTL_MS = 25 * 60 * 1000;
 const WEATHER_MEM_TTL_MS = 10 * 60 * 1000;
@@ -941,6 +942,8 @@ async function generateAndStoreSingleBridge({
   seedHostId = '',
   pacing = null,
   draftContext = null,
+  featureContext = null,
+  forceLore = undefined,
   callModel = undefined,
 }) {
   const s = settings || state.getSettings();
@@ -970,9 +973,11 @@ async function generateAndStoreSingleBridge({
 
   const effectivePacing = pacing || getPacingState();
   const lessMode = s.talkFrequency === 'less';
-  const mustSpeak = lessMode
-    ? Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 3)
-    : Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 1);
+  const mustSpeak = Boolean(featureContext)
+    ? true
+    : lessMode
+      ? Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 3)
+      : Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 1);
 
   if (bridgeCache.has(key)) {
     const existing = bridgeCache.get(key);
@@ -1012,6 +1017,28 @@ async function generateAndStoreSingleBridge({
           earlierDrafts: [],
         };
 
+    let artistBioSummary = '';
+    const lookupArtist = featureContext?.bandName || nextTrack?.artist || prevTrack?.artist || '';
+    if (lookupArtist && typeof artistBio.getArtistBio === 'function') {
+      try {
+        const primaryArtist = String(lookupArtist).split(/[/、,&]/)[0].trim();
+        const bioRec = await artistBio.getArtistBio(primaryArtist, { allowNetwork: false });
+        if (bioRec?.summary) artistBioSummary = bioRec.summary;
+      } catch {
+        artistBioSummary = '';
+      }
+    }
+
+    let activeThemeAnchor = null;
+    try {
+      const featureSvc = require('./feature-service');
+      if (typeof featureSvc.getThemeAnchor === 'function') {
+        activeThemeAnchor = featureSvc.getThemeAnchor();
+      }
+    } catch {
+      activeThemeAnchor = null;
+    }
+
     const ai = await brain.generateBridge({
       prevTrack,
       nextTrack,
@@ -1023,6 +1050,10 @@ async function generateAndStoreSingleBridge({
       settings: s,
       recentMessages: state.getMessages(),
       pacing: effectivePacing,
+      themeAnchor: activeThemeAnchor,
+      featureContext,
+      artistBioSummary,
+      forceLore,
       draftContext: mergedDraftContext,
       ...(typeof callModel === 'function' ? { callModel } : {}),
     });
@@ -1041,6 +1072,10 @@ async function generateAndStoreSingleBridge({
 
     const spokenSay = ai.say || '';
     const mentionedWeather = ai.segmentType !== 'silence' && detectWeatherMentionInText(spokenSay);
+    if (spokenSay && activeThemeAnchor && Array.isArray(activeThemeAnchor.storyBeats)) {
+      activeThemeAnchor.storyBeats.push(spokenSay.slice(0, 140));
+      if (activeThemeAnchor.storyBeats.length > 5) activeThemeAnchor.storyBeats.shift();
+    }
 
     const bridge = {
       key,

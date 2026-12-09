@@ -13,22 +13,43 @@
     <!-- Full-Chassis Pure Monochrome Sculptural ASCII Weather Canvas (z-index: 1, zero click blocking) -->
     <canvas id="fullWeatherCanvas" class="full-weather-canvas" aria-hidden="true"></canvas>
 
-    <!-- Top-Docked Ultra-Slim Ticker Bar (540x38px, shown ONLY in body.is-slimbar) -->
+    <!-- Top-Docked Ultra-Slim Ticker Bar (540x38px resting, 540x86px hover/focus hotline drawer; desktop-only) -->
     <div class="slimbar-shell" id="slimbarShell" aria-label="顶部吸顶播报条">
-      <div class="slimbar-left">
-        <span class="slimbar-dot" id="slimbarDot" aria-hidden="true">●</span>
-        <span class="slimbar-track" id="slimbarTrack">CHRIS.FM</span>
-        <span class="slimbar-sep" aria-hidden="true">│</span>
+      <div class="slimbar-top-row">
+        <div class="slimbar-left">
+          <span class="slimbar-dot" id="slimbarDot" aria-hidden="true">●</span>
+          <span class="slimbar-track" id="slimbarTrack">CHRIS.FM</span>
+          <span class="slimbar-sep" aria-hidden="true">│</span>
+        </div>
+        <div class="slimbar-center">
+          <span class="slimbar-voice-wave hidden" id="slimbarVoiceWave" aria-hidden="true">[ ▁▂▃▄▂▁ ]</span>
+          <div class="slimbar-ticker" id="slimbarTicker" role="status" aria-live="polite">调频待机中 · 双击展开主窗</div>
+        </div>
+        <span class="slimbar-sleep-chip hidden" id="slimbarSleepChip" title="睡眠定时器倒计时"></span>
+        <div class="slimbar-controls">
+          <button class="slimbar-btn" id="slimbarPlayBtn" type="button" title="播放 / 暂停（空格）" aria-label="播放或暂停"><span class="kb">[</span><span id="slimbarPlayGlyph">▶</span><span class="kb">]</span></button>
+          <button class="slimbar-btn" id="slimbarNextBtn" type="button" title="下一首" aria-label="下一首"><span class="kb">[</span><span>»</span><span class="kb">]</span></button>
+          <button class="slimbar-btn is-expand" id="slimbarExpandBtn" type="button" title="展开主窗（双击窄条也可展开）" aria-label="展开主窗"><span class="kb">[</span><span>▾</span><span class="kb">]</span></button>
+        </div>
       </div>
-      <div class="slimbar-center">
-        <span class="slimbar-voice-wave hidden" id="slimbarVoiceWave" aria-hidden="true">[ ▁▂▃▄▂▁ ]</span>
-        <div class="slimbar-ticker" id="slimbarTicker" role="status" aria-live="polite">调频待机中 · 双击展开主窗</div>
-      </div>
-      <span class="slimbar-sleep-chip hidden" id="slimbarSleepChip" title="睡眠定时器倒计时"></span>
-      <div class="slimbar-controls">
-        <button class="slimbar-btn" id="slimbarPlayBtn" type="button" title="播放 / 暂停（空格）" aria-label="播放或暂停"><span class="kb">[</span><span id="slimbarPlayGlyph">▶</span><span class="kb">]</span></button>
-        <button class="slimbar-btn" id="slimbarNextBtn" type="button" title="下一首" aria-label="下一首"><span class="kb">[</span><span>»</span><span class="kb">]</span></button>
-        <button class="slimbar-btn is-expand" id="slimbarExpandBtn" type="button" title="展开主窗（双击窄条也可展开）" aria-label="展开主窗"><span class="kb">[</span><span>▾</span><span class="kb">]</span></button>
+      <div class="slimbar-drawer" id="slimbarDrawer" aria-label="电台热线快捷条">
+        <form class="slimbar-hotline-form" id="slimbarChatForm">
+          <span class="slimbar-prompt" aria-hidden="true">›</span>
+          <input
+            type="text"
+            id="slimbarChatInput"
+            class="slimbar-input"
+            placeholder="拨入电台热线：点首歌、聊乐队八卦或点特辑…"
+            aria-label="电台热线留言"
+            autocomplete="off"
+          />
+          <button type="submit" class="slimbar-btn slimbar-send-btn" id="slimbarSendBtn" title="发送电台热线" aria-label="发送电台热线"><span class="kb">[</span><span>↑</span><span class="kb">]</span></button>
+        </form>
+        <span class="slimbar-sep slimbar-drawer-sep" aria-hidden="true">│</span>
+        <div class="slimbar-drawer-actions">
+          <button type="button" class="slimbar-btn slimbar-action-btn" id="slimbarSpecialBtn" aria-pressed="false" title="一键开播或退出乐队 / 专辑特辑"><span class="kb">[</span><span id="slimbarSpecialLabel">◉ 特辑</span><span class="kb">]</span></button>
+          <button type="button" class="slimbar-btn slimbar-action-btn" id="slimbarRetuneBtn" title="重新选台 / 换个频道"><span class="kb">[</span><span id="slimbarRetuneLabel">↻ 换台</span><span class="kb">]</span></button>
+        </div>
       </div>
     </div>
 
@@ -305,8 +326,8 @@
                   type="text"
                   id="chatInput"
                   class="prompt-input"
-                  placeholder="跟何安聊点想听的，或点艺人/专辑…"
-                  aria-label="热线留言"
+                  placeholder="拨入电台热线：点首歌、听乐队特辑，或给何安递张纸条…"
+                  aria-label="电台热线留言"
                   autocomplete="off"
                 />
                 <button type="submit" class="bracket-btn dock-send-btn" id="sendBtn" aria-label="发送" title="发送">↑</button>

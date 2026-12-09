@@ -37,6 +37,7 @@ const SLIMBAR_DEFAULT_WIDTH = 540;
 const SLIMBAR_MIN_WIDTH = 420;
 const SLIMBAR_MAX_WIDTH = 860;
 const SLIMBAR_HEIGHT = 38;
+const SLIMBAR_EXPANDED_HEIGHT = 86;
 
 const TOP_SNAP_THRESHOLD_PX = 8;
 const TOP_SNAP_DEBOUNCE_MS = 180;
@@ -53,6 +54,7 @@ let windowMode = 'normal';
 let isMiniMode = false;
 let normalBounds = null;
 let slimbarWidth = SLIMBAR_DEFAULT_WIDTH;
+let slimbarExpanded = false;
 let preFloatPin = false;
 let isApplyingBounds = false;
 let topSnapTimer = null;
@@ -591,12 +593,17 @@ function computeMiniBounds(baseBounds) {
   };
 }
 
+function getTargetSlimbarHeight(workArea) {
+  const desired = slimbarExpanded ? SLIMBAR_EXPANDED_HEIGHT : SLIMBAR_HEIGHT;
+  return Math.min(desired, workArea.height);
+}
+
 function computeSlimbarBounds(baseBounds) {
   const workArea = getDisplayWorkArea(baseBounds);
   const maxWidth = Math.max(1, Math.min(SLIMBAR_MAX_WIDTH, workArea.width));
   const minWidth = Math.min(SLIMBAR_MIN_WIDTH, maxWidth);
   const width = clamp(Math.round(slimbarWidth), minWidth, maxWidth);
-  const height = Math.min(SLIMBAR_HEIGHT, workArea.height);
+  const height = getTargetSlimbarHeight(workArea);
   const x = Math.round(workArea.x + Math.max(0, (workArea.width - width) / 2));
   const y = Math.round(workArea.y);
 
@@ -624,7 +631,7 @@ function computeConstrainedResizeBounds(mode, curBounds, newBounds, edge, workAr
   const isTopEdge = edge === 'top' || edge === 'top-left' || edge === 'top-right';
 
   if (mode === 'slimbar') {
-    const lockedHeight = Math.min(SLIMBAR_HEIGHT, workArea.height);
+    const lockedHeight = getTargetSlimbarHeight(workArea);
     if (edge === 'top' || edge === 'bottom') {
       return {
         x: Math.round(curBounds.x),
@@ -854,11 +861,13 @@ function setWindowMode(mode, options = {}) {
     applyModeBoundsAndConstraints('mini', miniBounds);
     mainWindow.setAlwaysOnTop(true, 'floating');
   } else if (nextMode === 'slimbar') {
+    slimbarExpanded = false;
     const anchorBounds = isValidBounds(options.anchorBounds) ? options.anchorBounds : currentBounds;
     const slimbarBounds = computeSlimbarBounds(anchorBounds);
     applyModeBoundsAndConstraints('slimbar', slimbarBounds);
     mainWindow.setAlwaysOnTop(true, 'floating');
   } else {
+    slimbarExpanded = false;
     isPinned = preFloatPin;
     suppressTopSnapUntil = Date.now() + RESTORE_SNAP_COOLDOWN_MS;
     const restoredBounds = computeRestoredNormalBounds(normalBounds, currentBounds, {
@@ -878,8 +887,39 @@ function setWindowMode(mode, options = {}) {
 }
 
 function setMiniMode(enabled) {
+  slimbarExpanded = false;
   setWindowMode(Boolean(enabled) ? 'mini' : 'normal');
   return windowMode === 'mini';
+}
+
+function setSlimbarExpanded(expanded) {
+  const want = Boolean(expanded);
+  if (windowMode !== 'slimbar') {
+    slimbarExpanded = false;
+    return false;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    slimbarExpanded = want;
+    return slimbarExpanded;
+  }
+  const curBounds = mainWindow.getBounds();
+  if (!isValidBounds(curBounds)) {
+    slimbarExpanded = want;
+    return slimbarExpanded;
+  }
+  const workArea = getDisplayWorkArea(curBounds);
+  slimbarExpanded = want;
+  const nextHeight = getTargetSlimbarHeight(workArea);
+  if (Math.abs(curBounds.height - nextHeight) <= 1) {
+    return slimbarExpanded;
+  }
+  applyModeBoundsAndConstraints('slimbar', {
+    x: Math.round(curBounds.x),
+    y: Math.round(curBounds.y),
+    width: Math.round(curBounds.width),
+    height: Math.round(nextHeight),
+  });
+  return slimbarExpanded;
 }
 
 function quitApp() {
@@ -1052,7 +1092,7 @@ function createMainWindow(port) {
     const workArea = getDisplayWorkArea(curBounds);
 
     if (windowMode === 'slimbar') {
-      const lockedHeight = Math.min(SLIMBAR_HEIGHT, workArea.height);
+      const lockedHeight = getTargetSlimbarHeight(workArea);
       const maxWidth = Math.max(1, Math.min(SLIMBAR_MAX_WIDTH, workArea.width));
       const minWidth = Math.min(SLIMBAR_MIN_WIDTH, maxWidth);
       const clampedWidth = clamp(Math.round(curBounds.width), minWidth, maxWidth);
@@ -1161,6 +1201,7 @@ function createMainWindow(port) {
     mainWindow = null;
     windowMode = 'normal';
     isMiniMode = false;
+    slimbarExpanded = false;
     normalBounds = null;
     preFloatPin = false;
     isApplyingBounds = false;
@@ -1204,6 +1245,8 @@ function registerIpcHandlers() {
   ipcMain.handle('win:get-mode', () => windowMode);
 
   ipcMain.handle('win:set-mini', (_e, enabled) => setMiniMode(Boolean(enabled)));
+
+  ipcMain.handle('win:set-slimbar-expanded', (_e, expanded) => setSlimbarExpanded(Boolean(expanded)));
 
   ipcMain.handle('win:set-exit-on-close', (_e, enabled) => {
     exitOnClose = Boolean(enabled);

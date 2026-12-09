@@ -2737,6 +2737,11 @@ body.is-slimbar .chassis {
   box-shadow: none;
 }
 
+body.is-slimbar.is-slimbar-expanded .chassis {
+  height: 86px;
+  max-height: 86px;
+}
+
 body.is-desktop.is-slimbar .chassis {
   height: 100vh;
   max-height: 100vh;
@@ -2751,18 +2756,135 @@ body.is-slimbar .slimbar-shell {
   position: relative;
   z-index: 3;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   width: 100%;
   height: 38px;
-  padding: 0 10px;
+  padding: 0;
   background: var(--chassis-bg);
   color: var(--text);
   font-size: 12px;
   line-height: 1;
   user-select: none;
+  overflow: hidden;
   -webkit-app-region: drag;
+}
+
+body.is-slimbar.is-slimbar-expanded .slimbar-shell {
+  height: 86px;
+}
+
+.slimbar-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 38px;
+  flex: 0 0 38px;
+  padding: 0 10px;
+}
+
+.slimbar-drawer {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 47px;
+  flex: 0 0 47px;
+  padding: 0 10px;
+  border-top: 1px dashed var(--frame);
+  background: var(--chassis-bg);
+  -webkit-app-region: no-drag;
+}
+
+body.is-slimbar.is-slimbar-expanded .slimbar-drawer {
+  display: flex;
+}
+
+.slimbar-hotline-form {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  -webkit-app-region: no-drag;
+}
+
+.slimbar-prompt {
+  color: var(--sig);
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.slimbar-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 26px;
+  caret-color: var(--sig);
+  user-select: text;
+  -webkit-app-region: no-drag;
+}
+
+.slimbar-input::placeholder {
+  color: var(--text-dim);
+}
+
+.slimbar-drawer-sep {
+  opacity: 0.7;
+}
+
+.slimbar-drawer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+}
+
+.slimbar-action-btn {
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.slimbar-action-btn.is-special-active {
+  color: var(--sig);
+}
+
+.slimbar-action-btn:disabled,
+.slimbar-send-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@keyframes slimbarSubtitlePop {
+  from {
+    opacity: 0.35;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+body.is-slimbar[data-voice="speaking"] .slimbar-track {
+  color: var(--sig);
+}
+
+body.is-slimbar[data-voice="speaking"] .slimbar-ticker {
+  color: var(--text);
+  animation: slimbarSubtitlePop 0.22s ease-out;
 }
 
 .slimbar-left {

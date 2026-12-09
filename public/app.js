@@ -212,7 +212,16 @@ const appState = {
   windowMode: 'normal',
   isMini: false,
   isSlimbar: false,
+  slimbarExpanded: false,
+  slimbarHovering: false,
+  slimbarComposing: false,
+  slimbarCollapseTimer: null,
+  slimbarRestoreTimer: null,
+  slimbarTimedSpeech: null,
+  slimbarFlashText: '',
+  slimbarFlashTimer: null,
   lastSlimbarText: '',
+  lastSlimbarSpeechPart: '',
   started: false,
   startingStation: false,
   transitioning: false,
@@ -621,27 +630,116 @@ function getSessionTotalDuration(session) {
   return speechSum + gaps;
 }
 
+function isSlimbarTimedSpeechActive() {
+  return Boolean(appState.slimbarTimedSpeech && appState.slimbarTimedSpeech.text && Date.now() < appState.slimbarTimedSpeech.until);
+}
+
+function clearSlimbarRestoreTimer() {
+  if (appState.slimbarRestoreTimer) {
+    clearTimeout(appState.slimbarRestoreTimer);
+    appState.slimbarRestoreTimer = null;
+  }
+}
+
+function scheduleSlimbarRestoreToSong(delayMs = 550) {
+  clearSlimbarRestoreTimer();
+  appState.slimbarRestoreTimer = setTimeout(() => {
+    appState.slimbarRestoreTimer = null;
+    appState.slimbarTimedSpeech = null;
+    appState.lastSlimbarSpeechPart = '';
+    renderVoiceMeters(0, false, { force: true });
+    renderStation();
+    syncSlimbarUI({ force: true });
+  }, Math.max(0, Number(delayMs) || 0));
+}
+
+function flashSlimbarStatus(text, durationMs = 2400) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  if (appState.slimbarFlashTimer) {
+    clearTimeout(appState.slimbarFlashTimer);
+    appState.slimbarFlashTimer = null;
+  }
+  appState.slimbarFlashText = clean;
+  syncSlimbarUI({ force: true });
+  appState.slimbarFlashTimer = setTimeout(() => {
+    appState.slimbarFlashTimer = null;
+    appState.slimbarFlashText = '';
+    syncSlimbarUI({ force: true });
+  }, Math.max(600, Number(durationMs) || 2400));
+}
+
 function syncSlimbarUI({ force = false } = {}) {
   const curTrack = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
-  if ($('slimbarTrack')) {
-    $('slimbarTrack').textContent = curTrack?.name || appState.settings.radioName || 'CHRIS.FM';
+  const timedSpeaking = isSlimbarTimedSpeechActive();
+  const speaking = isSpeechSessionActive() || isAnyVoicePlaying() || timedSpeaking;
+  const hostName = appState.activeHost?.shortLabel || appState.activeHost?.name || '何安';
+  const isEnHost = appState.activeHost?.language === 'en';
+
+  const trackEl = $('slimbarTrack');
+  if (trackEl) {
+    if (speaking) {
+      trackEl.textContent = isEnHost ? `${hostName} · AIR` : `${hostName} · 播报`;
+      trackEl.title = `${hostName} 正在口播`;
+    } else {
+      trackEl.textContent = curTrack?.name || appState.settings.radioName || 'CHRIS.FM';
+      trackEl.title = curTrack ? `${curTrack.name || ''}${curTrack.artist ? ` — ${curTrack.artist}` : ''}` : 'ChrisFM';
+    }
   }
   if ($('slimbarPlayGlyph')) {
     $('slimbarPlayGlyph').textContent = isMusicPlaying() ? '❚❚' : '▶';
   }
   if (!appState.isSlimbar) return;
 
-  // During active DJ speech, slimbarTyper is driven directly by playPart / syncSpeechTypewritersTick
-  if (isSpeechSessionActive() || isAnyVoicePlaying()) {
+  // During active DJ speech (TTS audio or timed subtitle), keep speech subtitles locked in slimbar
+  if (speaking) {
+    if (timedSpeaking && !isSpeechSessionActive()) {
+      const timedText = appState.slimbarTimedSpeech.text;
+      if (timedText && appState.lastSlimbarSpeechPart !== timedText) {
+        appState.lastSlimbarSpeechPart = timedText;
+        appState.lastSlimbarText = timedText;
+        slimbarTyper?.startTimed(timedText, window.ChrisAsciiType?.DEFAULT_TIMED_CPS || 6.45, { decode: true });
+      }
+      return;
+    }
+    clearSlimbarRestoreTimer();
+    const session = appState.speechSession;
+    const activePart = session?.parts?.[session.partIndex];
+    const partText = String(activePart?.text || appState.baseTickerText || '').replace(/\s+/g, ' ').trim();
+    if (partText && (force || appState.lastSlimbarSpeechPart !== partText)) {
+      appState.lastSlimbarSpeechPart = partText;
+      appState.lastSlimbarText = partText;
+      if (slimbarTyper) {
+        slimbarTyper.setText(partText);
+        slimbarTyper.setProgress(Number(session?.maxPartProg) || 0);
+      } else if ($('slimbarTicker')) {
+        $('slimbarTicker').textContent = partText;
+      }
+    }
+    return;
+  }
+
+  // Brief hold right after a speech completes so the last subtitle words stay readable before returning to song + lyrics
+  if (appState.slimbarRestoreTimer && !force) {
     return;
   }
 
   let nextText = appState.baseTickerText || '调频待机中 · 双击展开主窗';
-  const snap = getActiveLyricSnapshot();
-  if (snap && snap.line && snap.line.text) {
-    nextText = snap.line.text;
-  } else if (curTrack) {
-    nextText = `${curTrack.name || '未知曲目'}${curTrack.artist ? ` — ${curTrack.artist}` : ''}`;
+  if (appState.slimbarFlashText) {
+    nextText = appState.slimbarFlashText;
+  } else {
+    const snap = getActiveLyricSnapshot();
+    if (snap && snap.line && snap.line.text) {
+      nextText = snap.line.text;
+    } else if (curTrack) {
+      if (appState.lyrics?.instrumental) {
+        nextText = `${curTrack.artist || '纯音乐'} · 器乐伴奏`;
+      } else if (curTrack.artist) {
+        nextText = curTrack.album ? `${curTrack.artist} · 《${curTrack.album}》` : curTrack.artist;
+      } else {
+        nextText = curTrack.name || '未知曲目';
+      }
+    }
   }
 
   if (force || nextText !== appState.lastSlimbarText) {
@@ -2155,8 +2253,15 @@ function setActiveHost(hostInfo) {
 function renderActiveHostUI() {
   const hostName = appState.activeHost?.shortLabel || appState.activeHost?.name || '何安';
   if ($('liveStripHost') && !appState.stripFlashTimer) $('liveStripHost').textContent = hostName;
-  if ($('chatInput')) {
-    $('chatInput').placeholder = `跟${hostName}聊点想听的，或点艺人/专辑…`;
+  if (isPublicListener()) {
+    renderListenerNameUI();
+  } else {
+    if ($('chatInput')) {
+      $('chatInput').placeholder = `拨入电台热线：点首歌、听乐队特辑，或给${hostName}递张纸条…`;
+    }
+    if ($('slimbarChatInput')) {
+      $('slimbarChatInput').placeholder = `拨入${hostName}的电台热线：点歌、聊乐队八卦或点特辑…`;
+    }
   }
   const hostTag = `HOST // ${hostName}`;
   if (asciiChrome && typeof asciiChrome.setRuleMeta === 'function') {
@@ -2190,16 +2295,27 @@ function updateLiveTicker(text, hostName, { preserveBase = true, liveType = fals
       }
     }
     if (appState.isSlimbar && (liveType || timedCps > 0)) {
+      clearSlimbarRestoreTimer();
+      appState.lastSlimbarSpeechPart = clean;
       appState.lastSlimbarText = clean;
-      if (slimbarTyper) {
-        if (liveType) {
+      if (liveType) {
+        appState.slimbarTimedSpeech = null;
+        if (slimbarTyper) {
           slimbarTyper.setText(clean);
           slimbarTyper.setProgress(0);
-        } else {
-          slimbarTyper.startTimed(clean, timedCps, { decode: true });
+        } else if ($('slimbarTicker')) {
+          $('slimbarTicker').textContent = clean;
         }
-      } else if ($('slimbarTicker')) {
-        $('slimbarTicker').textContent = clean;
+      } else {
+        const estMs = Math.max(2200, Math.min(18000, Math.round((Array.from(clean).length / Math.max(2, timedCps)) * 1000) + 900));
+        appState.slimbarTimedSpeech = { text: clean, until: Date.now() + estMs };
+        if (slimbarTyper) {
+          slimbarTyper.startTimed(clean, timedCps, { decode: true });
+        } else if ($('slimbarTicker')) {
+          $('slimbarTicker').textContent = clean;
+        }
+        renderVoiceMeters(0.55, true, { force: true });
+        scheduleSlimbarRestoreToSong(estMs);
       }
     }
   }
@@ -3218,6 +3334,9 @@ function applyWindowModeUI(mode) {
     slimBtn.title = appState.isSlimbar ? '展开完整电台视图' : '切换顶部吸顶超窄条 (540×38)';
   }
 
+  if (!appState.isSlimbar) {
+    setSlimbarExpanded(false, { syncNative: false });
+  }
   syncCanvasSuspension();
   syncWeatherFx();
   syncSlimbarUI({ force: true });
@@ -3268,16 +3387,112 @@ async function toggleMiniMode(target) {
   await setWindowMode(wantMini ? 'mini' : 'normal');
 }
 
+function clearSlimbarCollapseTimer() {
+  if (appState.slimbarCollapseTimer) {
+    clearTimeout(appState.slimbarCollapseTimer);
+    appState.slimbarCollapseTimer = null;
+  }
+}
+
+function setSlimbarExpanded(expanded, { syncNative = true } = {}) {
+  const want = Boolean(expanded && appState.isSlimbar && isDesktopClient());
+  clearSlimbarCollapseTimer();
+  const changed = appState.slimbarExpanded !== want;
+  appState.slimbarExpanded = want;
+  document.body.classList.toggle('is-slimbar-expanded', want);
+  if (syncNative && changed && window.chrisDesktop && typeof window.chrisDesktop.setSlimbarExpanded === 'function') {
+    window.chrisDesktop.setSlimbarExpanded(want).catch(() => {});
+  }
+}
+
+function scheduleSlimbarCollapse(delayMs = 260) {
+  clearSlimbarCollapseTimer();
+  appState.slimbarCollapseTimer = setTimeout(() => {
+    appState.slimbarCollapseTimer = null;
+    if (!appState.isSlimbar) return;
+    const input = $('slimbarChatInput');
+    const drawer = $('slimbarDrawer');
+    const activeEl = document.activeElement;
+    const focusInsideDrawer = Boolean(activeEl && (activeEl === input || drawer?.contains(activeEl)));
+    if (appState.slimbarHovering || appState.slimbarComposing || focusInsideDrawer) return;
+    setSlimbarExpanded(false);
+  }, delayMs);
+}
+
 $('miniModeBtn')?.addEventListener('click', () => setWindowMode(appState.isMini ? 'normal' : 'mini'));
 $('slimbarModeBtn')?.addEventListener('click', () => setWindowMode(appState.isSlimbar ? 'normal' : 'slimbar'));
 $('slimbarPlayBtn')?.addEventListener('click', () => $('playPauseBtn')?.click());
 $('slimbarNextBtn')?.addEventListener('click', () => $('nextBtn')?.click());
 $('slimbarExpandBtn')?.addEventListener('click', () => setWindowMode('normal'));
+$('slimbarSpecialBtn')?.addEventListener('click', () => $('specialBtn')?.click());
+$('slimbarRetuneBtn')?.addEventListener('click', () => $('retuneBtn')?.click());
+
+$('slimbarShell')?.addEventListener('mouseenter', () => {
+  if (!appState.isSlimbar) return;
+  appState.slimbarHovering = true;
+  clearSlimbarCollapseTimer();
+  setSlimbarExpanded(true);
+});
+
+$('slimbarShell')?.addEventListener('mouseleave', () => {
+  appState.slimbarHovering = false;
+  if (!appState.isSlimbar) return;
+  scheduleSlimbarCollapse(260);
+});
+
+$('slimbarDrawer')?.addEventListener('focusin', () => {
+  if (!appState.isSlimbar) return;
+  clearSlimbarCollapseTimer();
+  setSlimbarExpanded(true);
+});
+
+$('slimbarDrawer')?.addEventListener('focusout', () => {
+  if (!appState.isSlimbar) return;
+  scheduleSlimbarCollapse(220);
+});
+
+$('slimbarChatInput')?.addEventListener('compositionstart', () => {
+  appState.slimbarComposing = true;
+});
+
+$('slimbarChatInput')?.addEventListener('compositionend', () => {
+  appState.slimbarComposing = false;
+});
+
+$('slimbarChatInput')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    $('slimbarChatInput')?.blur();
+    appState.slimbarHovering = false;
+    setSlimbarExpanded(false);
+  }
+});
+
+$('slimbarChatForm')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const input = $('slimbarChatInput');
+  const text = String(input?.value || '').trim();
+  if (!text) return;
+  input.value = '';
+  flashSlimbarStatus('电台热线已接通…', 2600);
+  sendChat(text);
+});
+
 $('slimbarShell')?.addEventListener('dblclick', (e) => {
-  if (e.target && typeof e.target.closest === 'function' && e.target.closest('button, .slimbar-controls')) {
+  if (e.target && typeof e.target.closest === 'function' && e.target.closest('button, input, form, .slimbar-controls, .slimbar-drawer')) {
     return;
   }
   setWindowMode('normal');
+});
+
+window.addEventListener('blur', () => {
+  if (!appState.isSlimbar) return;
+  appState.slimbarHovering = false;
+  appState.slimbarComposing = false;
+  if (document.activeElement === $('slimbarChatInput')) {
+    $('slimbarChatInput')?.blur();
+  }
+  scheduleSlimbarCollapse(120);
 });
 
 // --- Browser Autoplay Unlock Helper (OPT-10, OPT-13, OPT-29) ---
@@ -3350,7 +3565,7 @@ function syncPrevBtnState() {
 
 function renderStation() {
   const musicPlaying = isMusicPlaying();
-  const voiceSpeaking = isAnyVoicePlaying();
+  const voiceSpeaking = isAnyVoicePlaying() || isSlimbarTimedSpeechActive();
   const ttsPlaying = isTtsPlaying();
 
   let phase = 'paused';
@@ -3378,6 +3593,17 @@ function renderStation() {
     retuneBtn.disabled = Boolean(appState.startingStation);
     retuneBtn.textContent = appState.startingStation ? '↻ 调频中…' : '↻ 换台';
     retuneBtn.title = appState.startingStation ? '正在为你调频选歌' : '按当前频点重新选台';
+  }
+  const slimRetuneBtn = $('slimbarRetuneBtn');
+  if (slimRetuneBtn) {
+    slimRetuneBtn.disabled = Boolean(appState.startingStation);
+    slimRetuneBtn.title = appState.startingStation ? '正在为你调频选歌' : '重新选台 / 换个频道';
+  }
+  if ($('slimbarRetuneLabel')) {
+    $('slimbarRetuneLabel').textContent = appState.startingStation ? '↻ 调频中' : '↻ 换台';
+  }
+  if ($('slimbarSendBtn')) {
+    $('slimbarSendBtn').disabled = Boolean(appState.hotlinePending);
   }
 
   const voiceLabel = ttsPlaying ? '暂停主播' : appState.speechSession ? '继续主播' : '重播本段';
@@ -3615,6 +3841,9 @@ function stopDjSpeech({ restoreMusic = true } = {}) {
     slimbarTyper?.setCursorState('idle');
   }
   renderVoiceMeters(0, false, { force: true });
+  clearSlimbarRestoreTimer();
+  appState.slimbarTimedSpeech = null;
+  appState.lastSlimbarSpeechPart = '';
   if (restoreMusic) {
     restoreMusicSmooth();
   }
@@ -3672,7 +3901,13 @@ function finishDjSpeech({ markComplete = false } = {}) {
   restoreMusicSmooth();
   renderStation();
   renderMessages();
-  syncSlimbarUI({ force: true });
+  if (markComplete && appState.isSlimbar) {
+    scheduleSlimbarRestoreToSong(550);
+  } else {
+    clearSlimbarRestoreTimer();
+    appState.lastSlimbarSpeechPart = '';
+    syncSlimbarUI({ force: true });
+  }
 }
 
 function normalizeDjParts(rawParts, fallbackText, fallbackUrl) {
@@ -3837,6 +4072,9 @@ function playDjParts(rawParts, meta = {}) {
       clearStripFlash({ restore: false });
     }
     updateLiveTicker(part.text, hostName, { preserveBase: true, liveType: true });
+    if (appState.isSlimbar) {
+      syncSlimbarUI();
+    }
     ensureEnergyLoop();
 
     if (isBroadcastCardOpen()) {
@@ -6617,7 +6855,7 @@ function renderListenerNameUI() {
   }
   const input = $('chatInput');
   if (input && isPublicListener()) {
-    const tag = appState.listenerName ? `以「${appState.listenerName}」发观众热线` : '输入用户名后发观众热线';
+    const tag = appState.listenerName ? `以「${appState.listenerName}」拨入电台热线` : '输入用户名后拨入电台热线';
     input.placeholder = `${tag}（可点歌/点乐队特辑，切歌时播报，10秒限1条）`;
   }
 }

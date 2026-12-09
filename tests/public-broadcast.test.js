@@ -663,6 +663,90 @@ async function runTests() {
     });
     assert.strictEqual(ctrl.getCurrentPositionSec(fakeNow), 90, 'replaceCurrent:false must preserve live track position');
     assert.ok(ctrl.queue[0].pendingIntro, 'Next-mode broadcast must queue on upcoming track instead of airing mid-song');
+    ctrl.destroy();
+  });
+
+  // B11: Public audience band feature continues storytelling across subsequent tracks via featureContext
+  await test('B11: Public band feature continuation tracks pass previous story beats into generateAndStoreSingleBridge', async () => {
+    let fakeNow = 1_700_000_000_000;
+    const bridgeCalls = [];
+    const bandTracks = [
+      { id: '501', name: 'First Light', artist: 'Nebula Quartet', durationMs: 200000 },
+      { id: '502', name: 'Second Wave', artist: 'Nebula Quartet', durationMs: 210000 },
+      { id: '503', name: 'Third Echo', artist: 'Nebula Quartet', durationMs: 190000 },
+    ];
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      idleGraceMs: 0,
+      autoStationDj: true,
+      netease: {
+        searchSongs: async () => [],
+      },
+      state: {
+        getSettings: () => ({ ttsEnabled: false, autoDj: true, activeStationId: 'now', djLanguage: 'zh' }),
+        getSongs: () => bandTracks,
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      radioEngine: {
+        emitEvent: () => {},
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安' }),
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => ({ isTrackPlayable: async () => true }),
+        isQuietActive: () => false,
+        isSleepStopped: () => false,
+        recordPacingOutcome: () => {},
+        generateAndStoreSingleBridge: async (opts) => {
+          bridgeCalls.push(opts);
+          return {
+            hostId: 'hean',
+            hostName: '何安',
+            segmentType: 'bridge',
+            segmentTitle: '特辑续讲',
+            say: '顺着刚才聊到的 Nebula Quartet 早期故事，下一首《Second Wave》把吉他音墙彻底推开了。',
+            parts: [{ text: '顺着刚才聊到的 Nebula Quartet 早期故事，下一首《Second Wave》把吉他音墙彻底推开了。', ttsUrl: '' }],
+          };
+        },
+      },
+    });
+
+    const prevDisableLlm = process.env.CHRISFM_DISABLE_HOTLINE_LLM;
+    process.env.CHRISFM_DISABLE_HOTLINE_LLM = '1';
+    try {
+      ctrl.registerListener({ clientId: 'u-feat', role: 'listener', nickname: '阿星' });
+      ctrl.currentTrack = { id: '1', name: 'Warmup', artist: 'Host', durationSec: 180, origin: 'station' };
+      ctrl.status = 'playing';
+      ctrl.trackStartedAtMs = fakeNow;
+
+      const sub = ctrl.submitHotline({ username: '阿星', message: '想听 Nebula Quartet 乐队特辑' });
+      await sub.readyPromise;
+      assert.strictEqual(ctrl.queue.length, 3);
+      assert.strictEqual(ctrl.queue[0].featureIndex, 0);
+      assert.strictEqual(ctrl.queue[1].featureIndex, 1);
+      assert.ok(ctrl.featureStoryMemory.has(ctrl.queue[0].featureGroupId), 'Opening story beat must be recorded in featureStoryMemory');
+
+      // Advance from Warmup -> Band Track 0; this triggers _prepareNextStationBridge for Band Track 1!
+      await ctrl.advanceToNextTrack({ reason: 'ended' });
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.strictEqual(ctrl.currentTrack.id, '501');
+      assert.strictEqual(bridgeCalls.length, 1, 'Band feature track 1 must generate a continuation bridge');
+      assert.ok(bridgeCalls[0].featureContext, 'Bridge call must receive featureContext');
+      assert.strictEqual(bridgeCalls[0].featureContext.bandName, 'Nebula Quartet');
+      assert.strictEqual(bridgeCalls[0].featureContext.chapterIndex, 1);
+      assert.strictEqual(bridgeCalls[0].featureContext.previousBeats.length, 1);
+      assert.ok(ctrl.queue[0].pendingIntro, 'Continuation narration must be attached onto track 2');
+    } finally {
+      if (prevDisableLlm === undefined) delete process.env.CHRISFM_DISABLE_HOTLINE_LLM;
+      else process.env.CHRISFM_DISABLE_HOTLINE_LLM = prevDisableLlm;
+      ctrl.destroy();
+    }
   });
 
   console.log(`\nAll ${passed} public-broadcast tests passed!`);

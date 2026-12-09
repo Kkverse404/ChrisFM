@@ -468,6 +468,13 @@ function formatFactsForPrompt({ kind, title, albumDetail, artistInfo, bioRecord,
   return lines.join('\n');
 }
 
+function formatStoryContinuityForPrompt(storyBeats = []) {
+  const list = Array.isArray(storyBeats) ? storyBeats.filter((b) => b && b.summary) : [];
+  if (!list.length) return '';
+  const rows = list.slice(-5).map((b, idx) => `第 ${idx + 1} 段（${b.title || `第 ${idx + 1} 章`}）：${b.summary}`);
+  return `\n## 前序章节已经讲过的故事线（本节必须顺着往下接，绝不重复已讲桥段）\n${rows.join('\n')}\n`;
+}
+
 async function generateChapterNarration({
   session,
   chapterIndex,
@@ -490,22 +497,23 @@ async function generateChapterNarration({
     chapterIndex,
     totalChapters: session.chapters.length,
   });
+  const continuityBlock = formatStoryContinuityForPrompt(session.storyBeats);
 
   let taskText;
   if (isOpening) {
-    taskText = `写一段约 100~130 字的开篇口播（2~3 句 parts），直接自然切入艺人故事或专辑声音氛围并引出第一轨 ${chapter.tracks.map((t) => `《${t.name}》`).join('、')}。严禁出现「已切入预加载特辑」「为您开启专题」「进入专题模式」等任何暴露系统机制的话术。所有年份与《》书名号只能来自上方资料表。`;
+    taskText = `写一段约 100~140 字的开篇口播（2~3 句 parts），像深夜电台老友一样从真实的乐队/艺人幕后故事、成团渊源、录音室轶事或专辑创作趣闻切入，埋下故事线索并自然引出第一轨 ${chapter.tracks.map((t) => `《${t.name}》`).join('、')}。严禁出现「已切入预加载特辑」「为您开启专题」「进入专题模式」等任何暴露系统机制的话术。所有年份与《》书名号只能来自上方资料表。`;
   } else if (isClosing) {
-    taskText = `本场特辑刚刚播完最后一轨，写一段 50~90 字的温柔收尾口播（1~2 句 parts），顺着余韵把频道带回日常${
+    taskText = `本场特辑刚刚播完最后一轨，写一段 55~95 字的温柔收尾口播（1~2 句 parts），顺着前面几章讲完的乐队/专辑故事线收束余韵，不重复前文桥段，把频道自然带回日常${
       nextDailyTrack ? `并轻递进下一首日常曲目《${nextDailyTrack.name}》` : ''
     }。`;
   } else {
-    taskText = `写一段 60~100 字的章节导赏口播（1~2 句 parts），铺在本章第一轨前奏上讲述 ${chapter.tracks.map((t) => `《${t.name}》`).join('、')} 的脉络与声音细节。所有年份与《》书名号必须严格来自上方资料表。`;
+    taskText = `写一段 65~110 字的章节续讲口播（1~2 句 parts），铺在本章第一轨前奏上。**必须紧接着前序章节的故事线继续往下推进**（比如顺着上一章刚讲完的时期，继续聊乐队八卦、成员互动、录音室或巡演趣闻、创作转折），自然引出 ${chapter.tracks.map((t) => `《${t.name}》`).join('、')}，绝不重复前面已经讲过的内容。所有年份与《》书名号必须严格来自上方资料表。`;
   }
 
   const prompt = `${host.personaPrompt}
 
 ## 真实资料表（唯一事实来源，严禁编造表外年份或曲名/专辑名）
-${factBlock}
+${factBlock}${continuityBlock}
 
 ## 本次口播任务
 ${taskText}
@@ -532,6 +540,14 @@ ${taskText}
     (isClosing
       ? `这一段音乐旅程慢慢落下帷幕，顺着余韵，我们回到日常频段。`
       : `把灯光放暗一点，听听 ${session.title} 里这首《${chapter?.tracks?.[0]?.name || ''}》的声音质感。`);
+  if (!Array.isArray(session.storyBeats)) session.storyBeats = [];
+  if (!isClosing && finalSay) {
+    session.storyBeats.push({
+      chapterIndex,
+      title: chapter?.title || `第 ${chapterIndex + 1} 章`,
+      summary: finalSay.slice(0, 150),
+    });
+  }
   const partsText = brain.normalizeParts([], finalSay, isOpening ? 'cold_open' : 'bridge', isEn);
   const synthParts = await tts.synthesizeParts(partsText, host.id, {
     ttsEnabled: settings.ttsEnabled,
@@ -909,6 +925,7 @@ async function startFeature(
         phaseIndex: 0,
         phaseLabel: '暖场起势',
         playedIds: [],
+        storyBeats: [],
       },
       pendingPool: [],
     };
@@ -937,6 +954,9 @@ async function startFeature(
 
     session.title = planned.title;
     session.themeAnchor.title = planned.title;
+    if (planned.say) {
+      session.themeAnchor.storyBeats.push(String(planned.say).slice(0, 140));
+    }
     session.themeAnchor.arc = planned.arc;
     const taggedTracks = tagTracksForFeature(planned.initialTracks, session.id, 0);
     session.chapters = [
@@ -1023,6 +1043,7 @@ async function startFeature(
       host,
       settings,
       albumDetail,
+      storyBeats: [],
       chapters: chapters.map((ch) => ({
         ...ch,
         tracks: tagTracksForFeature(ch.tracks, '', ch.index),
@@ -1139,6 +1160,7 @@ async function startFeature(
     settings,
     artistInfo: { artist: artistObj, desc, albums, topSongs },
     bioRecord,
+    storyBeats: [],
     chapters: [],
   };
   session.chapters = chapters.map((ch) => ({

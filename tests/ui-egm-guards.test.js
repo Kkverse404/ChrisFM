@@ -373,7 +373,7 @@ async function runEgmGuards() {
     const unhandled = invokedChannels.filter((ch) => !handledChannels.has(ch));
     assert.deepStrictEqual(unhandled, [], `Unhandled IPC channels: ${unhandled.join(', ')}`);
 
-    for (const reqCh of ['win:set-mode', 'win:get-mode', 'win:set-mini', 'win:toggle-pin', 'win:set-exit-on-close']) {
+    for (const reqCh of ['win:set-mode', 'win:get-mode', 'win:set-mini', 'win:set-slimbar-expanded', 'win:toggle-pin', 'win:set-exit-on-close']) {
       assert.ok(handledChannels.has(reqCh), `electron/main.js must handle ${reqCh}`);
     }
     assert.ok(/['"]window-mode-changed['"]/.test(mainJs) && /['"]window-mode-changed['"]/.test(preloadJs), 'window-mode-changed event must be wired in main & preload');
@@ -1057,6 +1057,32 @@ async function runEgmGuards() {
     const unifontBlock = styleCss.match(/html\[data-font="unifont"\]\s*\{[^}]+\}/)?.[0] || '';
     assert.strictEqual(fusionBlock.includes('Maple Mono CN'), false, 'html[data-font="fusion"] must not trigger 11MB Maple Mono CN fallback download');
     assert.strictEqual(unifontBlock.includes('Maple Mono CN'), false, 'html[data-font="unifont"] must not trigger 11MB Maple Mono CN fallback download');
+  });
+
+  // SLIMBAR-HOTLINE-LORE-01: Hover-expanded slimbar drawer, live speech subtitle restore, audience hotline placeholders & band lore helpers
+  await test('SLIMBAR-HOTLINE-LORE-01: Slimbar expands on hover with hotline input + special/retune, pops speech subtitles then restores lyrics, and wires band lore', () => {
+    assert.ok(/\bSLIMBAR_EXPANDED_HEIGHT\s*=\s*86\b/.test(mainJs), 'electron/main.js must define SLIMBAR_EXPANDED_HEIGHT = 86');
+    assert.ok(/setSlimbarExpanded/.test(preloadJs), 'electron/preload.js must expose setSlimbarExpanded');
+
+    for (const id of ['slimbarDrawer', 'slimbarChatForm', 'slimbarChatInput', 'slimbarSendBtn', 'slimbarSpecialBtn', 'slimbarRetuneBtn']) {
+      assert.ok(new RegExp(`id\\s*=\\s*["']${id}["']`).test(indexHtml), `Expected slimbar hotline DOM #${id} in public/index.html`);
+    }
+    assert.ok(/id="chatInput"[\s\S]{0,160}placeholder="[^"]*电台热线/.test(indexHtml), '#chatInput placeholder must evoke radio hotline audience feeling');
+    assert.ok(/id="slimbarChatInput"[\s\S]{0,160}placeholder="[^"]*电台热线/.test(indexHtml), '#slimbarChatInput placeholder must evoke radio hotline audience feeling');
+
+    const cleanCss = stripCssComments(styleCss);
+    assert.ok(/body\.is-slimbar\.is-slimbar-expanded\s+\.slimbar-shell\b[\s\S]*?height\s*:\s*86px/i.test(cleanCss), 'Expanded slimbar shell must grow to 86px');
+    assert.ok(/\.slimbar-drawer\b[\s\S]*?-webkit-app-region\s*:\s*no-drag/i.test(cleanCss), '.slimbar-drawer must set -webkit-app-region: no-drag');
+    assert.ok(/body\.is-slimbar\[data-voice=["']speaking["']\]\s+\.slimbar-ticker/.test(cleanCss), 'Speaking slimbar must style popped subtitles');
+
+    assert.ok(/function\s+setSlimbarExpanded\b/.test(appJs), 'public/app.js must implement setSlimbarExpanded');
+    assert.ok(/function\s+scheduleSlimbarRestoreToSong\b/.test(appJs), 'public/app.js must restore song+lyrics after slimbar speech ends');
+    assert.ok(/addEventListener\(\s*['"]mouseenter['"]/.test(appJs) && /addEventListener\(\s*['"]mouseleave['"]/.test(appJs), 'public/app.js must wire slimbar hover expand/collapse');
+    assert.ok(/['"]slimbarChatForm['"]/.test(appJs), 'public/app.js must wire #slimbarChatForm hotline submission');
+
+    const brainMod = require(path.join(ROOT, 'server/brain.js'));
+    assert.strictEqual(typeof brainMod.pickRandomLoreCue, 'function', 'server/brain.js must export pickRandomLoreCue');
+    assert.strictEqual(typeof brainMod.buildFeatureContinuityBlock, 'function', 'server/brain.js must export buildFeatureContinuityBlock');
   });
 
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);

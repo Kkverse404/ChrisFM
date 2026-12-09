@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('chrisDesktop', {
   setWindowMode: (mode) => ipcRenderer.invoke('win:set-mode', mode),
   getWindowMode: () => ipcRenderer.invoke('win:get-mode'),
   setMiniMode: (enabled) => ipcRenderer.invoke('win:set-mini', Boolean(enabled)),
+  setSlimbarExpanded: (expanded) => ipcRenderer.invoke('win:set-slimbar-expanded', Boolean(expanded)),
   setExitOnClose: (enabled) => ipcRenderer.invoke('win:set-exit-on-close', Boolean(enabled)),
   onWindowModeChanged: (cb) => {
     if (typeof cb !== 'function') return () => {};

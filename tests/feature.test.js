@@ -447,6 +447,76 @@ async function run() {
       assert.strictEqual(res.seriesOptions.length, 3, 'seriesOptions must be capped strictly at 3 items');
       assert.ok(res.seriesOptions.every((o) => o.title && o.query));
     });
+
+    // F11: Random band lore cue & serialized multi-chapter feature story continuity
+    await test('F11: Random band lore cue respects cooldown/probability & feature chapters continue prior story beats', async () => {
+      const loreHit = brain.pickRandomLoreCue({
+        nextTrack: { name: 'Neon Drift', artist: 'Midnight Echoes' },
+        recentMessages: [],
+        artistBioSummary: 'Midnight Echoes formed in an attic studio in 2016.',
+        rng: () => 0.1,
+      });
+      assert.strictEqual(loreHit.active, true, 'Low rng roll with no recent lore should trigger random band lore');
+      assert.ok(loreHit.promptBlock.includes('Midnight Echoes') && loreHit.promptBlock.includes('attic studio'));
+
+      const loreMiss = brain.pickRandomLoreCue({
+        nextTrack: { name: 'Neon Drift', artist: 'Midnight Echoes' },
+        recentMessages: [],
+        rng: () => 0.9,
+      });
+      assert.strictEqual(loreMiss.active, false, 'High rng roll should skip random lore to keep pacing natural');
+
+      const loreCooldown = brain.pickRandomLoreCue({
+        nextTrack: { name: 'Neon Drift', artist: 'Midnight Echoes' },
+        recentMessages: [{ role: 'dj', say: '刚才聊到这支乐队当年在录音室里的趣闻。' }],
+        rng: () => 0.05,
+      });
+      assert.strictEqual(loreCooldown.active, false, 'Recent lore break must prevent back-to-back lore repetition');
+
+      // Multi-chapter album feature: chapter 2 prompt must include chapter 1 narrated story beat
+      const capturedPrompts = [];
+      const mockNetease = {
+        getAlbum: async () => ({
+          album: { id: 8801, name: 'Silver Horizon', artist: 'Echo Band', publishTime: Date.UTC(2020, 4, 1), company: 'Indie' },
+          songs: [
+            { id: 901, name: 'Track One', artist: 'Echo Band', album: 'Silver Horizon' },
+            { id: 902, name: 'Track Two', artist: 'Echo Band', album: 'Silver Horizon' },
+            { id: 903, name: 'Track Three', artist: 'Echo Band', album: 'Silver Horizon' },
+          ],
+        }),
+      };
+      const started = await featureService.startFeature(
+        { kind: 'album', id: 8801, query: 'Silver Horizon' },
+        {
+          netease: mockNetease,
+          isPlayableFn: async () => true,
+          runBackground: true,
+          callModel: async (prompt) => {
+            capturedPrompts.push(prompt);
+            if (capturedPrompts.length === 1) {
+              return JSON.stringify({
+                segmentTitle: '车库起步',
+                parts: ['2020年 Echo Band 在地下排练室录下了《Silver Horizon》的第一轨《Track One》。'],
+                say: '2020年 Echo Band 在地下排练室录下了《Silver Horizon》的第一轨《Track One》。',
+              });
+            }
+            return JSON.stringify({
+              segmentTitle: '故事续篇',
+              parts: ['顺着刚才那间地下排练室的往事往下聊，接着听《Track Two》。'],
+              say: '顺着刚才那间地下排练室的往事往下聊，接着听《Track Two》。',
+            });
+          },
+        }
+      );
+      assert.ok(started && started.feature && started.tracks.length >= 2);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(capturedPrompts.length >= 2, 'Background chapter 2 narration should have been generated');
+      assert.ok(
+        capturedPrompts[1].includes('前序章节已经讲过的故事线') && capturedPrompts[1].includes('地下排练室'),
+        'Chapter 2 prompt must carry Chapter 1 story beat so the host continues the same narrative arc'
+      );
+      await featureService.exitFeature();
+    });
   } finally {
     for (const id of modsToReset) delete require.cache[id];
     if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;

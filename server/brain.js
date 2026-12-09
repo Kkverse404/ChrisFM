@@ -1173,6 +1173,94 @@ ${actionsRule}
   };
 }
 
+function pickRandomLoreCue({
+  prevTrack = null,
+  nextTrack = null,
+  recentMessages = [],
+  artistBioSummary = '',
+  isEn = false,
+  forceLore = undefined,
+  rng = Math.random,
+} = {}) {
+  const target = nextTrack?.artist ? nextTrack : prevTrack?.artist ? prevTrack : null;
+  if (!target || !String(target.artist || '').trim()) {
+    return { active: false, artist: '', trackName: '', promptBlock: '' };
+  }
+
+  const artist = String(target.artist).trim();
+  const trackName = String(target.name || '').trim();
+
+  // Avoid telling band lore on two consecutive DJ breaks unless explicitly forced
+  const recentDj = (Array.isArray(recentMessages) ? recentMessages : [])
+    .filter((m) => m && m.role === 'dj' && String(m.say || m.text || '').trim())
+    .slice(-2);
+  const recentHadLore = recentDj.some((m) =>
+    /八卦|趣闻|轶事|当年|录音室|主唱|吉他手|鼓手|成团|组建|巡演|幕后|backstory|studio|anecdote|formed|touring/i.test(
+      String(m.say || m.text || '')
+    )
+  );
+
+  let active = false;
+  if (forceLore === true) {
+    active = true;
+  } else if (forceLore === false) {
+    active = false;
+  } else if (!recentHadLore) {
+    const roll = typeof rng === 'function' ? rng() : Math.random();
+    active = roll < 0.35;
+  }
+
+  if (!active) {
+    return { active: false, artist, trackName, promptBlock: '' };
+  }
+
+  const bioSnippet = String(artistBioSummary || '').trim().slice(0, 420);
+  const promptBlock = isEn
+    ? `\n- [Random Band Lore Beat]: Casually weave in one real, charming band anecdote, recording-studio quirk, lineup story, or songwriting backstory about ${artist}${
+        trackName ? ` or "${trackName}"` : ''
+      } — conversational like a late-night DJ friend, never stiff encyclopedia prose. Only share genuine well-known facts${
+        bioSnippet ? ` (verified notes: ${bioSnippet})` : ''
+      }; if unsure of factual trivia, talk about the record's sound and arrangement instead of inventing anything.`
+    : `\n- 【本轮随机乐队故事/八卦彩蛋】：顺口聊一则关于 ${artist}${
+        trackName ? ` 或《${trackName}》` : ''
+      } 的真实乐队八卦、录音室趣闻、成员渊源、队名来历或演出幕后小故事——像深夜电台老友闲聊一样自然有画面感，绝不背百科词条。只讲确有其事的真实音乐史或下方参考速记${
+        bioSnippet ? `（参考档案：${bioSnippet}）` : ''
+      }；若对具体年份或幕后细节没把握，改聊声音质感与编曲细节，严禁编造虚假年份或绯闻。`;
+
+  return { active: true, artist, trackName, promptBlock };
+}
+
+function buildFeatureContinuityBlock(featureContext, isEn = false) {
+  if (!featureContext || typeof featureContext !== 'object' || !featureContext.bandName) return '';
+  const bandName = String(featureContext.bandName).trim();
+  const chapterIndex = Number.isFinite(Number(featureContext.chapterIndex)) ? Number(featureContext.chapterIndex) : 1;
+  const totalTracks = Number.isFinite(Number(featureContext.totalTracks)) ? Number(featureContext.totalTracks) : 0;
+  const previousBeats = Array.isArray(featureContext.previousBeats)
+    ? featureContext.previousBeats.map((b) => String(b || '').trim()).filter(Boolean).slice(-4)
+    : [];
+  const bioSnippet = String(featureContext.artistBioSummary || '').trim().slice(0, 480);
+
+  const beatsText = previousBeats.length
+    ? previousBeats.map((b, i) => `  ${i + 1}. ${b.slice(0, 140)}`).join('\n')
+    : isEn
+      ? '  (Opening chapter just aired.)'
+      : '  （开篇章节刚刚播完。）';
+
+  if (featureContext.isClosing) {
+    return isEn
+      ? `\n## Band Feature Finale (${bandName})\nPrevious story beats already aired:\n${beatsText}\n- Wrap up ${bandName}'s story arc warmly in 1-2 sentences without repeating earlier beats, then hand gently back to the next track.`
+      : `\n## 乐队特辑故事收束（${bandName}）\n前序已播出的故事线：\n${beatsText}\n- 本场 ${bandName} 特辑刚刚播完最后一首，请顺着刚才讲过的乐队故事与余韵温柔收尾（1~2 句），不重复前文，再自然接回下一首日常曲目。`;
+  }
+
+  return isEn
+    ? `\n## Ongoing Band Feature Story Arc (${bandName} · Track ${chapterIndex + 1}${totalTracks ? `/${totalTracks}` : ''})\nPrevious chapters already told:\n${beatsText}${
+        bioSnippet ? `\nReference notes: ${bioSnippet}` : ''
+      }\n- MUST continue ${bandName}'s story right from where the previous chapter left off (next studio anecdote, lineup chemistry, creative shift, or memorable band lore tied to the upcoming song). Never repeat what was already told; never invent fake years or rumors.`
+    : `\n## 正在进行「${bandName}」乐队特辑 · 故事续讲（第 ${chapterIndex + 1}${totalTracks ? `/${totalTracks}` : ''} 首）\n前序章节已经讲过的故事：\n${beatsText}${
+        bioSnippet ? `\n艺人参考档案：${bioSnippet}` : ''
+      }\n- 本次串场**必须顺着上面刚讲完的乐队故事/八卦继续往下推进**（例如从早期成团推进到录音室趣事、成员化学反应、创作转折或巡演名场面），用自然电台衔接词带出下一首歌，绝不重复前文已经讲过的内容，严禁编造不实年份或假绯闻。`;
+}
+
 async function generateBridge({
   prevTrack,
   nextTrack,
@@ -1186,6 +1274,10 @@ async function generateBridge({
   recentMessages = [],
   pacing = null,
   themeAnchor = null,
+  featureContext = null,
+  artistBioSummary = '',
+  forceLore = undefined,
+  rng = Math.random,
   shortTermContext = null,
   suppressWeather = undefined,
   draftContext = null,
@@ -1208,7 +1300,15 @@ async function generateBridge({
     memoryText,
   });
 
-  const pacingInfo = analyzeRecentPacing(recentMessages, pacing ? { ...pacing, quietActive: pacing.quietActive ?? quietActive } : { quietActive }, settings);
+  const effectivePacingInput = featureContext && !quietActive
+    ? { ...(pacing || {}), mustSpeak: true, quietActive }
+    : pacing
+      ? { ...pacing, quietActive: pacing.quietActive ?? quietActive }
+      : { quietActive };
+  const pacingInfo = analyzeRecentPacing(recentMessages, effectivePacingInput, settings);
+  if (featureContext && !pacingInfo.quietMode) {
+    pacingInfo.mustSpeak = true;
+  }
 
   // Silent / quiet window completely bypasses mustSpeak & skips LLM call
   if (pacingInfo.quietMode) {
@@ -1231,10 +1331,28 @@ async function generateBridge({
       ? '\n- Note: The upcoming track is a fresh discovery outside the listener\'s saved library. You may casually mention it as a new find, never using robotic phrases like "recommended for you".'
       : '\n- 提示：下一首是歌单外新发现，可以自然提一句，不要说「为您推荐」。'
     : '';
+  const themeBeats = Array.isArray(themeAnchor?.storyBeats) ? themeAnchor.storyBeats.filter(Boolean).slice(-3) : [];
   const themeNote = themeAnchor
-    ? `\n- 当前正处于主题长专场「${themeAnchor.title}」（${themeAnchor.query}），串场请自然紧扣当下氛围语境。`
+    ? `\n- 当前正处于主题长专场「${themeAnchor.title}」（${themeAnchor.query}），串场请自然紧扣当下氛围语境并顺着前序叙事往下延续${
+        themeBeats.length ? `（前序刚聊过：${themeBeats.map((b) => b.slice(0, 70)).join(' / ')}）` : ''
+      }。`
     : '';
-  const defaultSegue = nextTrack?.isDiscovery ? 'intro' : 'cross';
+  const featureBlock = buildFeatureContinuityBlock(
+    featureContext ? { ...featureContext, artistBioSummary: featureContext.artistBioSummary || artistBioSummary } : null,
+    isEn
+  );
+  const loreCue = featureContext
+    ? { active: false, promptBlock: '' }
+    : pickRandomLoreCue({
+        prevTrack,
+        nextTrack,
+        recentMessages,
+        artistBioSummary,
+        isEn,
+        forceLore,
+        rng,
+      });
+  const defaultSegue = featureContext || nextTrack?.isDiscovery ? 'intro' : 'cross';
   const lengthRule = isEn
     ? `- Choose natural segueStyle ("tail" | "cross" | "intro"):
   * "tail" (wrap up softly over outgoing outro): 20-45 words.
@@ -1246,16 +1364,16 @@ async function generateBridge({
     : `- 选择最贴合这两首歌节奏的串场方式 segueStyle（"tail" | "cross" | "intro"）：
   * "tail"（尾奏轻收）：28~65 字，在上一首尾奏里利落收住。
   * "cross"（尾奏跨前奏连讲，节奏舒缓时优先选用）：40~90 字，人声自然跨过切歌点不断线。
-  * "intro"（新歌前奏导赏，下一首是新歌或专题章节时优先选用）：40~100 字，铺在新歌前奏上讲述。
+  * "intro"（新歌前奏导赏，下一首是新歌、乐队故事或专题章节时优先选用）：45~110 字，铺在新歌前奏上讲述。
 - quick_touch / station_id：1 句轻巧口播（15~36 字）${
         pacingInfo.mustSpeak ? '；本轮必须开口，禁止 silence。' : '；silence：parts 必须为 []，say 必须为 ""。'
       }`;
 
-  const prompt = `${contextText}
+  const prompt = `${contextText}${featureBlock}
 
 ## 曲间自然串场节点 (Track Segue)
 即将淡出的上一首歌：${prevTrack ? `${prevTrack.name} - ${prevTrack.artist}` : '上一首曲目'}
-紧接着切入的下一首歌：${nextTrack ? `${nextTrack.name} - ${nextTrack.artist}${nextTrack.isDiscovery ? ' [歌单外新发现]' : ''}` : '下一首曲目'}${discoveryNote}${themeNote}
+紧接着切入的下一首歌：${nextTrack ? `${nextTrack.name} - ${nextTrack.artist}${nextTrack.isDiscovery ? ' [歌单外新发现]' : ''}` : '下一首曲目'}${discoveryNote}${themeNote}${loreCue.promptBlock}
 
 ${pacingInfo.hint}
 请决定这一处曲间缝隙是否开口（segmentType 只能是 ${allowedTypes}）及最自然的串场节奏（segueStyle）：
@@ -1399,6 +1517,15 @@ async function generateTransition({
         pacingInfo.mustSpeak ? '；本轮必须开口，禁止 silence。' : '；silence：parts 为 []，say 为 ""。'
       }`;
 
+  const loreCue = pacingInfo.quietMode
+    ? { active: false, promptBlock: '' }
+    : pickRandomLoreCue({
+        prevTrack,
+        nextTrack,
+        recentMessages,
+        isEn,
+      });
+
   const prompt = `${contextText}
 ${mood.promptBlock ? `\n${mood.promptBlock}\n` : ''}
 ## 当前切歌节点
@@ -1407,7 +1534,7 @@ ${
   nextTrack
     ? `即将切入的下一首歌：${nextTrack.name} - ${nextTrack.artist}${nextTrack.isDiscovery ? ' [歌单外新发现]' : ''}`
     : '当前队列已播完，需要你顺着刚才的氛围与听众品味，自动续播 3 首新歌，并把第 1 首作为下一首自然接上。'
-}
+}${loreCue.promptBlock}
 ${songSample ? `\n${songSample}` : ''}
 
 ${pacingInfo.hint}
@@ -1814,6 +1941,8 @@ module.exports = {
   buildSharedContext,
   defaultSegmentTitle,
   analyzeRecentPacing,
+  pickRandomLoreCue,
+  buildFeatureContinuityBlock,
   DEFAULT_MOOD_QUADS,
   normalizeMoodQuads,
   describeMoodCoord,

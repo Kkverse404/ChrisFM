@@ -105,6 +105,27 @@
       }
     }
 
+    const slimBtn = $('slimbarSpecialBtn');
+    const slimLabel = $('slimbarSpecialLabel');
+    if (slimBtn) {
+      slimBtn.disabled = Boolean(clientState.pendingFeatureStart || clientState.pendingFeatureExit);
+      slimBtn.classList.toggle('is-special-active', isActive);
+      slimBtn.setAttribute('aria-pressed', String(isActive));
+      if (clientState.pendingFeatureStart) {
+        if (slimLabel) slimLabel.textContent = '◉ 准备中';
+        slimBtn.title = '正在备稿与开播特辑…';
+      } else if (clientState.pendingFeatureExit) {
+        if (slimLabel) slimLabel.textContent = '◉ 退回中';
+        slimBtn.title = '正在切回日常频道…';
+      } else if (isActive) {
+        if (slimLabel) slimLabel.textContent = feat.kind === 'theme_set' ? '◉ 专场中' : '◉ 特辑中';
+        slimBtn.title = `当前：${feat.title || '特辑'} · 再次点击退回日常频道`;
+      } else {
+        if (slimLabel) slimLabel.textContent = '◉ 特辑';
+        slimBtn.title = '一键开播或退出乐队 / 专辑特辑';
+      }
+    }
+
     const bar = $('featureStatusPill');
     const barText = $('featureStatusText');
     if (bar && barText) {
