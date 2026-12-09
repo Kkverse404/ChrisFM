@@ -42,7 +42,65 @@ const LISTENER_RENAME_MAX_PER_WINDOW = 5;
 const STREAM_IDLE_TIMEOUT_MS = 30 * 1000;
 const COVER_FETCH_TIMEOUT_MS = 8000;
 const MAX_COVER_BYTES = 2 * 1024 * 1024;
-const ALLOWED_COVER_CONTENT_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const ALLOWED_COVER_UPSTREAM_CONTENT_TYPES = new Set([
+  '',
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'application/octet-stream',
+  'binary/octet-stream',
+]);
+
+function detectCoverImageMime(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return null;
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  // GIF: GIF87a / GIF89a
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  return null;
+}
 
 let tuneStationSeq = 0;
 let activePlaylistSession = null;
@@ -1616,7 +1674,7 @@ app.get('/api/cover', async (req, res) => {
     }
 
     const rawCt = String(upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    if (!ALLOWED_COVER_CONTENT_TYPES.has(rawCt)) {
+    if (!ALLOWED_COVER_UPSTREAM_CONTENT_TYPES.has(rawCt)) {
       try {
         await upstream.body?.cancel?.();
       } catch {}
@@ -1657,12 +1715,17 @@ app.get('/api/cover', async (req, res) => {
       }
     }
 
-    coverCache.set(cacheKey, { buffer, contentType: rawCt });
+    const detectedMime = detectCoverImageMime(buffer);
+    if (!detectedMime) {
+      return res.status(415).json({ error: `不支持的封面图片内容（魔数校验失败: ${rawCt || 'unknown'}）` });
+    }
+
+    coverCache.set(cacheKey, { buffer, contentType: detectedMime });
     while (coverCache.size > MAX_COVER_CACHE) {
       const oldest = coverCache.keys().next().value;
       coverCache.delete(oldest);
     }
-    res.setHeader('Content-Type', rawCt);
+    res.setHeader('Content-Type', detectedMime);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.setHeader('X-ChrisFM-Cover-Cache', 'MISS');
@@ -4388,6 +4451,7 @@ module.exports = {
   startServer,
   isOriginAllowed,
   isAllowedCoverUrl,
+  detectCoverImageMime,
   resolveBanTrackId,
   detectSpokenTextLanguage,
   isTrackAllowedForPublicListener,

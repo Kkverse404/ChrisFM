@@ -1326,6 +1326,62 @@ async function runEgmGuards() {
     tuner.destroy();
   });
 
+  // LISTENER-UX-HOTFIX-01: Full-width listener tuner grid & crisp full-text ON-AIR reveal in silent/standby mode
+  await test('LISTENER-UX-HOTFIX-01: body.is-listener .tuner-aperture uses full-width 1-col grid & silent/standby ON-AIR reveals full text without dim ghosts', () => {
+    const cleanCss = stripCssComments(styleCss);
+
+    assert.ok(
+      /body\.is-listener\s+\.tuner-aperture\s*\{[^}]*grid-template-columns\s*:\s*(?:minmax\(\s*0\s*,\s*1fr\s*\)|1fr)/i.test(cleanCss),
+      'body.is-listener .tuner-aperture must collapse to a single full-width column when prev/next step buttons are hidden'
+    );
+    assert.ok(
+      /#tunerAsciiCanvas\s*,\s*\.tuner-ascii-canvas\s*\{[^}]*min-width\s*:\s*0/i.test(cleanCss),
+      '#tunerAsciiCanvas / .tuner-ascii-canvas must declare min-width: 0 for grid/flex safety'
+    );
+    const accessBody = extractFnBody(appJs, 'applyAccessModeUI');
+    assert.ok(
+      /fmTuner\?\.redraw\?\.\s*\(/.test(accessBody),
+      'applyAccessModeUI must redraw fmTuner after toggling body.is-listener so canvas resizes to full width'
+    );
+
+    assert.ok(
+      /\.ascii-ch\.is-hidden\s*\{[^}]*text-shadow\s*:\s*none/i.test(cleanCss),
+      '.ascii-ch.is-hidden must clear text-shadow so unrevealed chars never cast dark ghost shadows'
+    );
+    assert.ok(
+      /\.ascii-ch\.is-decoding\s*\{[^}]*text-shadow\s*:\s*none/i.test(cleanCss),
+      '.ascii-ch.is-decoding must clear text-shadow'
+    );
+
+    const stopDjBody = extractFnBody(appJs, 'stopDjSpeech');
+    assert.ok(
+      /revealText/.test(stopDjBody) && /setTyperStatic\s*\(\s*stripTyper/.test(stopDjBody) && /stripTyper\?\.revealAll\s*\(\s*\)/.test(stopDjBody),
+      'stopDjSpeech must reveal full broadcast text instead of leaving ON-AIR frozen half-typed'
+    );
+
+    const finishDjBody = extractFnBody(appJs, 'finishDjSpeech');
+    assert.ok(
+      /else\s*\{[\s\S]{0,180}stripTyper\?\.revealAll\s*\(\s*\)/.test(finishDjBody),
+      'finishDjSpeech({ markComplete: false }) must reveal stripTyper instead of freezing partial text'
+    );
+
+    const playDjBody = extractFnBody(appJs, 'playDjParts');
+    assert.ok(
+      /appState\.listenerMuted/.test(playDjBody),
+      'playDjParts must render full text statically when listenerMuted is true'
+    );
+    assert.ok(
+      /NotAllowedError[\s\S]{0,240}stripTyper\?\.revealAll\s*\(\s*\)/.test(playDjBody),
+      'playDjParts NotAllowedError standby branch must reveal stripTyper cleanly'
+    );
+
+    const tickBody = extractFnBody(appJs, 'syncSpeechTypewritersTick');
+    assert.ok(
+      /appState\.listenerMuted/.test(tickBody) && /pendingAutoplay\?\.dj/.test(tickBody),
+      'syncSpeechTypewritersTick must not freeze half-typed text while listenerMuted or waiting for autoplay unlock'
+    );
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }

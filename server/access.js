@@ -171,13 +171,96 @@ function isPrivateOrLoopbackIp(rawIp) {
   return false;
 }
 
-function getExplicitTrustedProxySet() {
-  return new Set(
-    String(process.env.CHRISFM_TRUSTED_PROXIES || '')
-      .split(/[\s,;]+/)
-      .map(normalizeSingleIp)
-      .filter(Boolean)
-  );
+function parseCidrRule(rawEntry) {
+  const s = String(rawEntry || '').trim();
+  const slashIdx = s.indexOf('/');
+  if (slashIdx <= 0) return null;
+  const ipPart = normalizeSingleIp(s.slice(0, slashIdx));
+  const prefixRaw = s.slice(slashIdx + 1).trim();
+  if (!/^\d{1,3}$/.test(prefixRaw)) return null;
+  const prefixLen = Number(prefixRaw);
+  if (net.isIPv4(ipPart)) {
+    if (prefixLen < 1 || prefixLen > 32) return null;
+    const base = ipv4ToInt(ipPart);
+    if (base === null) return null;
+    const mask = (0xffffffff << (32 - prefixLen)) >>> 0;
+    return { family: 4, base: (base & mask) >>> 0, mask };
+  }
+  if (net.isIPv6(ipPart)) {
+    if (prefixLen < 1 || prefixLen > 128) return null;
+    const bytes = parseIpv6ToBytes(ipPart);
+    if (!bytes) return null;
+    return { family: 6, bytes, prefixLen };
+  }
+  return null;
+}
+
+function ipMatchesCidr(ip, rule) {
+  if (!ip || !rule) return false;
+  if (rule.family === 4) {
+    if (!net.isIPv4(ip)) return false;
+    const n = ipv4ToInt(ip);
+    if (n === null) return false;
+    return ((n & rule.mask) >>> 0) === rule.base;
+  }
+  if (rule.family === 6) {
+    if (!net.isIPv6(ip)) return false;
+    const bytes = parseIpv6ToBytes(ip);
+    if (!bytes) return false;
+    const fullBytes = Math.floor(rule.prefixLen / 8);
+    for (let i = 0; i < fullBytes; i += 1) {
+      if (bytes[i] !== rule.bytes[i]) return false;
+    }
+    const remBits = rule.prefixLen % 8;
+    if (remBits > 0) {
+      const mask = (0xff << (8 - remBits)) & 0xff;
+      if ((bytes[fullBytes] & mask) !== (rule.bytes[fullBytes] & mask)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+let cachedTrustedProxyEnv = null;
+let cachedTrustedProxyMatcher = null;
+
+function getExplicitTrustedProxyMatcher() {
+  const raw = String(process.env.CHRISFM_TRUSTED_PROXIES || '');
+  if (cachedTrustedProxyMatcher && cachedTrustedProxyEnv === raw) {
+    return cachedTrustedProxyMatcher;
+  }
+  const exact = new Set();
+  const cidrs = [];
+  const entries = raw
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const entry of entries) {
+    if (entry.includes('/')) {
+      const rule = parseCidrRule(entry);
+      if (rule) cidrs.push(rule);
+    } else {
+      const single = normalizeSingleIp(entry);
+      if (single && net.isIPv6(single)) {
+        const rule = parseCidrRule(`${single}/128`);
+        if (rule) cidrs.push(rule);
+      } else if (single && net.isIPv4(single)) {
+        exact.add(single);
+      }
+    }
+  }
+  const matcher = (rawIp) => {
+    const ip = normalizeSingleIp(rawIp);
+    if (!ip) return false;
+    if (exact.has(ip)) return true;
+    for (const rule of cidrs) {
+      if (ipMatchesCidr(ip, rule)) return true;
+    }
+    return false;
+  };
+  cachedTrustedProxyEnv = raw;
+  cachedTrustedProxyMatcher = matcher;
+  return matcher;
 }
 
 function isTrustedProxySocket(socketIp) {
@@ -185,7 +268,7 @@ function isTrustedProxySocket(socketIp) {
   if (!ip) return false;
   if (isLoopbackIp(ip)) return true;
   if (isTunnelProxyIp(ip)) return true;
-  return getExplicitTrustedProxySet().has(ip);
+  return getExplicitTrustedProxyMatcher()(ip);
 }
 
 /**
@@ -400,8 +483,8 @@ function resolveClientContext(req) {
 
   // No proxy headers: if socket is explicitly configured as a reverse proxy (and not loopback/admin),
   // fail-closed to listener because proxy traffic without client IP header must never fail open.
-  const explicitProxies = getExplicitTrustedProxySet();
-  if (socketIp && explicitProxies.has(socketIp) && !isLoopbackIp(socketIp) && !getTrustedAdminIpSet().has(socketIp)) {
+  const isExplicitProxy = getExplicitTrustedProxyMatcher();
+  if (socketIp && isExplicitProxy(socketIp) && !isLoopbackIp(socketIp) && !getTrustedAdminIpSet().has(socketIp)) {
     return {
       role: 'listener',
       canControl: false,

@@ -1093,6 +1093,47 @@ async function run() {
         assert.strictEqual(gateWithXff.role, 'admin');
         assert.strictEqual(gateWithXff.clientIp, '203.0.113.45');
 
+        // CHRISFM_TRUSTED_PROXIES supports IPv4 & IPv6 CIDR ranges (e.g. Cloudflare edge behind Caddy)
+        delete process.env.CHRISFM_ADMIN_GATE_SECRET;
+        delete process.env.CHRISFM_TRUST_CF_HEADER;
+        process.env.CHRISFM_TRUSTED_PROXIES = '172.64.0.0/13,104.16.0.0/13,2400:cb00::/32';
+        const cfWhitelisted = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: {
+            'x-forwarded-for': '203.0.113.99, 172.68.22.198',
+          },
+        });
+        assert.strictEqual(cfWhitelisted.role, 'admin', 'trusted CF CIDR hop must be stripped to resolve whitelisted admin IP');
+        assert.strictEqual(cfWhitelisted.clientIp, '203.0.113.99');
+
+        const cfSpoofedLeft = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: {
+            'x-forwarded-for': '203.0.113.99, 198.51.100.77, 172.68.22.198',
+          },
+        });
+        assert.strictEqual(cfSpoofedLeft.role, 'listener', 'client-spoofed leftmost IP behind Cloudflare must never override real peer');
+        assert.strictEqual(cfSpoofedLeft.clientIp, '198.51.100.77');
+
+        const cfIpv6Whitelisted = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: {
+            'x-forwarded-for': '203.0.113.99, 2400:cb00:2048:1::c629:d7a2',
+          },
+        });
+        assert.strictEqual(cfIpv6Whitelisted.role, 'admin', 'trusted IPv6 CIDR hop must be stripped cleanly');
+        assert.strictEqual(cfIpv6Whitelisted.clientIp, '203.0.113.99');
+
+        const directSpoofCfHeader = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: {
+            'cf-connecting-ip': '203.0.113.99',
+            'x-forwarded-for': '198.51.100.88',
+          },
+        });
+        assert.strictEqual(directSpoofCfHeader.role, 'listener', 'spoofed cf-connecting-ip must remain ignored when CHRISFM_TRUST_CF_HEADER is unset');
+        assert.strictEqual(directSpoofCfHeader.clientIp, '198.51.100.88');
+
         // Bounded HotlineRateLimiter eviction under high IP cardinality
         const limiter = new access.HotlineRateLimiter({ cooldownMs: 10000, maxEntries: 100 });
         const t0 = 1_700_000_000_000;
@@ -1269,6 +1310,36 @@ async function run() {
         const rSvg = await httpRequest(port, 'GET', `/api/cover?url=${encodeURIComponent('https://p2.music.126.net/xss.svg')}`);
         assert.strictEqual(rSvg.status, 415);
 
+        global.fetch = async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+          body: { cancel: async () => {} },
+        });
+        const rHtml = await httpRequest(port, 'GET', `/api/cover?url=${encodeURIComponent('https://p2.music.126.net/page.html')}`);
+        assert.strictEqual(rHtml.status, 415);
+
+        // Spoofed MIME (image/jpeg or application/octet-stream carrying SVG/HTML payload) -> 415 via magic-byte check
+        const fakeSvgPayload = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+        global.fetch = async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'image/jpeg', 'content-length': String(fakeSvgPayload.length) }),
+          arrayBuffer: async () => fakeSvgPayload,
+        });
+        const rFakeJpeg = await httpRequest(port, 'GET', `/api/cover?url=${encodeURIComponent('https://p2.music.126.net/fake-jpeg.jpg')}`);
+        assert.strictEqual(rFakeJpeg.status, 415, 'spoofed image/jpeg with SVG payload must fail magic-byte validation');
+
+        const fakeHtmlPayload = Buffer.from('<!DOCTYPE html><html><body>not an image</body></html>');
+        global.fetch = async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/octet-stream', 'content-length': String(fakeHtmlPayload.length) }),
+          arrayBuffer: async () => fakeHtmlPayload,
+        });
+        const rFakeOctet = await httpRequest(port, 'GET', `/api/cover?url=${encodeURIComponent('https://p2.music.126.net/fake-octet.jpg')}`);
+        assert.strictEqual(rFakeOctet.status, 415, 'application/octet-stream with HTML payload must fail magic-byte validation');
+
         // Oversized (>2MB) -> 413
         global.fetch = async () => ({
           ok: true,
@@ -1279,7 +1350,7 @@ async function run() {
         const rBig = await httpRequest(port, 'GET', `/api/cover?url=${encodeURIComponent('https://p3.music.126.net/huge.jpg')}`);
         assert.strictEqual(rBig.status, 413);
 
-        // Valid image/jpeg -> 200 with nosniff
+        // Valid image/jpeg -> 200 with canonical Content-Type + nosniff
         const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
         global.fetch = async () => ({
           ok: true,
@@ -1291,6 +1362,42 @@ async function run() {
         assert.strictEqual(rOk.status, 200);
         assert.strictEqual(rOk.headers['content-type'], 'image/jpeg');
         assert.strictEqual(rOk.headers['x-content-type-options'], 'nosniff');
+
+        // NetEase real-world Content-Type: image/jpg with valid JPEG magic -> 200 normalized to image/jpeg
+        global.fetch = async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'image/jpg', 'content-length': String(jpegBytes.length) }),
+          arrayBuffer: async () => jpegBytes,
+        });
+        const rJpg = await httpRequest(port, 'GET', `/api/cover?url=${encodeURIComponent('https://p4.music.126.net/netease-img-jpg.jpg')}`);
+        assert.strictEqual(rJpg.status, 200, 'image/jpg with valid JPEG magic must return 200');
+        assert.strictEqual(rJpg.headers['content-type'], 'image/jpeg', 'image/jpg must be normalized to image/jpeg');
+        assert.strictEqual(rJpg.headers['x-content-type-options'], 'nosniff');
+
+        // application/octet-stream with real JPEG/PNG/WebP/GIF magic -> 200 with canonical image MIME
+        const magicCases = [
+          { name: 'octet-jpeg.jpg', bytes: jpegBytes, expected: 'image/jpeg' },
+          { name: 'octet-png.png', bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]), expected: 'image/png' },
+          { name: 'octet-webp.webp', bytes: Buffer.from('RIFF\x24\x00\x00\x00WEBPVP8 ', 'latin1'), expected: 'image/webp' },
+          { name: 'octet-gif.gif', bytes: Buffer.from('GIF89a\x01\x00\x01\x00', 'latin1'), expected: 'image/gif' },
+        ];
+        for (const mc of magicCases) {
+          global.fetch = async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/octet-stream', 'content-length': String(mc.bytes.length) }),
+            arrayBuffer: async () => mc.bytes,
+          });
+          const rMagic = await httpRequest(
+            port,
+            'GET',
+            `/api/cover?url=${encodeURIComponent(`https://p4.music.126.net/${mc.name}`)}`
+          );
+          assert.strictEqual(rMagic.status, 200, `application/octet-stream with ${mc.expected} magic must return 200`);
+          assert.strictEqual(rMagic.headers['content-type'], mc.expected, `must serve canonical MIME ${mc.expected} from magic bytes`);
+          assert.strictEqual(rMagic.headers['x-content-type-options'], 'nosniff');
+        }
       } finally {
         global.fetch = origFetch;
       }

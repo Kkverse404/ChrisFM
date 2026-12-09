@@ -25,9 +25,38 @@ const NOISY_ARTIST_EXACT_RE =
 const NOISY_ARTIST_PATTERN_RE =
   /(?:^dj[\s._\-]|[\s._\-]dj$|^dj[^a-z0-9]|dj版|慢摇|串烧|喊麦|土嗨|热歌|抖音|快手|助眠|白噪音|背景音乐|有声书|英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z]))/i;
 const NON_MUSIC_FRANCHISE_RE =
-  /(?:电子游戏|電子遊戲|游戏系列|遊戲系列|解谜游戏|解謎遊戲|动作游戏|角色扮演游戏|电视剧|電視劇|电影系列|漫畫系列|漫画系列|小说系列|\bvideo\s+game\b|\bgame\s+series\b|\btelevision\s+series\b|\bfilm\s+series\b)/i;
+  /(?:电子游戏|電子遊戲|独立游戏|獨立遊戲|游戏系列|遊戲系列|解谜游戏|解謎遊戲|动作游戏|角色扮演游戏|电视剧|電視劇|电影系列|漫畫系列|漫画系列|小说系列|\bvideo\s+game\b|\bgame\s+series\b|\btelevision\s+series\b|\bfilm\s+series\b)/i;
 const PERSON_MUSICIAN_LEAD_RE =
   /(?:歌手|乐队|樂隊|樂團|乐团|音乐人|音樂人|音乐家|音樂家|作曲家|词曲|唱作人|钢琴家|吉他手|制作人|組合|组合|\b(?:singer|band|musician|composer|songwriter|rapper|pianist|guitarist|duo|trio|quartet|group|producer)\b)/i;
+
+// Lightweight Traditional -> Simplified Chinese normalization pairs covering common
+// HK/TW/Mainland artist names, band names, music terms, and Wikipedia titles/summaries.
+const ZH_TRAD_SIMP_PAIRS =
+  '飛飞車车張张懸悬樂乐團团隊队陳陈許许謝谢趙赵劉刘楊杨黃黄吳吴孫孙馬马萬万東东陽阳華华國国臺台灣湾廣广島岛' +
+  '夢梦聲声風风雲云電电點点頭头聽听愛爱離离歸归線线與与無无開开關关這这個个會会時时間间機机場场鐵铁橋桥魚鱼鳥鸟龍龙鳳凤藍蓝紅红綠绿黒黑陰阴熱热凍冻' +
+  '鄧邓蘇苏羅罗鄭郑盧卢韋韦蕭萧馮冯譚谭葉叶齊齐鍾钟鐘钟呂吕竇窦嚴严顏颜賴赖龐庞莊庄蔣蒋韓韩溫温喬乔歐欧陸陆費费衛卫麥麦婁娄堯尧畢毕鬱郁賈贾顧顾錢钱賀贺連连' +
+  '倫伦學学榮荣嶽岳軒轩傑杰憶忆蓮莲麗丽靜静樹树鋒锋禮礼緯纬騰腾亞亚謙谦瑋玮婭娅維维義义達达駒驹齡龄詠咏艷艳豔艳兒儿蘭兰側侧軟软師师綺绮貞贞昇升嫻娴頑顽碩硕爾尔' +
+  '頂顶單单純纯薩萨軼轶筆笔暢畅靚靓穎颖瑩莹順顺曉晓慶庆賢贤傳传鴻鸿恆恒啟启鎮镇濤涛偉伟應应寧宁凱凯韻韵詩诗漢汉書书盡尽興兴彥彦瀧泷蓋盖讓让濱滨' +
+  '沒没對对變变癡痴約约滅灭脫脱庫库亂乱彈弹褲裤權权蝟猬盤盘計计劃划貓猫聞闻園园稜棱鏡镜閃闪靈灵濁浊動动縱纵貫贯優优極极膠胶農农觸触執执銀银遞递丟丢廚厨戲戏壞坏鶴鹤輪轮迴回鏽锈' +
+  '獨独遊游專专輯辑創创詞词搖摇滾滚謠谣說说組组製制鋼钢貝贝鍵键錄录劇剧謎谜藝艺眾众門门區区邊边遠远長长進进過过還还來来從从為为爲为於于後后裡里裏里發发現现實实體体氣气經经紀纪話话語语' +
+  '認认識识記记調调樣样種种類类結结統统續续絕绝總总聯联術术裝装視视覺觉親亲觀观見见轉转輕轻輝辉選选響响願愿顯显飄飘髮发鬧闹鮮鲜鯨鲸鳴鸣雙双雜杂難难歲岁歷历畫画當当號号燈灯環环獎奖簡简' +
+  '紙纸終终網网織织繪绘繼继聖圣節节範范藥药蘋苹處处複复評评講讲譜谱譯译讀读讚赞貴贵賞赏贏赢躍跃軌轨軍军辦办辭辞遙遥邁迈鄰邻醜丑針针鈴铃銅铜鎖锁閣阁闊阔險险隱隐頻频顆颗題题養养餘余館馆馳驰駕驾騎骑鬆松鬥斗麵面黨党齋斋齒齿龜龟';
+
+const ZH_TRAD_TO_SIMP = Object.create(null);
+for (let i = 0; i + 1 < ZH_TRAD_SIMP_PAIRS.length; i += 2) {
+  ZH_TRAD_TO_SIMP[ZH_TRAD_SIMP_PAIRS[i]] = ZH_TRAD_SIMP_PAIRS[i + 1];
+}
+
+function toSimplifiedZh(text) {
+  const raw = String(text || '');
+  if (!raw || !/[^\x00-\x7f]/.test(raw)) return raw;
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    out += ZH_TRAD_TO_SIMP[ch] || ch;
+  }
+  return out;
+}
 
 const WIKI_HEADERS = {
   'User-Agent': 'ChrisFM/1.0 (private personal radio; Node.js)',
@@ -42,10 +71,10 @@ function normArtistKey(name) {
 }
 
 function normCompactEntity(name) {
-  return String(name || '')
+  return toSimplifiedZh(String(name || ''))
     .toLowerCase()
     .replace(/\s*[\(（][^)）]*[\)）]\s*$/g, '')
-    .replace(/[\s·•.,，。!！?？:：;；\-—–_'""《》「」『』()（）\[\]【】]+/g, '')
+    .replace(/[\s·•.,，、。!！?？:：;；\-—–_'"“”‘’《》「」『』()（）\[\]【】]+/g, '')
     .trim();
 }
 
@@ -70,7 +99,8 @@ function isEntityMatch(artistName, title, summary) {
   const firstSentence = cleanSummary.split(/[。！？!?\n]/, 1)[0] || lead;
 
   // Reject video game / film / book franchise pages masquerading as musician bios
-  if (NON_MUSIC_FRANCHISE_RE.test(`${cleanTitle} ${firstSentence}`) && !PERSON_MUSICIAN_LEAD_RE.test(`${cleanTitle} ${firstSentence}`)) {
+  const franchiseProbe = toSimplifiedZh(`${cleanTitle} ${firstSentence}`);
+  if (NON_MUSIC_FRANCHISE_RE.test(franchiseProbe) && !PERSON_MUSICIAN_LEAD_RE.test(franchiseProbe)) {
     return false;
   }
 
@@ -142,8 +172,9 @@ function extractYears(text) {
 function hasMusicContext(text, lang = 'zh') {
   const raw = String(text || '');
   if (!raw.trim()) return false;
-  if (lang === 'en') return EN_MUSIC_CONTEXT_RE.test(raw) || ZH_MUSIC_CONTEXT_RE.test(raw);
-  return ZH_MUSIC_CONTEXT_RE.test(raw) || EN_MUSIC_CONTEXT_RE.test(raw);
+  const simp = toSimplifiedZh(raw);
+  if (lang === 'en') return EN_MUSIC_CONTEXT_RE.test(raw) || ZH_MUSIC_CONTEXT_RE.test(simp);
+  return ZH_MUSIC_CONTEXT_RE.test(simp) || EN_MUSIC_CONTEXT_RE.test(raw);
 }
 
 function cleanWikiExtract(text) {
@@ -180,18 +211,33 @@ async function fetchJsonWithTimeout(url, fetchFn, timeoutMs) {
 
 async function queryWikipedia(artistName, lang, fetchFn, timeoutMs) {
   const host = lang === 'en' ? 'en.wikipedia.org' : 'zh.wikipedia.org';
+  const variantParam = lang === 'en' ? '' : '&variant=zh-cn';
   const searchUrl =
     `https://${host}/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(artistName)}` +
-    `&srlimit=3&format=json&utf8=1`;
+    `&srlimit=3&format=json&utf8=1${variantParam}`;
   const searchData = await fetchJsonWithTimeout(searchUrl, fetchFn, timeoutMs);
   const hits = searchData?.query?.search || [];
   if (!hits.length) return null;
 
-  // Prefer title closely matching artistName or snippet carrying music terms
-  const lowerQuery = normArtistKey(artistName);
+  // Prefer title closely matching artistName (Simplified/Traditional equivalent) or snippet carrying music terms
+  const queryCompact = normCompactEntity(artistName);
   const ordered = hits.slice().sort((a, b) => {
-    const aExact = normArtistKey(a.title) === lowerQuery ? 2 : normArtistKey(a.title).includes(lowerQuery) ? 1 : 0;
-    const bExact = normArtistKey(b.title) === lowerQuery ? 2 : normArtistKey(b.title).includes(lowerQuery) ? 1 : 0;
+    const aCompact = normCompactEntity(a.title);
+    const bCompact = normCompactEntity(b.title);
+    const aExact = queryCompact
+      ? aCompact === queryCompact
+        ? 2
+        : aCompact.includes(queryCompact)
+          ? 1
+          : 0
+      : 0;
+    const bExact = queryCompact
+      ? bCompact === queryCompact
+        ? 2
+        : bCompact.includes(queryCompact)
+          ? 1
+          : 0
+      : 0;
     const aMusic = hasMusicContext(`${a.title} ${a.snippet}`, lang) ? 1 : 0;
     const bMusic = hasMusicContext(`${b.title} ${b.snippet}`, lang) ? 1 : 0;
     return bExact + bMusic - (aExact + aMusic);
@@ -202,7 +248,7 @@ async function queryWikipedia(artistName, lang, fetchFn, timeoutMs) {
     if (!title) continue;
     const extractUrl =
       `https://${host}/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&redirects=1` +
-      `&titles=${encodeURIComponent(title)}&format=json&utf8=1`;
+      `&titles=${encodeURIComponent(title)}&format=json&utf8=1${variantParam}`;
     const extractData = await fetchJsonWithTimeout(extractUrl, fetchFn, timeoutMs);
     const pages = extractData?.query?.pages || {};
     const page = Object.values(pages)[0];
@@ -453,12 +499,15 @@ module.exports = {
   MISS_TTL_MS,
   MAX_SUMMARY_CHARS,
   DAILY_PRELOAD_LIMIT,
+  toSimplifiedZh,
   normArtistKey,
+  normCompactEntity,
   isNoisyArtistName,
   isEntityMatch,
   isValidCachedBio,
   extractYears,
   hasMusicContext,
+  queryWikipedia,
   rankTopArtists,
   getArtistBio,
   preloadDaily,

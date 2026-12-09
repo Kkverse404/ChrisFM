@@ -612,6 +612,192 @@ async function run() {
       await featureService.exitFeature();
       state.updateSettings({ djLanguage: 'zh', pinnedHost: '', ttsEnabled: false });
     });
+
+    // F12: artist-bio Traditional/Simplified Chinese equivalence & zh.wikipedia.org &variant=zh-cn
+    await test('F12: artist-bio matches Trad/Simp Chinese entities (落日飞车/落日飛車, 张悬/安溥·張懸), sends variant=zh-cn & still blocks dirty bios', async () => {
+      // 1. Direct Traditional/Simplified entity matching
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          '落日飞车',
+          '落日飛車',
+          '落日飛車（英文團名：Sunset Rollercoaster）是於2009年成立的台灣樂團，由主唱兼吉他手國國等五人組成。'
+        ),
+        true,
+        'Simplified 落日飞车 must match Traditional title 落日飛車'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          '落日飛車',
+          '落日飞车',
+          '落日飞车是2009年成立的台湾乐团，以都会迷幻曲风著称。'
+        ),
+        true,
+        'Traditional 落日飛車 must also match Simplified title 落日飞车'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          '张悬',
+          '安溥',
+          '焦安溥（1981年5月30日—），藝名安溥、張懸，臺灣創作女歌手。'
+        ),
+        true,
+        'Simplified 张悬 must match alias 張懸 in Traditional lead sentence of 安溥'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          '陈奕迅',
+          '陳奕迅',
+          '陳奕迅是香港著名男歌手，曾多次獲得金曲獎最佳國語男歌手。'
+        ),
+        true,
+        'Common HK/TW Traditional surnames like 陳 must match Simplified 陈'
+      );
+
+      // 2. Dirty entries stay strictly blocked even in Traditional Chinese
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          '在',
+          '防彈少年團',
+          '防彈少年團（BTS）是一支成立於2010年的韓國男子音樂團體。'
+        ),
+        false,
+        '1-char noisy artist 在 must remain blocked against 防彈少年團'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'Victor Butzelaar',
+          '鏽湖系列',
+          '「鏽湖系列」（英語：Rusty Lake），是位於荷蘭阿姆斯特丹的鏽湖工作室製作並發行的密室逃脫類系列獨立遊戲。'
+        ),
+        false,
+        'Victor Butzelaar must remain blocked against Traditional 鏽湖系列 game franchise'
+      );
+
+      // 3. Cached Traditional entries (落日飛車, 安溥/張懸) pass listPreloadedArtists while dirty cache entries are filtered out
+      const nowTs = Date.now();
+      state.setArtistBios({
+        version: 1,
+        lastPreloadDate: '',
+        dailyCount: 0,
+        artists: {
+          '落日飞车': {
+            name: '落日飞车',
+            title: '落日飛車',
+            summary: '落日飛車（英文團名：Sunset Rollercoaster）是於2009年成立的台灣樂團，由主唱兼吉他手國國等五人組成。',
+            years: [2009],
+            source: 'zhwiki',
+            fetchedAt: nowTs,
+          },
+          'victor butzelaar': {
+            name: 'Victor Butzelaar',
+            title: '鏽湖系列',
+            summary: '「鏽湖系列」（英語：Rusty Lake），是位於荷蘭阿姆斯特丹的鏽湖工作室製作並發行的密室逃脫類系列獨立遊戲。',
+            years: [2013],
+            source: 'zhwiki',
+            fetchedAt: nowTs,
+          },
+          '张悬': {
+            name: '张悬',
+            title: '安溥',
+            summary: '焦安溥（1981年5月30日—），藝名安溥、張懸，臺灣創作女歌手。',
+            years: [1981],
+            source: 'zhwiki',
+            fetchedAt: nowTs,
+          },
+          '在': {
+            name: '在',
+            title: '防彈少年團',
+            summary: '防彈少年團是一支成立於2010年的韓國男子音樂團體。',
+            years: [2010],
+            source: 'zhwiki',
+            fetchedAt: nowTs,
+          },
+        },
+      });
+      const preloadedNames = artistBio.listPreloadedArtists({ stateApi: state, now: nowTs }).map((x) => x.name);
+      assert.deepStrictEqual(
+        preloadedNames,
+        ['落日飞车', '张悬'],
+        'listPreloadedArtists must retain valid Trad-cached 落日飞车 & 张悬 and filter out 在 & Victor Butzelaar'
+      );
+
+      // 4. queryWikipedia appends &variant=zh-cn on both zh.wikipedia.org URLs, and omits it on en.wikipedia.org
+      const zhUrls = [];
+      const zhHit = await artistBio.queryWikipedia(
+        '落日飞车',
+        'zh',
+        async (url) => {
+          zhUrls.push(String(url));
+          if (String(url).includes('list=search')) {
+            return {
+              ok: true,
+              json: async () => ({
+                query: {
+                  search: [
+                    { title: '落日相关条目', snippet: '普通介绍' },
+                    { title: '落日飛車', snippet: '台灣樂團' },
+                  ],
+                },
+              }),
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              query: {
+                pages: {
+                  '99': {
+                    title: '落日飞车',
+                    extract: '落日飞车是于2009年成立的台湾乐团，由主唱兼吉他手国国等五人组成。',
+                  },
+                },
+              },
+            }),
+          };
+        },
+        3000
+      );
+      assert.ok(zhHit && zhHit.title === '落日飞车', 'queryWikipedia zh must match and prioritize Traditional title hit');
+      assert.strictEqual(zhUrls.length, 2, 'queryWikipedia must perform search + extract requests');
+      assert.ok(
+        zhUrls.every((u) => u.includes('zh.wikipedia.org') && u.includes('&variant=zh-cn')),
+        `Both zh.wikipedia.org URLs must carry &variant=zh-cn, got: ${JSON.stringify(zhUrls)}`
+      );
+
+      const enUrls = [];
+      const enHit = await artistBio.queryWikipedia(
+        'Sunset Rollercoaster',
+        'en',
+        async (url) => {
+          enUrls.push(String(url));
+          if (String(url).includes('list=search')) {
+            return {
+              ok: true,
+              json: async () => ({ query: { search: [{ title: 'Sunset Rollercoaster', snippet: 'Taiwanese band' }] } }),
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              query: {
+                pages: {
+                  '100': {
+                    title: 'Sunset Rollercoaster',
+                    extract: 'Sunset Rollercoaster is a Taiwanese jazz-inflected synth-pop band formed in 2009.',
+                  },
+                },
+              },
+            }),
+          };
+        },
+        3000
+      );
+      assert.ok(enHit && enHit.source === 'enwiki');
+      assert.ok(
+        enUrls.every((u) => u.includes('en.wikipedia.org') && !u.includes('variant=')),
+        `en.wikipedia.org URLs must not include variant=zh-cn, got: ${JSON.stringify(enUrls)}`
+      );
+    });
   } finally {
     for (const id of modsToReset) delete require.cache[id];
     if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;

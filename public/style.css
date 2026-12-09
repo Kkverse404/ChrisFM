@@ -1133,6 +1133,7 @@ body.queue-open .studio-bay {
 #tunerAsciiCanvas,
 .tuner-ascii-canvas {
   width: 100%;
+  min-width: 0;
   height: 68px;
   display: block;
   cursor: grab;
@@ -2516,6 +2517,7 @@ body.history-open #historyToggleBtn {
 
 .ascii-ch.is-hidden {
   color: transparent;
+  text-shadow: none;
   user-select: none;
 }
 
@@ -2525,6 +2527,7 @@ body.history-open #historyToggleBtn {
 
 .ascii-ch.is-decoding {
   color: transparent;
+  text-shadow: none;
 }
 
 .ascii-ch.is-decoding::before {
@@ -5111,6 +5114,11 @@ body.is-listener [data-drawer-tab="fav"] {
 
 body.is-listener .topbar-actions {
   gap: 10px;
+}
+
+body.is-listener .tuner-aperture {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
 }
 
 body.is-listener #tunerAsciiCanvas,
