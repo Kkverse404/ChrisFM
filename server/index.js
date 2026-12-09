@@ -26,6 +26,7 @@ const featureService = require('./feature-service');
 const planService = require('./plan-service');
 const access = require('./access');
 const broadcast = require('./broadcast');
+const voiceAssets = require('./voice-assets');
 const { createFeatureRouter } = require('./routes/feature');
 const { createPlanRouter } = require('./routes/plan');
 
@@ -33,6 +34,8 @@ const VALID_HERO_LAYOUTS = new Set(['split', 'center']);
 const VALID_ACCENT_COLORS = new Set(['vermilion', 'cobalt', 'titanium']);
 const VALID_FONT_FAMILIES = new Set(['fusion', 'unifont', 'maple']);
 const VALID_TALK_FREQUENCIES = new Set(['normal', 'less', 'silent']);
+const VALID_VOICE_ASSET_SCOPES = new Set(['all', 'tracks', 'features', 'stingers']);
+const SAFE_VOICE_ASSET_PATH_RE = /^\/(tracks|features|stingers)\/[A-Za-z0-9_-]+\.mp3$/;
 
 const HOST = process.env.CHRISFM_HOST || '127.0.0.1';
 const MAX_SSE_PER_IP = 5;
@@ -1074,7 +1077,7 @@ const PUBLIC_LISTENER_GET_ALLOW = [
   /^\/api\/cover$/,
   /^\/api\/music\/stream\/[^/]+$/,
   /^\/api\/music\/lyric\/[^/]+$/,
-  /^\/api\/tts\/.+$/,
+  /^\/api\/tts\/(?:assets\/(?:tracks|features|stingers)\/)?[A-Za-z0-9_-]+\.mp3$/,
 ];
 
 const PUBLIC_LISTENER_POST_ALLOW = [
@@ -1217,6 +1220,17 @@ app.use(
   })
 );
 app.use(express.static(path.join(__dirname, '..', 'public')));
+app.use('/api/tts/assets', (req, res, next) => {
+  if ((req.method !== 'GET' && req.method !== 'HEAD') || !SAFE_VOICE_ASSET_PATH_RE.test(req.path)) {
+    return res.status(404).end();
+  }
+  return next();
+});
+app.use(
+  '/api/tts/assets',
+  express.static(state.VOICE_ASSETS_DIR, { maxAge: '30d', immutable: true, dotfiles: 'deny' })
+);
+app.use('/api/tts/assets', (_req, res) => res.status(404).end());
 app.use('/api/tts', express.static(state.TTS_DIR, { maxAge: '7d', immutable: true }));
 
 function parseByteRange(rangeHeader, totalSize) {
@@ -1991,6 +2005,44 @@ app.delete('/api/blocklist/artist/:name', (req, res) => {
   }
 });
 
+// --- Modular Voice Assets Admin Management (Default-Denied for Public Listeners) ---
+app.get('/api/voice-assets/stats', access.requireAdmin, (_req, res) => {
+  try {
+    res.json({ ok: true, ...voiceAssets.getAssetStats() });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.delete('/api/voice-assets', access.requireAdmin, (req, res) => {
+  try {
+    const rawScope =
+      req.query && req.query.scope !== undefined
+        ? req.query.scope
+        : req.body && req.body.scope !== undefined
+          ? req.body.scope
+          : 'all';
+    const scope = String(rawScope === '' ? 'all' : rawScope).trim().toLowerCase();
+    if (!VALID_VOICE_ASSET_SCOPES.has(scope)) {
+      return res.status(400).json({
+        ok: false,
+        error: `无效清理范围 scope: ${scope}（仅支持 all / tracks / features / stingers）`,
+      });
+    }
+    voiceAssets.clearAssets(scope);
+    if (scope === 'all' || scope === 'tracks' || scope === 'stingers') {
+      radioEngine.invalidatePrewarm();
+    }
+    return res.json({
+      ok: true,
+      scope,
+      ...voiceAssets.getAssetStats(),
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.post('/api/radio/sleep-timer', (req, res) => {
   try {
     const body = req.body || {};
@@ -2243,9 +2295,19 @@ app.post('/api/settings', (req, res) => {
     prev.djLanguage !== next.djLanguage ||
     prev.pinnedHost !== next.pinnedHost ||
     prev.city !== next.city ||
-    prev.activeStationId !== next.activeStationId
+    prev.radioName !== next.radioName ||
+    prev.activeStationId !== next.activeStationId ||
+    prev.customSpeaker !== next.customSpeaker ||
+    prev.ttsEnabled !== next.ttsEnabled
   ) {
     radioEngine.invalidatePrewarm();
+  }
+  if (prev.city !== next.city || prev.radioName !== next.radioName) {
+    try {
+      voiceAssets.clearAssets('stingers');
+    } catch {
+      // non-fatal stinger clear
+    }
   }
 
   const activeHost = radioEngine.getActiveHost(next);
@@ -2336,6 +2398,7 @@ app.post('/api/location', async (req, res) => {
       forceRefresh: true,
     });
 
+    const prevCity = state.getSettings().city;
     const settings = state.updateSettings({
       city: resolvedCity,
       lat: location.lat,
@@ -2347,6 +2410,13 @@ app.post('/api/location', async (req, res) => {
       radioEngine.emitEvent('weather-update', weather);
     }
     radioEngine.invalidatePrewarm();
+    if (prevCity !== settings.city) {
+      try {
+        voiceAssets.clearAssets('stingers');
+      } catch {
+        // non-fatal stinger clear
+      }
+    }
 
     res.json({ location, weather, settings });
   } catch (err) {
@@ -2790,7 +2860,6 @@ app.post('/api/radio/start', async (req, res) => {
       tracks = prewarmedEntry.tracks;
       parts = prewarmedEntry.parts;
     } else {
-      host = radioEngine.selectNextHost(settings, time.slotId);
       weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 4000 });
       const activeStationId = stations.isValidStationId(settings.activeStationId)
         ? settings.activeStationId
@@ -2807,6 +2876,7 @@ app.post('/api/radio/start', async (req, res) => {
 
       if (isColdStart) {
         coldStart = true;
+        host = radioEngine.selectNextHost(settings, time.slotId);
         const blocklist = getBlocklistSafe();
         const coldPicks = stations.pickColdStartTracks(allSongs, {
           playlists: state.getPlaylists(),
@@ -2869,31 +2939,24 @@ app.post('/api/radio/start', async (req, res) => {
           weather,
         });
 
-        ai = await brain.openStation({
-          host,
-          weather,
-          station,
-          taste: state.getTaste(),
-          routines: state.getRoutines(),
-          moodRules: state.getMoodRules(),
-          songs,
-          settings,
-          recentPlays: plays,
-          recentMessages: state.getMessages(),
-          candidateText: candidateSet.text,
-          discoveryPool,
-          shortTermContext: radioEngine.getShortTermContext(weather, settings),
-        });
+        // Spec B5: Zero-LLM deterministic selection + playability verification locks tracks[0..3] before narration
+        const deterministicRaw = [
+          ...(candidateSet.library || []),
+          ...(candidateSet.discovery || []),
+        ]
+          .map((c) => c.track)
+          .filter(Boolean)
+          .slice(0, 8);
 
         const sel = await resolveTracksUnified({
-          rawTracks: ai.tracks || [],
+          rawTracks: deterministicRaw,
           candidateSet,
           songs,
           plays,
           activeStationId: stationId,
           station,
           rotationCtx,
-          discoveryMode: settings.discoveryMode || 'balanced',
+          discoveryMode: stationId === 'fresh' ? 'explore' : settings.discoveryMode || 'balanced',
           discoveryPool,
           blocklist,
           targetCount: 4,
@@ -2901,14 +2964,27 @@ app.post('/api/radio/start', async (req, res) => {
         tracks = sel.tracks;
         discoveryMeta = sel.discovery;
 
-        parts = await tts.synthesizeParts(
-          ai.parts && ai.parts.length ? ai.parts : ai.say,
-          host.id,
-          {
-            ttsEnabled: settings.ttsEnabled,
-            customSpeaker: settings.customSpeaker,
-          }
-        );
+        const composed = await radioEngine.composeOpeningBroadcast({
+          track: tracks[0] || null,
+          weather,
+          station,
+          settings,
+          time,
+          priority: 'interactive',
+        });
+        host = composed.host || radioEngine.selectNextHost(settings, time.slotId);
+        radioEngine.setLastHostId(host.id);
+        ai = {
+          segmentTitle: composed.segmentTitle || '',
+          segmentType: composed.segmentType || 'cold_open',
+          segueStyle: composed.segueStyle || 'intro',
+          say: composed.say || '',
+          reply: composed.say || '',
+          parts: composed.parts.map((p) => p.text),
+          tracks,
+          assetSource: composed.assetSource,
+        };
+        parts = composed.parts;
 
         radioEngine.schedulePrewarm(12000);
       }
@@ -3581,6 +3657,85 @@ app.post('/api/dj/transition', async (req, res) => {
           });
         }
       }
+
+      // Unified 80/20 modular bridge fallback on cache miss when no track refill is needed
+      const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
+      const activeStation = stations.findStationById(
+        getEffectiveStations(),
+        settings.activeStationId || 'now'
+      );
+      const generatedBridge = await radioEngine.generateAndStoreSingleBridge({
+        prevTrack,
+        nextTrack,
+        settings,
+        weather,
+        station: activeStation,
+        pacing: currentPacing,
+        priority: 'interactive',
+      });
+      const host = hosts.getHost(generatedBridge?.hostId || radioEngine.getActiveHost(settings).id);
+      const bridgeIsSilent =
+        !generatedBridge ||
+        generatedBridge.segmentType === 'silence' ||
+        (!(generatedBridge.parts && generatedBridge.parts.length) && !String(generatedBridge.say || '').trim());
+      if (bridgeIsSilent) {
+        radioEngine.recordPacingOutcome({
+          spoke: false,
+          segmentType: 'silence',
+          textLength: 0,
+        });
+        return res.json({
+          transition: {
+            segmentType: 'silence',
+            segmentTitle: '',
+            hostId: host.id,
+            hostName: host.name,
+            persona: host.id,
+            parts: [],
+            say: '',
+            ttsUrl: '',
+            voice: '',
+          },
+          nextTracks: [],
+          host: hosts.toPublicHost(host),
+          messages: state.getMessages(),
+        });
+      }
+
+      radioEngine.setLastHostId(host.id);
+      if (settings.persona !== host.id) {
+        state.updateSettings({ persona: host.id });
+      }
+      const djMsg = {
+        role: 'dj',
+        kind: 'transition',
+        segmentType: generatedBridge.segmentType || 'bridge',
+        segmentTitle: generatedBridge.segmentTitle || '',
+        segueStyle: generatedBridge.segueStyle || 'intro',
+        assetSource: generatedBridge.assetSource || 'generated_track',
+        hostId: host.id,
+        hostName: host.name,
+        persona: host.id,
+        text: generatedBridge.say || '',
+        say: generatedBridge.say || '',
+        parts: generatedBridge.parts || [],
+        tracks: [],
+        ttsUrl: generatedBridge.ttsUrl || generatedBridge.parts?.[0]?.ttsUrl || '',
+        voice: generatedBridge.voice || host.label,
+      };
+      const messages = state.appendMessage(djMsg);
+      radioEngine.recordPacingOutcome({
+        spoke: true,
+        segmentType: djMsg.segmentType,
+        textLength: String(djMsg.say || '').length,
+      });
+      recordSpokenOutcome(djMsg, weather);
+      return res.json({
+        transition: djMsg,
+        nextTracks: [],
+        host: hosts.toPublicHost(host),
+        messages,
+      });
     }
 
     const time = brain.getTimeContext();
@@ -4362,6 +4517,50 @@ app.post('/api/tts/speak', async (req, res) => {
   }
 });
 
+function collectProtectedVoiceAssetFiles() {
+  const files = [];
+  const addSegment = (seg) => {
+    if (!seg || typeof seg !== 'object') return;
+    if (Array.isArray(seg.audioUrls)) {
+      for (const u of seg.audioUrls) {
+        if (u) files.push(u);
+      }
+    }
+    if (Array.isArray(seg.parts)) {
+      for (const p of seg.parts) {
+        if (!p) continue;
+        if (typeof p === 'string') {
+          if (p.includes('/api/tts/assets/')) files.push(p);
+        } else if (typeof p === 'object') {
+          if (p.file) files.push(p.file);
+          if (p.ttsUrl) files.push(p.ttsUrl);
+        }
+      }
+    }
+    if (seg.fullFallback) addSegment(seg.fullFallback);
+  };
+
+  const live = broadcast.defaultBroadcast;
+  if (live) {
+    addSegment(live.activeBroadcast);
+    if (Array.isArray(live.queue)) {
+      for (const item of live.queue) {
+        if (!item) continue;
+        addSegment(item.pendingIntro);
+        addSegment(item.pendingOutro);
+      }
+    }
+  }
+  if (typeof radioEngine.getActiveBridgeAudioUrls === 'function') {
+    for (const u of radioEngine.getActiveBridgeAudioUrls()) {
+      if (u) files.push(u);
+    }
+  }
+  return files;
+}
+
+voiceAssets.setProtectedFilesProvider(collectProtectedVoiceAssetFiles);
+
 function resetRuntimeLimitsForTests() {
   sseCountsByIp.clear();
   sseTotalCount = 0;
@@ -4371,6 +4570,7 @@ function resetRuntimeLimitsForTests() {
 }
 
 function startServer(port = PORT, host = HOST) {
+  voiceAssets.setProtectedFilesProvider(collectProtectedVoiceAssetFiles);
   const bindHost = String(host || process.env.CHRISFM_HOST || HOST || '127.0.0.1').trim();
   const server = app.listen(port, bindHost, () => {
     const addr = server.address();
@@ -4393,6 +4593,11 @@ function startServer(port = PORT, host = HOST) {
     process.removeListener('SIGTERM', onSigTerm);
     broadcast.defaultBroadcast.destroy();
     radioEngine.stopBackgroundLoops();
+    try {
+      voiceAssets.flushIndex();
+    } catch {
+      // non-fatal voice assets index flush
+    }
     const enrichMod = getEnrichModule();
     if (enrichMod && typeof enrichMod.stopBackgroundEnrichment === 'function') {
       enrichMod.stopBackgroundEnrichment();

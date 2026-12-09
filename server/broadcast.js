@@ -911,12 +911,13 @@ class LiveBroadcastController {
 
     this._openingInFlight = true;
     try {
-      const host = (prewarmed?.host && prewarmed.host.id ? prewarmed.host : null) || re.getActiveHost(settings);
-      const publicHost = hostMod.toPublicHost(host);
+      let host = (prewarmed?.host && prewarmed.host.id ? prewarmed.host : null) || re.getActiveHost(settings);
+      let publicHost = hostMod.toPublicHost(host);
       let parts = [];
       let audioUrls = [];
       let segmentTitle = '';
       let sayText = '';
+      let mentionedWeather = false;
 
       if (prewarmed?.ai && (prewarmed.ai.say || (Array.isArray(prewarmed.parts) && prewarmed.parts.length))) {
         const norm = normalizeBroadcastPartsAndUrls(
@@ -928,10 +929,34 @@ class LiveBroadcastController {
         audioUrls = norm.audioUrls;
         sayText = String(prewarmed.ai.say || parts.join(' ')).trim();
         segmentTitle = prewarmed.ai.segmentTitle || '';
+        mentionedWeather = Boolean(prewarmed.ai.mentionedWeather);
       }
 
-      if (!parts.length && typeof this.deps.brain?.openStation === 'function') {
-        const weather = re.getCachedWeather(settings);
+      const weather = typeof re.getCachedWeather === 'function' ? re.getCachedWeather(settings) : null;
+      if (!parts.length && typeof re.composeOpeningBroadcast === 'function') {
+        const composed = await re.composeOpeningBroadcast({
+          track: firstTrack,
+          host: prewarmed?.host && prewarmed.host.id ? prewarmed.host : undefined,
+          weather,
+          settings,
+          priority: 'interactive',
+        });
+        if (composed && ((Array.isArray(composed.parts) && composed.parts.length) || composed.say)) {
+          const norm = normalizeBroadcastPartsAndUrls(composed.parts, [], composed.say || '');
+          parts = norm.parts;
+          audioUrls = norm.audioUrls;
+          sayText = String(composed.say || parts.join(' ')).trim();
+          segmentTitle = composed.segmentTitle || '';
+          mentionedWeather = Boolean(composed.mentionedWeather);
+          if (composed.host && composed.host.id) {
+            host = composed.host;
+            publicHost = hostMod.toPublicHost(host);
+            if (typeof re.setLastHostId === 'function') {
+              re.setLastHostId(host.id);
+            }
+          }
+        }
+      } else if (!parts.length && typeof this.deps.brain?.openStation === 'function') {
         const ai = await this.deps.brain.openStation({
           host,
           weather,
@@ -973,6 +998,12 @@ class LiveBroadcastController {
       );
       if (typeof re.recordPacingOutcome === 'function') {
         re.recordPacingOutcome({ spoke: true, segmentType: 'cold_open', textLength: sayText.length });
+      }
+      if (
+        typeof re.recordWeatherMention === 'function' &&
+        (mentionedWeather || (typeof re.detectWeatherMentionInText === 'function' && re.detectWeatherMentionInText(sayText)))
+      ) {
+        re.recordWeatherMention(weather || sayText);
       }
       this._broadcastState();
     } catch (err) {
@@ -1103,7 +1134,7 @@ class LiveBroadcastController {
           ? this.deps.hosts.toPublicHost(this.deps.hosts.getHost(bridge.hostId))
           : null) || this.deps.hosts.toPublicHost(re.getActiveHost(settings));
 
-      const { outro, intro } = splitBroadcastIntoOutroAndIntro({
+      const basePayload = {
         host: hostObj,
         segmentTitle: bridge.segmentTitle || (featureContext ? `特辑续讲 · ${featureContext.bandName}` : ''),
         text: bridge.say || parts.join(' '),
@@ -1111,9 +1142,26 @@ class LiveBroadcastController {
         audioUrls,
         isHotline: false,
         featureLabel: isFeatureContinuation ? liveNext.featureLabel || '' : '',
-      });
-      liveNext.pendingOutro = outro;
-      liveNext.pendingIntro = intro;
+      };
+
+      const isModularIntro =
+        bridge.segueStyle === 'intro' ||
+        ['cached_track', 'generated_track', 'stitched'].includes(bridge.assetSource);
+
+      if (isModularIntro) {
+        // Spec B2: Modular/intro broadcasts stay intact as one cohesive pendingIntro (never split across previous track outro)
+        liveNext.pendingOutro = null;
+        liveNext.pendingIntro = {
+          ...basePayload,
+          kind: 'intro',
+          durationSec: Math.max(5, Math.min(35, Math.ceil(String(basePayload.text || '').length / 4.2))),
+          fullFallback: null,
+        };
+      } else {
+        const { outro, intro } = splitBroadcastIntoOutroAndIntro(basePayload);
+        liveNext.pendingOutro = outro;
+        liveNext.pendingIntro = intro;
+      }
       if (typeof re.recordPacingOutcome === 'function') {
         re.recordPacingOutcome({
           spoke: true,

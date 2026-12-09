@@ -17,10 +17,14 @@ const autoDrift = require('./auto-drift');
 const memory = require('./memory');
 const artistBio = require('./artist-bio');
 const access = require('./access');
+const voiceAssets = require('./voice-assets');
 
 const PREWARM_TTL_MS = 25 * 60 * 1000;
 const WEATHER_MEM_TTL_MS = 10 * 60 * 1000;
 const WEATHER_COOLDOWN_MS = 45 * 60 * 1000;
+const MODULAR_BEFORE_LIVE_RATIO = 4;
+const CROSS_ENERGY_TUNE_WINDOW_MS = 5 * 60 * 1000;
+const CROSS_ENERGY_DELTA_THRESHOLD = 0.45;
 const MAX_BRIDGE_CACHE = 60;
 const MAX_RECENT_TOPICS = 6;
 const MAX_RECENT_SKIPS = 10;
@@ -64,6 +68,8 @@ let pacingState = {
   lastSpokenLen: 0,
   updatedAt: 0,
 };
+let modularSinceLiveBridge = 0;
+let lastCrossEnergyTuneHandledAt = 0;
 
 let hourlyTimer = null;
 let prewarmTimer = null;
@@ -467,6 +473,11 @@ function resetShortTermState() {
 function invalidateForBlocklist() {
   invalidatePrewarm();
   clearBridges();
+  try {
+    voiceAssets.removeBlockedAssets(memory.getBlocklist(state));
+  } catch (err) {
+    console.warn(`[ChrisFM RadioEngine] 清理拉黑语音资产失败: ${err?.message || err}`);
+  }
 }
 
 // --- SSE Hub ---
@@ -693,6 +704,11 @@ function recordPacingOutcome({ spoke = true, segmentType = 'bridge', textLength 
   return getPacingState();
 }
 
+function resetModularPacingForTests() {
+  modularSinceLiveBridge = 0;
+  lastCrossEnergyTuneHandledAt = 0;
+}
+
 function resetPacingState() {
   pacingState = {
     consecutiveSilentTracks: 0,
@@ -701,6 +717,8 @@ function resetPacingState() {
     lastSpokenLen: 0,
     updatedAt: Date.now(),
   };
+  modularSinceLiveBridge = 0;
+  lastCrossEnergyTuneHandledAt = 0;
   return getPacingState();
 }
 
@@ -844,12 +862,6 @@ async function prewarmOpeningSet({ force = false } = {}) {
   }
 
   const work = (async () => {
-    const host = hosts.pickHost({
-      djLanguage: settings.djLanguage,
-      pinnedHost: settings.pinnedHost,
-      lastHostId: getLastHostId(),
-      slot: time.slotId,
-    });
     const weather = await fetchWeatherSafe(settings, { timeoutMs: 4500 });
     const recentPlays = state.getPlays();
     const playStats = state.getPlayStats();
@@ -908,7 +920,7 @@ async function prewarmOpeningSet({ force = false } = {}) {
       weather,
       rotationCtx,
       discoveryPool,
-      discoveryMode: settings.discoveryMode || 'balanced',
+      discoveryMode: activeStationId === 'fresh' ? 'explore' : settings.discoveryMode || 'balanced',
       blocklist,
     });
 
@@ -916,54 +928,74 @@ async function prewarmOpeningSet({ force = false } = {}) {
       return null;
     }
 
-    const ai = await brain.openStation({
-      host,
-      weather,
-      station,
-      taste,
-      routines: state.getRoutines(),
-      moodRules: state.getMoodRules(),
-      songs,
-      settings,
-      recentPlays,
-      recentMessages: state.getMessages(),
-      candidateText: candidateSet.text,
-      discoveryPool,
-    });
+    // Zero-LLM deterministic selection + playability verification locks tracks[0..3] before narration
+    const deterministicRaw = [
+      ...(candidateSet.library || []),
+      ...(candidateSet.discovery || []),
+    ]
+      .map((c) => c.track)
+      .filter(Boolean)
+      .slice(0, 8);
+
+    const audioCache = getAudioCacheModule();
+    const isPlayableFn =
+      audioCache && typeof audioCache.isTrackPlayable === 'function'
+        ? audioCache.isTrackPlayable
+        : async () => true;
 
     const sel = await selection.resolveSelection({
-      rawTracks: ai.tracks || [],
+      rawTracks: deterministicRaw,
       candidateSet,
       songs,
       plays: recentPlays,
       activeStationId,
       station,
       rotationCtx,
-      discoveryMode: settings.discoveryMode || 'balanced',
+      discoveryMode: activeStationId === 'fresh' ? 'explore' : settings.discoveryMode || 'balanced',
       discoveryPool,
       blocklist,
       targetCount: 4,
+      isPlayableFn,
     });
     const tracks = memory.filterBlockedTracks(sel.tracks || [], blocklist);
     if (!tracks.length) {
       return null;
     }
 
-    // Secondary Zero-Idle guard: abort before paid TTS if all public listeners disconnected during LLM
+    // Secondary Zero-Idle guard before modular opening broadcast composition
     if (!force && (isPublicModeIdle() || isSleepStopped())) {
       return null;
     }
 
-    const parts = await tts.synthesizeParts(
-      ai.parts && ai.parts.length ? ai.parts : ai.say,
-      host.id,
-      {
-        ttsEnabled: settings.ttsEnabled,
-        customSpeaker: settings.customSpeaker,
-      }
-    );
+    const composed = await composeOpeningBroadcast({
+      track: tracks[0],
+      weather,
+      station,
+      settings,
+      time,
+      priority: 'background',
+    });
+    if (!composed || (!composed.parts?.length && !composed.say)) {
+      return null;
+    }
+    if (!force && (isPublicModeIdle() || isSleepStopped())) {
+      return null;
+    }
 
-    const audioCache = getAudioCacheModule();
+    const host = composed.host;
+    const parts = composed.parts;
+    const ai = {
+      segmentTitle: composed.segmentTitle || '',
+      segmentType: composed.segmentType || 'cold_open',
+      segueStyle: composed.segueStyle || 'intro',
+      say: composed.say || '',
+      reply: composed.say || '',
+      parts: parts.map((p) => p.text),
+      tracks,
+      assetSource: composed.assetSource,
+      mentionedWeather: Boolean(composed.mentionedWeather),
+    };
+
     if (audioCache && typeof audioCache.preloadTracks === 'function' && tracks.length) {
       audioCache.preloadTracks(tracks.slice(0, 3));
     }
@@ -1134,6 +1166,975 @@ function removeBridgesByFeatureId(featureId) {
   return removed;
 }
 
+function getActiveBridgeAudioUrls() {
+  const urls = [];
+  const collectParts = (parts) => {
+    if (!Array.isArray(parts)) return;
+    for (const p of parts) {
+      if (!p) continue;
+      if (typeof p === 'string') {
+        if (p.includes('/api/tts/assets/')) urls.push(p);
+      } else if (typeof p === 'object') {
+        if (p.file) urls.push(p.file);
+        if (p.ttsUrl) urls.push(p.ttsUrl);
+      }
+    }
+  };
+  for (const bridge of bridgeCache.values()) {
+    if (!bridge) continue;
+    if (bridge.ttsUrl) urls.push(bridge.ttsUrl);
+    collectParts(bridge.parts);
+  }
+  for (const entry of prewarmCache.values()) {
+    if (!entry) continue;
+    collectParts(entry.parts);
+  }
+  return urls;
+}
+
+// =========================================================================
+// Modular Voice Assets: 80/20 Transition Strategy, Stingers, Track Liners & Opening Composer
+// =========================================================================
+
+function getTrackEnergy(track) {
+  if (!track || track.id === undefined || track.id === null) return null;
+  try {
+    const tags = typeof state.getTrackTags === 'function' ? state.getTrackTags() : null;
+    const rec = tags?.tracks?.[String(track.id)] ?? tags?.tracks?.[track.id];
+    const val = Number(rec?.energy);
+    return Number.isFinite(val) ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function getVoiceLabelForHost(host, settings = {}) {
+  const customSpeaker = String(settings?.customSpeaker || '').trim();
+  return customSpeaker ? `${host.shortLabel} · 自定义音色` : host.label;
+}
+
+function enrichAssetParts(parts, host, settings = {}, { stripAudio = false } = {}) {
+  const voice = getVoiceLabelForHost(host, settings);
+  return (Array.isArray(parts) ? parts : []).map((p) => {
+    const text = String(typeof p === 'string' ? p : p?.text || '').trim();
+    const ttsUrl = stripAudio ? '' : String(typeof p === 'object' ? p?.ttsUrl || '' : '').trim();
+    const file = stripAudio ? '' : String(typeof p === 'object' ? p?.file || '' : '').trim();
+    const bytes = stripAudio ? 0 : Number(typeof p === 'object' ? p?.bytes : 0) || 0;
+    return {
+      text,
+      ttsUrl,
+      file,
+      bytes,
+      voice: (typeof p === 'object' && p?.voice) || voice,
+      hostId: host.id,
+      hostName: host.name,
+    };
+  });
+}
+
+function resolveExplicitHost(host, settings = null) {
+  if (host && typeof host === 'object' && host.id) {
+    return hosts.HOSTS[host.id] || host;
+  }
+  if (typeof host === 'string' && host.trim()) {
+    return hosts.getHost(host.trim());
+  }
+  return getActiveHost(settings || state.getSettings());
+}
+
+function pickHostWithTrackAffinity({ track = null, settings = null, seedHostId = '', slotId = '' } = {}) {
+  const s = settings || state.getSettings();
+  const pinnedNorm = hosts.mapLegacyPersona(s.pinnedHost);
+  if (pinnedNorm && hosts.HOSTS[pinnedNorm]) {
+    return { host: hosts.HOSTS[pinnedNorm], isRotationMode: false, acrossHostsCount: 0 };
+  }
+
+  const lang = hosts.normalizeLanguage(s.djLanguage);
+  const customSpeaker = String(s.customSpeaker || '').trim();
+  const avoidHostId = hosts.mapLegacyPersona(seedHostId || getLastHostId());
+  const timeSlot = slotId || brain.getTimeContext().slotId;
+
+  if (track && track.id !== undefined && track.id !== null) {
+    const requireAudio = s.ttsEnabled !== false;
+    const cachedHosts = voiceAssets.findCachedTrackHosts(track.id, {
+      language: lang,
+      customSpeaker,
+      requireAudio,
+      allowTextHydration: true,
+    });
+    const acrossHostsCount = voiceAssets.countTrackVersionsAcrossHosts(track.id, {
+      language: lang,
+      customSpeaker,
+    });
+    const maxAcross = track.isDiscovery
+      ? voiceAssets.MAX_DISCOVERY_VERSIONS
+      : voiceAssets.MAX_ROTATION_TRACK_VERSIONS_ACROSS_HOSTS;
+
+    const nonLastCached = cachedHosts.filter((c) => c.hostId !== avoidHostId);
+    if (nonLastCached.length > 0) {
+      return { host: nonLastCached[0].host, isRotationMode: true, acrossHostsCount };
+    }
+    if (cachedHosts.length > 0 && acrossHostsCount >= maxAcross) {
+      return { host: cachedHosts[0].host, isRotationMode: true, acrossHostsCount };
+    }
+
+    const freshHost = hosts.pickHost({
+      djLanguage: lang,
+      pinnedHost: '',
+      lastHostId: avoidHostId,
+      slot: timeSlot,
+    });
+    return { host: freshHost, isRotationMode: true, acrossHostsCount };
+  }
+
+  const host = hosts.pickHost({
+    djLanguage: lang,
+    pinnedHost: '',
+    lastHostId: avoidHostId,
+    slot: timeSlot,
+  });
+  return { host, isRotationMode: true, acrossHostsCount: 0 };
+}
+
+function decideTransitionStrategy({
+  prevTrack = null,
+  nextTrack = null,
+  station = null,
+  pacing = null,
+  recentMessages = null,
+  settings = null,
+  draftContext = null,
+  featureContext = null,
+  modularStreak = undefined,
+  weather = undefined,
+  time = null,
+  now = Date.now(),
+} = {}) {
+  const s = settings || state.getSettings();
+  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+
+  if (isQuietActive(s, nowTs) || isSleepStopped(nowTs) || s.autoDj === false) {
+    return { mode: 'silence', segueStyle: 'tail', attachStinger: false, reason: 'hard_gate' };
+  }
+
+  if (featureContext) {
+    return { mode: 'feature', segueStyle: 'intro', attachStinger: false, reason: 'feature_context' };
+  }
+
+  const effectivePacing = pacing || getPacingState();
+  const msgs = Array.isArray(recentMessages)
+    ? recentMessages
+    : typeof state.getMessages === 'function'
+      ? state.getMessages()
+      : [];
+  const pacingInfo = brain.analyzeRecentPacing(msgs, effectivePacing, s);
+  if (pacingInfo.quietMode || pacingInfo.forceSilence) {
+    return { mode: 'silence', segueStyle: 'tail', attachStinger: false, reason: 'pacing_silence', pacingInfo };
+  }
+
+  const effectiveStreak = Number.isFinite(Number(modularStreak))
+    ? Math.max(0, Math.floor(Number(modularStreak)))
+    : modularSinceLiveBridge;
+  const tuneAt = getLastManualTuneAt();
+  const recentlyTuned =
+    tuneAt > 0 &&
+    nowTs - tuneAt <= CROSS_ENERGY_TUNE_WINDOW_MS &&
+    lastCrossEnergyTuneHandledAt !== tuneAt;
+  const prevEnergy = getTrackEnergy(prevTrack);
+  const nextEnergy = getTrackEnergy(nextTrack);
+  const crossEnergyTrigger = Boolean(
+    recentlyTuned &&
+      prevEnergy !== null &&
+      nextEnergy !== null &&
+      Math.abs(prevEnergy - nextEnergy) >= CROSS_ENERGY_DELTA_THRESHOLD
+  );
+
+  if (effectiveStreak >= MODULAR_BEFORE_LIVE_RATIO || crossEnergyTrigger) {
+    return {
+      mode: 'live_bridge',
+      segueStyle: 'cross',
+      attachStinger: false,
+      reason: effectiveStreak >= MODULAR_BEFORE_LIVE_RATIO ? 'ratio_4_to_1' : 'cross_energy_tune',
+      crossEnergyTrigger,
+      tuneAt,
+      pacingInfo,
+    };
+  }
+
+  const liveWeather = weather !== undefined ? weather : getCachedWeather(s);
+  const timeCtx =
+    time && typeof time === 'object'
+      ? time
+      : typeof brain.getTimeContext === 'function'
+        ? brain.getTimeContext(new Date(nowTs))
+        : null;
+  const suppressWeather = Boolean(draftContext?.suppressWeather) || shouldSuppressWeather(liveWeather, nowTs);
+  const attachStinger = !suppressWeather && Boolean(liveWeather || timeCtx);
+
+  return {
+    mode: 'modular_track',
+    segueStyle: 'intro',
+    attachStinger,
+    reason: 'modular_80_20',
+    pacingInfo,
+  };
+}
+
+async function getOrCreateStinger({
+  contextKind = 'opening',
+  host = null,
+  weather = null,
+  time = null,
+  settings = null,
+  priority = 'background',
+  callModel = undefined,
+} = {}) {
+  const s = settings || state.getSettings();
+  const timeCtx = time && typeof time === 'object' ? time : brain.getTimeContext();
+  const resolvedHost = resolveExplicitHost(host, s);
+  const isEn = resolvedHost.language === 'en';
+  const voiceSig = voiceAssets.buildVoiceSig(resolvedHost, s);
+  const voiceLabel = getVoiceLabelForHost(resolvedHost, s);
+  const weatherBucket = voiceAssets.buildWeatherBucket(weather, timeCtx);
+  const bucketKey = voiceAssets.buildStingerBucketKey({
+    voiceSig,
+    contextKind,
+    slotId: timeCtx.slotId,
+    hour: timeCtx.hour,
+    city: s.city || weather?.city || '',
+    radioName: s.radioName || 'ChrisFM',
+    weatherBucket,
+  });
+
+  const requireAudio = s.ttsEnabled !== false;
+  const defaultTitle = brain.defaultSegmentTitle(
+    timeCtx,
+    isEn,
+    contextKind === 'hourly' ? 'station_id' : contextKind === 'opening' ? 'cold_open' : 'quick_touch'
+  );
+
+  const hit = voiceAssets.getStinger(bucketKey, { requireAudio });
+  if (hit) {
+    const shouldGenNext = requireAudio && voiceAssets.shouldGenerateNextStinger(hit.bucket);
+    if (!shouldGenNext) {
+      voiceAssets.markStingerPlayed(bucketKey, hit.file);
+      return {
+        text: hit.text,
+        ttsUrl: requireAudio ? hit.ttsUrl : '',
+        file: requireAudio ? hit.file : '',
+        bytes: requireAudio ? hit.bytes : 0,
+        voice: voiceLabel,
+        hostId: resolvedHost.id,
+        hostName: resolvedHost.name,
+        segmentTitle: defaultTitle,
+        cached: true,
+        bucketKey,
+      };
+    }
+  }
+
+  if (isPublicModeIdle() || isSleepStopped()) {
+    return null;
+  }
+
+  return voiceAssets.runSingleFlight(`stinger:${bucketKey}`, async () => {
+    const reHit = voiceAssets.getStinger(bucketKey, { requireAudio });
+    if (reHit && !(requireAudio && voiceAssets.shouldGenerateNextStinger(reHit.bucket))) {
+      voiceAssets.markStingerPlayed(bucketKey, reHit.file);
+      return {
+        text: reHit.text,
+        ttsUrl: requireAudio ? reHit.ttsUrl : '',
+        file: requireAudio ? reHit.file : '',
+        bytes: requireAudio ? reHit.bytes : 0,
+        voice: voiceLabel,
+        hostId: resolvedHost.id,
+        hostName: resolvedHost.name,
+        segmentTitle: defaultTitle,
+        cached: true,
+        bucketKey,
+      };
+    }
+
+    if (isPublicModeIdle() || isSleepStopped()) {
+      return null;
+    }
+
+    const startEpoch = voiceAssets.getEpoch('stingers');
+    const existingVariants = (reHit?.bucket?.variants || []).map((v) => v.text).filter(Boolean);
+
+    let gen = null;
+    try {
+      gen = await brain.generateTimeWeatherStinger({
+        host: resolvedHost,
+        time: timeCtx,
+        weather,
+        contextKind,
+        settings: s,
+        existingVariants,
+        priority,
+        ...(typeof callModel === 'function' ? { callModel } : {}),
+      });
+    } catch {
+      gen = null;
+    }
+
+    if (isPublicModeIdle() || isSleepStopped()) {
+      return null;
+    }
+
+    if (!gen || !String(gen.text || '').trim()) {
+      if (reHit) {
+        voiceAssets.markStingerPlayed(bucketKey, reHit.file);
+        return {
+          text: reHit.text,
+          ttsUrl: requireAudio ? reHit.ttsUrl : '',
+          file: requireAudio ? reHit.file : '',
+          bytes: requireAudio ? reHit.bytes : 0,
+          voice: voiceLabel,
+          hostId: resolvedHost.id,
+          hostName: resolvedHost.name,
+          segmentTitle: defaultTitle,
+          cached: true,
+          bucketKey,
+        };
+      }
+      return null;
+    }
+
+    const cleanText = String(gen.text).trim();
+    const segmentTitle = String(gen.segmentTitle || '').trim() || defaultTitle;
+
+    // Spec §1: skip disk persistence for stingers when ttsEnabled === false
+    if (!requireAudio) {
+      return {
+        text: cleanText,
+        ttsUrl: '',
+        file: '',
+        bytes: 0,
+        voice: voiceLabel,
+        hostId: resolvedHost.id,
+        hostName: resolvedHost.name,
+        segmentTitle,
+        cached: false,
+        bucketKey,
+      };
+    }
+
+    const variantIdx = reHit?.bucket?.variants?.length || 0;
+    const fileNamePrefix = voiceAssets.buildStingerFilePrefix(voiceSig, bucketKey, variantIdx);
+    let synth = null;
+    try {
+      synth = await tts.synthesize(cleanText, resolvedHost.id, {
+        customSpeaker: s.customSpeaker,
+        targetDir: voiceAssets.getBucketDir('stingers'),
+        urlPrefix: voiceAssets.getBucketUrlPrefix('stingers'),
+        fileNamePrefix,
+        skipDefaultCleanup: true,
+      });
+    } catch {
+      synth = null;
+    }
+
+    if (isPublicModeIdle() || isSleepStopped()) {
+      if (synth?.file || synth?.url) {
+        voiceAssets.cleanupTempAssetFiles([synth.file || synth.url], 'stingers');
+      }
+      return null;
+    }
+
+    if (synth && synth.url) {
+      const saved = voiceAssets.saveStinger({
+        bucketKey,
+        contextKind,
+        slotId: timeCtx.slotId,
+        weatherBucket,
+        voiceSig,
+        text: cleanText,
+        file: synth.file,
+        ttsUrl: synth.url,
+        bytes: synth.bytes,
+        startEpoch,
+        requireAudio: true,
+      });
+      if (saved.saved && saved.variant) {
+        voiceAssets.markStingerPlayed(bucketKey, saved.variant.file);
+        return {
+          text: saved.variant.text,
+          ttsUrl: saved.variant.ttsUrl,
+          file: saved.variant.file,
+          bytes: saved.variant.bytes,
+          voice: synth.voice || voiceLabel,
+          hostId: resolvedHost.id,
+          hostName: resolvedHost.name,
+          segmentTitle,
+          cached: false,
+          bucketKey,
+        };
+      }
+    }
+
+    return {
+      text: cleanText,
+      ttsUrl: '',
+      file: '',
+      bytes: 0,
+      voice: synth?.voice || voiceLabel,
+      hostId: resolvedHost.id,
+      hostName: resolvedHost.name,
+      segmentTitle,
+      cached: false,
+      bucketKey,
+    };
+  });
+}
+
+async function getOrCreateTrackLiner({
+  track,
+  host = null,
+  settings = null,
+  seedHostId = '',
+  priority = 'background',
+  callModel = undefined,
+} = {}) {
+  if (!track || track.id === undefined || track.id === null) return null;
+
+  const s = settings || state.getSettings();
+  const pinnedNorm = hosts.mapLegacyPersona(s.pinnedHost);
+  const isRotationMode = !pinnedNorm;
+  const requireAudio = s.ttsEnabled !== false;
+  const customSpeaker = String(s.customSpeaker || '').trim();
+
+  const resolvedHost = host
+    ? resolveExplicitHost(host, s)
+    : pickHostWithTrackAffinity({
+        track,
+        settings: s,
+        seedHostId,
+      }).host;
+
+  const voiceSig = voiceAssets.buildVoiceSig(resolvedHost, s);
+  const voiceLabel = getVoiceLabelForHost(resolvedHost, s);
+  const acrossHostsCount = isRotationMode
+    ? voiceAssets.countTrackVersionsAcrossHosts(track.id, {
+        language: resolvedHost.language,
+        customSpeaker,
+      })
+    : null;
+
+  const formatHit = (hit, { stripAudio = false, hydrated = false } = {}) => ({
+    key: hit.key,
+    trackId: String(hit.trackId),
+    angle: hit.angle,
+    segmentType: hit.segmentType || 'track_story',
+    segmentTitle: hit.segmentTitle || '',
+    say: hit.say,
+    parts: enrichAssetParts(hit.parts, resolvedHost, s, { stripAudio }),
+    hasAudio: stripAudio ? false : Boolean(hit.hasAudio),
+    cached: true,
+    hydrated,
+    savedToAssets: true,
+    evergreenValid: true,
+    hostId: resolvedHost.id,
+    hostName: resolvedHost.name,
+    voice: voiceLabel,
+    assetSource: 'cached_track',
+  });
+
+  const hit = voiceAssets.getTrackLiner(track.id, voiceSig, {
+    requireAudio,
+    allowTextHydration: requireAudio,
+  });
+
+  // Case 1: Hit text-only version while TTS is now enabled -> 0 LLM direct audio hydration
+  if (hit && hit.needsAudioHydration && requireAudio) {
+    return voiceAssets.runSingleFlight(`track-hydrate:${voiceSig.hash}:${track.id}:${hit.angle}`, async () => {
+      if (isPublicModeIdle() || isSleepStopped()) return null;
+
+      const freshCheck = voiceAssets.getTrackLiner(track.id, voiceSig, {
+        requireAudio: true,
+        allowTextHydration: true,
+      });
+      if (freshCheck && !freshCheck.needsAudioHydration && freshCheck.hasAudio) {
+        voiceAssets.markTrackVersionPlayed(freshCheck.key, freshCheck.angle);
+        return formatHit(freshCheck);
+      }
+
+      const targetHit = freshCheck || hit;
+      const startEpoch = voiceAssets.getEpoch('tracks');
+      const partTexts = targetHit.parts.map((p) => p.text).filter(Boolean);
+      const fileNamePrefix = voiceAssets.buildTrackFilePrefix(voiceSig, track.id, targetHit.angle);
+
+      const synthParts = await tts.synthesizeParts(partTexts, resolvedHost.id, {
+        ttsEnabled: true,
+        customSpeaker: s.customSpeaker,
+        targetDir: voiceAssets.getBucketDir('tracks'),
+        urlPrefix: voiceAssets.getBucketUrlPrefix('tracks'),
+        fileNamePrefix,
+        skipDefaultCleanup: true,
+      });
+
+      if (isPublicModeIdle() || isSleepStopped()) {
+        voiceAssets.cleanupTempAssetFiles(synthParts, 'tracks');
+        return null;
+      }
+
+      const allComplete =
+        synthParts.length === partTexts.length &&
+        synthParts.length > 0 &&
+        synthParts.every((p) => Boolean(p?.ttsUrl) && Number(p?.bytes) > voiceAssets.MIN_ASSET_AUDIO_BYTES);
+
+      if (allComplete) {
+        const hydrated = voiceAssets.hydrateTrackVersionAudio({
+          key: targetHit.key,
+          trackId: track.id,
+          voiceSig,
+          angle: targetHit.angle,
+          parts: synthParts,
+          startEpoch,
+        });
+        if (hydrated.saved && hydrated.version) {
+          voiceAssets.markTrackVersionPlayed(targetHit.key, targetHit.angle);
+          return formatHit(
+            { ...targetHit, parts: hydrated.parts, hasAudio: true },
+            { hydrated: true }
+          );
+        }
+        return formatHit(targetHit, { stripAudio: true });
+      }
+
+      voiceAssets.cleanupTempAssetFiles(synthParts, 'tracks');
+      return formatHit(targetHit, { stripAudio: true });
+    });
+  }
+
+  // Case 2: Hit healthy version and no opportunistic next angle needed -> 0 LLM / 0 TTS
+  if (hit && !hit.needsAudioHydration) {
+    const shouldGenNext = voiceAssets.shouldGenerateNextTrackAngle(hit.entry, {
+      isDiscovery: Boolean(track.isDiscovery),
+      acrossHostsCount,
+      isRotationMode,
+    });
+    if (!shouldGenNext) {
+      voiceAssets.markTrackVersionPlayed(hit.key, hit.angle);
+      return formatHit(hit, { stripAudio: !requireAudio });
+    }
+  }
+
+  // Case 3: Cache miss or opportunistic next angle accumulation
+  if (isPublicModeIdle() || isSleepStopped()) {
+    return null;
+  }
+
+  return voiceAssets.runSingleFlight(`track-gen:${voiceSig.hash}:${track.id}`, async () => {
+    const freshEntry = voiceAssets.getTrackEntry(track.id, voiceSig);
+    const freshAcross = isRotationMode
+      ? voiceAssets.countTrackVersionsAcrossHosts(track.id, {
+          language: resolvedHost.language,
+          customSpeaker,
+        })
+      : null;
+    const nextAngle = voiceAssets.pickNextTrackAngle(freshEntry);
+    const stillShouldGen =
+      Boolean(nextAngle) &&
+      voiceAssets.shouldGenerateNextTrackAngle(freshEntry, {
+        isDiscovery: Boolean(track.isDiscovery),
+        acrossHostsCount: freshAcross,
+        isRotationMode,
+      });
+
+    if (!stillShouldGen) {
+      const latestHit = voiceAssets.getTrackLiner(track.id, voiceSig, {
+        requireAudio,
+        allowTextHydration: false,
+      });
+      if (latestHit) {
+        voiceAssets.markTrackVersionPlayed(latestHit.key, latestHit.angle);
+        return formatHit(latestHit, { stripAudio: !requireAudio });
+      }
+    }
+
+    if (isPublicModeIdle() || isSleepStopped()) return null;
+
+    const startEpoch = voiceAssets.getEpoch('tracks');
+    const angle = nextAngle || 'arrangement';
+
+    let artistBioSummary = '';
+    if (track.artist && typeof artistBio.getArtistBio === 'function') {
+      try {
+        const primaryArtist = String(track.artist).split(/[/、,&]/)[0].trim();
+        const bioRec = await artistBio.getArtistBio(primaryArtist, { allowNetwork: false });
+        if (bioRec?.summary) artistBioSummary = bioRec.summary;
+      } catch {
+        artistBioSummary = '';
+      }
+    }
+
+    const trackTag =
+      typeof state.getTrackTags === 'function'
+        ? state.getTrackTags()?.tracks?.[String(track.id)] || null
+        : null;
+
+    let ai = null;
+    try {
+      ai = await brain.generateEvergreenTrackLiner({
+        track,
+        angle,
+        host: resolvedHost,
+        artistBioSummary,
+        trackTag,
+        settings: s,
+        priority,
+        ...(typeof callModel === 'function' ? { callModel } : {}),
+      });
+    } catch {
+      ai = null;
+    }
+
+    if (!ai || (!ai.parts?.length && !ai.say)) {
+      if (hit && !hit.needsAudioHydration) {
+        voiceAssets.markTrackVersionPlayed(hit.key, hit.angle);
+        return formatHit(hit, { stripAudio: !requireAudio });
+      }
+      return null;
+    }
+
+    let finalPartsText = Array.isArray(ai.parts) && ai.parts.length ? ai.parts.slice() : [ai.say];
+    let finalSay = String(ai.say || '').trim() || brain.joinSpeechParts(finalPartsText, resolvedHost.language === 'en');
+
+    // Evergreen anti-anachronism validation (entity-masked) + at most 1 targeted rewrite
+    let validation = voiceAssets.validateEvergreenText(finalPartsText, {
+      forbidPrevTrack: true,
+      track,
+    });
+    if (!validation.ok && typeof brain.rewriteEvergreenLiner === 'function') {
+      try {
+        const rewritten = await brain.rewriteEvergreenLiner({
+          draftText: finalSay,
+          violations: validation.violations,
+          track,
+          host: resolvedHost,
+          forbidPrevTrack: true,
+          priority,
+          ...(typeof callModel === 'function' ? { callModel } : {}),
+        });
+        if (rewritten && ((Array.isArray(rewritten.parts) && rewritten.parts.length) || rewritten.say)) {
+          finalPartsText =
+            Array.isArray(rewritten.parts) && rewritten.parts.length ? rewritten.parts : [rewritten.say];
+          finalSay =
+            String(rewritten.say || '').trim() ||
+            brain.joinSpeechParts(finalPartsText, resolvedHost.language === 'en');
+          validation = voiceAssets.validateEvergreenText(finalPartsText, {
+            forbidPrevTrack: true,
+            track,
+          });
+        }
+      } catch {
+        // Keep original draft for temporary playback; evergreenValid stays false
+      }
+    }
+
+    const evergreenValid = Boolean(validation.ok);
+
+    // Secondary Zero-Idle guard after LLM and before paid TTS
+    if (isPublicModeIdle() || isSleepStopped()) {
+      return null;
+    }
+
+    const segmentType = ai.segmentType || (angle === 'quick_touch' ? 'quick_touch' : 'track_story');
+    const segmentTitle = String(ai.segmentTitle || '').trim();
+
+    // Still violating evergreen rules after 1 rewrite: allow temporary playback ONLY, never store in permanent assets
+    if (!evergreenValid) {
+      const tempParts = await tts.synthesizeParts(finalPartsText, resolvedHost.id, {
+        ttsEnabled: s.ttsEnabled,
+        customSpeaker: s.customSpeaker,
+      });
+      return {
+        key: voiceAssets.makeTrackKey(voiceSig, track.id),
+        trackId: String(track.id),
+        angle,
+        segmentType,
+        segmentTitle,
+        say: finalSay,
+        parts: enrichAssetParts(tempParts, resolvedHost, s, { stripAudio: !requireAudio }),
+        hasAudio: Boolean(requireAudio && tempParts.length && tempParts.every((p) => Boolean(p?.ttsUrl))),
+        cached: false,
+        savedToAssets: false,
+        evergreenValid: false,
+        hostId: resolvedHost.id,
+        hostName: resolvedHost.name,
+        voice: tempParts[0]?.voice || voiceLabel,
+        assetSource: 'generated_track',
+      };
+    }
+
+    // Text-only mode (ttsEnabled === false): persist validated text version for later zero-LLM audio hydration
+    if (!requireAudio) {
+      const textParts = await tts.synthesizeParts(finalPartsText, resolvedHost.id, {
+        ttsEnabled: false,
+        customSpeaker: s.customSpeaker,
+      });
+      const saved = voiceAssets.saveTrackLiner({
+        track,
+        angle,
+        voiceSig,
+        segmentType,
+        segmentTitle,
+        say: finalSay,
+        parts: textParts,
+        startEpoch,
+        requireAudio: false,
+      });
+      if (saved.saved) {
+        voiceAssets.markTrackVersionPlayed(saved.key, angle);
+      }
+      return {
+        key: saved.key || voiceAssets.makeTrackKey(voiceSig, track.id),
+        trackId: String(track.id),
+        angle,
+        segmentType,
+        segmentTitle,
+        say: finalSay,
+        parts: enrichAssetParts(textParts, resolvedHost, s, { stripAudio: true }),
+        hasAudio: false,
+        cached: false,
+        savedToAssets: Boolean(saved.saved),
+        evergreenValid: true,
+        hostId: resolvedHost.id,
+        hostName: resolvedHost.name,
+        voice: voiceLabel,
+        assetSource: 'generated_track',
+      };
+    }
+
+    // Full TTS mode: synthesize into voice_assets/tracks with all-or-nothing completeness gate
+    const fileNamePrefix = voiceAssets.buildTrackFilePrefix(voiceSig, track.id, angle);
+    const synthParts = await tts.synthesizeParts(finalPartsText, resolvedHost.id, {
+      ttsEnabled: true,
+      customSpeaker: s.customSpeaker,
+      targetDir: voiceAssets.getBucketDir('tracks'),
+      urlPrefix: voiceAssets.getBucketUrlPrefix('tracks'),
+      fileNamePrefix,
+      skipDefaultCleanup: true,
+    });
+
+    if (isPublicModeIdle() || isSleepStopped()) {
+      voiceAssets.cleanupTempAssetFiles(synthParts, 'tracks');
+      return null;
+    }
+
+    const allComplete =
+      synthParts.length === finalPartsText.length &&
+      synthParts.length > 0 &&
+      synthParts.every((p) => Boolean(p?.ttsUrl) && Number(p?.bytes) > voiceAssets.MIN_ASSET_AUDIO_BYTES);
+
+    if (allComplete) {
+      const saved = voiceAssets.saveTrackLiner({
+        track,
+        angle,
+        voiceSig,
+        segmentType,
+        segmentTitle,
+        say: finalSay,
+        parts: synthParts,
+        startEpoch,
+        requireAudio: true,
+      });
+      if (saved.saved && saved.version) {
+        voiceAssets.markTrackVersionPlayed(saved.key, angle);
+        return {
+          key: saved.key,
+          trackId: String(track.id),
+          angle,
+          segmentType,
+          segmentTitle,
+          say: finalSay,
+          parts: enrichAssetParts(saved.version.parts, resolvedHost, s),
+          hasAudio: true,
+          cached: false,
+          savedToAssets: true,
+          evergreenValid: true,
+          hostId: resolvedHost.id,
+          hostName: resolvedHost.name,
+          voice: synthParts[0]?.voice || voiceLabel,
+          assetSource: 'generated_track',
+        };
+      }
+      // saveTrackLiner rejected (e.g. stale_epoch) and unlinked temp files -> return text-only safely
+      return {
+        key: voiceAssets.makeTrackKey(voiceSig, track.id),
+        trackId: String(track.id),
+        angle,
+        segmentType,
+        segmentTitle,
+        say: finalSay,
+        parts: enrichAssetParts(synthParts, resolvedHost, s, { stripAudio: true }),
+        hasAudio: false,
+        cached: false,
+        savedToAssets: false,
+        evergreenValid: true,
+        hostId: resolvedHost.id,
+        hostName: resolvedHost.name,
+        voice: synthParts[0]?.voice || voiceLabel,
+        assetSource: 'generated_track',
+      };
+    }
+
+    // Partial/failed TTS: immediately unlink any written parts and never pollute permanent index
+    voiceAssets.cleanupTempAssetFiles(synthParts, 'tracks');
+    return {
+      key: voiceAssets.makeTrackKey(voiceSig, track.id),
+      trackId: String(track.id),
+      angle,
+      segmentType,
+      segmentTitle,
+      say: finalSay,
+      parts: enrichAssetParts(synthParts, resolvedHost, s, { stripAudio: true }),
+      hasAudio: false,
+      cached: false,
+      savedToAssets: false,
+      evergreenValid: true,
+      hostId: resolvedHost.id,
+      hostName: resolvedHost.name,
+      voice: synthParts[0]?.voice || voiceLabel,
+      assetSource: 'generated_track',
+    };
+  });
+}
+
+async function composeOpeningBroadcast({
+  track = null,
+  host = null,
+  weather = null,
+  station = null,
+  settings = null,
+  time = null,
+  priority = 'interactive',
+  callModel = undefined,
+} = {}) {
+  const s = settings || state.getSettings();
+  const timeCtx = time && typeof time === 'object' ? time : brain.getTimeContext();
+  const resolvedHost = host
+    ? resolveExplicitHost(host, s)
+    : pickHostWithTrackAffinity({
+        track,
+        settings: s,
+        seedHostId: getLastHostId(),
+        slotId: timeCtx.slotId,
+      }).host;
+
+  const isEn = resolvedHost.language === 'en';
+  const voiceLabel = getVoiceLabelForHost(resolvedHost, s);
+
+  const stingerPromise = getOrCreateStinger({
+    contextKind: 'opening',
+    host: resolvedHost,
+    weather,
+    time: timeCtx,
+    settings: s,
+    priority,
+    callModel,
+  }).catch(() => null);
+
+  const linerPromise =
+    track && track.id !== undefined && track.id !== null
+      ? getOrCreateTrackLiner({
+          track,
+          host: resolvedHost,
+          settings: s,
+          priority,
+          callModel,
+        }).catch(() => null)
+      : Promise.resolve(null);
+
+  const [stinger, liner] = await Promise.all([stingerPromise, linerPromise]);
+
+  const parts = [];
+  let mentionedWeather = false;
+
+  if (stinger && String(stinger.text || '').trim()) {
+    parts.push({
+      text: stinger.text,
+      ttsUrl: stinger.ttsUrl || '',
+      file: stinger.file || '',
+      bytes: Number(stinger.bytes) || 0,
+      voice: stinger.voice || voiceLabel,
+      hostId: resolvedHost.id,
+      hostName: resolvedHost.name,
+    });
+    mentionedWeather = Boolean(detectWeatherMentionInText(stinger.text) || weather);
+  }
+
+  if (liner && Array.isArray(liner.parts) && liner.parts.length) {
+    for (const p of liner.parts) {
+      parts.push({
+        text: p.text,
+        ttsUrl: p.ttsUrl || '',
+        file: p.file || '',
+        bytes: Number(p.bytes) || 0,
+        voice: p.voice || voiceLabel,
+        hostId: resolvedHost.id,
+        hostName: resolvedHost.name,
+      });
+    }
+  }
+
+  if (!parts.length) {
+    const radioName = String(s.radioName || 'ChrisFM').trim() || 'ChrisFM';
+    const fallbackText = isEn
+      ? `Welcome to ${radioName}, ${resolvedHost.name} with you${track?.name ? ` — starting off with ${track.name}` : ''}.`
+      : `这里是 ${radioName}，我是${resolvedHost.name}${track?.name ? `，先从《${track.name}》开始` : ''}。`;
+    parts.push({
+      text: fallbackText,
+      ttsUrl: '',
+      file: '',
+      bytes: 0,
+      voice: voiceLabel,
+      hostId: resolvedHost.id,
+      hostName: resolvedHost.name,
+    });
+  }
+
+  const say = brain.joinSpeechParts(
+    parts.map((p) => p.text),
+    isEn
+  );
+  const segmentTitle =
+    liner?.segmentTitle ||
+    stinger?.segmentTitle ||
+    (station?.name ? `${station.freq ? `${station.freq} ` : ''}${station.name}` : '') ||
+    brain.defaultSegmentTitle(timeCtx, isEn, 'cold_open');
+
+  const assetSource =
+    stinger && liner
+      ? 'stitched'
+      : liner
+        ? liner.cached
+          ? 'cached_track'
+          : 'generated_track'
+        : stinger
+          ? stinger.cached
+            ? 'cached_stinger'
+            : 'generated_stinger'
+          : 'fallback';
+
+  return {
+    host: resolvedHost,
+    hostId: resolvedHost.id,
+    hostName: resolvedHost.name,
+    parts,
+    say,
+    reply: say,
+    segmentTitle,
+    segmentType: 'cold_open',
+    segueStyle: 'intro',
+    mentionedWeather,
+    assetSource,
+    stingerCached: Boolean(stinger?.cached),
+    linerCached: Boolean(liner?.cached),
+  };
+}
+
 async function generateAndStoreSingleBridge({
   prevTrack,
   nextTrack,
@@ -1145,13 +2146,15 @@ async function generateAndStoreSingleBridge({
   draftContext = null,
   featureContext = null,
   forceLore = undefined,
+  modularStreak = undefined,
+  priority = 'background',
   callModel = undefined,
 }) {
   const s = settings || state.getSettings();
   const key = bridgeKey(prevTrack.id, nextTrack.id);
 
-  // Silent / quiet window: never synthesize spoken background bridges
-  if (isQuietActive(s)) {
+  // Silent / quiet window / sleep-stopped / autoDj off: never synthesize spoken background bridges
+  if (isQuietActive(s) || isSleepStopped() || s.autoDj === false) {
     const quietHost = getActiveHost(s);
     return {
       key,
@@ -1162,6 +2165,7 @@ async function generateAndStoreSingleBridge({
       segmentType: 'silence',
       segmentTitle: '',
       segueStyle: 'tail',
+      assetSource: 'silence',
       kind: 'bridge',
       parts: [],
       say: '',
@@ -1199,13 +2203,6 @@ async function generateAndStoreSingleBridge({
 
   const work = (async () => {
     const time = brain.getTimeContext();
-    // Pick future bridge host without mutating global lastHostId (current on-air host)
-    const host = hosts.pickHost({
-      djLanguage: s.djLanguage,
-      pinnedHost: s.pinnedHost,
-      lastHostId: seedHostId || getLastHostId(),
-      slot: time.slotId,
-    });
     const liveWeather = weather || getCachedWeather(s);
     const mergedDraftContext = draftContext
       ? {
@@ -1218,6 +2215,176 @@ async function generateAndStoreSingleBridge({
           recentTopics: [...recentTopics],
           earlierDrafts: [],
         };
+
+    let resolvedStation = station || null;
+    if (!resolvedStation) {
+      const stationsMod = getStationsModule();
+      if (stationsMod && typeof stationsMod.getEffectiveStations === 'function') {
+        try {
+          const stId = stationsMod.isValidStationId(s.activeStationId) ? s.activeStationId : 'now';
+          resolvedStation = stationsMod.findStationById(stationsMod.getEffectiveStations({ stateApi: state }), stId);
+        } catch {
+          resolvedStation = null;
+        }
+      }
+    }
+
+    const strategy = decideTransitionStrategy({
+      prevTrack,
+      nextTrack,
+      station: resolvedStation,
+      pacing: effectivePacing,
+      recentMessages: state.getMessages(),
+      settings: s,
+      draftContext: mergedDraftContext,
+      featureContext,
+      modularStreak,
+      weather: liveWeather,
+      time,
+    });
+
+    // Strategy 1: Deterministic silence (0 LLM / 0 TTS)
+    if (strategy.mode === 'silence') {
+      const quietHost = getActiveHost(s);
+      const silentBridge = {
+        key,
+        prevId: prevTrack.id,
+        nextId: nextTrack.id,
+        hostId: quietHost.id,
+        hostName: quietHost.name,
+        segmentType: 'silence',
+        segmentTitle: '',
+        segueStyle: 'tail',
+        assetSource: 'silence',
+        kind: 'bridge',
+        parts: [],
+        say: '',
+        ttsUrl: '',
+        voice: '',
+        mentionedWeather: false,
+        createdAt: Date.now(),
+      };
+      storeBridge(key, silentBridge);
+      emitEvent('bridge-ready', silentBridge);
+      return silentBridge;
+    }
+
+    // Strategy 2: 80% Modular Track Liner (+ optional short-lived transition stinger)
+    if (strategy.mode === 'modular_track') {
+      // Pick future host with cache affinity WITHOUT mutating global lastHostId
+      const { host } = pickHostWithTrackAffinity({
+        track: nextTrack,
+        settings: s,
+        seedHostId: seedHostId || getLastHostId(),
+        slotId: time.slotId,
+      });
+      const voiceLabel = getVoiceLabelForHost(host, s);
+
+      const liner = await getOrCreateTrackLiner({
+        track: nextTrack,
+        host,
+        settings: s,
+        priority,
+        callModel,
+      });
+
+      if (isPublicModeIdle() || isSleepStopped() || isQuietActive(state.getSettings())) {
+        return null;
+      }
+
+      if (liner && Array.isArray(liner.parts) && liner.parts.length) {
+        let stinger = null;
+        if (strategy.attachStinger) {
+          stinger = await getOrCreateStinger({
+            contextKind: 'transition',
+            host,
+            weather: liveWeather,
+            time,
+            settings: s,
+            priority,
+            callModel,
+          }).catch(() => null);
+        }
+
+        if (isPublicModeIdle() || isSleepStopped() || isQuietActive(state.getSettings())) {
+          return null;
+        }
+
+        const combinedParts = [];
+        if (stinger && String(stinger.text || '').trim()) {
+          combinedParts.push({
+            text: stinger.text,
+            ttsUrl: stinger.ttsUrl || '',
+            file: stinger.file || '',
+            bytes: Number(stinger.bytes) || 0,
+            voice: stinger.voice || voiceLabel,
+            hostId: host.id,
+            hostName: host.name,
+          });
+        }
+        for (const p of liner.parts) {
+          combinedParts.push({
+            text: p.text,
+            ttsUrl: p.ttsUrl || '',
+            file: p.file || '',
+            bytes: Number(p.bytes) || 0,
+            voice: p.voice || voiceLabel,
+            hostId: host.id,
+            hostName: host.name,
+          });
+        }
+
+        const spokenSay = brain.joinSpeechParts(
+          combinedParts.map((p) => p.text),
+          host.language === 'en'
+        );
+        const mentionedWeather = Boolean(
+          stinger && (detectWeatherMentionInText(stinger.text) || liveWeather)
+        );
+        const assetSource = stinger
+          ? 'stitched'
+          : liner.cached
+            ? 'cached_track'
+            : 'generated_track';
+
+        modularSinceLiveBridge = Number.isFinite(Number(modularStreak))
+          ? Math.max(0, Math.floor(Number(modularStreak))) + 1
+          : modularSinceLiveBridge + 1;
+
+        const bridge = {
+          key,
+          prevId: prevTrack.id,
+          nextId: nextTrack.id,
+          hostId: host.id,
+          hostName: host.name,
+          segmentType: liner.segmentType || 'track_story',
+          segmentTitle: liner.segmentTitle || '',
+          segueStyle: 'intro',
+          assetSource,
+          kind: 'bridge',
+          parts: combinedParts,
+          say: spokenSay,
+          ttsUrl: combinedParts[0]?.ttsUrl || '',
+          voice: combinedParts[0]?.voice || voiceLabel,
+          mentionedWeather,
+          createdAt: Date.now(),
+        };
+
+        storeBridge(key, bridge);
+        emitEvent('bridge-ready', bridge);
+        return bridge;
+      }
+      // Fall through to live bridge only if modular liner unexpectedly failed while active
+    }
+
+    // Strategy 3: 20% Live Bridge OR Feature Continuation
+    // Pick future bridge host without mutating global lastHostId (current on-air host)
+    const host = hosts.pickHost({
+      djLanguage: s.djLanguage,
+      pinnedHost: s.pinnedHost,
+      lastHostId: seedHostId || getLastHostId(),
+      slot: time.slotId,
+    });
 
     let artistBioSummary = '';
     const lookupArtist = featureContext?.bandName || nextTrack?.artist || prevTrack?.artist || '';
@@ -1239,19 +2406,6 @@ async function generateAndStoreSingleBridge({
       }
     } catch {
       activeThemeAnchor = null;
-    }
-
-    let resolvedStation = station || null;
-    if (!resolvedStation) {
-      const stationsMod = getStationsModule();
-      if (stationsMod && typeof stationsMod.getEffectiveStations === 'function') {
-        try {
-          const stId = stationsMod.isValidStationId(s.activeStationId) ? s.activeStationId : 'now';
-          resolvedStation = stationsMod.findStationById(stationsMod.getEffectiveStations({ stateApi: state }), stId);
-        } catch {
-          resolvedStation = null;
-        }
-      }
     }
 
     const ai = await brain.generateBridge({
@@ -1298,6 +2452,13 @@ async function generateAndStoreSingleBridge({
       if (activeThemeAnchor.storyBeats.length > 5) activeThemeAnchor.storyBeats.shift();
     }
 
+    if (strategy.mode === 'live_bridge' && ai.segmentType !== 'silence' && spokenSay) {
+      modularSinceLiveBridge = 0;
+      if (strategy.crossEnergyTrigger && strategy.tuneAt) {
+        lastCrossEnergyTuneHandledAt = strategy.tuneAt;
+      }
+    }
+
     const bridge = {
       key,
       prevId: prevTrack.id,
@@ -1307,6 +2468,7 @@ async function generateAndStoreSingleBridge({
       segmentType: ai.segmentType || 'bridge',
       segmentTitle: ai.segmentTitle || '',
       segueStyle: ai.segueStyle || (nextTrack?.isDiscovery ? 'intro' : 'cross'),
+      assetSource: strategy.mode === 'feature' ? 'feature' : 'live_bridge',
       kind: 'bridge',
       parts,
       say: spokenSay,
@@ -1336,6 +2498,7 @@ async function generateBridgeBatch({
   station = null,
   seedHostId = '',
   initialPacing = null,
+  initialModularStreak = undefined,
   callModel = undefined,
 } = {}) {
   const s = settings || state.getSettings();
@@ -1345,6 +2508,9 @@ async function generateBridgeBatch({
   const liveWeather = weather || getCachedWeather(s);
   let chainHostId = seedHostId || getLastHostId();
   let chainPacing = initialPacing ? { ...initialPacing } : getPacingState();
+  let batchModularStreak = Number.isFinite(Number(initialModularStreak))
+    ? Math.max(0, Math.floor(Number(initialModularStreak)))
+    : modularSinceLiveBridge;
   let batchSuppressWeather = shouldSuppressWeather(liveWeather);
   const batchTopics = [...recentTopics];
   const earlierDrafts = [];
@@ -1363,6 +2529,7 @@ async function generateBridgeBatch({
         station: pair.station || station,
         seedHostId: chainHostId,
         pacing: effectivePairPacing,
+        modularStreak: batchModularStreak,
         draftContext: {
           suppressWeather: batchSuppressWeather,
           recentTopics: batchTopics.slice(-MAX_RECENT_TOPICS),
@@ -1381,6 +2548,11 @@ async function generateBridgeBatch({
         Boolean((bridge.parts && bridge.parts.length) || String(bridge.say || '').trim());
 
       if (spoke) {
+        if (bridge.assetSource === 'live_bridge') {
+          batchModularStreak = 0;
+        } else if (['cached_track', 'generated_track', 'stitched'].includes(bridge.assetSource)) {
+          batchModularStreak += 1;
+        }
         if (bridge.mentionedWeather || detectWeatherMentionInText(bridge.say)) {
           batchSuppressWeather = true;
         }
@@ -1517,21 +2689,18 @@ async function runHourlyCheck({ force = false } = {}) {
 
     const time = brain.getTimeContext();
     const host = selectNextHost(settings, time.slotId);
-    const recentPlays = state.getPlays();
 
-    // Hourly check is strictly station-ID & weather shift (slot music handover is owned by plan-service, I7)
-    const ai = await brain.generateHourlyCheck({
-      nowPlaying: currentNowPlaying,
+    // Hourly check reuses short-lived hourly stinger pool (TTL 55m, strictly station_id, no song swap)
+    const stinger = await getOrCreateStinger({
+      contextKind: 'hourly',
       host,
       weather,
-      taste: state.getTaste(),
-      routines: state.getRoutines(),
-      moodRules: state.getMoodRules(),
+      time,
       settings,
-      recentPlays,
+      priority: 'background',
     });
 
-    // Secondary Zero-Idle guard before paid TTS synthesis
+    // Secondary Zero-Idle guard after async stinger fetch/synthesis
     if (isSleepStopped() || isQuietActive(state.getSettings())) {
       return null;
     }
@@ -1539,43 +2708,49 @@ async function runHourlyCheck({ force = false } = {}) {
       return null;
     }
 
-    let parts = [];
-    if (ai.segmentType !== 'silence' && ((ai.parts && ai.parts.length) || ai.say)) {
-      parts = await tts.synthesizeParts(
-        ai.parts && ai.parts.length ? ai.parts : ai.say,
-        host.id,
-        {
-          ttsEnabled: settings.ttsEnabled,
-          customSpeaker: settings.customSpeaker,
-        }
-      );
+    if (!stinger || !String(stinger.text || '').trim()) {
+      return null;
     }
 
-    const tracks = [];
-    const djMsg =
-      ai.segmentType === 'silence' && !tracks.length
-        ? null
-        : {
-            role: 'dj',
-            kind: 'hourly_check',
-            segmentType: ai.segmentType || 'station_id',
-            segmentTitle: ai.segmentTitle || '',
-            hostId: host.id,
-            hostName: host.name,
-            persona: host.id,
-            text: ai.say || '',
-            say: ai.say || '',
-            parts,
-            tracks,
-            ttsUrl: parts[0]?.ttsUrl || '',
-            voice: parts[0]?.voice || host.label,
-          };
+    const say = String(stinger.text).trim();
+    const segmentType = 'station_id';
+    const segmentTitle =
+      String(stinger.segmentTitle || '').trim() ||
+      brain.defaultSegmentTitle(time, host.language === 'en', 'station_id');
+    const parts = [
+      {
+        text: say,
+        ttsUrl: stinger.ttsUrl || '',
+        file: stinger.file || '',
+        bytes: Number(stinger.bytes) || 0,
+        voice: stinger.voice || getVoiceLabelForHost(host, settings),
+        hostId: host.id,
+        hostName: host.name,
+      },
+    ];
 
-    if (djMsg && djMsg.say) {
+    const tracks = [];
+    const djMsg = {
+      role: 'dj',
+      kind: 'hourly_check',
+      segmentType,
+      segmentTitle,
+      hostId: host.id,
+      hostName: host.name,
+      persona: host.id,
+      text: say,
+      say,
+      parts,
+      tracks,
+      ttsUrl: parts[0]?.ttsUrl || '',
+      voice: parts[0]?.voice || host.label,
+    };
+
+    if (djMsg.say) {
       state.appendMessage(djMsg);
       recordPacingOutcome({
         spoke: true,
-        segmentType: djMsg.segmentType || 'station_id',
+        segmentType,
         textLength: djMsg.say.length,
       });
       if (detectWeatherMentionInText(djMsg.say)) {
@@ -1585,11 +2760,11 @@ async function runHourlyCheck({ force = false } = {}) {
     }
 
     const payload = {
-      shouldShift: Boolean(ai.shouldShift),
-      segmentType: ai.segmentType,
-      segmentTitle: ai.segmentTitle,
+      shouldShift: false,
+      segmentType,
+      segmentTitle,
       parts,
-      say: ai.say,
+      say,
       dj: djMsg,
       tracks,
       host: hosts.toPublicHost(host),
@@ -1720,6 +2895,12 @@ module.exports = {
   getPacingState,
   recordPacingOutcome,
   resetPacingState,
+  resetModularPacingForTests,
+  decideTransitionStrategy,
+  getOrCreateStinger,
+  getOrCreateTrackLiner,
+  composeOpeningBroadcast,
+  getActiveBridgeAudioUrls,
   detectWeatherMentionInText,
   recordWeatherMention,
   shouldSuppressWeather,

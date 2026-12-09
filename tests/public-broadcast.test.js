@@ -1330,6 +1330,163 @@ async function runTests() {
     ctrl.destroy();
   });
 
+  // B18: Modular intro bridges stay intact in pendingIntro (pendingOutro=null), live_bridge keeps B9 outro+intro split, opening prefers composeOpeningBroadcast
+  await test('B18: Modular/intro bridges skip outro+intro split (full pendingIntro, pendingOutro=null); live_bridge keeps split; opening prefers composeOpeningBroadcast', async () => {
+    const fakeNow = 1_700_000_000_000;
+    const emitted = [];
+    let bridgeMode = 'modular_stitched';
+    let composeCalled = 0;
+    let legacyOpenCalled = 0;
+
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      autoStationDj: true,
+      state: {
+        getSettings: () => ({ ttsEnabled: true, autoDj: true, activeStationId: 'now', djLanguage: 'zh' }),
+        getSongs: () => [],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      brain: {
+        openStation: async () => {
+          legacyOpenCalled += 1;
+          return { say: 'legacy', parts: ['legacy'] };
+        },
+      },
+      radioEngine: {
+        emitEvent: (t, p) => emitted.push({ t, p }),
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安', label: '何安 · 温柔小何' }),
+        setLastHostId: () => {},
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => null,
+        isQuietActive: () => false,
+        isSleepStopped: () => false,
+        recordPacingOutcome: () => {},
+        composeOpeningBroadcast: async ({ track }) => {
+          composeCalled += 1;
+          return {
+            host: { id: 'linwan', name: '林晚', label: '林晚 · 微醺女声' },
+            segmentTitle: '组合开播',
+            segmentType: 'cold_open',
+            segueStyle: 'intro',
+            say: `上海夜色很静。接下来听《${track.name}》。`,
+            parts: [
+              { text: '上海夜色很静。', ttsUrl: '/api/tts/assets/stingers/st_0.mp3' },
+              { text: `接下来听《${track.name}》。`, ttsUrl: '/api/tts/assets/tracks/tr_0.mp3' },
+            ],
+            assetSource: 'stitched',
+          };
+        },
+        generateAndStoreSingleBridge: async ({ prevTrack, nextTrack }) => {
+          if (bridgeMode === 'modular_stitched') {
+            return {
+              key: `${prevTrack.id}->${nextTrack.id}`,
+              hostId: 'hean',
+              hostName: '何安',
+              segmentType: 'track_story',
+              segmentTitle: '模块化拼播',
+              segueStyle: 'intro',
+              assetSource: 'stitched',
+              say: '此刻风声刚好。接下来听这段吉他编曲。',
+              parts: [
+                { text: '此刻风声刚好。', ttsUrl: '/api/tts/assets/stingers/st_1.mp3' },
+                { text: '接下来听这段吉他编曲。', ttsUrl: '/api/tts/assets/tracks/tr_1.mp3' },
+              ],
+            };
+          }
+          if (bridgeMode === 'modular_cached') {
+            return {
+              key: `${prevTrack.id}->${nextTrack.id}`,
+              hostId: 'hean',
+              hostName: '何安',
+              segmentType: 'track_story',
+              segmentTitle: '单曲缓存',
+              assetSource: 'cached_track',
+              say: '第一句缓存介绍。第二句细节补充。',
+              parts: [
+                { text: '第一句缓存介绍。', ttsUrl: '/api/tts/assets/tracks/tr_2a.mp3' },
+                { text: '第二句细节补充。', ttsUrl: '/api/tts/assets/tracks/tr_2b.mp3' },
+              ],
+            };
+          }
+          return {
+            key: `${prevTrack.id}->${nextTrack.id}`,
+            hostId: 'hean',
+            hostName: '何安',
+            segmentType: 'bridge',
+            segmentTitle: '现场跨接',
+            segueStyle: 'cross',
+            assetSource: 'live_bridge',
+            say: '上一首尾音刚好散开。接着听这一首现场跨接。',
+            parts: [
+              { text: '上一首尾音刚好散开。', ttsUrl: '/api/tts/live_outro.mp3' },
+              { text: '接着听这一首现场跨接。', ttsUrl: '/api/tts/live_intro.mp3' },
+            ],
+          };
+        },
+      },
+      hosts: {
+        getHost: (id) => ({ id: id || 'hean', name: id === 'linwan' ? '林晚' : '何安', label: '何安' }),
+        toPublicHost: (h) => ({ id: h.id, name: h.name, label: h.label || h.name }),
+      },
+    });
+
+    ctrl.registerListener({ clientId: 'b18-u1', role: 'listener', nickname: 'B18听众' });
+    ctrl.currentTrack = { id: '1801', name: 'Opening Track', artist: 'Amber Trio', durationSec: 200, origin: 'station' };
+    ctrl.queue = [
+      { id: '1802', name: 'Modular Next', artist: 'Solar Echo', durationSec: 210, origin: 'station' },
+      { id: '1803', name: 'Cached Next', artist: 'Misty Harbor', durationSec: 210, origin: 'station' },
+      { id: '1804', name: 'Live Next', artist: 'Cloud Loom', durationSec: 210, origin: 'station' },
+    ];
+    ctrl.status = 'playing';
+    ctrl.trackStartedAtMs = fakeNow;
+
+    // 1) _prepareOpeningBroadcast prefers composeOpeningBroadcast (0 legacy openStation calls)
+    await ctrl._prepareOpeningBroadcast(ctrl.currentTrack, null);
+    assert.strictEqual(composeCalled, 1, '_prepareOpeningBroadcast must call radioEngine.composeOpeningBroadcast');
+    assert.strictEqual(legacyOpenCalled, 0, '_prepareOpeningBroadcast must not fall back to brain.openStation when composeOpeningBroadcast exists');
+    const openEvt = emitted.find((e) => e.t === 'live-broadcast');
+    assert.ok(openEvt && openEvt.p.audioUrls.length === 2);
+    assert.strictEqual(openEvt.p.host.id, 'linwan');
+
+    // 2) Modular stitched (segueStyle: 'intro') -> pendingOutro === null, ALL parts & audioUrls intact in pendingIntro
+    bridgeMode = 'modular_stitched';
+    await ctrl._prepareNextStationBridge();
+    assert.strictEqual(ctrl.queue[0].pendingOutro, null, 'Modular stitched intro must NOT split into pendingOutro');
+    assert.ok(ctrl.queue[0].pendingIntro, 'Modular stitched intro must attach full pendingIntro');
+    assert.deepStrictEqual(ctrl.queue[0].pendingIntro.parts, ['此刻风声刚好。', '接下来听这段吉他编曲。']);
+    assert.deepStrictEqual(ctrl.queue[0].pendingIntro.audioUrls, [
+      '/api/tts/assets/stingers/st_1.mp3',
+      '/api/tts/assets/tracks/tr_1.mp3',
+    ]);
+
+    // 3) Modular cached_track (by assetSource) -> also stays intact in pendingIntro
+    ctrl.currentTrack = ctrl.queue.shift();
+    bridgeMode = 'modular_cached';
+    await ctrl._prepareNextStationBridge();
+    assert.strictEqual(ctrl.queue[0].pendingOutro, null, 'cached_track assetSource must skip outro split');
+    assert.deepStrictEqual(ctrl.queue[0].pendingIntro.audioUrls, [
+      '/api/tts/assets/tracks/tr_2a.mp3',
+      '/api/tts/assets/tracks/tr_2b.mp3',
+    ]);
+
+    // 4) live_bridge (segueStyle: 'cross') -> keeps B9 outro + intro split!
+    ctrl.currentTrack = ctrl.queue.shift();
+    bridgeMode = 'live_bridge';
+    await ctrl._prepareNextStationBridge();
+    assert.ok(ctrl.queue[0].pendingOutro, 'live_bridge must retain pendingOutro split');
+    assert.ok(ctrl.queue[0].pendingIntro, 'live_bridge must retain pendingIntro split');
+    assert.deepStrictEqual(ctrl.queue[0].pendingOutro.audioUrls, ['/api/tts/live_outro.mp3']);
+    assert.deepStrictEqual(ctrl.queue[0].pendingIntro.audioUrls, ['/api/tts/live_intro.mp3']);
+    ctrl.destroy();
+  });
+
   console.log(`\nAll ${passed} public-broadcast tests passed!`);
 }
 

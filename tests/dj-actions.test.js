@@ -397,15 +397,38 @@ async function run() {
       state.updateSettings({ discoveryMode: 'library_only', ttsEnabled: false, talkFrequency: 'normal' });
 
       // 4a. radio-engine.consumePrewarmed hard-filters blocked tracks and never leaks them
+      // Spec B5: prewarmOpeningSet uses zero-LLM deterministic selection + composeOpeningBroadcast
       const origOpen = brain.openStation;
+      const origGenLiner = brain.generateEvergreenTrackLiner;
+      const origGenStinger = brain.generateTimeWeatherStinger;
       const origResolve = selection.resolveSelection;
-      brain.openStation = async ({ host }) => ({
+      let openStationCalls = 0;
+      brain.openStation = async ({ host }) => {
+        openStationCalls += 1;
+        return {
+          segmentTitle: '测试预热',
+          segmentType: 'cold_open',
+          parts: ['测试开播。'],
+          say: '测试开播。',
+          reply: '测试开播。',
+          tracks: [],
+          hostId: host.id,
+          hostName: host.name,
+        };
+      };
+      brain.generateEvergreenTrackLiner = async ({ host, track }) => ({
         segmentTitle: '测试预热',
-        segmentType: 'cold_open',
-        parts: ['测试开播。'],
-        say: '测试开播。',
-        reply: '测试开播。',
-        tracks: [],
+        segmentType: 'track_story',
+        angle: 'arrangement',
+        parts: [`听听《${track?.name || '测试曲目'}》的编曲质感。`],
+        say: `听听《${track?.name || '测试曲目'}》的编曲质感。`,
+        hostId: host.id,
+        hostName: host.name,
+      });
+      brain.generateTimeWeatherStinger = async ({ host }) => ({
+        text: '这里是 ChrisFM，欢迎接入此刻频率。',
+        segmentTitle: '测试开播',
+        contextKind: 'opening',
         hostId: host.id,
         hostName: host.name,
       });
@@ -419,6 +442,7 @@ async function run() {
       });
       try {
         await radioEngine.prewarmOpeningSet({ force: true });
+        assert.strictEqual(openStationCalls, 0, 'prewarmOpeningSet must use zero-LLM deterministic selection (no brain.openStation)');
         // Now block 2 of the 3 prewarmed tracks AFTER prewarm was cached!
         memory.addBlockedTrack(9100, state);
         memory.addBlockedArtist('Clean Artist 2', state);
@@ -476,6 +500,8 @@ async function run() {
         assert.strictEqual(radioEngine.consumePrewarmed({ djLanguage: 'zh' }), null);
       } finally {
         brain.openStation = origOpen;
+        brain.generateEvergreenTrackLiner = origGenLiner;
+        brain.generateTimeWeatherStinger = origGenStinger;
         selection.resolveSelection = origResolve;
         memory.removeBlockedArtist('Clean Artist 2', state);
       }
@@ -652,11 +678,12 @@ async function run() {
       assert.strictEqual(radioEngine.shouldSuppressWeather(rainWeather, t0 + 46 * 60 * 1000), false);
 
       // Sequential draft-aware bridge batch (3 queued bridges):
-      // Bridge #1 mentions weather & topic -> Bridges #2 & #3 prompts MUST suppress weather and see earlier draft topics!
+      // 5a) Under 80/20 modular scheduling: Bridge #1 stitches weather stinger (mentionedWeather=true),
+      //     Bridges #2 & #3 suppress weather via batchSuppressWeather without prematurely mutating global 45m cooldown.
       radioEngine.resetShortTermState();
+      radioEngine.resetPacingState();
+      radioEngine.resetModularPacingForTests();
       radioEngine.clearBridges();
-      const capturedPrompts = [];
-      let callIdx = 0;
 
       const batchPairs = [
         {
@@ -673,43 +700,105 @@ async function run() {
         },
       ];
 
-      const bridges = await radioEngine.generateBridgeBatch({
+      let stingerPromptCalls = 0;
+      const modularBridges = await radioEngine.generateBridgeBatch({
         pairs: batchPairs,
-        settings: { djLanguage: 'zh', ttsEnabled: false, talkFrequency: 'normal' },
+        settings: { djLanguage: 'zh', pinnedHost: 'linwan', ttsEnabled: false, talkFrequency: 'normal' },
         weather: rainWeather,
+        initialPacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
         callModel: async (prompt) => {
-          capturedPrompts.push(prompt);
-          callIdx += 1;
-          if (callIdx === 1) {
+          if (prompt.includes('时间/天气引子')) {
+            stingerPromptCalls += 1;
             return JSON.stringify({
-              segmentType: 'bridge',
-              segueStyle: 'cross',
-              segmentTitle: '雨夜旧黑胶',
-              parts: ['窗外的小雨还没停，把这首慢歌轻轻放过去，接着听下一段吉他声。'],
-              say: '窗外的小雨还没停，把这首慢歌轻轻放过去，接着听下一段吉他声。',
-            });
-          }
-          if (callIdx === 2) {
-            return JSON.stringify({
-              segmentType: 'bridge',
-              segueStyle: 'tail',
-              segmentTitle: '贝斯低音脉动',
-              parts: ['这组温暖的贝斯线很贴耳，顺着节奏进下一首。'],
-              say: '这组温暖的贝斯线很贴耳，顺着节奏进下一首。',
+              segmentTitle: '雨夜引子',
+              text: '窗外的小雨还没停，继续听下一段旋律。',
             });
           }
           return JSON.stringify({
-            segmentType: 'quick_touch',
-            segueStyle: 'intro',
-            segmentTitle: '深夜弦乐留白',
-            parts: ['吉他与弦乐慢慢铺开，继续留在这一刻。'],
-            say: '吉他与弦乐慢慢铺开，继续留在这一刻。',
+            segmentType: 'track_story',
+            segmentTitle: '器乐质感',
+            parts: ['听听这首歌里的吉他音色与低音线条。'],
+            say: '听听这首歌里的吉他音色与低音线条。',
           });
         },
       });
 
-      assert.strictEqual(bridges.length, 3);
-      assert.strictEqual(bridges[0].mentionedWeather, true);
+      assert.strictEqual(modularBridges.length, 3);
+      assert.strictEqual(modularBridges[0].mentionedWeather, true, 'Modular Bridge #1 should stitch weather stinger');
+      assert.strictEqual(modularBridges[0].assetSource, 'stitched');
+      assert.strictEqual(modularBridges[1].mentionedWeather, false, 'Modular Bridge #2 must suppress weather in batch');
+      assert.strictEqual(modularBridges[2].mentionedWeather, false, 'Modular Bridge #3 must suppress weather in batch');
+      assert.strictEqual(stingerPromptCalls, 1, 'Weather stinger should only attach once per batch');
+      assert.strictEqual(
+        radioEngine.shouldSuppressWeather(rainWeather),
+        false,
+        'Batch pre-generation must NOT prematurely mutate global 45m weather cooldown'
+      );
+
+      // 5b) Live-bridge draft-aware suppression & topic chaining (when live_bridge fires):
+      //     Bridge #1 mentions weather & topic -> Bridges #2 & #3 prompts suppress weather and see earlier draft topics!
+      radioEngine.resetShortTermState();
+      radioEngine.clearBridges();
+      const capturedPrompts = [];
+      let callIdx = 0;
+      const liveDrafts = [];
+      const liveTopics = [];
+      let liveSuppressWeather = false;
+      for (const pair of batchPairs) {
+        const b = await radioEngine.generateAndStoreSingleBridge({
+          prevTrack: pair.prevTrack,
+          nextTrack: pair.nextTrack,
+          settings: { djLanguage: 'zh', ttsEnabled: false, talkFrequency: 'normal' },
+          weather: rainWeather,
+          pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
+          modularStreak: 4,
+          draftContext: {
+            suppressWeather: liveSuppressWeather,
+            recentTopics: [...liveTopics],
+            earlierDrafts: [...liveDrafts],
+          },
+          callModel: async (prompt) => {
+            capturedPrompts.push(prompt);
+            callIdx += 1;
+            if (callIdx === 1) {
+              return JSON.stringify({
+                segmentType: 'bridge',
+                segueStyle: 'cross',
+                segmentTitle: '雨夜旧黑胶',
+                parts: ['窗外的小雨还没停，把这首慢歌轻轻放过去，接着听下一段吉他声。'],
+                say: '窗外的小雨还没停，把这首慢歌轻轻放过去，接着听下一段吉他声。',
+              });
+            }
+            if (callIdx === 2) {
+              return JSON.stringify({
+                segmentType: 'bridge',
+                segueStyle: 'tail',
+                segmentTitle: '贝斯低音脉动',
+                parts: ['这组温暖的贝斯线很贴耳，顺着节奏进下一首。'],
+                say: '这组温暖的贝斯线很贴耳，顺着节奏进下一首。',
+              });
+            }
+            return JSON.stringify({
+              segmentType: 'quick_touch',
+              segueStyle: 'intro',
+              segmentTitle: '深夜弦乐留白',
+              parts: ['吉他与弦乐慢慢铺开，继续留在这一刻。'],
+              say: '吉他与弦乐慢慢铺开，继续留在这一刻。',
+            });
+          },
+        });
+        assert.strictEqual(b.assetSource, 'live_bridge');
+        if (b.mentionedWeather) liveSuppressWeather = true;
+        if (b.segmentTitle) liveTopics.push(b.segmentTitle);
+        liveDrafts.push({
+          key: b.key,
+          segmentTitle: b.segmentTitle,
+          snippet: b.say.slice(0, 80),
+          mentionedWeather: b.mentionedWeather,
+        });
+      }
+
+      assert.strictEqual(capturedPrompts.length, 3);
       assert.strictEqual(
         capturedPrompts[0].includes('本时段已播报过天气，本轮禁止再提天气'),
         false,

@@ -56,7 +56,7 @@ async function run() {
     console.log(`  [PASS] ${name}`);
   }
 
-  console.log('Running Phase 3 routes, security, Zero-Idle & composite action integration suite (P1-P24)...');
+  console.log('Running Phase 3 routes, security, Zero-Idle & composite action integration suite (P1-P25)...');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-p3-routes-'));
   const prevDataEnv = process.env.CHRISFM_DATA_DIR;
@@ -65,6 +65,7 @@ async function run() {
 
   const modsToReset = [
     'server/state.js',
+    'server/voice-assets.js',
     'server/memory.js',
     'server/actions.js',
     'server/router.js',
@@ -98,6 +99,7 @@ async function run() {
     for (const id of modsToReset) delete require.cache[id];
 
     const state = require(path.join(ROOT, 'server', 'state.js'));
+    const voiceAssets = require(path.join(ROOT, 'server', 'voice-assets.js'));
     const memory = require(path.join(ROOT, 'server', 'memory.js'));
     const netease = require(path.join(ROOT, 'server', 'netease.js'));
     const audioCache = require(path.join(ROOT, 'server', 'audio-cache.js'));
@@ -217,6 +219,28 @@ async function run() {
         tracks: [seedSongs[1], seedSongs[4], seedSongs[5], seedSongs[6]],
       };
     };
+    brain.generateEvergreenTrackLiner = async ({ host, track, angle = 'arrangement' }) => ({
+      segmentTitle: '单曲札记',
+      segmentType: angle === 'quick_touch' ? 'quick_touch' : 'track_story',
+      angle,
+      parts: [`接下来听《${track?.name || '未知曲目'}》，留意编曲里的空间层次。`],
+      say: `接下来听《${track?.name || '未知曲目'}》，留意编曲里的空间层次。`,
+      hostId: host?.id || 'luyunzhou',
+      hostName: host?.name || '陆云舟',
+    });
+    brain.generateTimeWeatherStinger = async ({ host, contextKind = 'opening' }) => ({
+      text: '这里是 ChrisFM，频率此刻稳稳亮着。',
+      segmentTitle: '此刻频率',
+      contextKind,
+      hostId: host?.id || 'luyunzhou',
+      hostName: host?.name || '陆云舟',
+    });
+    brain.rewriteEvergreenLiner = async ({ host, draftText }) => ({
+      parts: [String(draftText || '听听这段编曲。')],
+      say: String(draftText || '听听这段编曲。'),
+      hostId: host?.id || 'luyunzhou',
+      hostName: host?.name || '陆云舟',
+    });
 
     const serverMod = require(path.join(ROOT, 'server', 'index.js'));
     await new Promise((resolve) => {
@@ -1906,6 +1930,167 @@ async function run() {
       assert.strictEqual(rRefill.status, 200);
       assert.ok(lastRefillArgs && lastRefillArgs.station && lastRefillArgs.station.id === 's2', 'generateRefill must receive active station');
       assert.ok(lastRefillArgs.shortTermContext && typeof lastRefillArgs.shortTermContext === 'object');
+    });
+
+    // P25: Voice assets static gate (/api/tts/assets/*.mp3 only), traversal 404, public 403 vs admin 200 on /api/voice-assets/stats & DELETE, settings stinger purge, deterministic /api/radio/start
+    await test('P25: /api/tts/assets strict .mp3 gate, public 403 vs admin 200 on /api/voice-assets/*, settings stinger purge & zero-LLM /api/radio/start', async () => {
+      const prevPub = process.env.CHRISFM_PUBLIC_MODE;
+      const prevAdminIps = process.env.CHRISFM_ADMIN_IPS;
+      const hostsMod = require(path.join(ROOT, 'server', 'hosts.js'));
+
+      // Seed valid .mp3 assets + forbidden files (.json, .tmp)
+      const tracksDir = voiceAssets.getBucketDir('tracks');
+      const stingersDir = voiceAssets.getBucketDir('stingers');
+      const validTrackFile = 'p25sig_1001_arrangement_p0_abcd1234.mp3';
+      const validStingerFile = 'p25sig_stkey_v0_ef567890.mp3';
+      const mp3Buf = Buffer.alloc(1024, 0x42);
+      fs.writeFileSync(path.join(tracksDir, validTrackFile), mp3Buf);
+      fs.writeFileSync(path.join(stingersDir, validStingerFile), mp3Buf);
+      fs.writeFileSync(path.join(voiceAssets.getVoiceAssetsDir(), 'index.json'), '{"secret":true}');
+      fs.writeFileSync(path.join(tracksDir, 'leak.mp3.tmp'), mp3Buf);
+
+      const sig = voiceAssets.buildVoiceSig(hostsMod.HOSTS.linwan, {});
+      const savedTr = voiceAssets.saveTrackLiner({
+        track: seedSongs[0],
+        angle: 'arrangement',
+        voiceSig: sig,
+        segmentTitle: '海港器乐',
+        say: '干净的吉他与低音提琴铺开海港夜色。',
+        parts: [
+          {
+            text: '干净的吉他与低音提琴铺开海港夜色。',
+            file: `tracks/${validTrackFile}`,
+            ttsUrl: `/api/tts/assets/tracks/${validTrackFile}`,
+            bytes: mp3Buf.length,
+          },
+        ],
+        requireAudio: true,
+      });
+      assert.strictEqual(savedTr.saved, true);
+
+      const stBucket = voiceAssets.buildStingerBucketKey({
+        voiceSig: sig,
+        contextKind: 'opening',
+        slotId: 'night',
+        city: '上海',
+        radioName: 'ChrisFM',
+        weatherBucket: 'cloudy_mild_none',
+      });
+      const savedSt = voiceAssets.saveStinger({
+        bucketKey: stBucket,
+        contextKind: 'opening',
+        slotId: 'night',
+        weatherBucket: 'cloudy_mild_none',
+        voiceSig: sig,
+        text: '上海此刻多云，欢迎接入 ChrisFM。',
+        file: `stingers/${validStingerFile}`,
+        ttsUrl: `/api/tts/assets/stingers/${validStingerFile}`,
+        bytes: mp3Buf.length,
+        requireAudio: true,
+      });
+      assert.strictEqual(savedSt.saved, true);
+
+      try {
+        // 1. Local/admin mode: valid .mp3 -> 200 immutable; index.json / .tmp / traversal / POST -> 404
+        const rGoodMp3 = await httpRequest(port, 'GET', `/api/tts/assets/tracks/${validTrackFile}`);
+        assert.strictEqual(rGoodMp3.status, 200);
+        assert.ok(String(rGoodMp3.headers['cache-control'] || '').includes('immutable'));
+
+        for (const badPath of [
+          '/api/tts/assets/index.json',
+          '/api/tts/assets/tracks/leak.mp3.tmp',
+          '/api/tts/assets/../voice-assets-index.json',
+          '/api/tts/assets/%2e%2e/voice-assets-index.json',
+          '/api/tts/assets/other/fake.mp3',
+        ]) {
+          const rBad = await httpRequest(port, 'GET', badPath);
+          assert.strictEqual(rBad.status, 404, `Expected 404 for ${badPath}, got ${rBad.status}`);
+        }
+        const rPostAsset = await httpRequest(port, 'POST', `/api/tts/assets/tracks/${validTrackFile}`, {});
+        assert.strictEqual(rPostAsset.status, 404, 'POST on /api/tts/assets must be rejected with 404');
+
+        // 2. Public mode: listener allowed valid .mp3, blocked (403) on index.json / .tmp / stats / DELETE
+        process.env.CHRISFM_PUBLIC_MODE = '1';
+        process.env.CHRISFM_ADMIN_IPS = '179.255.126.9';
+        const pubHeaders = { 'X-Forwarded-For': '203.0.113.90' };
+        const adminHeaders = { 'X-Forwarded-For': '179.255.126.9' };
+
+        const rPubMp3 = await httpRequest(port, 'GET', `/api/tts/assets/tracks/${validTrackFile}`, null, pubHeaders);
+        assert.strictEqual(rPubMp3.status, 200, 'Public listener must be able to fetch valid voice asset .mp3');
+
+        const rPubJson = await httpRequest(port, 'GET', '/api/tts/assets/index.json', null, pubHeaders);
+        assert.strictEqual(rPubJson.status, 403, 'Public listener must be denied /api/tts/assets/index.json');
+
+        const rPubTmp = await httpRequest(port, 'GET', '/api/tts/assets/tracks/leak.mp3.tmp', null, pubHeaders);
+        assert.strictEqual(rPubTmp.status, 403, 'Public listener must be denied .tmp voice assets');
+
+        const rPubStats = await httpRequest(port, 'GET', '/api/voice-assets/stats', null, pubHeaders);
+        assert.strictEqual(rPubStats.status, 403, 'Public listener GET /api/voice-assets/stats must return 403');
+        assert.strictEqual(rPubStats.body.code, 'ADMIN_ONLY');
+
+        const rPubDel = await httpRequest(port, 'DELETE', '/api/voice-assets?scope=all', null, pubHeaders);
+        assert.strictEqual(rPubDel.status, 403, 'Public listener DELETE /api/voice-assets must return 403');
+        assert.strictEqual(rPubDel.body.code, 'ADMIN_ONLY');
+
+        // 3. Admin stats 200, invalid scope 400, scoped stingers clear, full all clear -> zeroed stats
+        const rAdmStats = await httpRequest(port, 'GET', '/api/voice-assets/stats', null, adminHeaders);
+        assert.strictEqual(rAdmStats.status, 200);
+        assert.strictEqual(rAdmStats.body.ok, true);
+        assert.strictEqual(rAdmStats.body.trackCount, 1);
+        assert.strictEqual(rAdmStats.body.trackVersionCount, 1);
+        assert.strictEqual(rAdmStats.body.stingerCount, 1);
+        assert.ok(rAdmStats.body.totalBytes >= 2048);
+        assert.ok(rAdmStats.body.maxBytes > 0);
+
+        const rBadScope = await httpRequest(port, 'DELETE', '/api/voice-assets?scope=bogus', null, adminHeaders);
+        assert.strictEqual(rBadScope.status, 400);
+        assert.strictEqual(rBadScope.body.ok, false);
+
+        // Changing city in /api/settings clears stingers automatically
+        const rCityChange = await httpRequest(port, 'POST', '/api/settings', { city: '成都' }, adminHeaders);
+        assert.strictEqual(rCityChange.status, 200);
+        const rStatsAfterCity = await httpRequest(port, 'GET', '/api/voice-assets/stats', null, adminHeaders);
+        assert.strictEqual(rStatsAfterCity.body.stingerCount, 0, 'Changing city must clear stingers automatically');
+        assert.strictEqual(rStatsAfterCity.body.trackCount, 1, 'Changing city must preserve permanent tracks');
+
+        // Full clear resets all stats to 0
+        const rDelAll = await httpRequest(port, 'DELETE', '/api/voice-assets?scope=all', null, adminHeaders);
+        assert.strictEqual(rDelAll.status, 200);
+        assert.strictEqual(rDelAll.body.ok, true);
+        assert.strictEqual(rDelAll.body.scope, 'all');
+        assert.strictEqual(rDelAll.body.trackCount, 0);
+        assert.strictEqual(rDelAll.body.trackVersionCount, 0);
+        assert.strictEqual(rDelAll.body.featureCount, 0);
+        assert.strictEqual(rDelAll.body.stingerCount, 0);
+        assert.strictEqual(rDelAll.body.totalBytes, 0);
+
+        // 4. Non-cold-start /api/radio/start uses deterministic selection + composeOpeningBroadcast (0 brain.openStation calls)
+        delete process.env.CHRISFM_PUBLIC_MODE;
+        state.setTaste('## 核心标签\n独立摇滚、爵士');
+        let openStationCalled = 0;
+        const origOpen = brain.openStation;
+        brain.openStation = async () => {
+          openStationCalled += 1;
+          return origOpen();
+        };
+        try {
+          const rStartDet = await httpRequest(port, 'POST', '/api/radio/start', {});
+          assert.strictEqual(rStartDet.status, 200);
+          assert.strictEqual(openStationCalled, 0, 'Non-cold-start /api/radio/start must NOT invoke brain.openStation');
+          assert.ok(Array.isArray(rStartDet.body.tracks) && rStartDet.body.tracks.length >= 1);
+          assert.strictEqual(rStartDet.body.dj.segmentType, 'cold_open');
+          assert.ok(rStartDet.body.dj.say && rStartDet.body.dj.say.includes(rStartDet.body.tracks[0].name));
+        } finally {
+          brain.openStation = origOpen;
+          state.setTaste('');
+        }
+      } finally {
+        if (prevPub === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+        else process.env.CHRISFM_PUBLIC_MODE = prevPub;
+        if (prevAdminIps === undefined) delete process.env.CHRISFM_ADMIN_IPS;
+        else process.env.CHRISFM_ADMIN_IPS = prevAdminIps;
+        voiceAssets.clearAssets('all');
+      }
     });
 
     console.log(`\nAll ${passed} Phase 3 route integration tests passed.`);

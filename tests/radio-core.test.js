@@ -45,6 +45,7 @@ async function runTests() {
       'server/tts.js',
       'server/brain.js',
       'server/state.js',
+      'server/voice-assets.js',
       'server/netease.js',
       'server/enrich.js',
       'server/stations.js',
@@ -237,6 +238,9 @@ async function runTests() {
       'generateBridge',
       'generateRefill',
       'generateHourlyCheck',
+      'generateEvergreenTrackLiner',
+      'generateTimeWeatherStinger',
+      'rewriteEvergreenLiner',
       'generateDailyPlan',
       'normalizeParts',
       'getTimeContext',
@@ -638,28 +642,86 @@ async function runTests() {
       assert.strictEqual(radioEngine.getLastHostId(), 'shencan');
 
       // Background bridge pre-synthesis picks a rotating future host WITHOUT mutating global lastHostId
+      // Covers BOTH 80% modular_track branch and 20% live_bridge branch
       const origGenerateBridge = brainMod.generateBridge;
-      brainMod.generateBridge = async ({ host }) => ({
-        segmentType: 'bridge',
-        segmentTitle: '尾奏过渡',
-        parts: ['下一首来了。'],
-        say: '下一首来了。',
-        hostId: host.id,
-        hostName: host.name,
-      });
+      const origGenLiner = brainMod.generateEvergreenTrackLiner;
+      const origGenStinger = brainMod.generateTimeWeatherStinger;
+      radioEngine.resetModularPacingForTests();
+      let linerCalls = 0;
+      let stingerCalls = 0;
+      let liveBridgeCalls = 0;
+      brainMod.generateEvergreenTrackLiner = async ({ host, track }) => {
+        linerCalls += 1;
+        return {
+          segmentType: 'track_story',
+          segmentTitle: '单曲札记',
+          angle: 'arrangement',
+          parts: [`接下来听 ${track.name}，留意吉他与鼓点的空间感。`],
+          say: `接下来听 ${track.name}，留意吉他与鼓点的空间感。`,
+          hostId: host.id,
+          hostName: host.name,
+        };
+      };
+      brainMod.generateTimeWeatherStinger = async ({ host }) => {
+        stingerCalls += 1;
+        return {
+          text: '此刻风声刚好停在窗边。',
+          segmentTitle: '此刻微风',
+          contextKind: 'transition',
+          hostId: host.id,
+          hostName: host.name,
+        };
+      };
+      brainMod.generateBridge = async ({ host }) => {
+        liveBridgeCalls += 1;
+        return {
+          segmentType: 'bridge',
+          segueStyle: 'cross',
+          segmentTitle: '尾奏过渡',
+          parts: ['下一首来了。'],
+          say: '下一首来了。',
+          hostId: host.id,
+          hostName: host.name,
+        };
+      };
       try {
+        // 11a. Modular branch (default streak = 0)
         const b1 = await radioEngine.generateAndStoreSingleBridge({
-          prevTrack: { id: 7001, name: 'Track 1', artist: 'A' },
-          nextTrack: { id: 7002, name: 'Track 2', artist: 'B' },
+          prevTrack: { id: 7001, name: 'Track 1', artist: 'Amber Trio' },
+          nextTrack: { id: 7002, name: 'Track 2', artist: 'Echo Ensemble' },
           settings: { ...saveFx.settings, ttsEnabled: false },
           seedHostId: 'shencan',
         });
-        assert.notStrictEqual(b1.hostId, 'shencan', 'Future bridge should rotate away from current host');
+        assert.strictEqual(b1.segueStyle, 'intro', 'Modular bridge must use segueStyle intro');
+        assert.ok(
+          ['generated_track', 'stitched', 'cached_track'].includes(b1.assetSource),
+          `Expected modular assetSource, got ${b1.assetSource}`
+        );
+        assert.ok(linerCalls >= 1, 'Modular branch must invoke generateEvergreenTrackLiner');
+        assert.notStrictEqual(b1.hostId, 'shencan', 'Future modular bridge should rotate away from current host');
         assert.strictEqual(
           radioEngine.getLastHostId(),
           'shencan',
           'Background bridge pre-synthesis must NOT mutate global lastHostId'
         );
+
+        // 11b. Live bridge branch (modularStreak >= 4)
+        const bLive = await radioEngine.generateAndStoreSingleBridge({
+          prevTrack: { id: 7003, name: 'Track 3', artist: 'Velvet Fog' },
+          nextTrack: { id: 7004, name: 'Track 4', artist: 'Solar Echo' },
+          settings: { ...saveFx.settings, ttsEnabled: false },
+          seedHostId: 'shencan',
+          modularStreak: 4,
+        });
+        assert.strictEqual(bLive.assetSource, 'live_bridge', 'Streak >= 4 must trigger live_bridge');
+        assert.strictEqual(liveBridgeCalls, 1, 'Live bridge branch must invoke brain.generateBridge');
+        assert.notStrictEqual(bLive.hostId, 'shencan', 'Future live bridge should rotate away from current host');
+        assert.strictEqual(
+          radioEngine.getLastHostId(),
+          'shencan',
+          'Background live bridge pre-synthesis must NOT mutate global lastHostId'
+        );
+
         const stateAfterBridge = await fetch(`${base}/api/state`).then((r) => r.json());
         assert.strictEqual(stateAfterBridge.activeHost.id, 'shencan');
 
@@ -669,8 +731,8 @@ async function runTests() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             tracks: [
-              { id: 7001, name: 'Track 1', artist: 'A' },
-              { id: 7002, name: 'Track 2', artist: 'B' },
+              { id: 7001, name: 'Track 1', artist: 'Amber Trio' },
+              { id: 7002, name: 'Track 2', artist: 'Echo Ensemble' },
             ],
           }),
         }).then((r) => r.json());
@@ -678,6 +740,9 @@ async function runTests() {
         assert.ok(cachedBr.bridges && cachedBr.bridges['7001->7002'], 'POST /api/radio/bridges must expose bridges alias');
       } finally {
         brainMod.generateBridge = origGenerateBridge;
+        brainMod.generateEvergreenTrackLiner = origGenLiner;
+        brainMod.generateTimeWeatherStinger = origGenStinger;
+        assert.ok(stingerCalls >= 0);
       }
 
       // 13. Silence pacing deadlock regression guard:
@@ -697,35 +762,67 @@ async function runTests() {
       assert.strictEqual(silentAired.ok, true);
       assert.strictEqual(silentAired.pacing.consecutiveSilentTracks, 1);
 
-      const origGenerateTransition = brainMod.generateTransition;
-      let capturedPacing = null;
-      brainMod.generateTransition = async (opts) => {
-        capturedPacing = opts.pacing;
-        return origGenerateTransition({
+      const origGenLiner13 = brainMod.generateEvergreenTrackLiner;
+      const origGenStinger13 = brainMod.generateTimeWeatherStinger;
+      const origGenBridge13 = brainMod.generateBridge;
+      let capturedBridgePacing = null;
+      brainMod.generateEvergreenTrackLiner = async ({ host, track }) => ({
+        segmentType: 'track_story',
+        segmentTitle: '编曲札记',
+        angle: 'arrangement',
+        parts: [`听听 ${track.name} 的合成器铺底。`],
+        say: `听听 ${track.name} 的合成器铺底。`,
+        hostId: host.id,
+        hostName: host.name,
+      });
+      brainMod.generateTimeWeatherStinger = async ({ host }) => ({
+        text: '此刻微风轻轻吹过窗台。',
+        segmentTitle: '此刻微风',
+        contextKind: 'transition',
+        hostId: host.id,
+        hostName: host.name,
+      });
+      brainMod.generateBridge = async (opts) => {
+        capturedBridgePacing = opts.pacing;
+        return origGenBridge13({
           ...opts,
-          callModel: async () => JSON.stringify({ segmentType: 'silence', segmentTitle: '', parts: [], say: '', nextTracks: [] }),
+          callModel: async () => JSON.stringify({ segmentType: 'silence', segmentTitle: '', parts: [], say: '' }),
         });
       };
       try {
+        // Unified /api/dj/transition (needMoreTracks: false) delegates to generateAndStoreSingleBridge and must never chain two silences
         const forcedTrans = await fetch(`${base}/api/dj/transition`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            prevTrack: { id: 8002, name: '夏夜晚风', artist: 'deca joins' },
-            nextTrack: { id: 8003, name: 'Candlelight', artist: '落日飞车' },
+            prevTrack: { id: 8002, name: 'Harbor Evening', artist: 'Amber Trio' },
+            nextTrack: { id: 8003, name: 'Candlelight', artist: 'Solar Echo' },
             needMoreTracks: false,
           }),
         }).then((r) => r.json());
-        assert.ok(capturedPacing && capturedPacing.consecutiveSilentTracks >= 1);
         assert.notStrictEqual(
           forcedTrans.transition.segmentType,
           'silence',
-          'Must NEVER emit two consecutive silences even if model returns silence'
+          'Must NEVER emit two consecutive silences after a silent track'
         );
         assert.ok(forcedTrans.transition.say && forcedTrans.transition.say.includes('Candlelight'));
         assert.strictEqual(radioEngine.getPacingState().consecutiveSilentTracks, 0);
+
+        // Also verify live_bridge fallback guard directly when model attempts silence under consecutiveSilentTracks >= 1
+        const forcedLive = await radioEngine.generateAndStoreSingleBridge({
+          prevTrack: { id: 8004, name: 'Track X', artist: 'Misty Harbor' },
+          nextTrack: { id: 8005, name: 'Candlelight Echo', artist: 'Cloud Loom' },
+          settings: { ...saveFx.settings, ttsEnabled: false },
+          pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
+          modularStreak: 4,
+        });
+        assert.ok(capturedBridgePacing && capturedBridgePacing.consecutiveSilentTracks >= 1);
+        assert.notStrictEqual(forcedLive.segmentType, 'silence');
+        assert.ok(forcedLive.say && forcedLive.say.includes('Candlelight Echo'));
       } finally {
-        brainMod.generateTransition = origGenerateTransition;
+        brainMod.generateEvergreenTrackLiner = origGenLiner13;
+        brainMod.generateTimeWeatherStinger = origGenStinger13;
+        brainMod.generateBridge = origGenBridge13;
       }
 
       // Spoken bridge-aired appends to messages and deduplicates same key within 60s
@@ -1195,6 +1292,427 @@ async function runTests() {
       assert.strictEqual(signalAborted, true, 'fetchWeatherSafe timeout must abort AbortSignal');
     } finally {
       weatherMod.getWeather = origGetWeather;
+    }
+  });
+
+  await test('modular voice engine: lightweight prompts, 80/20 deterministic 4:1, cross-energy tune, rewrite rejection, text->TTS hydration, stingers & Zero-Idle', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-modular-engine-'));
+    const prevDataEnv = process.env.CHRISFM_DATA_DIR;
+    const prevPubEnv = process.env.CHRISFM_PUBLIC_MODE;
+    process.env.CHRISFM_DATA_DIR = tmpDir;
+    delete process.env.CHRISFM_PUBLIC_MODE;
+
+    const voiceAssets = require('../server/voice-assets');
+    const brain = require('../server/brain');
+    const radioEngine = require('../server/radio-engine');
+    const tts = require('../server/tts');
+    const state = require('../server/state');
+    const hosts = require('../server/hosts');
+
+    voiceAssets.resetForTests();
+    radioEngine.resetShortTermState();
+    radioEngine.resetPacingState();
+    radioEngine.resetModularPacingForTests();
+    radioEngine.clearBridges();
+
+    const origSynth = tts.synthesize;
+    const origSynthParts = tts.synthesizeParts;
+    const origGetTags = state.getTrackTags;
+
+    const writeFakeMp3 = (dir, prefix, idx = null) => {
+      fs.mkdirSync(dir, { recursive: true });
+      const suffix = idx !== null ? `_p${idx}_12345678.mp3` : '_12345678.mp3';
+      const fileName = `${prefix}${suffix}`;
+      const abs = path.join(dir, fileName);
+      const buf = Buffer.alloc(1024, 0x33);
+      fs.writeFileSync(abs, buf);
+      return { fileName, bytes: buf.length };
+    };
+
+    try {
+      // 1. Lightweight brain generators omit full dj-persona.md (huge token savings) & forward priority
+      let capturedLinerPrompt = '';
+      let capturedLinerOpts = null;
+      const linerOut = await brain.generateEvergreenTrackLiner({
+        track: { id: 4001, name: 'Harbor Mist', artist: 'Velvet Fog', album: 'Dockside' },
+        angle: 'arrangement',
+        host: hosts.HOSTS.linwan,
+        settings: { radioName: 'ChrisFM' },
+        priority: 'interactive',
+        callModel: async (prompt, opts) => {
+          capturedLinerPrompt = prompt;
+          capturedLinerOpts = opts;
+          return JSON.stringify({
+            segmentTitle: '海港器乐',
+            segmentType: 'track_story',
+            parts: ['听听《Harbor Mist》里的清音吉他与低音提琴，留白拉得很开。'],
+            say: '听听《Harbor Mist》里的清音吉他与低音提琴，留白拉得很开。',
+          });
+        },
+      });
+      assert.strictEqual(capturedLinerOpts.priority, 'interactive');
+      assert.ok(!capturedLinerPrompt.includes('The Five-Part Story Arc'), 'Evergreen track liner must NOT inject full dj-persona.md');
+      assert.ok(capturedLinerPrompt.length < 1800, `Expected compact prompt < 1800 chars, got ${capturedLinerPrompt.length}`);
+      assert.strictEqual(linerOut.parts.length, 1);
+
+      let capturedStingerPrompt = '';
+      const stingerOut = await brain.generateTimeWeatherStinger({
+        host: hosts.HOSTS.hean,
+        weather: { city: '杭州', skyconLabel: '多云', temperature: 19, fxKind: 'cloudy' },
+        contextKind: 'opening',
+        existingVariants: ['杭州这会儿多云，先把耳朵交给电台。'],
+        priority: 'interactive',
+        callModel: async (prompt) => {
+          capturedStingerPrompt = prompt;
+          return JSON.stringify({
+            segmentTitle: '多云开播',
+            text: '这里是 ChrisFM，我是何安，杭州此刻云层很轻',
+          });
+        },
+      });
+      assert.ok(!capturedStingerPrompt.includes('The Five-Part Story Arc'));
+      assert.ok(capturedStingerPrompt.includes('杭州这会儿多云'), 'Existing variants must be passed to avoid repetition');
+      assert.ok(stingerOut.text.endsWith('。'), 'Stinger must enforce complete sentence terminal punctuation');
+
+      // 2. VA-05: 10 consecutive non-silent transitions -> exact deterministic 8 modular + 2 live_bridge
+      radioEngine.resetModularPacingForTests();
+      radioEngine.clearBridges();
+      const modes = [];
+      for (let i = 0; i < 10; i++) {
+        const br = await radioEngine.generateAndStoreSingleBridge({
+          prevTrack: { id: 5100 + i, name: `Prev ${i}`, artist: `Band P${i}` },
+          nextTrack: { id: 5200 + i, name: `Next ${i}`, artist: `Band N${i}` },
+          settings: { djLanguage: 'zh', pinnedHost: 'linwan', ttsEnabled: false, talkFrequency: 'normal', autoDj: true },
+          pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
+          callModel: async () =>
+            JSON.stringify({
+              segmentType: 'bridge',
+              segueStyle: 'cross',
+              segmentTitle: `切歌${i}`,
+              parts: [`欣赏第 ${i} 首曲目的贝斯与鼓点层次。`],
+              say: `欣赏第 ${i} 首曲目的贝斯与鼓点层次。`,
+              text: '此刻频率稳稳亮着。',
+            }),
+        });
+        modes.push(br.assetSource === 'live_bridge' ? 'live' : 'modular');
+        if (br.assetSource !== 'live_bridge') {
+          assert.strictEqual(br.segueStyle, 'intro', 'Modular transitions must use segueStyle intro');
+        }
+      }
+      assert.strictEqual(modes.filter((m) => m === 'modular').length, 8, `Expected 8 modular in 10 transitions, got ${modes.join(',')}`);
+      assert.strictEqual(modes.filter((m) => m === 'live').length, 2, `Expected 2 live_bridge in 10 transitions, got ${modes.join(',')}`);
+
+      // Cross-energy manual tune (>= 0.45 delta within 5m) triggers live_bridge once
+      radioEngine.resetModularPacingForTests();
+      state.getTrackTags = () => ({
+        version: 1,
+        tracks: {
+          '6001': { energy: 0.15 },
+          '6002': { energy: 0.85 },
+        },
+      });
+      radioEngine.recordManualTune(Date.now());
+      const crossStrat = radioEngine.decideTransitionStrategy({
+        prevTrack: { id: 6001, name: 'Quiet Song', artist: 'Calm Duo' },
+        nextTrack: { id: 6002, name: 'Loud Song', artist: 'Rock Trio' },
+        settings: { autoDj: true, talkFrequency: 'normal' },
+        pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
+      });
+      assert.strictEqual(crossStrat.mode, 'live_bridge');
+      assert.strictEqual(crossStrat.reason, 'cross_energy_tune');
+      state.getTrackTags = origGetTags;
+
+      // generateBridgeBatch starting at initialModularStreak=4 never chains 3 live_bridges & propagates batchSuppressWeather
+      radioEngine.resetShortTermState();
+      radioEngine.resetModularPacingForTests();
+      radioEngine.clearBridges();
+      const batch = await radioEngine.generateBridgeBatch({
+        pairs: [
+          { prevTrack: { id: 6101, name: 'B1', artist: 'A1' }, nextTrack: { id: 6102, name: 'B2', artist: 'A2' } },
+          { prevTrack: { id: 6102, name: 'B2', artist: 'A2' }, nextTrack: { id: 6103, name: 'B3', artist: 'A3' } },
+          { prevTrack: { id: 6103, name: 'B3', artist: 'A3' }, nextTrack: { id: 6104, name: 'B4', artist: 'A4' } },
+        ],
+        settings: { djLanguage: 'zh', pinnedHost: 'linwan', ttsEnabled: false, talkFrequency: 'normal', autoDj: true },
+        weather: { city: '上海', skyconLabel: '小雨', fxKind: 'rain', temperature: 16 },
+        initialPacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
+        initialModularStreak: 4,
+        callModel: async (prompt) => {
+          if (prompt.includes('时间/天气引子')) {
+            return JSON.stringify({ segmentTitle: '雨声引子', text: '上海此刻飘着小雨，继续听歌。' });
+          }
+          return JSON.stringify({
+            segmentType: 'bridge',
+            segueStyle: 'cross',
+            segmentTitle: '节奏过渡',
+            parts: ['吉他音色干净利落，继续往下听。'],
+            say: '吉他音色干净利落，继续往下听。',
+          });
+        },
+      });
+      assert.strictEqual(batch.length, 3);
+      assert.strictEqual(batch[0].assetSource, 'live_bridge');
+      assert.notStrictEqual(batch[1].assetSource, 'live_bridge');
+      assert.strictEqual(batch[1].assetSource, 'stitched', 'Bridge #2 should attach weather stinger');
+      assert.strictEqual(batch[1].mentionedWeather, true);
+      assert.notStrictEqual(batch[2].assetSource, 'stitched', 'Bridge #3 must suppress weather stinger via batchSuppressWeather');
+      assert.strictEqual(
+        radioEngine.shouldSuppressWeather({ fxKind: 'rain' }),
+        false,
+        'Batch pre-generation must NOT prematurely mutate global 45m weather cooldown'
+      );
+
+      // 3. VA-02: Persistent evergreen violation after 1 rewrite returns temp liner but refuses permanent store
+      let rewriteAttempts = 0;
+      const badLiner = await radioEngine.getOrCreateTrackLiner({
+        track: { id: 6201, name: 'Static Room', artist: 'Glass Loom' },
+        host: hosts.HOSTS.hean,
+        settings: { pinnedHost: 'hean', ttsEnabled: false },
+        callModel: async (prompt) => {
+          if (prompt.includes('定向清洗重写')) {
+            rewriteAttempts += 1;
+            return JSON.stringify({
+              parts: ['今晚窗外还在下雨，先听这首歌。'],
+              say: '今晚窗外还在下雨，先听这首歌。',
+            });
+          }
+          return JSON.stringify({
+            segmentTitle: '违规测试',
+            parts: ['晚上好，现在三点半，窗外在下雨。'],
+            say: '晚上好，现在三点半，窗外在下雨。',
+          });
+        },
+      });
+      assert.strictEqual(rewriteAttempts, 1, 'Must attempt targeted rewrite at most once');
+      assert.strictEqual(badLiner.evergreenValid, false);
+      assert.strictEqual(badLiner.savedToAssets, false);
+      assert.strictEqual(
+        voiceAssets.getTrackEntry(6201, voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {})),
+        null,
+        'Unfixable dynamic liner must NEVER enter permanent voice assets'
+      );
+
+      // 4. VA-03: Text-only version -> TTS enabled hydrates audio with ZERO LLM calls
+      let hydLlmCalls = 0;
+      const textOnlyLiner = await radioEngine.getOrCreateTrackLiner({
+        track: { id: 6301, name: 'Analog Dust', artist: 'Tape Loop' },
+        host: hosts.HOSTS.linwan,
+        settings: { pinnedHost: 'linwan', ttsEnabled: false },
+        callModel: async () => {
+          hydLlmCalls += 1;
+          return JSON.stringify({
+            segmentTitle: '磁带颗粒',
+            parts: ['《Analog Dust》里的磁带底噪与鼓组非常贴耳。'],
+            say: '《Analog Dust》里的磁带底噪与鼓组非常贴耳。',
+          });
+        },
+      });
+      assert.strictEqual(hydLlmCalls, 1);
+      assert.strictEqual(textOnlyLiner.hasAudio, false);
+
+      tts.synthesizeParts = async (partsOrText, hostId, opts = {}) => {
+        const list = Array.isArray(partsOrText) ? partsOrText : [partsOrText];
+        return list.map((text, idx) => {
+          const w = writeFakeMp3(opts.targetDir, opts.fileNamePrefix || 'hyd', idx);
+          return {
+            text,
+            ttsUrl: `${opts.urlPrefix}/${w.fileName}`,
+            file: w.fileName,
+            bytes: w.bytes,
+            voice: hosts.getHost(hostId).label,
+            hostId,
+            hostName: hosts.getHost(hostId).name,
+          };
+        });
+      };
+      const hydrated = await radioEngine.getOrCreateTrackLiner({
+        track: { id: 6301, name: 'Analog Dust', artist: 'Tape Loop' },
+        host: hosts.HOSTS.linwan,
+        settings: { pinnedHost: 'linwan', ttsEnabled: true },
+        callModel: async () => {
+          hydLlmCalls += 1;
+          throw new Error('Must not call LLM during audio hydration');
+        },
+      });
+      assert.strictEqual(hydLlmCalls, 1, 'Audio hydration of text-only track liner must use 0 LLM calls');
+      assert.strictEqual(hydrated.hasAudio, true);
+      assert.strictEqual(hydrated.hydrated, true);
+      assert.ok(hydrated.parts[0].ttsUrl.startsWith('/api/tts/assets/tracks/'));
+
+      // 5. Partial TTS failure cleans up written files and refuses permanent index entry
+      const partialTrackDir = voiceAssets.getBucketDir('tracks');
+      tts.synthesizeParts = async (partsOrText, hostId, opts = {}) => {
+        const list = Array.isArray(partsOrText) ? partsOrText : [partsOrText];
+        const w0 = writeFakeMp3(opts.targetDir, opts.fileNamePrefix || 'partfail', 0);
+        return [
+          {
+            text: list[0],
+            ttsUrl: `${opts.urlPrefix}/${w0.fileName}`,
+            file: w0.fileName,
+            bytes: w0.bytes,
+            voice: hosts.getHost(hostId).label,
+          },
+          {
+            text: list[1] || '第二句。',
+            ttsUrl: '',
+            file: '',
+            bytes: 0,
+            voice: hosts.getHost(hostId).label,
+          },
+        ];
+      };
+      const partialRes = await radioEngine.getOrCreateTrackLiner({
+        track: { id: 6302, name: 'Half Synth', artist: 'Split Signal' },
+        host: hosts.HOSTS.linwan,
+        settings: { pinnedHost: 'linwan', ttsEnabled: true },
+        callModel: async () =>
+          JSON.stringify({
+            segmentTitle: '分段测试',
+            parts: ['第一段编曲扎实。', '第二段人声克制。'],
+            say: '第一段编曲扎实。第二段人声克制。',
+          }),
+      });
+      assert.strictEqual(partialRes.savedToAssets, false);
+      assert.strictEqual(
+        voiceAssets.getTrackEntry(6302, voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {})),
+        null,
+        'Partial TTS failure must not enter permanent index'
+      );
+      const leakedPartial = fs.readdirSync(partialTrackDir).filter((f) => f.includes('6302'));
+      assert.strictEqual(leakedPartial.length, 0, 'Partial TTS failure must unlink already-written MP3');
+
+      // 6. getOrCreateStinger persists on ttsEnabled:true, reuses on cache hit, and Zero-Idle returns null
+      tts.synthesize = async (_text, hostId, opts = {}) => {
+        const w = writeFakeMp3(opts.targetDir, opts.fileNamePrefix || 'st');
+        return {
+          url: `${opts.urlPrefix}/${w.fileName}`,
+          file: w.fileName,
+          bytes: w.bytes,
+          voice: hosts.getHost(hostId).label,
+        };
+      };
+      let stingerLlmCount = 0;
+      const st1 = await radioEngine.getOrCreateStinger({
+        contextKind: 'opening',
+        host: hosts.HOSTS.linwan,
+        weather: { city: '上海', skyconLabel: '晴', fxKind: 'clear_night', temperature: 20 },
+        settings: { city: '上海', radioName: 'ChrisFM', ttsEnabled: true },
+        callModel: async () => {
+          stingerLlmCount += 1;
+          return JSON.stringify({ segmentTitle: '晴夜开播', text: '这里是 ChrisFM，我是林晚，上海夜色很静。' });
+        },
+      });
+      assert.strictEqual(stingerLlmCount, 1);
+      assert.strictEqual(st1.cached, false);
+      assert.ok(st1.ttsUrl.startsWith('/api/tts/assets/stingers/'));
+
+      const st2 = await radioEngine.getOrCreateStinger({
+        contextKind: 'opening',
+        host: hosts.HOSTS.linwan,
+        weather: { city: '上海', skyconLabel: '晴', fxKind: 'clear_night', temperature: 20 },
+        settings: { city: '上海', radioName: 'ChrisFM', ttsEnabled: true },
+        callModel: async () => {
+          stingerLlmCount += 1;
+          throw new Error('Stinger hit should not call LLM');
+        },
+      });
+      assert.strictEqual(stingerLlmCount, 1);
+      assert.strictEqual(st2.cached, true);
+      assert.strictEqual(st2.ttsUrl, st1.ttsUrl);
+
+      // 6b. runHourlyCheck reuses hourly stinger pool (segmentType: 'station_id', shouldShift: false) & getActiveBridgeAudioUrls collects active asset URLs
+      const origGenStingerHourly = brain.generateTimeWeatherStinger;
+      const origGenHourly = brain.generateHourlyCheck;
+      let hourlyStingerCalls = 0;
+      let legacyHourlyCalls = 0;
+      brain.generateTimeWeatherStinger = async ({ host, contextKind }) => {
+        hourlyStingerCalls += 1;
+        return {
+          text: '现在是整点，这里是 ChrisFM，频率稳稳亮着。',
+          segmentTitle: '整点频率',
+          contextKind,
+          hostId: host.id,
+          hostName: host.name,
+        };
+      };
+      brain.generateHourlyCheck = async () => {
+        legacyHourlyCalls += 1;
+        throw new Error('runHourlyCheck should use hourly stinger instead of legacy generateHourlyCheck');
+      };
+      try {
+        const hr1 = await radioEngine.runHourlyCheck({ force: true });
+        assert.ok(hr1, 'runHourlyCheck({ force: true }) must produce a station_id payload');
+        assert.strictEqual(hr1.segmentType, 'station_id');
+        assert.strictEqual(hr1.shouldShift, false);
+        assert.ok(hr1.segmentTitle);
+        assert.strictEqual(hourlyStingerCalls, 1);
+        assert.strictEqual(legacyHourlyCalls, 0);
+      } finally {
+        brain.generateTimeWeatherStinger = origGenStingerHourly;
+        brain.generateHourlyCheck = origGenHourly;
+      }
+
+      // 6c. getActiveBridgeAudioUrls collects bridgeCache asset URLs & invalidateForBlocklist purges blocked track assets
+      radioEngine.storeBridge('6301->6302', {
+        key: '6301->6302',
+        parts: [{ text: 'cached', ttsUrl: hydrated.parts[0].ttsUrl, file: hydrated.parts[0].file }],
+      });
+      const activeUrls = radioEngine.getActiveBridgeAudioUrls();
+      assert.ok(
+        activeUrls.includes(hydrated.parts[0].ttsUrl),
+        'getActiveBridgeAudioUrls must report active bridgeCache asset URLs'
+      );
+
+      const memoryMod = require('../server/memory');
+      memoryMod.addBlockedTrack('6301', state);
+      try {
+        radioEngine.invalidateForBlocklist();
+        assert.strictEqual(
+          voiceAssets.getTrackEntry(6301, voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {})),
+          null,
+          'invalidateForBlocklist must remove blocked track voice assets'
+        );
+      } finally {
+        memoryMod.removeBlockedTrack('6301', state);
+      }
+
+      // Zero-Idle guard in public mode with 0 SSE clients skips LLM & TTS
+      process.env.CHRISFM_PUBLIC_MODE = '1';
+      let idleCalls = 0;
+      const idleStinger = await radioEngine.getOrCreateStinger({
+        contextKind: 'hourly',
+        host: hosts.HOSTS.hean,
+        settings: { city: '北京', radioName: 'ChrisFM', ttsEnabled: true },
+        callModel: async () => {
+          idleCalls += 1;
+          return JSON.stringify({ text: '不应该被调用。' });
+        },
+      });
+      const idleLiner = await radioEngine.getOrCreateTrackLiner({
+        track: { id: 6999, name: 'Idle Track', artist: 'Silent Band' },
+        host: hosts.HOSTS.hean,
+        settings: { pinnedHost: 'hean', ttsEnabled: true },
+        callModel: async () => {
+          idleCalls += 1;
+          return JSON.stringify({ parts: ['不应该被调用。'], say: '不应该被调用。' });
+        },
+      });
+      assert.strictEqual(idleStinger, null);
+      assert.strictEqual(idleLiner, null);
+      assert.strictEqual(idleCalls, 0, 'Public idle mode must invoke 0 LLM calls');
+    } finally {
+      tts.synthesize = origSynth;
+      tts.synthesizeParts = origSynthParts;
+      state.getTrackTags = origGetTags;
+      voiceAssets.resetForTests();
+      radioEngine.resetShortTermState();
+      radioEngine.resetPacingState();
+      radioEngine.resetModularPacingForTests();
+      radioEngine.clearBridges();
+      if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;
+      else process.env.CHRISFM_DATA_DIR = prevDataEnv;
+      if (prevPubEnv === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+      else process.env.CHRISFM_PUBLIC_MODE = prevPubEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 

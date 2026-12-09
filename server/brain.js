@@ -483,6 +483,7 @@ function normalizeParts(rawParts, fallbackSay, segmentType = 'bridge', isEn = fa
   const maxByType = {
     cold_open: 4,
     bridge: 2,
+    track_story: 2,
     quick_touch: 2,
     station_id: 2,
   };
@@ -2831,6 +2832,433 @@ ${lengthRule}
   };
 }
 
+// =========================================================================
+// Lightweight Modular Voice-Asset Generators (No full dj-persona.md injection)
+// =========================================================================
+
+const VALID_EVERGREEN_ANGLES = new Set(['arrangement', 'lore', 'quick_touch']);
+const VALID_STINGER_CONTEXT_KINDS = new Set(['opening', 'transition', 'feature_open', 'hourly']);
+
+function formatTrackTagCompact(trackTag) {
+  if (!trackTag || typeof trackTag !== 'object') return '';
+  const bits = [];
+  if (trackTag.genre) bits.push(`流派:${trackTag.genre}`);
+  if (Array.isArray(trackTag.genres) && trackTag.genres.length) {
+    bits.push(`流派:${trackTag.genres.slice(0, 3).join('/')}`);
+  }
+  if (trackTag.mood) bits.push(`氛围:${trackTag.mood}`);
+  if (Array.isArray(trackTag.moods) && trackTag.moods.length) {
+    bits.push(`氛围:${trackTag.moods.slice(0, 3).join('/')}`);
+  }
+  if (Array.isArray(trackTag.tags) && trackTag.tags.length) {
+    bits.push(`标签:${trackTag.tags.slice(0, 4).join('/')}`);
+  }
+  const energy = Number(trackTag.energy);
+  if (Number.isFinite(energy)) {
+    bits.push(`能量:${energy.toFixed(2)}`);
+  }
+  return bits.join(' · ');
+}
+
+function ensureTerminalPunctuation(text, isEn = false) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  if (isEn) {
+    if (/[.!?]["”’)\]]*$/.test(s)) return s;
+    return `${s.replace(/[,;:—–\-]+$/g, '').trim()}.`;
+  }
+  if (/[。！？]["”’」』）)]*$/.test(s)) return s;
+  return `${s.replace(/[，,、；;：:——\-]+$/g, '').trim()}。`;
+}
+
+function buildFallbackEvergreenLiner(track, angle, isEn = false) {
+  const name = String(track?.name || '').trim();
+  const artist = String(track?.artist || '').trim();
+  if (isEn) {
+    if (angle === 'quick_touch') {
+      return name
+        ? `Up next, ${name}${artist ? ` by ${artist}` : ''} — let its texture settle into the room.`
+        : 'Let this next record settle quietly into the room.';
+    }
+    return name
+      ? `Here is ${name}${artist ? ` from ${artist}` : ''}. Listen closely to the way the rhythm section and vocal phrasing leave space to breathe.`
+      : 'Here is a finely textured cut — listen closely to the balance between the instruments and the room tone.';
+  }
+  if (angle === 'quick_touch') {
+    return name
+      ? `接下来听${artist ? `${artist} 的` : ''}《${name}》，把注意力留给它的旋律线条。`
+      : '把耳朵留给这首歌的旋律与空间感。';
+  }
+  return name
+    ? `接下来听${artist ? `${artist} 的` : ''}《${name}》，留意一下这首歌里器乐层次与人声质感的细腻配合。`
+    : '接下来这首歌的配器层次很耐听，慢慢把细节铺开。';
+}
+
+function buildFallbackStinger({ host, time, weather, contextKind, settings = {}, isEn = false }) {
+  const radioName = String(settings?.radioName || 'ChrisFM').trim() || 'ChrisFM';
+  const hostName = host?.name || radioName;
+  const city = String(weather?.city || settings?.city || '').trim();
+  const skyLabel = String(weather?.skyconLabel || '').trim();
+
+  if (isEn) {
+    if (contextKind === 'hourly') {
+      return `It is ${time?.timeStr || 'the top of the hour'} on ${radioName}${city ? ` in ${city}` : ''}, keeping the frequency steady.`;
+    }
+    if (contextKind === 'feature_open') {
+      return `Welcome to a special session on ${radioName}, ${hostName} with you${city ? ` from ${city}` : ''}.`;
+    }
+    if (contextKind === 'transition') {
+      return skyLabel && city
+        ? `${city} sits under ${skyLabel.toLowerCase()} skies as the dial keeps rolling.`
+        : `Keeping the ${time?.slotEn?.toLowerCase() || 'late'} shift steady here on ${radioName}.`;
+    }
+    return `You are tuned to ${radioName}, ${hostName} on the mic for the ${time?.slotEn?.toLowerCase() || 'evening'} shift.`;
+  }
+
+  if (contextKind === 'hourly') {
+    return `现在是 ${time?.timeStr || '整点'}，这里是 ${radioName}，频率依然稳稳亮着。`;
+  }
+  if (contextKind === 'feature_open') {
+    return `这里是 ${radioName}，我是${hostName}，这一段留给一场完整的音乐特辑。`;
+  }
+  if (contextKind === 'transition') {
+    return skyLabel && city
+      ? `${city}此刻是${skyLabel}，继续留在 ${radioName} 的频率里。`
+      : `${time?.slot || '此刻'}的频段刚好松弛，继续听歌。`;
+  }
+  return `这里是 ${radioName}，我是${hostName}，欢迎接入此刻的电台频率。`;
+}
+
+async function generateEvergreenTrackLiner({
+  track,
+  angle = 'arrangement',
+  host,
+  artistBioSummary = '',
+  trackTag = null,
+  settings = {},
+  priority = 'background',
+  callModel = callAgy,
+} = {}) {
+  const activeHost = resolveActiveHost({ host, settings });
+  const isEn = activeHost.language === 'en';
+  const safeAngle = VALID_EVERGREEN_ANGLES.has(angle) ? angle : 'arrangement';
+  const segmentType = safeAngle === 'quick_touch' ? 'quick_touch' : 'track_story';
+  const maxParts = safeAngle === 'quick_touch' ? 1 : 2;
+  const radioName = String(settings?.radioName || 'ChrisFM').trim() || 'ChrisFM';
+
+  const trackName = String(track?.name || '未知曲目').trim();
+  const trackArtist = String(track?.artist || '').trim();
+  const trackAlbum = String(track?.album || '').trim();
+  const pubYear =
+    track?.publishTime && Number(track.publishTime) > 0
+      ? new Date(Number(track.publishTime)).getFullYear()
+      : null;
+  const validYear = pubYear && pubYear >= 1920 && pubYear <= 2035 ? String(pubYear) : '';
+  const tagLine = formatTrackTagCompact(trackTag);
+  const bioSnippet = String(artistBioSummary || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+
+  const angleSpecZh = {
+    arrangement:
+      '【视角：编曲与声音质感 (arrangement)】聚焦器乐音色、鼓点节奏、和声空间、人声质感或制作细节；长度严格 40~75 个中文字符（1~2 句）。',
+    lore:
+      '【视角：背景与创作花絮 (lore)】聚焦乐队/专辑坐标、唱片气质或下方提供的真实资料花絮（严禁编造年份或虚假八卦）；长度严格 50~85 个中文字符（1~2 句）。',
+    quick_touch:
+      '【视角：一句话轻触 (quick_touch)】极简点睛，仅用 1 句轻巧口播引出这首歌的氛围与名字；长度严格 20~42 个中文字符（严格 1 句）。',
+  };
+
+  const angleSpecEn = {
+    arrangement:
+      '[Angle: arrangement] Focus on instrumentation, drum pocket, reverb space, harmonic texture, or vocal delivery; strictly 28-55 English words (1-2 sentences).',
+    lore:
+      '[Angle: lore] Focus on band/album lineage or factual studio background strictly from provided notes (never invent years or rumors); strictly 34-65 English words (1-2 sentences).',
+    quick_touch:
+      '[Angle: quick_touch] One effortless, understated sentence introducing the track vibe; strictly 14-28 English words (strictly 1 sentence).',
+  };
+
+  const trackLines = [
+    `曲目：${trackName}${trackArtist ? ` - ${trackArtist}` : ''}`,
+    trackAlbum ? `专辑：${trackAlbum}` : '',
+    validYear ? `发行年份：${validYear}` : '',
+    track?.isDiscovery ? '属性：曲库外新发现（可自然一笔带过，严禁说「为您推荐」）' : '',
+    tagLine ? `声音特征：${tagLine}` : '',
+    bioSnippet ? `艺人参考档案（仅作事实依据，勿照搬）：${bioSnippet}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const prompt = isEn
+    ? `You are ${activeHost.name} on ${radioName} (${activeHost.desc}). Write a reusable, evergreen spoken track intro in natural close-mic English.
+${angleSpecEn[safeAngle]}
+
+Track Info:
+${trackLines}
+
+Hard Rules (MUST obey):
+1. NEVER mention live clock times, dates, greetings, weekdays, or relative time words (no morning/afternoon/evening/night greetings, tonight, today, yesterday, tomorrow, right now, Monday-Sunday, am/pm/o'clock).
+2. NEVER mention live outdoor weather, rain outside, window sky, temperature, humidity, or sunset countdowns.
+3. NEVER reference a previous track (no "that last track", "just finished", "coming off that last one"). The intro MUST stand cleanly on its own as an independent opening line.
+4. No Markdown, numbering, emojis, or robotic clichés ("recommended for you", "fades gently into").
+
+Return strict JSON only:
+{
+  "segmentTitle": "2-4 word title",
+  "segmentType": "${segmentType}",
+  "parts": ${maxParts === 1 ? '["Single complete sentence."]' : '["Sentence 1.", "Optional sentence 2."]'},
+  "say": "Full spoken intro matching parts"
+}`
+    : `你是 ${radioName} 主播「${activeHost.name}」（${activeHost.desc}），请用自然克制、贴耳的中文电台口吻写一段可长期复用的单曲介绍（外文歌名与艺人保留原名）。
+${angleSpecZh[safeAngle]}
+
+曲目信息：
+${trackLines}
+
+硬性纪律（必须严格遵守）：
+1. 严禁出现任何实时时间、问候、星期或钟点词（禁止早安、晚上好、晚安、今晚、今天、此刻、这会儿、周一至周日、周末、几点整/半等）。
+2. 严禁出现任何窗外实时天气、气温、雨雪、阴晴或日落词（禁止窗外、下雨、阴天、多云、降温、微凉、晚霞等实时气象描述）。
+3. 严禁回溯上一首歌（禁止上一首、刚才那首、刚听完、顺着上一首等），必须可以完全独立开头。
+4. 严禁 Markdown、编号、Emoji、鸡汤或 AI 套话（禁止「为您推荐」「慢慢退/滑进/接住」）。
+
+只输出严格合法的 JSON，不要输出任何额外文字：
+{
+  "segmentTitle": "2-5词短标题",
+  "segmentType": "${segmentType}",
+  "parts": ${maxParts === 1 ? '["单句完整单曲轻触。"]' : '["第一句自然引入与声音细节。", "可选第二句延展。"]'},
+  "say": "完整口播词"
+}`;
+
+  const raw = await callModel(prompt, { effort: 'low', priority });
+  const parsed = extractJson(raw);
+  const rawSay = cleanSpokenText(parsed.say || parsed.text || '');
+  let parts = [];
+  if (Array.isArray(parsed.parts) && parsed.parts.length) {
+    parts = parsed.parts.map((p) => cleanSpokenText(p)).filter(Boolean);
+  }
+  if (!parts.length && rawSay) {
+    parts = splitSpeechParts(rawSay, { maxParts });
+  }
+  if (parts.length > maxParts) {
+    parts = splitSpeechParts(joinSpeechParts(parts, isEn), { maxParts });
+  }
+  if (safeAngle === 'quick_touch' && parts.length > 1) {
+    parts = [joinSpeechParts(parts, isEn)];
+  }
+  if (!parts.length) {
+    const fallback = buildFallbackEvergreenLiner(track, safeAngle, isEn);
+    parts = [fallback];
+  }
+
+  const say = joinSpeechParts(parts, isEn) || rawSay;
+  const segmentTitle =
+    cleanSpokenText(parsed.segmentTitle || parsed.title || '') ||
+    (trackName ? trackName.slice(0, 18) : isEn ? 'Track Note' : '单曲札记');
+
+  return {
+    segmentTitle,
+    segmentType,
+    angle: safeAngle,
+    parts,
+    say,
+    hostId: activeHost.id,
+    hostName: activeHost.name,
+  };
+}
+
+async function generateTimeWeatherStinger({
+  host,
+  time = null,
+  weather = null,
+  contextKind = 'opening',
+  settings = {},
+  existingVariants = [],
+  priority = 'background',
+  callModel = callAgy,
+} = {}) {
+  const activeHost = resolveActiveHost({ host, settings });
+  const isEn = activeHost.language === 'en';
+  const safeKind = VALID_STINGER_CONTEXT_KINDS.has(contextKind) ? contextKind : 'opening';
+  const timeCtx = time && typeof time === 'object' ? time : getTimeContext();
+  const radioName = String(settings?.radioName || 'ChrisFM').trim() || 'ChrisFM';
+  const userCallName = String(settings?.userCallName || '').trim();
+  const city = String(weather?.city || settings?.city || '').trim();
+
+  const weatherSummary = weather
+    ? weather.radioBrief ||
+      [
+        city ? `城市：${city}` : '',
+        weather.skyconLabel || weather.skycon ? `天气：${weather.skyconLabel || weather.skycon}` : '',
+        weather.temperature !== undefined && weather.temperature !== null ? `${weather.temperature}°C` : '',
+        weather.hourlyRainHint ? `降水提示：${weather.hourlyRainHint}` : '',
+      ]
+        .filter(Boolean)
+        .join('，')
+    : city
+      ? `城市：${city}（暂无实时天气数据，严禁编造天气）`
+      : '暂无实时天气数据，严禁编造天气';
+
+  const existingList = Array.isArray(existingVariants)
+    ? existingVariants.map((v) => cleanSpokenText(v)).filter(Boolean).slice(0, 4)
+    : [];
+
+  const kindGuideZh = {
+    opening: `场景：电台开播首句引子（可自然带出 ${radioName} 或主播名「${activeHost.name}」与当下时段/天色），后面会紧接一首单曲介绍。`,
+    transition: '场景：曲间轻巧的时间/天气引子（不提任何歌名，轻点当下天色或时段氛围，后面会紧接下一首单曲介绍）。',
+    feature_open: `场景：乐队/专辑特辑开场前的 1 句实时时段/天气引子（不提任何具体乐队名或歌名，后面会紧接特辑首章正文）。`,
+    hourly: `场景：整点报时引子（自然报出此刻时间 ${timeCtx.timeStr} 与时段/天色或细微天气感，不换歌）。`,
+  };
+
+  const kindGuideEn = {
+    opening: `Context: Opening line for ${radioName} (you may casually mention ${radioName} or ${activeHost.name} plus the current mood/time); a standalone song intro follows right after.`,
+    transition:
+      'Context: Brief between-track time/weather atmospheric cue (never mention any song/artist name); a standalone song intro follows right after.',
+    feature_open:
+      'Context: Brief live time/weather opener right before an artist/album special begins (never mention any specific artist/album/song name).',
+    hourly: `Context: Top-of-the-hour station ID noting ${timeCtx.timeStr} (${timeCtx.slotEn}) and subtle sky/weather mood without introducing a new song.`,
+  };
+
+  const prompt = isEn
+    ? `You are ${activeHost.name} on ${radioName} (${activeHost.desc}). Write a crisp, natural 1-sentence time/weather stinger in close-mic English.
+${kindGuideEn[safeKind]}
+Current Clock: ${timeCtx.dayOfWeekEn} ${timeCtx.timeStr} · ${timeCtx.slotEn}
+Weather Context: ${weatherSummary}${userCallName ? `\nListener Name (optional): ${userCallName}` : ''}${
+        existingList.length
+          ? `\nAlready used variants (MUST use fresh wording & imagery, never repeat):\n${existingList.map((v) => `- ${v}`).join('\n')}`
+          : ''
+      }
+
+Hard Rules:
+1. Strictly 1 complete sentence, 12-24 English words, ending cleanly with a period (never leave an incomplete half-sentence or trailing colon).
+2. Never mention any specific song, album, or artist name.
+3. No Markdown, emojis, or weather-forecaster number dumping.
+
+Return strict JSON only:
+{
+  "segmentTitle": "2-4 word title",
+  "text": "Exactly one complete sentence ending with a period."
+}`
+    : `你是 ${radioName} 主播「${activeHost.name}」（${activeHost.desc}），请用自然克制、贴耳的中文电台口吻写一句简短的时间/天气引子。
+${kindGuideZh[safeKind]}
+当前现场时间：${timeCtx.dayOfWeek} ${timeCtx.timeStr} · ${timeCtx.slot}
+天气信息：${weatherSummary}${userCallName ? `\n听众称呼（可选，不必强求）：${userCallName}` : ''}${
+        existingList.length
+          ? `\n已有引子变体（必须换全新句式与意象，绝不雷同）：\n${existingList.map((v) => `- ${v}`).join('\n')}`
+          : ''
+      }
+
+硬性纪律：
+1. 严格 1 句话，长度 15~32 个中文字符，必须以完整句号「。」收束，绝不留未尽半句或冒号。
+2. 严禁提及任何具体歌名、专辑名或歌手名。
+3. 严禁 Markdown、Emoji、编号或气象播报员式报数字。
+
+只输出严格合法的 JSON，不要输出任何额外文字：
+{
+  "segmentTitle": "2-5词短标题",
+  "text": "严格一句以句号结尾的简短引子。"
+}`;
+
+  const raw = await callModel(prompt, { effort: 'low', priority });
+  const parsed = extractJson(raw);
+  const rawText = cleanSpokenText(
+    parsed.text || parsed.say || (Array.isArray(parsed.parts) ? parsed.parts[0] : '') || ''
+  );
+  const finalText = ensureTerminalPunctuation(
+    rawText || buildFallbackStinger({ host: activeHost, time: timeCtx, weather, contextKind: safeKind, settings, isEn }),
+    isEn
+  );
+  const fallbackTitleKind =
+    safeKind === 'hourly' ? 'station_id' : safeKind === 'opening' ? 'cold_open' : 'quick_touch';
+  const segmentTitle =
+    cleanSpokenText(parsed.segmentTitle || parsed.title || '') ||
+    defaultSegmentTitle(timeCtx, isEn, fallbackTitleKind);
+
+  return {
+    text: finalText,
+    segmentTitle,
+    contextKind: safeKind,
+    hostId: activeHost.id,
+    hostName: activeHost.name,
+  };
+}
+
+async function rewriteEvergreenLiner({
+  draftText,
+  violations = [],
+  track = null,
+  host,
+  forbidPrevTrack = true,
+  priority = 'background',
+  callModel = callAgy,
+} = {}) {
+  const activeHost = resolveActiveHost({ host });
+  const isEn = activeHost.language === 'en';
+  const draftStr = Array.isArray(draftText)
+    ? joinSpeechParts(
+        draftText.map((item) => cleanSpokenText(typeof item === 'string' ? item : item?.text || '')).filter(Boolean),
+        isEn
+      )
+    : cleanSpokenText(draftText || '');
+
+  const violationList = (Array.isArray(violations) ? violations : [])
+    .map((v) => (typeof v === 'string' ? v : `${v?.type || 'dynamic'}: ${v?.match || ''}`))
+    .filter(Boolean)
+    .join(isEn ? ', ' : '、');
+
+  const trackLine = track?.name
+    ? `${track.name}${track.artist ? ` - ${track.artist}` : ''}${track.album ? ` (${track.album})` : ''}`
+    : '';
+
+  const prompt = isEn
+    ? `You are ${activeHost.name}. Clean up the following radio liner so it becomes 100% evergreen and reusable at any time of day or weather.
+${trackLine ? `Track: ${trackLine}\n` : ''}Original Draft: ${draftStr}
+Forbidden dynamic phrases detected: ${violationList || 'time/weather/previous-track reference'}
+
+Rules:
+- Keep the musical observation, song/artist/album names, and similar concise length.
+- Completely remove all live clock/date/greeting/weekday words and outdoor weather words${
+        forbidPrevTrack ? ', and remove any reference to a previous song' : ''
+      }.
+- Return strict JSON only:
+{
+  "parts": ["Cleaned sentence 1.", "Optional sentence 2."],
+  "say": "Cleaned full text."
+}`
+    : `你是电台主播「${activeHost.name}」。请对下面这段单曲介绍做一次定向清洗重写，使其可脱离具体时间与天气长期复用。
+${trackLine ? `曲目：${trackLine}\n` : ''}原稿：${draftStr}
+检测到的违规动态词：${violationList || '实时时间/天气/前曲衔接词'}
+
+要求：
+- 保留原稿的音乐观察、歌名/歌手/专辑名及相近字数。
+- 彻底删除所有实时时间、问候、星期、钟点、窗外天气描述${
+        forbidPrevTrack ? '以及任何回溯上一首歌的衔接词' : ''
+      }，使文案能独立自然开头。
+- 只输出严格合法的 JSON，不要输出任何额外文字：
+{
+  "parts": ["清洗后的第一句。", "可选第二句。"],
+  "say": "清洗后的完整口播词。"
+}`;
+
+  const raw = await callModel(prompt, { effort: 'low', priority });
+  const parsed = extractJson(raw);
+  const rawSay = cleanSpokenText(parsed.say || parsed.text || '');
+  let parts = [];
+  if (Array.isArray(parsed.parts) && parsed.parts.length) {
+    parts = parsed.parts.map((p) => cleanSpokenText(p)).filter(Boolean);
+  }
+  if (!parts.length && rawSay) {
+    parts = splitSpeechParts(rawSay, { maxParts: 2 });
+  }
+  if (parts.length > 2) {
+    parts = splitSpeechParts(joinSpeechParts(parts, isEn), { maxParts: 2 });
+  }
+  const say = joinSpeechParts(parts, isEn) || rawSay;
+
+  return {
+    parts,
+    say,
+    hostId: activeHost.id,
+    hostName: activeHost.name,
+  };
+}
+
 module.exports = {
   MAX_ARGV_PROMPT_CHARS,
   MAX_AGY_OUTPUT_BYTES,
@@ -2878,4 +3306,7 @@ module.exports = {
   retuneByMood,
   generateRefill,
   generateHourlyCheck,
+  generateEvergreenTrackLiner,
+  generateTimeWeatherStinger,
+  rewriteEvergreenLiner,
 };
