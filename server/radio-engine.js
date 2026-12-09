@@ -771,7 +771,6 @@ async function fetchWeatherSafe(settings = null, { forceRefresh = false, timeout
         }
         reject(new Error('weather timeout'));
       }, timeoutMs);
-      if (typeof timer.unref === 'function') timer.unref();
     });
     const result = await Promise.race([fetchPromise, timeoutPromise]);
     if (result) {

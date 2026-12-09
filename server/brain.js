@@ -206,10 +206,14 @@ function runSingleAgyAttempt(safePrompt, { effort = 'low', timeoutMs = 90000, sp
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let settled = false;
+    let timer = null;
     let escalationTimer = null;
 
     const cleanupTimers = () => {
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (escalationTimer) {
         clearTimeout(escalationTimer);
         escalationTimer = null;
@@ -220,6 +224,10 @@ function runSingleAgyAttempt(safePrompt, { effort = 'low', timeoutMs = 90000, sp
     const failOnce = (err) => {
       if (settled) return;
       settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       reject(err);
     };
 
@@ -228,15 +236,16 @@ function runSingleAgyAttempt(safePrompt, { effort = 'low', timeoutMs = 90000, sp
       escalationTimer = setTimeout(() => {
         escalationTimer = null;
         forceKillChildProcess(child);
+        activeAgyChildren.delete(child);
       }, killEscalationMs);
       if (typeof escalationTimer.unref === 'function') escalationTimer.unref();
     };
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
+      timer = null;
       killWithEscalation();
       failOnce(new Error('Antigravity (agy) 响应超时'));
     }, timeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
 
     child.stdout?.on('data', (chunk) => {
       if (settled) return;
@@ -329,10 +338,7 @@ async function callAgy(
     }
 
     if (attempt + 1 < maxAttempts && !agyShuttingDown && retryDelayMs > 0) {
-      await new Promise((r) => {
-        const t = setTimeout(r, retryDelayMs);
-        if (typeof t.unref === 'function') t.unref();
-      });
+      await new Promise((r) => setTimeout(r, retryDelayMs));
     }
   }
   throw lastErr || new Error('调用 agy CLI 失败');

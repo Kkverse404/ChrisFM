@@ -1096,7 +1096,7 @@ async function runTests() {
       assert.ok(peak <= 2, `callAgy concurrency must not exceed 2, saw ${peak}`);
       assert.strictEqual(order[2], 'interactive1', 'Interactive callAgy request must preempt queued background task');
 
-      // 2MB output cap rejects immediately
+      // 2MB output cap rejects immediately and clears main timeout handle
       let capFailed = false;
       try {
         await brain.callAgy('big', {
@@ -1113,6 +1113,20 @@ async function runTests() {
         capFailed = /2MB/.test(err.message);
       }
       assert.strictEqual(capFailed, true, 'callAgy must abort when output exceeds byte limit');
+
+      // Timeout timer stays ref'd while awaited so Node does not silently exit before rejection
+      let timeoutFailed = false;
+      try {
+        await brain.callAgy('slow', {
+          retries: 0,
+          timeoutMs: 30,
+          killEscalationMs: 10,
+          spawnFn: makeFakeSpawn(() => {}),
+        });
+      } catch (err) {
+        timeoutFailed = /超时/.test(err.message);
+      }
+      assert.strictEqual(timeoutFailed, true, 'callAgy timeout must reject cleanly without silent exit');
     } finally {
       brain.setAgyMaxConcurrency(prevMax);
     }

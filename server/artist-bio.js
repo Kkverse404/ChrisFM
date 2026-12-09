@@ -163,7 +163,6 @@ async function fetchJsonWithTimeout(url, fetchFn, timeoutMs) {
       if (controller) controller.abort();
       reject(new Error('wiki_timeout'));
     }, timeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
   });
 
   try {
