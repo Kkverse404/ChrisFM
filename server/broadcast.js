@@ -488,6 +488,7 @@ class LiveBroadcastController {
     this.trackStartedAtMs = now - this.pausedOffsetSec * 1000;
     this._ensureTickLoop();
     this._broadcastState();
+    this._prepareNextStationBridge().catch(() => {});
   }
 
   async _fetchStationTracks(count = 6) {
@@ -715,7 +716,7 @@ class LiveBroadcastController {
 
   async _prepareOpeningBroadcast(firstTrack, prewarmed = null) {
     if (!this.autoStationDj || !firstTrack || this._openingInFlight) return;
-    if (this.listeners.size === 0 || this.activeBroadcast) return;
+    if (this.listeners.size === 0 || this.status !== 'playing' || this.activeBroadcast) return;
     const re = this.deps.radioEngine;
     const st = this.deps.state;
     const hostMod = this.deps.hosts;
@@ -763,11 +764,13 @@ class LiveBroadcastController {
           parts = rawList.map((p) => String(p || '').trim()).filter(Boolean);
           sayText = String(ai.say || parts.join(' ')).trim();
           segmentTitle = ai.segmentTitle || '';
+          if (this.listeners.size === 0 || this.status !== 'playing') return;
           audioUrls = await this._synthesizePartsSafe(parts, host, settings);
         }
       }
 
       if (!parts.length) return;
+      if (this.listeners.size === 0 || this.status !== 'playing') return;
       // Only air if we are still on the opening track within the first 25s and no broadcast aired yet
       if (!this.currentTrack || String(this.currentTrack.id) !== String(firstTrack.id)) return;
       if (this.activeBroadcast || this.getCurrentPositionSec() > 25) return;
@@ -797,6 +800,7 @@ class LiveBroadcastController {
 
   async _prepareNextStationBridge() {
     if (!this.autoStationDj || !this.currentTrack || !this.queue.length) return;
+    if (this.listeners.size === 0 || this.status !== 'playing') return;
     const prevTrack = this.currentTrack;
     const nextTrack = this.queue[0];
     if (!prevTrack?.id || !nextTrack?.id) return;

@@ -872,10 +872,16 @@ app.get('/api/events', (req, res) => {
   const ctx = req.clientCtx || access.resolveClientContext(req);
   const clientId = String(req.query.clientId || '').trim() || `sse_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const nickname = access.sanitizeListenerName(req.query.name || '');
-  const cleanupSse = radioEngine.addSseClient(res);
+  const isPub = access.isPublicModeEnabled();
+  const connToken = isPub ? `conn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` : '';
+  const onDisconnect = isPub
+    ? () => {
+        broadcast.defaultBroadcast.unregisterListener(clientId, connToken);
+      }
+    : null;
+  const cleanupSse = radioEngine.addSseClient(res, onDisconnect ? { onClose: onDisconnect } : undefined);
 
-  if (access.isPublicModeEnabled()) {
-    const connToken = `conn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  if (isPub) {
     broadcast.defaultBroadcast.registerListener({
       clientId,
       role: ctx.role,
@@ -883,15 +889,12 @@ app.get('/api/events', (req, res) => {
       ip: ctx.clientIp,
       connToken,
     });
-    const onDisconnect = () => {
-      broadcast.defaultBroadcast.unregisterListener(clientId, connToken);
-    };
+    req.on('close', onDisconnect);
     res.on('close', onDisconnect);
     res.on('error', onDisconnect);
     try {
       res.write(`event: live-state\ndata: ${JSON.stringify(broadcast.defaultBroadcast.getSnapshot())}\n\n`);
     } catch {
-      onDisconnect();
       cleanupSse();
     }
   }

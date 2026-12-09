@@ -16,6 +16,7 @@ const candidates = require('./candidates');
 const autoDrift = require('./auto-drift');
 const memory = require('./memory');
 const artistBio = require('./artist-bio');
+const access = require('./access');
 
 const PREWARM_TTL_MS = 25 * 60 * 1000;
 const WEATHER_MEM_TTL_MS = 10 * 60 * 1000;
@@ -375,7 +376,7 @@ function invalidateForBlocklist() {
 }
 
 // --- SSE Hub ---
-function addSseClient(res) {
+function addSseClient(res, { onClose } = {}) {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -385,6 +386,7 @@ function addSseClient(res) {
   const client = {
     res,
     heartbeat: null,
+    cleanup: null,
   };
 
   try {
@@ -410,9 +412,16 @@ function addSseClient(res) {
     closed = true;
     if (client.heartbeat) clearInterval(client.heartbeat);
     sseClients.delete(client);
+    if (typeof onClose === 'function') {
+      try {
+        onClose();
+      } catch {}
+    }
   }
+  client.cleanup = cleanup;
 
   res.on('close', cleanup);
+  res.on('finish', cleanup);
   res.on('error', cleanup);
   return cleanup;
 }
@@ -426,8 +435,12 @@ function emitEvent(type, payload) {
       client.res.write(serialized);
       delivered++;
     } catch {
-      if (client.heartbeat) clearInterval(client.heartbeat);
-      sseClients.delete(client);
+      if (typeof client.cleanup === 'function') {
+        client.cleanup();
+      } else {
+        if (client.heartbeat) clearInterval(client.heartbeat);
+        sseClients.delete(client);
+      }
     }
   }
   return delivered;
@@ -628,8 +641,12 @@ function isBackgroundAllowed() {
   return true;
 }
 
+function isPublicModeIdle() {
+  return access.isPublicModeEnabled() && sseClients.size === 0;
+}
+
 async function prewarmOpeningSet({ force = false } = {}) {
-  if (!force && (!isBackgroundAllowed() || isSleepStopped())) return null;
+  if (!force && (!isBackgroundAllowed() || isSleepStopped() || isPublicModeIdle())) return null;
 
   const settings = state.getSettings();
   const songs = state.getSongs();
@@ -801,11 +818,11 @@ async function prewarmOpeningSet({ force = false } = {}) {
 }
 
 function schedulePrewarm(delayMs = 8000) {
-  if (!isBackgroundAllowed() || isSleepStopped()) return;
+  if (!isBackgroundAllowed() || isSleepStopped() || isPublicModeIdle()) return;
   if (prewarmTimer) clearTimeout(prewarmTimer);
   prewarmTimer = setTimeout(() => {
     prewarmTimer = null;
-    if (isSleepStopped()) return;
+    if (isSleepStopped() || isPublicModeIdle()) return;
     prewarmOpeningSet().catch(() => {});
   }, delayMs);
   if (typeof prewarmTimer.unref === 'function') prewarmTimer.unref();
@@ -1391,7 +1408,7 @@ function startBackgroundLoops() {
             })
             .catch(() => {});
         }
-        if (state.getSongs().length > 0 && !planService.isPlanValidForToday(state.getPlan())) {
+        if (state.getSongs().length > 0 && !isPublicModeIdle() && !planService.isPlanValidForToday(state.getPlan())) {
           planService.ensureToday().catch(() => {});
         }
       } catch {
@@ -1443,6 +1460,7 @@ module.exports = {
   addSseClient,
   emitEvent,
   getClientCount,
+  isPublicModeIdle,
   getLastHostId,
   setLastHostId,
   getActiveHost,

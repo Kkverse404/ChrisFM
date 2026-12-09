@@ -749,6 +749,103 @@ async function runTests() {
     }
   });
 
+  // B12: Zero-idle LLM/TTS spend when paused_idle & dead-SSE cleanup unregisters listener
+  await test('B12: Zero-idle LLM/TTS spend when paused_idle & dead-SSE cleanup unregisters listener', async () => {
+    const EventEmitter = require('events');
+    const radioEngineMod = require('../server/radio-engine');
+    let bridgeCalls = 0;
+    const ctrl = new LiveBroadcastController({
+      idleGraceMs: 0,
+      autoStationDj: true,
+      state: {
+        getSettings: () => ({ ttsEnabled: true, autoDj: true, activeStationId: 'now', djLanguage: 'zh' }),
+        getSongs: () => [],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      radioEngine: {
+        emitEvent: () => {},
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安' }),
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => null,
+        isQuietActive: () => false,
+        isSleepStopped: () => false,
+        recordPacingOutcome: () => {},
+        generateAndStoreSingleBridge: async () => {
+          bridgeCalls += 1;
+          return null;
+        },
+      },
+      hosts: {
+        getHost: () => ({ id: 'hean', name: '何安', label: '何安 · 温柔小何' }),
+        toPublicHost: (h) => ({ id: h.id, name: h.name, label: h.label || h.name }),
+      },
+    });
+
+    ctrl.currentTrack = { id: '701', name: 'Idle Track', artist: 'A', durationSec: 200, origin: 'station' };
+    ctrl.queue = [{ id: '702', name: 'Next Track', artist: 'B', durationSec: 200, origin: 'station' }];
+    ctrl.status = 'paused_idle';
+
+    // 1) Idle -> _prepareNextStationBridge must skip without calling generateAndStoreSingleBridge
+    await ctrl._prepareNextStationBridge();
+    assert.strictEqual(bridgeCalls, 0, 'Must not generate station bridge while paused_idle with 0 listeners');
+
+    // 2) Listener joins via SSE -> auto-resumes to playing & triggers _prepareNextStationBridge on demand
+    const fakeRes = new EventEmitter();
+    fakeRes.setHeader = () => {};
+    fakeRes.flushHeaders = () => {};
+    fakeRes.write = () => {};
+    fakeRes.end = () => {};
+
+    let registered = false;
+    const cleanup = radioEngineMod.addSseClient(fakeRes, {
+      onClose: () => {
+        if (registered) ctrl.unregisterListener('u-sse', 'tok-1');
+      },
+    });
+    ctrl.registerListener({ clientId: 'u-sse', role: 'listener', nickname: '阿星', connToken: 'tok-1' });
+    registered = true;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(ctrl.status, 'playing');
+    assert.strictEqual(bridgeCalls, 1, 'Resuming from paused_idle must trigger _prepareNextStationBridge on demand');
+
+    // 3) Dead SSE socket throws on emitEvent -> onClose fires immediately and transitions back to paused_idle
+    fakeRes.write = () => {
+      throw new Error('broken pipe');
+    };
+    radioEngineMod.emitEvent('live-state', { ping: true });
+    assert.strictEqual(ctrl.getListenerCount(), 0, 'Dead SSE write failure must unregister listener immediately');
+    assert.strictEqual(ctrl.status, 'paused_idle', 'Controller must auto-pause to paused_idle when dead SSE is evicted');
+    cleanup();
+
+    // 4) Public mode with 0 SSE clients -> isPublicModeIdle() is true & prewarmOpeningSet() skips LLM/TTS
+    const prevPub = process.env.CHRISFM_PUBLIC_MODE;
+    const prevDisableBg = process.env.CHRISFM_DISABLE_BACKGROUND;
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.CHRISFM_PUBLIC_MODE = '1';
+    delete process.env.CHRISFM_DISABLE_BACKGROUND;
+    process.env.NODE_ENV = 'production';
+    try {
+      assert.strictEqual(radioEngineMod.isPublicModeIdle(), true);
+      const prewarmed = await radioEngineMod.prewarmOpeningSet();
+      assert.strictEqual(prewarmed, null, 'prewarmOpeningSet must return null in public mode when 0 SSE clients are connected');
+    } finally {
+      if (prevPub === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+      else process.env.CHRISFM_PUBLIC_MODE = prevPub;
+      if (prevDisableBg === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+      else process.env.CHRISFM_DISABLE_BACKGROUND = prevDisableBg;
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      ctrl.destroy();
+    }
+  });
+
   console.log(`\nAll ${passed} public-broadcast tests passed!`);
 }
 
