@@ -1172,9 +1172,30 @@ function handleStationCommit(station, info = {}) {
 function applyServerMessages(messages) {
   if (!Array.isArray(messages)) return;
   const prevLen = appState.messages.length;
-  appState.messages = messages.length > MAX_MESSAGES_WINDOW ? messages.slice(-MAX_MESSAGES_WINDOW) : [...messages];
-  if (!appState.historyOpen && messages.length > prevLen) {
-    appState.unreadHistoryCount += messages.length - prevLen;
+  const prevTail = prevLen > 0 ? appState.messages[prevLen - 1] : null;
+  const nextMessages =
+    messages.length > MAX_MESSAGES_WINDOW ? messages.slice(-MAX_MESSAGES_WINDOW) : [...messages];
+  appState.messages = nextMessages;
+  if (!appState.historyOpen) {
+    if (nextMessages.length > prevLen) {
+      appState.unreadHistoryCount += nextMessages.length - prevLen;
+    } else if (prevTail && nextMessages.length === MAX_MESSAGES_WINDOW && prevLen === MAX_MESSAGES_WINDOW) {
+      const prevTs = Number(prevTail.ts) || 0;
+      const prevText = String(prevTail.text || '');
+      let delta = 0;
+      let matched = false;
+      for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+        const m = nextMessages[i];
+        if ((Number(m?.ts) || 0) === prevTs && String(m?.text || '') === prevText) {
+          matched = true;
+          break;
+        }
+        delta += 1;
+      }
+      if (matched && delta > 0) {
+        appState.unreadHistoryCount += delta;
+      }
+    }
   }
   renderMessages();
   updateHistoryBadges();
@@ -4912,13 +4933,7 @@ function reportBridgeAired(bridge, key, { silent = false } = {}) {
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
       if (data?.messages) {
-        const prevLen = appState.messages.length;
-        appState.messages = data.messages;
-        if (!appState.historyOpen && data.messages.length > prevLen) {
-          appState.unreadHistoryCount += data.messages.length - prevLen;
-        }
-        renderMessages();
-        updateHistoryBadges();
+        applyServerMessages(data.messages);
       }
     })
     .catch(() => {});

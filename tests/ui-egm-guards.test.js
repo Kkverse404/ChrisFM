@@ -1293,6 +1293,12 @@ async function runEgmGuards() {
 
     assert.strictEqual(/\bfunction\s+syncWeatherGeometry\b/.test(appJs), false, 'Dead syncWeatherGeometry() must be removed from public/app.js');
     assert.ok(/function\s+pruneSessionMemory\b/.test(appJs), 'app.js must implement sliding-window pruneSessionMemory()');
+    const applyMsgBody = extractFnBody(appJs, 'applyServerMessages');
+    assert.ok(
+      /nextMessages\.length\s*>\s*prevLen/.test(applyMsgBody) &&
+        !/messages\.length\s*-\s*prevLen/.test(applyMsgBody),
+      'applyServerMessages must compute unread delta from truncated nextMessages rather than raw messages.length'
+    );
     assert.ok(/function\s+isRecentRelevantDjMessage\b/.test(appJs), 'app.js must guard stale historical DJ messages on cold/public wake');
 
     assert.strictEqual(/BORDER_POLL_INTERVAL_MS/.test(weatherFxJs), false, 'WeatherFxEngine must not poll getBoundingClientRect() inside RAF');
