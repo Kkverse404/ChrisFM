@@ -1504,6 +1504,76 @@ async function runEgmGuards() {
     }
   });
 
+  // VOICE-ASSETS-UI-01: Voice assets cache card DOM, !isPublicListener() guard, two-stage clear confirmation & zero alert/confirm
+  await test('VOICE-ASSETS-UI-01: Voice assets cache panel DOM, !isPublicListener() stats guard, two-stage 4s armed clear & zero alert/confirm', () => {
+    const requiredIds = [
+      'voiceAssetsPanel',
+      'voiceAssetsSizeBadge',
+      'voiceAssetsSummary',
+      'voiceAssetsNote',
+      'clearStingersBtn',
+      'clearVoiceAssetsBtn',
+    ];
+    for (const id of requiredIds) {
+      assert.ok(new RegExp(`id\\s*=\\s*["']${id}["']`).test(indexHtml), `Expected #${id} in public/index.html`);
+    }
+
+    const manageGridIdx = indexHtml.indexOf('class="p3-manage-grid"');
+    const panelIdx = indexHtml.indexOf('id="voiceAssetsPanel"');
+    assert.ok(manageGridIdx !== -1 && panelIdx > manageGridIdx, '#voiceAssetsPanel must sit below .p3-manage-grid in settings modal');
+    assert.ok(
+      /<section\b[^>]*class="[^"]*\bp3-manage-panel\b[^"]*"[^>]*id="voiceAssetsPanel"|<section\b[^>]*id="voiceAssetsPanel"[^>]*class="[^"]*\bp3-manage-panel\b/.test(indexHtml),
+      '#voiceAssetsPanel must reuse .p3-manage-panel Obsidian styling'
+    );
+
+    const openProfileBody = extractFnBody(appJs, 'openProfileModal');
+    assert.ok(
+      /if\s*\(\s*!isPublicListener\(\)\s*\)\s*(?:\{[\s\S]{0,160})?loadVoiceAssetsStats\s*\(/.test(openProfileBody),
+      'openProfileModal must guard loadVoiceAssetsStats() with !isPublicListener()'
+    );
+
+    const loadStatsBody = extractFnBody(appJs, 'loadVoiceAssetsStats');
+    assert.ok(/if\s*\(\s*isPublicListener\(\)\s*\)\s*return/.test(loadStatsBody), 'loadVoiceAssetsStats must guard isPublicListener()');
+    assert.ok(/\/api\/voice-assets\/stats/.test(loadStatsBody), 'loadVoiceAssetsStats must fetch /api/voice-assets/stats');
+
+    const renderStatsBody = extractFnBody(appJs, 'renderVoiceAssetsStats');
+    assert.ok(/voiceAssetsSizeBadge/.test(renderStatsBody), 'renderVoiceAssetsStats must update #voiceAssetsSizeBadge');
+    assert.ok(/voiceAssetsSummary/.test(renderStatsBody), 'renderVoiceAssetsStats must update #voiceAssetsSummary');
+
+    const clearAssetsBody = extractFnBody(appJs, 'clearVoiceAssets');
+    assert.ok(/isPublicListener\(\)/.test(clearAssetsBody), 'clearVoiceAssets must guard isPublicListener()');
+    assert.ok(/\/api\/voice-assets\?scope=/.test(clearAssetsBody), 'clearVoiceAssets must call DELETE /api/voice-assets?scope=');
+    assert.ok(/method\s*:\s*['"]DELETE['"]/.test(clearAssetsBody), 'clearVoiceAssets must use HTTP DELETE');
+
+    assert.ok(
+      /\$\(['"]clearStingersBtn['"]\)\?\.addEventListener\(\s*['"]click['"][\s\S]{0,260}clearVoiceAssets\(\s*['"]stingers['"]\s*\)/.test(appJs),
+      '#clearStingersBtn must trigger clearVoiceAssets("stingers")'
+    );
+    assert.ok(
+      /\$\(['"]clearVoiceAssetsBtn['"]\)\?\.addEventListener\(\s*['"]click['"][\s\S]{0,360}dataset\.armed[\s\S]{0,240}clearVoiceAssets\(\s*['"]all['"]\s*\)/.test(appJs),
+      '#clearVoiceAssetsBtn must enforce two-stage dataset.armed check before calling clearVoiceAssets("all")'
+    );
+
+    const armBody = extractFnBody(appJs, 'armClearVoiceAssetsBtn');
+    assert.ok(/dataset\.armed\s*=\s*['"]1['"]/.test(armBody), 'armClearVoiceAssetsBtn must set dataset.armed = "1"');
+    assert.ok(/再次点击确认清空/.test(armBody), 'armClearVoiceAssetsBtn must switch label to 再次点击确认清空');
+    assert.ok(/setTimeout\s*\([\s\S]{0,200}(?:VOICE_ASSETS_CONFIRM_MS|4000)/.test(armBody), 'armClearVoiceAssetsBtn must auto-reset after 4000ms');
+    assert.ok(/\bVOICE_ASSETS_CONFIRM_MS\s*=\s*4000\b/.test(appJs), 'VOICE_ASSETS_CONFIRM_MS must be 4000ms');
+
+    const closeModalBody = extractFnBody(appJs, 'closeModal');
+    assert.ok(
+      /id\s*===\s*['"]profileModal['"][\s\S]{0,240}resetClearVoiceAssetsArm\s*\(/.test(closeModalBody),
+      'closeModal("profileModal") must clean up and reset armed clear state'
+    );
+
+    assert.strictEqual(/\b(?:alert|confirm)\s*\(/.test(appJs), false, 'public/app.js must not use blocking alert() or confirm()');
+
+    const cleanCss = stripCssComments(styleCss);
+    assert.ok(/#voiceAssetsPanel\b/.test(cleanCss), 'public/style.css must style #voiceAssetsPanel');
+    assert.ok(/#clearVoiceAssetsBtn\[data-armed=["']1["']\]/.test(cleanCss), 'public/style.css must style armed #clearVoiceAssetsBtn state');
+    assert.ok(/body\.is-listener\s+#voiceAssetsPanel\b/.test(cleanCss), 'public/style.css must hide #voiceAssetsPanel for body.is-listener');
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }

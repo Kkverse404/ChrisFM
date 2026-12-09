@@ -316,6 +316,9 @@ const appState = {
   memoryItems: [],
   memoryCount: 0,
   blocklist: { version: 1, trackIds: [], artists: [] },
+  voiceAssetsStats: null,
+  voiceAssetsBusy: false,
+  voiceAssetsArmTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -2007,6 +2010,165 @@ async function unbanArtist(artist) {
   } catch {}
 }
 
+// --- Voice Assets Cache Management Settings UI ---
+const VOICE_ASSETS_CONFIRM_MS = 4000;
+const DEFAULT_VOICE_ASSETS_MAX_BYTES = 500 * 1024 * 1024;
+const VALID_VOICE_ASSET_SCOPES = new Set(['all', 'tracks', 'features', 'stingers']);
+let voiceAssetsReqSeq = 0;
+
+function setVoiceAssetsNote(text = '', { signal = false } = {}) {
+  const noteEl = $('voiceAssetsNote');
+  if (!noteEl) return;
+  const clean = String(text || '').trim();
+  noteEl.textContent = clean;
+  noteEl.classList.toggle('hidden', !clean);
+  noteEl.classList.toggle('is-signal', Boolean(clean && signal));
+}
+
+function resetClearVoiceAssetsArm({ clearNote = false } = {}) {
+  if (appState.voiceAssetsArmTimer) {
+    clearTimeout(appState.voiceAssetsArmTimer);
+    appState.voiceAssetsArmTimer = null;
+  }
+  const btn = $('clearVoiceAssetsBtn');
+  if (btn) {
+    delete btn.dataset.armed;
+    btn.textContent = '清空语音库';
+    btn.setAttribute('aria-pressed', 'false');
+  }
+  if (clearNote) setVoiceAssetsNote('');
+}
+
+function armClearVoiceAssetsBtn() {
+  const btn = $('clearVoiceAssetsBtn');
+  if (!btn) return;
+  if (appState.voiceAssetsArmTimer) {
+    clearTimeout(appState.voiceAssetsArmTimer);
+    appState.voiceAssetsArmTimer = null;
+  }
+  btn.dataset.armed = '1';
+  btn.textContent = '再次点击确认清空';
+  btn.setAttribute('aria-pressed', 'true');
+  setVoiceAssetsNote('4 秒内再次点击确认清空', { signal: true });
+  appState.voiceAssetsArmTimer = setTimeout(() => {
+    appState.voiceAssetsArmTimer = null;
+    resetClearVoiceAssetsArm({ clearNote: true });
+  }, VOICE_ASSETS_CONFIRM_MS);
+}
+
+function renderVoiceAssetsStats(stats) {
+  const data = stats && typeof stats === 'object' ? stats : appState.voiceAssetsStats;
+  const trackCount = Math.max(0, Number(data?.trackCount) || 0);
+  const trackVersionCount = Math.max(0, Number(data?.trackVersionCount) || 0);
+  const featureCount = Math.max(0, Number(data?.featureCount) || 0);
+  const stingerCount = Math.max(0, Number(data?.stingerCount) || 0);
+  const totalBytes = Math.max(0, Number(data?.totalBytes) || 0);
+  const rawMax = Number(data?.maxBytes);
+  const maxBytes = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : DEFAULT_VOICE_ASSETS_MAX_BYTES;
+
+  const usedMb = (totalBytes / (1024 * 1024)).toFixed(1);
+  const maxMbNum = maxBytes / (1024 * 1024);
+  const maxMb = Number.isInteger(maxMbNum) ? String(maxMbNum) : maxMbNum.toFixed(1);
+
+  const badgeEl = $('voiceAssetsSizeBadge');
+  const summaryEl = $('voiceAssetsSummary');
+  const clearStingersBtn = $('clearStingersBtn');
+  const clearAllBtn = $('clearVoiceAssetsBtn');
+
+  if (badgeEl) badgeEl.textContent = `${usedMb} MB / ${maxMb} MB`;
+  if (summaryEl) {
+    summaryEl.textContent = `单曲 ${trackCount} 首 (${trackVersionCount} 版) · 特辑 ${featureCount} 场 · 引子 ${stingerCount} 条`;
+  }
+
+  const knownStats = Boolean(data && typeof data === 'object');
+  const hasAny = trackCount > 0 || trackVersionCount > 0 || featureCount > 0 || stingerCount > 0 || totalBytes > 0;
+  if (clearStingersBtn) clearStingersBtn.disabled = appState.voiceAssetsBusy || (knownStats && stingerCount === 0);
+  if (clearAllBtn) {
+    clearAllBtn.disabled = appState.voiceAssetsBusy || (knownStats && !hasAny);
+    if (knownStats && !hasAny && clearAllBtn.dataset.armed === '1') {
+      resetClearVoiceAssetsArm();
+    }
+  }
+}
+
+async function loadVoiceAssetsStats() {
+  if (isPublicListener()) return null;
+  const seq = ++voiceAssetsReqSeq;
+  try {
+    const res = await fetch('/api/voice-assets/stats');
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (seq !== voiceAssetsReqSeq || !data || data.ok === false) return null;
+    appState.voiceAssetsStats = data;
+    renderVoiceAssetsStats(data);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function clearVoiceAssets(scope = 'all') {
+  if (isPublicListener() || appState.voiceAssetsBusy) return false;
+  const normalizedScope = VALID_VOICE_ASSET_SCOPES.has(scope) ? scope : 'all';
+  const seq = ++voiceAssetsReqSeq;
+  appState.voiceAssetsBusy = true;
+  renderVoiceAssetsStats(appState.voiceAssetsStats);
+  setVoiceAssetsNote(normalizedScope === 'stingers' ? '正在清理短效引子…' : '正在清空语音库…');
+  try {
+    const res = await fetch(`/api/voice-assets?scope=${encodeURIComponent(normalizedScope)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      setVoiceAssetsNote('清理失败，请稍后重试', { signal: true });
+      return false;
+    }
+    const data = await res.json();
+    if (data && data.ok === false) {
+      setVoiceAssetsNote('清理失败，请稍后重试', { signal: true });
+      return false;
+    }
+    if (
+      seq === voiceAssetsReqSeq &&
+      data &&
+      typeof data === 'object' &&
+      typeof data.totalBytes === 'number'
+    ) {
+      appState.voiceAssetsStats = data;
+      renderVoiceAssetsStats(data);
+    } else {
+      await loadVoiceAssetsStats();
+    }
+    const msg = normalizedScope === 'stingers' ? '已清理短效引子' : '已清空语音库';
+    setVoiceAssetsNote(msg);
+    setStatus(msg);
+    return true;
+  } catch {
+    setVoiceAssetsNote('网络异常，清理未完成', { signal: true });
+    return false;
+  } finally {
+    appState.voiceAssetsBusy = false;
+    renderVoiceAssetsStats(appState.voiceAssetsStats);
+  }
+}
+
+$('clearStingersBtn')?.addEventListener('click', () => {
+  if (isPublicListener() || appState.voiceAssetsBusy) return;
+  resetClearVoiceAssetsArm();
+  clearVoiceAssets('stingers');
+});
+
+$('clearVoiceAssetsBtn')?.addEventListener('click', () => {
+  if (isPublicListener() || appState.voiceAssetsBusy) return;
+  const btn = $('clearVoiceAssetsBtn');
+  if (!btn) return;
+  if (btn.dataset.armed !== '1') {
+    armClearVoiceAssetsBtn();
+    return;
+  }
+  resetClearVoiceAssetsArm();
+  clearVoiceAssets('all');
+});
+
 // --- Phase 3: Active Playlist Takeover Badge & Exit ---
 function renderPlaylistSessionBar() {
   const bar = $('playlistSessionBar');
@@ -3114,6 +3276,7 @@ function closeModal(id) {
       cancelAnimationFrame(appState.globeRaf);
       appState.globeRaf = null;
     }
+    resetClearVoiceAssetsArm({ clearNote: true });
     stopVoicePreview({ restoreMusic: true });
   }
   if (id === 'onboardingModal') {
@@ -7313,10 +7476,14 @@ function switchProfileTab(tab) {
   $('consoleTabView')?.classList.toggle('hidden', isProfile);
   $('profileModalCard')?.classList.toggle('modal-wide', !isProfile);
   if (isProfile) {
+    resetClearVoiceAssetsArm();
     refreshProfileCardView();
     startGlobeAnim();
   } else {
     cancelAnimationFrame(appState.globeRaf);
+    if (!isPublicListener() && !$('profileModal')?.classList.contains('hidden')) {
+      loadVoiceAssetsStats();
+    }
   }
 }
 
@@ -7358,6 +7525,9 @@ function openProfileModal(defaultTab = 'profile', { focusId = '' } = {}) {
   renderEnrichStatusUI();
   loadMemoryList();
   loadBlocklist();
+  resetClearVoiceAssetsArm({ clearNote: true });
+  if (appState.voiceAssetsStats) renderVoiceAssetsStats(appState.voiceAssetsStats);
+  if (!isPublicListener()) loadVoiceAssetsStats();
 
   applyMusicVolume(appState.settings.musicVolume ?? 80, { persist: false });
   applyDjVolume(appState.settings.djVolume ?? 92, { persist: false });

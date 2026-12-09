@@ -4164,6 +4164,73 @@ body[data-voice="speaking"] .slimbar-ticker {
   color: var(--sig);
 }
 
+/* Voice Assets Cache Panel (95/5 Obsidian Monochrome) */
+#voiceAssetsPanel {
+  gap: 7px;
+  background: var(--bg-soft);
+  border-color: var(--line);
+}
+
+#voiceAssetsPanel .voice-assets-head {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+#voiceAssetsPanel .voice-assets-title {
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+#voiceAssetsSizeBadge {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+#voiceAssetsPanel .voice-assets-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+#voiceAssetsSummary {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-2);
+  padding: 5px 7px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--line-soft);
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+
+#voiceAssetsNote {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+#voiceAssetsNote.is-signal {
+  color: var(--sig);
+}
+
+#clearVoiceAssetsBtn[data-armed="1"] {
+  background: var(--sig-soft);
+  color: var(--sig);
+  border-color: var(--sig-border);
+}
+
+#clearVoiceAssetsBtn[data-armed="1"]:hover:not(:disabled) {
+  background: rgba(var(--sig-rgb), 0.18);
+  color: var(--text);
+  border-color: var(--sig);
+}
+
 .modal-foot {
   display: flex;
   justify-content: space-between;
@@ -4883,6 +4950,28 @@ body[data-voice="speaking"] .slimbar-ticker {
   body:not(.is-desktop) .dna-tabs {
     grid-template-columns: 1fr;
   }
+  body:not(.is-desktop) .p3-manage-grid {
+    grid-template-columns: 1fr;
+  }
+  body:not(.is-desktop) #voiceAssetsPanel .voice-assets-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+  }
+  body:not(.is-desktop) #voiceAssetsPanel .voice-assets-title {
+    justify-content: space-between;
+    width: 100%;
+  }
+  body:not(.is-desktop) #voiceAssetsPanel .voice-assets-actions {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  body:not(.is-desktop) #voiceAssetsPanel .voice-assets-actions .cap-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
   body:not(.is-desktop) .ob-stepper {
     padding: 9px 12px;
   }
@@ -5107,6 +5196,7 @@ body.is-listener .slot-action-btn,
 body.is-listener .slot-special-btn,
 body.is-listener .replay-pill,
 body.is-listener .quick-chips,
+body.is-listener #voiceAssetsPanel,
 body.is-listener [data-profile-tab="console"],
 body.is-listener [data-drawer-tab="fav"] {
   display: none !important;
