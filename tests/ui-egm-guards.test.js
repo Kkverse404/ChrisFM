@@ -1382,6 +1382,128 @@ async function runEgmGuards() {
     );
   });
 
+  // OCEAN-FX-01: Full-screen ASCII ocean modes (ocean_tide / ocean_cross) with restrained Klein-blue foam accents
+  await test('OCEAN-FX-01: ocean_tide & ocean_cross render full-screen ASCII waves, restrained Klein-blue foam, border splash & option parity', () => {
+    const WeatherFxEngine = require(path.join(ROOT, 'public/weather-fx.js'));
+    const stateMod = require(path.join(ROOT, 'server/state.js'));
+
+    // Normalization & parity across state, HTML select, and engine (without regressing cloudy or natural weather phrases)
+    assert.strictEqual(WeatherFxEngine.normalizeKind('ocean_tide'), 'ocean_tide');
+    assert.strictEqual(WeatherFxEngine.normalizeKind('ocean_cross'), 'ocean_cross');
+    assert.strictEqual(WeatherFxEngine.normalizeKind('阴'), 'cloudy');
+    assert.strictEqual(WeatherFxEngine.normalizeKind('冷暖空气交汇，阴天'), 'cloudy');
+    assert.ok(stateMod.VALID_WEATHER_FX.has('ocean_tide'), 'server/state.js VALID_WEATHER_FX must include ocean_tide');
+    assert.ok(stateMod.VALID_WEATHER_FX.has('ocean_cross'), 'server/state.js VALID_WEATHER_FX must include ocean_cross');
+    assert.ok(stateMod.VALID_WEATHER_FX.has('clear'), 'server/state.js VALID_WEATHER_FX must include clear');
+    assert.ok(/<option\s+value="ocean_tide"/.test(indexHtml), 'public/index.html must expose ocean_tide option');
+    assert.ok(/<option\s+value="ocean_cross"/.test(indexHtml), 'public/index.html must expose ocean_cross option');
+
+    // openProfileModal must derive select allowlist dynamically from <select> options (no stale hardcoded set)
+    const profileModalBody = extractFnBody(appJs, 'openProfileModal');
+    assert.ok(
+      /fxSelect\.options|weatherFxOverrideSelect[\s\S]{0,200}\.options/.test(profileModalBody),
+      'openProfileModal must read valid weatherFxOverride values dynamically from select options'
+    );
+
+    const noopGrad = { addColorStop() {} };
+    let drawnCells = 0;
+    let kleinCells = 0;
+    let maxKleinAlpha = 0;
+    const mockCtx = {
+      fillStyle: '',
+      font: '',
+      textAlign: '',
+      textBaseline: '',
+      globalCompositeOperation: 'source-over',
+      setTransform() {},
+      clearRect() {},
+      fillRect() {},
+      fillText() {
+        drawnCells += 1;
+        const m = /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)/.exec(String(this.fillStyle));
+        if (m && Number(m[3]) >= 245 && Number(m[1]) <= 120) {
+          kleinCells += 1;
+          const a = Number(m[4]);
+          if (a > maxKleinAlpha) maxKleinAlpha = a;
+        }
+      },
+      save() {},
+      restore() {},
+      beginPath() {},
+      arc() {},
+      fill() {},
+      createRadialGradient: () => noopGrad,
+    };
+    const fakeCanvas = {
+      width: 540,
+      height: 690,
+      clientWidth: 540,
+      clientHeight: 690,
+      getContext: () => mockCtx,
+      getBoundingClientRect: () => ({ width: 540, height: 690 }),
+    };
+
+    const prevRaf = global.requestAnimationFrame;
+    const prevCancel = global.cancelAnimationFrame;
+    global.requestAnimationFrame = () => 1;
+    global.cancelAnimationFrame = () => {};
+    try {
+      const fx = new WeatherFxEngine(fakeCanvas, {
+        kind: 'ocean_tide',
+        intensity: 2,
+        borderRectsProvider: () => [{ x: 16, y: 110, w: 508, h: 420 }],
+      });
+      fx.setPlaying(true);
+
+      for (const mode of ['ocean_tide', 'ocean_cross']) {
+        drawnCells = 0;
+        kleinCells = 0;
+        maxKleinAlpha = 0;
+        fx.setWeather(mode);
+        assert.strictEqual(fx._shouldRun(), true, `${mode} must animate when enabled`);
+        for (let i = 0; i < 12; i++) fx._renderFrame(0.05);
+        assert.ok(drawnCells > 800, `${mode} must draw dense full-screen ASCII waves (got ${drawnCells})`);
+        const blueRatio = kleinCells / drawnCells;
+        assert.ok(
+          kleinCells > 0 && blueRatio <= 0.22,
+          `${mode} must render restrained Klein-blue crest accents (got ${kleinCells}/${drawnCells} = ${(blueRatio * 100).toFixed(1)}%)`
+        );
+        assert.ok(
+          maxKleinAlpha <= 0.62,
+          `${mode} decorative Klein-blue foam alpha must stay <= 0.62 so foreground UI signals dominate (got ${maxKleinAlpha})`
+        );
+      }
+
+      // Click ripple spawns ocean spray droplets and leaving ocean mode clears them
+      fx.triggerClickRipple(260, 420, 540, 690);
+      assert.ok(fx.oceanSprays.length >= 8, 'Clicking ocean canvas must spawn ocean spray droplets');
+      fx.setWeather('fog');
+      assert.strictEqual(fx.oceanSprays.length, 0, 'Switching away from ocean mode must clear oceanSprays');
+
+      // Switching from active storm + sparks into paused ocean must clear storm/sparks so 4 FPS idle works
+      fx.setWeather('storm');
+      fx.triggerClickRipple(120, 200, 540, 690);
+      assert.ok(fx.sparks.length > 0 && (fx.flashEnergy > 0 || fx.boltTTL > 0));
+      fx.setPlaying(false);
+      fx.setWeather('ocean_tide');
+      fx.ripples.length = 0;
+      fx.oceanSprays.length = 0;
+      assert.strictEqual(fx.sparks.length, 0, 'Entering ocean mode must clear legacy click sparks');
+      assert.strictEqual(fx.flashEnergy, 0, 'Entering ocean mode must reset storm flashEnergy');
+      assert.strictEqual(fx.boltTTL, 0, 'Entering ocean mode must reset storm boltTTL');
+      for (let i = 0; i < 10; i++) fx._renderFrame(0.25);
+      assert.strictEqual(fx.oceanSprays.length, 0, 'Paused ocean must not spontaneously spawn sprays');
+      assert.strictEqual(fx._isActiveCadence(), false, 'Paused ocean without interaction must stay at 4 FPS cadence');
+
+      fx.setSuspended(true);
+      assert.strictEqual(fx._shouldRun(), false, 'Suspended ocean must halt animation (0% background CPU)');
+      fx.destroy();
+    } finally {
+      global.requestAnimationFrame = prevRaf;
+      global.cancelAnimationFrame = prevCancel;
+    }
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }

@@ -42,6 +42,7 @@ const VALID_TALK_FREQUENCIES = new Set(['normal', 'less', 'silent']);
 
 const VALID_WEATHER_FX = new Set([
   'auto',
+  'clear',
   'clear_day',
   'clear_night',
   'cloudy',
@@ -51,6 +52,8 @@ const VALID_WEATHER_FX = new Set([
   'sleet',
   'fog',
   'wind',
+  'ocean_tide',
+  'ocean_cross',
   'off',
 ]);
 
@@ -436,6 +439,7 @@ module.exports = {
   VALID_ACCENT_COLORS,
   VALID_FONT_FAMILIES,
   VALID_TALK_FREQUENCIES,
+  VALID_WEATHER_FX,
   DEFAULT_SETTINGS,
   DEFAULT_ROUTINES,
   DEFAULT_MOOD_RULES,

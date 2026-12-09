@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖页面 #fullWeatherCanvas、实况天气类型、当前频点能量与聚落形态 setStationEnergy(energy, clusterStyle)、ascii-chrome.js 边框坐标提供器 setBorderRectsProvider(fn) 及播放/挂起状态
- * [OUTPUT]: 提供 window.WeatherFxEngine 与 module.exports（含静态方法 normalizeKind 及纯黑白银灰单色雕塑感 ASCII 地形 + 实况雨雪雷雾星轨渲染器）
- * [POS]: 暗曜石单画布纯黑白银灰雕塑字符场引擎，将 4 套雕塑地形（海面月晕、双水波涟漪、双轨道脉冲、锯齿山脊）按一维频点能量平滑插值，并与 ASCII 边框产生流雾凝聚与雨滴擦边水花
+ * [OUTPUT]: 提供 window.WeatherFxEngine 与 module.exports（含静态方法 normalizeKind、4 套单色雕塑 ASCII 地形 + 实况雨雪雷雾星轨，以及夜海潮汐/交汇碎浪两套克莱因蓝浪花点缀字符海浪）
+ * [POS]: 暗曜石单画布字符场引擎，支持 4 套纯黑白银灰雕塑地形与实况天气，以及以 95% 银灰海面 + 5% 克莱因蓝浪尖碎沫呈现的 ocean_tide / ocean_cross 全屏字符海浪模式
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 (function (globalScope) {
@@ -16,10 +16,13 @@
     'cloudy',
     'fog',
     'wind',
+    'ocean_tide',
+    'ocean_cross',
     'off',
   ]);
 
   const GLYPHS = '  .:;-~=+*#%@';
+  const OCEAN_BODY_GLYPHS = ' .,:;-~=+≈*';
   const FRAME_INTERVAL_MS = 50; // ~20fps calm cadence when active
   const PAUSED_FRAME_INTERVAL_MS = 250; // ~4fps ultra-low CPU cadence while paused/idle
 
@@ -35,6 +38,49 @@
     2: { alphaMul: 0.72, maxFieldAlpha: 0.23, ambAlpha: 0.040, rainAlpha: 0.30, snowAlpha: 0.33, fogAlpha: 0.135, starAlpha: 0.38 },
     3: { alphaMul: 1.08, maxFieldAlpha: 0.35, ambAlpha: 0.060, rainAlpha: 0.44, snowAlpha: 0.46, fogAlpha: 0.20, starAlpha: 0.50 },
   };
+
+  // Per-mode calibration: level 2 hits the approved sweet spot for both ocean modes
+  // (ocean_tide = sculptural tide level 2; ocean_cross = cross surf level 1)
+  const OCEAN_STRENGTH_MAP = {
+    ocean_tide: {
+      1: { fieldMax: 0.19, mul: 0.62, blueMul: 0.78 },
+      2: { fieldMax: 0.27, mul: 0.86, blueMul: 0.96 },
+      3: { fieldMax: 0.37, mul: 1.12, blueMul: 1.18 },
+    },
+    ocean_cross: {
+      1: { fieldMax: 0.12, mul: 0.42, blueMul: 0.56 },
+      2: { fieldMax: 0.17, mul: 0.56, blueMul: 0.72 },
+      3: { fieldMax: 0.25, mul: 0.82, blueMul: 0.96 },
+    },
+  };
+
+  function isOceanMode(mode) {
+    return mode === 'ocean_tide' || mode === 'ocean_cross';
+  }
+
+  function oceanHash(c, r, step) {
+    const s = Math.sin(c * 127.1 + r * 311.7 + step * 19.19) * 43758.5453;
+    return s - Math.floor(s);
+  }
+
+  function oceanNoise(x, y) {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = x - ix;
+    const fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uy = fy * fy * (3 - 2 * fy);
+    const a = oceanHash(ix, iy, 0);
+    const b = oceanHash(ix + 1, iy, 0);
+    const c = oceanHash(ix, iy + 1, 0);
+    const d = oceanHash(ix + 1, iy + 1, 0);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+  }
+
+  function smoothstep(edge0, edge1, x) {
+    const t = clamp((x - edge0) / (edge1 - edge0 || 1), 0, 1);
+    return t * t * (3 - 2 * t);
+  }
 
   function clamp(val, min, max) {
     return Math.max(min, Math.min(max, val));
@@ -183,6 +229,7 @@
   function resolveFieldWeatherMode(fxKind) {
     const k = String(fxKind || '').toLowerCase();
     if (k === 'off' || k === 'none') return 'off';
+    if (k === 'ocean_tide' || k === 'ocean_cross') return k;
     if (k === 'storm') return 'storm';
     if (k === 'rain' || k === 'drizzle') return 'rain';
     if (k === 'snow') return 'snow';
@@ -315,6 +362,7 @@
       this.hover = { x: -999, y: -999, active: false };
       this.ripples = [];
       this.sparks = [];
+      this.oceanSprays = [];
 
       // In-grid weather particle pools (delicate slanted drizzle, never tall vertical │ lines)
       this.rainStreaks = Array.from({ length: 34 }, () => ({
@@ -423,6 +471,17 @@
       const changed = normalized !== this.kind || nextMode !== this.mode;
       this.kind = normalized;
       this.mode = nextMode;
+      if (isOceanMode(nextMode)) {
+        // Clear stale non-ocean transient effects so paused ocean cleanly drops to 4 FPS
+        this.sparks.length = 0;
+        this.flashEnergy = 0;
+        this.flashPhaseTime = -1;
+        this.boltTTL = 0;
+        this.boltCells.clear();
+        this.rainSplashes.clear();
+      } else if (this.oceanSprays.length) {
+        this.oceanSprays.length = 0;
+      }
       if (nextMode === 'storm' && changed && this.width > 0 && this.height > 0) {
         this._fireLightningBolt(
           Math.max(10, Math.floor(this.width / 10)),
@@ -549,21 +608,43 @@
         speed: 0.65,
         local: true,
       });
-      const glyphs = ['✦', '*', '+', '·'];
+      const glyphs = isOceanMode(this.mode) ? ['°', '·', '~', '✦', "'"] : ['✦', '*', '+', '·'];
       for (let i = 0; i < 10; i++) {
-        const a = (i / 10) * Math.PI * 2;
-        const spd = 36 + Math.random() * 68;
-        this.sparks.push({
-          x: px,
-          y: py,
-          vx: Math.cos(a) * spd,
-          vy: Math.sin(a) * spd,
-          ch: glyphs[i % glyphs.length],
-          life: 0,
-          maxLife: 0.44 + Math.random() * 0.26,
-        });
+        const a = isOceanMode(this.mode)
+          ? -Math.PI * 0.1 - Math.random() * Math.PI * 0.8 + (Math.random() - 0.5) * 0.55
+          : (i / 10) * Math.PI * 2;
+        const spd = isOceanMode(this.mode) ? 22 + Math.random() * 44 : 36 + Math.random() * 68;
+        if (isOceanMode(this.mode)) {
+          this._spawnOceanSpray(px, py, Math.cos(a) * spd, Math.sin(a) * spd - 12, i % 2 === 0, glyphs[i % glyphs.length]);
+        } else {
+          this.sparks.push({
+            x: px,
+            y: py,
+            vx: Math.cos(a) * spd,
+            vy: Math.sin(a) * spd,
+            ch: glyphs[i % glyphs.length],
+            life: 0,
+            maxLife: 0.44 + Math.random() * 0.26,
+          });
+        }
       }
       if (this.sparks.length > 40) this.sparks.splice(0, this.sparks.length - 40);
+    }
+
+    _spawnOceanSpray(x, y, vx, vy, isKlein, ch) {
+      this.oceanSprays.push({
+        x,
+        y,
+        vx,
+        vy,
+        isKlein: Boolean(isKlein),
+        ch: ch || (Math.random() < 0.45 ? '°' : Math.random() < 0.8 ? '·' : "'"),
+        life: 0,
+        maxLife: 0.48 + Math.random() * 0.45,
+      });
+      if (this.oceanSprays.length > 65) {
+        this.oceanSprays.splice(0, this.oceanSprays.length - 65);
+      }
     }
 
     // Retained compatibility hooks for geometry sync
@@ -713,7 +794,7 @@
 
     _isActiveCadence() {
       if (this.playing || this.speaking) return true;
-      if (this.ripples.length > 0 || this.sparks.length > 0 || this.hover.active) return true;
+      if (this.ripples.length > 0 || this.sparks.length > 0 || this.oceanSprays.length > 0 || this.hover.active) return true;
       if (Math.abs(this.stationEnergy - this.currentEnergy) > 0.006) return true;
       if (this.flashEnergy > 0.01 || this.boltTTL > 0) return true;
       return false;
@@ -758,8 +839,14 @@
       }
 
       const time = this.simTime;
-      const cfg = STRENGTH_MAP[this.intensity] || STRENGTH_MAP[2];
       const fp = resolveFontPreset(this.fontKey);
+
+      if (isOceanMode(this.mode)) {
+        this._renderOceanFrame(dt, time, fp);
+        return;
+      }
+
+      const cfg = STRENGTH_MAP[this.intensity] || STRENGTH_MAP[2];
       const cellW = 9.4;
       const cellH = 14.0;
       const cols = Math.max(10, Math.floor(w / cellW));
@@ -1070,6 +1157,269 @@
       }
 
       fCtx.restore();
+    }
+
+    _computeOceanTextQuiet(xn, yn) {
+      // Smoothly attenuate waves behind top utility bar, lyrics/album, tuner/deck center, hotline,
+      // and softly feather canvas outer perimeter so waves never hard-clip past the ASCII chassis edge
+      const padX = Math.min(0.055, 22 / Math.max(240, this.width));
+      const padY = Math.min(0.045, 22 / Math.max(240, this.height));
+      const edgeFade =
+        smoothstep(0.004, padX, xn) *
+        (1 - smoothstep(1 - padX, 0.996, xn)) *
+        smoothstep(0.004, padY, yn) *
+        (1 - smoothstep(1 - padY, 0.996, yn));
+
+      let quiet = edgeFade;
+      // Top utility bar ([SLIM] [MINI] [PLAN] [Chris404] & city weather)
+      const topIn = 1 - smoothstep(0.075, 0.125, yn);
+      quiet *= 1 - 0.38 * topIn;
+
+      if (this.height >= 420) {
+        // Lyrics + ALBUM zone (upper-right band on desktop, upper-middle on narrow screens)
+        const xStart = this.width < 460 ? 0.14 : 0.28;
+        const xIn = smoothstep(xStart, xStart + 0.10, xn) * (1 - smoothstep(0.88, 0.96, xn));
+        const yIn = smoothstep(0.12, 0.20, yn) * (1 - smoothstep(0.45, 0.53, yn));
+        quiet *= 1 - 0.48 * xIn * yIn;
+
+        // Tuner & transport control center zone (keeps station labels & [>] controls crisp)
+        const txIn = smoothstep(0.14, 0.24, xn) * (1 - smoothstep(0.78, 0.90, xn));
+        const tyIn = smoothstep(0.46, 0.54, yn) * (1 - smoothstep(0.68, 0.76, yn));
+        quiet *= 1 - 0.34 * txIn * tyIn;
+      }
+      // Subtle relief along bottom hotline input row
+      const hotIn = smoothstep(0.86, 0.92, yn) * (1 - smoothstep(0.95, 0.99, yn));
+      quiet *= 1 - 0.36 * hotIn;
+      return quiet;
+    }
+
+    _evalOceanTide(xn, yn, t, speed, beatPulse) {
+      const depth = Math.pow(Math.max(0.05, yn), 0.72);
+      const yWarp = yn * (3.2 + (1 - yn) * 3.8);
+      const xWarp = (xn - 0.5) * (1.8 + (1 - yn) * 1.4);
+
+      const p1 = yWarp * 2.55 - t * 1.05 * speed + Math.sin(xWarp * 2.2 + t * 0.42 * speed) * 0.85;
+      const w1 = Math.sin(p1) + 0.30 * Math.sin(p1 * 2.0 - 0.6);
+
+      const p2 = xWarp * 3.4 + yWarp * 1.65 - t * 0.78 * speed;
+      const w2 = Math.sin(p2) * 0.48 + Math.cos(p2 * 1.7 + t * 0.35 * speed) * 0.20;
+
+      const mod = oceanNoise(xn * 5.5 - t * 0.18 * speed, yn * 5.0 - t * 0.26 * speed);
+      const raw = (w1 * 0.66 + w2 * 0.34) * (0.55 + mod * 0.65);
+
+      const heightVal = clamp(raw * 0.42 + 0.38, 0, 1);
+      const peakLift = clamp((raw - 0.34) / 0.60, 0, 1);
+      const steep = clamp(Math.cos(p1 - 0.55) * 0.5 + 0.5, 0, 1);
+      const foam = Math.min(1, Math.pow(peakLift, 1.3) * (0.50 + steep * 0.72) * (0.65 + depth * 0.45));
+
+      const quiet = this._computeOceanTextQuiet(xn, yn);
+      return {
+        val: heightVal * (0.68 + depth * 0.42) * beatPulse * quiet,
+        foam: foam * beatPulse * quiet,
+        quiet,
+      };
+    }
+
+    _evalOceanCross(xn, yn, t, speed, beatPulse, nearBorder, hasBorderRects) {
+      const d1 = (xn * 0.72 + yn * 1.05) * 8.2 - t * 1.22 * speed;
+      const d2 = (-xn * 0.58 + yn * 1.12) * 7.6 - t * 0.92 * speed;
+      const s1 = Math.sin(d1) + 0.28 * Math.sin(d1 * 2.0 - 0.55);
+      const s2 = Math.sin(d2) + 0.22 * Math.sin(d2 * 2.0 - 0.4);
+
+      const sum = (s1 + s2) * 0.5;
+      const collide = Math.max(0, s1) * Math.max(0, s2);
+      const n = oceanNoise(xn * 7.5 + t * 0.22 * speed, yn * 6.5 - t * 0.30 * speed);
+
+      const quiet = this._computeOceanTextQuiet(xn, yn);
+      let seamFoam = 0;
+      if (hasBorderRects) {
+        if (nearBorder > 0.05) {
+          seamFoam = nearBorder * Math.max(0, sum + 0.38) * 0.54;
+        }
+      } else {
+        const seamDist = Math.min(Math.abs(yn - 0.75), Math.abs(yn - 0.16));
+        if (seamDist < 0.045) {
+          seamFoam = (1 - seamDist / 0.045) * Math.max(0, sum + 0.35) * 0.52;
+        }
+      }
+
+      const body = clamp((sum * 0.38 + 0.30) * (0.55 + n * 0.65), 0, 1);
+      const foam = Math.min(1, collide * 0.92 * (0.55 + n * 0.7) * quiet + seamFoam * (0.55 + 0.45 * quiet));
+      return {
+        val: body * beatPulse * quiet,
+        foam: foam * beatPulse,
+        quiet,
+      };
+    }
+
+    _renderOceanFrame(dt, time, fp) {
+      const fCtx = this.ctx;
+      const w = this.width;
+      const h = this.height;
+      const modeTable = OCEAN_STRENGTH_MAP[this.mode] || OCEAN_STRENGTH_MAP.ocean_tide;
+      const cfg = modeTable[this.intensity] || modeTable[2];
+      const isCross = this.mode === 'ocean_cross';
+
+      // Subtle monochrome silver depth wash (matching existing Obsidian darkroom, zero muddy blue fill)
+      const cx = w * 0.55;
+      const cy = h * 0.38;
+      const amb = fCtx.createRadialGradient(cx, cy, 16, cx, cy, Math.max(w, h) * 0.68);
+      amb.addColorStop(0, `rgba(220, 226, 236, ${(0.032 * cfg.mul).toFixed(3)})`);
+      amb.addColorStop(1, 'rgba(11, 11, 11, 0)');
+      fCtx.fillStyle = amb;
+      fCtx.fillRect(0, 0, w, h);
+
+      // Step shared click / track-change ripples
+      if (dt > 0) {
+        for (let i = this.ripples.length - 1; i >= 0; i--) {
+          const rp = this.ripples[i];
+          rp.r += rp.speed * dt;
+          rp.strength *= Math.pow(0.955, dt * 60);
+          if (rp.strength < 0.03 || rp.r > 1.8) this.ripples.splice(i, 1);
+        }
+      }
+
+      const cellW = 8.8;
+      const cellH = 13.2;
+      const cols = Math.max(10, Math.floor(w / cellW));
+      const rows = Math.max(8, Math.floor(h / cellH));
+      const normScale = Math.max(120, Math.min(w, h) * 0.48);
+      const centerNormX = w * 0.5;
+      const centerNormY = h * 0.34;
+      const hasBorderRects = this._borderRects.length > 0;
+
+      const speed = this.playing ? 0.68 + this.currentEnergy * 0.76 : 0.24;
+      const beatPulse = this.playing ? 1 + Math.sin(time * (2.4 + this.currentEnergy * 1.4)) * 0.04 : 1;
+      const duck = this.speaking ? 0.68 : 1.0;
+      const shimmerTick = Math.floor(time * (this.playing ? 4.2 : 1.8));
+
+      fCtx.font = `400 ${fp.size}px ${fp.family}`;
+      fCtx.textAlign = 'center';
+      fCtx.textBaseline = 'middle';
+
+      for (let r = 0; r < rows; r++) {
+        const y = (r + 0.5) * cellH;
+        const yn = y / h;
+        const ny = (y - centerNormY) / normScale;
+        for (let c = 0; c < cols; c++) {
+          const x = (c + 0.5) * cellW;
+          const xn = x / w;
+          const nx = (x - centerNormX) / normScale;
+
+          let nearBorder = 0;
+          if (isCross && hasBorderRects) {
+            const dEdge = this._distToBorderEdge(x, y);
+            if (dEdge < 18) nearBorder = 1 - dEdge / 18;
+          }
+
+          const sample = isCross
+            ? this._evalOceanCross(xn, yn, time, speed, beatPulse, nearBorder, hasBorderRects)
+            : this._evalOceanTide(xn, yn, time, speed, beatPulse);
+
+          let hitBoost = 0;
+          if (this.hover.active) {
+            const hd = Math.hypot((x - this.hover.x) * 0.85, (y - this.hover.y) * 1.15);
+            if (hd < 68) hitBoost = Math.max(hitBoost, (1 - hd / 68) * 0.62);
+          }
+          for (const rp of this.ripples) {
+            const rd = Math.hypot((nx - rp.cxNorm) * 0.78, (ny - rp.cyNorm) * 1.25);
+            const ring = Math.exp(-Math.pow((rd - rp.r) * (rp.local ? 13 : 9.5), 2)) * rp.strength;
+            hitBoost = Math.max(hitBoost, ring * 0.95);
+          }
+
+          const totalVal = Math.min(1, sample.val + sample.foam * 0.32 + hitBoost * 0.45);
+          if (totalVal < 0.14 && sample.foam < 0.12 && hitBoost < 0.15) continue;
+
+          const hRand = oceanHash(c, r, shimmerTick);
+          const hStatic = oceanHash(c, r, 1);
+
+          // 1) Fixed Klein-blue micro-foam accents ONLY on sharpest breaking crest tips & ripples (~5%)
+          const isKleinCrest =
+            (sample.foam > 0.52 && hRand > 0.62) ||
+            (sample.foam > 0.72 && hStatic > 0.42) ||
+            hitBoost > 0.34;
+
+          if (isKleinCrest) {
+            const foamStrength = Math.max(sample.foam, hitBoost);
+            const ch =
+              hRand > 0.92
+                ? '✦'
+                : hRand > 0.76
+                  ? '°'
+                  : hRand > 0.58
+                    ? '·'
+                    : foamStrength > 0.72
+                      ? '≈'
+                      : '~';
+
+            const tipHi = Math.min(1, Math.max(0, (foamStrength - 0.35) * 1.3));
+            const cr = Math.round(46 + tipHi * 40);
+            const cg = Math.round(108 + tipHi * 48);
+            const cb = 248;
+            // Keep decorative Klein-blue foam clearly subordinate (<= 0.58) to 100% UI signal accents
+            const quietScale = 0.52 + 0.48 * sample.quiet;
+            const alpha = Math.min(0.58, (0.22 + foamStrength * 0.34) * cfg.blueMul * duck * quietScale);
+            fCtx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${alpha.toFixed(3)})`;
+            fCtx.fillText(ch, x, y);
+
+            // Only emit spontaneous airborne crest spray while actively playing (keeps idle at 4 FPS)
+            if (this.playing && sample.foam > 0.68 && Math.random() < 0.004 * cfg.blueMul) {
+              this._spawnOceanSpray(x, y - 2, 10 + Math.random() * 18, -12 - Math.random() * 16, Math.random() < 0.75);
+            }
+            continue;
+          }
+
+          // 2) Crisp silver-white breaking foam shoulder framing the Klein-blue tips
+          if (sample.foam > 0.30) {
+            const ch = sample.foam > 0.55 ? (hStatic > 0.5 ? '≈' : '*') : hStatic > 0.5 ? '~' : '°';
+            const alpha = Math.min(cfg.fieldMax * 1.28, (0.11 + sample.foam * 0.22) * cfg.mul) * duck;
+            fCtx.fillStyle = `rgba(228, 234, 244, ${alpha.toFixed(3)})`;
+            fCtx.fillText(ch, x, y);
+            continue;
+          }
+
+          // 3) Full-screen monochrome sculptural ASCII ocean body
+          const gIdx = Math.min(OCEAN_BODY_GLYPHS.length - 1, Math.floor(totalVal * OCEAN_BODY_GLYPHS.length));
+          const ch = OCEAN_BODY_GLYPHS[gIdx];
+          if (ch === ' ') continue;
+
+          const hi = Math.min(1, hitBoost * 0.7 + sample.foam * 0.5 + nearBorder * 0.22);
+          const cr = Math.round(208 + (244 - 208) * hi);
+          const cg = Math.round(214 + (248 - 214) * hi);
+          const cb = Math.round(224 + (252 - 224) * hi);
+          const alpha = Math.min(cfg.fieldMax, (0.045 + (totalVal - 0.12) * 0.25) * cfg.mul) * duck;
+          fCtx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${alpha.toFixed(3)})`;
+          fCtx.fillText(ch, x, y);
+        }
+      }
+
+      // Layer 2: Airborne Klein-blue & silver ASCII spray sparks
+      if (this.oceanSprays.length > 0) {
+        fCtx.save();
+        fCtx.globalCompositeOperation = 'lighter';
+        fCtx.font = `400 ${Math.max(10, fp.size - 1)}px ${fp.family}`;
+        for (let i = this.oceanSprays.length - 1; i >= 0; i--) {
+          const sp = this.oceanSprays[i];
+          if (dt > 0) {
+            sp.life += dt;
+            if (sp.life >= sp.maxLife) {
+              this.oceanSprays.splice(i, 1);
+              continue;
+            }
+            sp.x += sp.vx * dt;
+            sp.y += sp.vy * dt;
+            sp.vy += 28 * dt;
+            sp.vx *= Math.pow(0.96, dt * 60);
+          }
+          const k = Math.max(0, 1 - sp.life / sp.maxLife);
+          const alpha = k * (sp.isKlein ? 0.58 * cfg.blueMul : 0.46 * cfg.mul) * duck;
+          fCtx.fillStyle = sp.isKlein
+            ? `rgba(68, 134, 248, ${Math.min(0.60, alpha).toFixed(3)})`
+            : `rgba(232, 238, 248, ${Math.min(0.55, alpha).toFixed(3)})`;
+          fCtx.fillText(sp.ch, sp.x, sp.y);
+        }
+        fCtx.restore();
+      }
     }
   }
 

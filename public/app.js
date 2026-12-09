@@ -7325,10 +7325,11 @@ function openProfileModal(defaultTab = 'profile', { focusId = '' } = {}) {
   if ($('userCallNameInput')) $('userCallNameInput').value = appState.settings.userCallName || '';
   if ($('cityInput')) $('cityInput').value = appState.settings.city || '';
   if ($('customSpeakerInput')) $('customSpeakerInput').value = appState.settings.customSpeaker || '';
-  if ($('weatherFxOverrideSelect')) {
+  const fxSelect = $('weatherFxOverrideSelect');
+  if (fxSelect) {
     const rawFx = appState.settings.weatherFxEnabled === false ? 'off' : appState.settings.weatherFxOverride || 'auto';
-    const validSelectVals = new Set(['auto', 'rain', 'fog', 'snow', 'storm', 'clear', 'off']);
-    $('weatherFxOverrideSelect').value = validSelectVals.has(rawFx) ? rawFx : 'auto';
+    const validSelectVals = new Set(Array.from(fxSelect.options, (opt) => opt.value));
+    fxSelect.value = validSelectVals.has(rawFx) ? rawFx : 'auto';
   }
   if ($('weatherIntensitySelect')) {
     $('weatherIntensitySelect').value = String(clampWeatherIntensity(appState.settings.weatherIntensity));

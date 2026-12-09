@@ -339,6 +339,13 @@ async function runTests() {
       assert.strictEqual(updated.weatherFxOverride, 'rain');
       assert.strictEqual(updated.musicVolume, 100);
       assert.strictEqual(updated.djVolume, 0);
+
+      // Persist newly added ASCII ocean modes & clear without falling back to auto
+      for (const fxMode of ['ocean_tide', 'ocean_cross', 'clear']) {
+        const savedFx = freshState.updateSettings({ weatherFxOverride: fxMode });
+        assert.strictEqual(savedFx.weatherFxOverride, fxMode);
+        assert.strictEqual(freshState.getSettings().weatherFxOverride, fxMode);
+      }
     } finally {
       delete require.cache[statePath];
       if (prevCached) require.cache[statePath] = prevCached;
