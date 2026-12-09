@@ -7,6 +7,21 @@ const hosts = require('./hosts');
 const REPO_ENV_PATH = path.join(__dirname, '..', '.env');
 const VOLCENGINE_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
 
+const MIN_TTS_AUDIO_BYTES = 500;
+const MAX_TTS_FILES = 200;
+const MAX_TTS_BYTES = 60 * 1024 * 1024;
+const TTS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const STALE_TMP_MS = 5 * 60 * 1000;
+const ENV_CACHE_TTL_MS = 30 * 1000;
+const DEFAULT_SINGLE_TIMEOUT_MS = 12000;
+const DEFAULT_PARTS_BUDGET_MS = 25000;
+const DEFAULT_CALLER_TIMEOUT_MS = 10000;
+
+const FOREIGN_SCRIPT_RE =
+  /[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff\uff65-\uff9f\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u0400-\u04ff\u0370-\u03ff\u0600-\u06ff\u0e00-\u0e7f\u00c0-\u024f]/;
+const MIXED_FOREIGN_PHRASE_RE =
+  /[A-Za-z]{2,}\s+[A-Za-z]{2,}|[《「"][^》」"]*[A-Za-z]{3,}[^》」"]*[》」"]/;
+
 const VOICE_PRESETS = hosts.HOSTS;
 
 const CALLER_VOICES = {
@@ -31,6 +46,7 @@ const CALLER_VOICES = {
 };
 
 const inFlight = new Map();
+const envFileKeyCache = new Map();
 
 function getPreset(personaId = 'luyunzhou') {
   return hosts.getHost(personaId);
@@ -40,21 +56,37 @@ function listVoicePresets() {
   return hosts.HOST_LIST;
 }
 
+function clearEnvCache() {
+  envFileKeyCache.clear();
+}
+
 function readKeyFromEnvFile(filePath, keyName) {
-  if (!filePath || !fs.existsSync(filePath)) return '';
-  try {
-    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      if (trimmed.startsWith(`${keyName}=`)) {
-        return trimmed.slice(keyName.length + 1).trim().replace(/^['"]|['"]$/g, '');
-      }
-    }
-  } catch {
-    return '';
+  if (!filePath) return '';
+  const cacheKey = `${path.resolve(filePath)}::${keyName}`;
+  const now = Date.now();
+  const cached = envFileKeyCache.get(cacheKey);
+  if (cached && now - cached.checkedAt < ENV_CACHE_TTL_MS) {
+    return cached.value;
   }
-  return '';
+
+  let value = '';
+  if (fs.existsSync(filePath)) {
+    try {
+      const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        if (trimmed.startsWith(`${keyName}=`)) {
+          value = trimmed.slice(keyName.length + 1).trim().replace(/^['"]|['"]$/g, '');
+          break;
+        }
+      }
+    } catch {
+      value = '';
+    }
+  }
+  envFileKeyCache.set(cacheKey, { value, checkedAt: now });
+  return value;
 }
 
 function getDoubaoApiKey() {
@@ -65,6 +97,118 @@ function getDoubaoApiKey() {
     if (val) return val;
   }
   return '';
+}
+
+function needsLanguageDetector(text, language = 'zh') {
+  if (language === 'en' || language === 'bilingual') return true;
+  const s = String(text || '');
+  if (!s) return false;
+  if (FOREIGN_SCRIPT_RE.test(s)) return true;
+  if (MIXED_FOREIGN_PHRASE_RE.test(s)) return true;
+  return false;
+}
+
+function buildDoubaoAdditions({ cleanText, stylePrompt, language = 'zh' }) {
+  const useDetector = needsLanguageDetector(cleanText, language);
+  return {
+    disable_markdown_filter: true,
+    context_texts: [stylePrompt],
+    ...(useDetector ? { enable_language_detector: true } : { explicit_language: 'zh-cn' }),
+  };
+}
+
+function cleanupTtsCache({
+  dir = TTS_DIR,
+  protectedPath = '',
+  now = Date.now(),
+  maxFiles = MAX_TTS_FILES,
+  maxBytes = MAX_TTS_BYTES,
+  ttlMs = TTS_TTL_MS,
+  cleanForeignTmp = false,
+} = {}) {
+  const result = { removedTmp: 0, removedExpired: 0, removedLru: 0 };
+  if (!dir || !fs.existsSync(dir)) return result;
+
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return result;
+  }
+
+  const protectedResolved = protectedPath ? path.resolve(protectedPath) : '';
+  const entries = [];
+  let totalBytes = 0;
+
+  for (const name of names) {
+    const filePath = path.join(dir, name);
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+
+    if (name.includes('.tmp')) {
+      const isOwnActiveTmp = name.includes(`.tmp-${process.pid}-`) && now - stat.mtimeMs <= STALE_TMP_MS;
+      if ((cleanForeignTmp && !isOwnActiveTmp) || now - stat.mtimeMs > STALE_TMP_MS) {
+        try {
+          fs.unlinkSync(filePath);
+          result.removedTmp += 1;
+        } catch {
+          // ignore
+        }
+      }
+      continue;
+    }
+
+    if (!name.endsWith('.mp3')) continue;
+
+    const resolvedPath = path.resolve(filePath);
+    const isProtected = Boolean(protectedResolved && resolvedPath === protectedResolved);
+
+    if (!isProtected && ttlMs > 0 && now - stat.mtimeMs > ttlMs) {
+      try {
+        fs.unlinkSync(filePath);
+        result.removedExpired += 1;
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+
+    entries.push({ filePath: resolvedPath, size: stat.size, mtimeMs: stat.mtimeMs, isProtected });
+    totalBytes += stat.size;
+  }
+
+  if (entries.length <= maxFiles && totalBytes <= maxBytes) {
+    return result;
+  }
+
+  entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+  while ((entries.length > maxFiles || totalBytes > maxBytes) && entries.length > 0) {
+    const idx = entries.findIndex((e) => !e.isProtected);
+    if (idx === -1) break;
+    const [victim] = entries.splice(idx, 1);
+    totalBytes -= victim.size;
+    try {
+      fs.unlinkSync(victim.filePath);
+      result.removedLru += 1;
+    } catch {
+      // ignore locked files
+    }
+  }
+
+  return result;
+}
+
+// Run startup cleanup for leftover .tmp files and expired/over-budget TTS cache files
+try {
+  cleanupTtsCache({ cleanForeignTmp: true });
+} catch {
+  // non-fatal startup cleanup
 }
 
 function extractJsonObjects(raw) {
@@ -342,28 +486,42 @@ async function synthesizeCore({
   voiceLabel,
   personaId,
   resourceId,
+  timeoutMs = DEFAULT_SINGLE_TIMEOUT_MS,
 }) {
   if (!cleanText) return null;
 
-  const isEn = language === 'en' || language === 'bilingual';
+  const useLangDetector = needsLanguageDetector(cleanText, language);
   const hash = crypto
     .createHash('md5')
     .update(
-      `${cachePrefix}:${speaker}:${speechRate}:${isEn ? 'en' : 'zh'}:${stylePrompt}:${cleanText}`
+      `${cachePrefix}:${speaker}:${speechRate}:${useLangDetector ? 'auto' : 'zh'}:${stylePrompt}:${cleanText}`
     )
     .digest('hex')
     .slice(0, 16);
   const fileName = `${hash}.mp3`;
   const filePath = path.join(TTS_DIR, fileName);
 
-  if (fs.existsSync(filePath) && fs.statSync(filePath).size > 500) {
-    return {
-      url: `/api/tts/${fileName}`,
-      voice: voiceLabel,
-      persona: personaId,
-      speaker,
-      cached: true,
-    };
+  if (fs.existsSync(filePath)) {
+    try {
+      const stat = fs.statSync(filePath);
+      if (stat.size > MIN_TTS_AUDIO_BYTES) {
+        try {
+          const now = new Date();
+          fs.utimesSync(filePath, now, now);
+        } catch {
+          // ignore mtime touch errors
+        }
+        return {
+          url: `/api/tts/${fileName}`,
+          voice: voiceLabel,
+          persona: personaId,
+          speaker,
+          cached: true,
+        };
+      }
+    } catch {
+      // fall through to synthesize
+    }
   }
 
   const apiKey = getDoubaoApiKey();
@@ -373,12 +531,10 @@ async function synthesizeCore({
     return inFlight.get(hash);
   }
 
+  const effectiveTimeoutMs = Math.max(3000, Math.min(30000, Number(timeoutMs) || DEFAULT_SINGLE_TIMEOUT_MS));
+
   const work = (async () => {
-    const additions = {
-      disable_markdown_filter: true,
-      context_texts: [stylePrompt],
-      ...(isEn ? { enable_language_detector: true } : { explicit_language: 'zh-cn' }),
-    };
+    const additions = buildDoubaoAdditions({ cleanText, stylePrompt, language });
 
     const primaryResource =
       resourceId || (speaker.startsWith('S_') ? 'seed-icl-2.0' : 'seed-tts-2.0');
@@ -392,6 +548,7 @@ async function synthesizeCore({
         speechRate,
         additions,
         resourceId: primaryResource,
+        timeoutMs: effectiveTimeoutMs,
       });
     } catch (err) {
       if (speaker.startsWith('S_') && primaryResource !== 'seed-tts-2.0') {
@@ -402,16 +559,36 @@ async function synthesizeCore({
           speechRate,
           additions,
           resourceId: 'seed-tts-2.0',
+          timeoutMs: effectiveTimeoutMs,
         });
       } else {
         throw err;
       }
     }
 
+    if (!Buffer.isBuffer(audioBuffer) || audioBuffer.length <= MIN_TTS_AUDIO_BYTES) {
+      throw new Error(`豆包语音返回音频过小 (${audioBuffer?.length || 0} bytes)`);
+    }
+
     fs.mkdirSync(TTS_DIR, { recursive: true });
-    const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmpPath, audioBuffer);
-    fs.renameSync(tmpPath, filePath);
+    const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    try {
+      fs.writeFileSync(tmpPath, audioBuffer);
+      fs.renameSync(tmpPath, filePath);
+    } catch (writeErr) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // best-effort temp cleanup
+      }
+      throw writeErr;
+    }
+
+    try {
+      cleanupTtsCache({ protectedPath: filePath });
+    } catch {
+      // non-fatal cache cleanup error
+    }
 
     return {
       url: `/api/tts/${fileName}`,
@@ -457,6 +634,7 @@ async function synthesize(text, personaId = 'luyunzhou', options = {}) {
     voiceLabel,
     personaId: preset.id,
     resourceId: options.resourceId,
+    timeoutMs: options.timeoutMs,
   });
 }
 
@@ -487,6 +665,13 @@ async function synthesizeParts(partsOrText, hostId = 'luyunzhou', opts = {}) {
   }
 
   const concurrency = Math.max(1, Math.min(3, Number(opts.concurrency) || 2));
+  const perPartTimeoutMs = Math.max(3000, Math.min(20000, Number(opts.timeoutMs) || DEFAULT_SINGLE_TIMEOUT_MS));
+  const totalBudgetMs = Math.max(
+    perPartTimeoutMs,
+    Number(opts.totalBudgetMs ?? opts.budgetMs) || DEFAULT_PARTS_BUDGET_MS
+  );
+  const deadline = Date.now() + totalBudgetMs;
+
   const results = new Array(partTexts.length);
   let cursor = 0;
 
@@ -496,15 +681,25 @@ async function synthesizeParts(partsOrText, hostId = 'luyunzhou', opts = {}) {
       const text = partTexts[idx];
       let synth = null;
       for (let attempt = 0; attempt < 2; attempt++) {
+        const remaining = deadline - Date.now();
+        if (remaining < 2500) {
+          console.warn(`[ChrisFM TTS] 分段合成超总预算，跳过剩余片段 (${host.id})`);
+          break;
+        }
         try {
-          synth = await synthesize(text, host.id, opts);
+          synth = await synthesize(text, host.id, {
+            ...opts,
+            timeoutMs: Math.min(perPartTimeoutMs, remaining),
+          });
           break;
         } catch (err) {
-          if (attempt === 0) {
+          const leftAfterErr = deadline - Date.now();
+          if (attempt === 0 && leftAfterErr >= 4000) {
             await new Promise((r) => setTimeout(r, 400));
           } else {
             console.warn(`[ChrisFM TTS] 分段合成失败 (${host.id}): ${err?.message || err}`);
             synth = null;
+            break;
           }
         }
       }
@@ -544,6 +739,7 @@ async function synthesizeCaller(text, djLanguage = 'zh', options = {}) {
     voiceLabel: profile.label,
     personaId: profile.id,
     resourceId: options.resourceId,
+    timeoutMs: options.timeoutMs || DEFAULT_CALLER_TIMEOUT_MS,
   });
 
   if (!res) return null;
@@ -557,8 +753,16 @@ async function synthesizeCaller(text, djLanguage = 'zh', options = {}) {
 module.exports = {
   VOICE_PRESETS,
   CALLER_VOICES,
+  MIN_TTS_AUDIO_BYTES,
+  MAX_TTS_FILES,
+  MAX_TTS_BYTES,
+  TTS_TTL_MS,
   getPreset,
   listVoicePresets,
+  clearEnvCache,
+  needsLanguageDetector,
+  buildDoubaoAdditions,
+  cleanupTtsCache,
   extractJsonObjects,
   splitSpeechParts,
   synthesize,

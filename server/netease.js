@@ -1,9 +1,11 @@
 const api = require('@neteasecloudmusicapienhanced/api');
 const state = require('./state');
 
-// Short in-memory cache so HTTP Range seeking doesn't spam NetEase API
+// Short in-memory bounded LRU cache so HTTP Range seeking doesn't spam NetEase API
 const urlCache = new Map();
 const URL_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_URL_CACHE = 1000;
+const NETEASE_API_TIMEOUT_MS = 12 * 1000;
 
 // 10-minute in-memory LRU cache for synced song lyrics (max 80 entries)
 const lyricCache = new Map();
@@ -17,15 +19,60 @@ const LYRIC_SNIPPET_CREDIT_RE =
 const RATE_LIMIT_CODES = new Set([405, 429, 503, -460, -462]);
 const CJK_GENRE_SPLIT_RE = /^([\u4e00-\u9fff/]+)-(.+)$/;
 
+function callApiWithTimeout(apiFn, params, timeoutMs = NETEASE_API_TIMEOUT_MS) {
+  const limit = Math.max(1000, Number(timeoutMs) || NETEASE_API_TIMEOUT_MS);
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`NetEase API timeout after ${limit}ms`);
+      err.code = 'ETIMEDOUT';
+      reject(err);
+    }, limit);
+  });
+  const callPromise = Promise.resolve().then(() => apiFn(params));
+  // Avoid unhandled rejection if the slow upstream promise rejects after timeout wins
+  callPromise.catch(() => {});
+  return Promise.race([callPromise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function pruneUrlCache(now = Date.now()) {
+  for (const [k, entry] of urlCache.entries()) {
+    if (now - entry.ts >= URL_CACHE_TTL_MS) {
+      urlCache.delete(k);
+    } else if (urlCache.size <= MAX_URL_CACHE) {
+      break;
+    }
+  }
+  while (urlCache.size > MAX_URL_CACHE) {
+    const oldest = urlCache.keys().next().value;
+    if (oldest === undefined) break;
+    urlCache.delete(oldest);
+  }
+}
+
+function setUrlCacheEntry(key, data, now = Date.now()) {
+  if (urlCache.has(key)) urlCache.delete(key);
+  urlCache.set(key, { ts: now, data });
+  if (urlCache.size > MAX_URL_CACHE) {
+    pruneUrlCache(now);
+  }
+}
+
 function getCookie() {
   return state.getCookie();
 }
 
 async function createQrLogin() {
-  const keyRes = await api.login_qr_key({ timestamp: Date.now() });
+  const keyRes = await callApiWithTimeout(api.login_qr_key, { timestamp: Date.now() });
   const unikey = keyRes.body?.data?.unikey;
   if (!unikey) throw new Error('获取网易云二维码 key 失败');
-  const qrRes = await api.login_qr_create({ key: unikey, qrimg: true, timestamp: Date.now() });
+  const qrRes = await callApiWithTimeout(api.login_qr_create, {
+    key: unikey,
+    qrimg: true,
+    timestamp: Date.now(),
+  });
   return {
     key: unikey,
     qrurl: qrRes.body?.data?.qrurl || '',
@@ -34,7 +81,7 @@ async function createQrLogin() {
 }
 
 async function checkQrLogin(key) {
-  const res = await api.login_qr_check({ key, timestamp: Date.now() });
+  const res = await callApiWithTimeout(api.login_qr_check, { key, timestamp: Date.now() });
   const body = res.body || {};
   if (body.code === 803 && body.cookie) {
     state.setCookie(body.cookie);
@@ -46,20 +93,20 @@ async function checkQrLogin(key) {
     code: body.code,
     message: body.message || '',
     nickname: body.nickname || '',
-    avatarUrl: body.avatarUrl || '',
+    avatarUrl: String(body.avatarUrl || '').replace(/^http:/, 'https:'),
   };
 }
 
 async function fetchLoginStatus(cookieOverride) {
   const cookie = cookieOverride || getCookie();
   if (!cookie) return null;
-  const res = await api.login_status({ cookie, timestamp: Date.now() });
+  const res = await callApiWithTimeout(api.login_status, { cookie, timestamp: Date.now() });
   const profile = res.body?.data?.profile;
   if (!profile) return null;
   const user = {
     uid: profile.userId,
     nickname: profile.nickname,
-    avatarUrl: profile.avatarUrl,
+    avatarUrl: String(profile.avatarUrl || '').replace(/^http:/, 'https:'),
     signature: profile.signature || '',
     vipType: profile.vipType || 0,
   };
@@ -94,7 +141,8 @@ function normalizeSong(s) {
   };
 }
 
-const NON_MUSIC_PLAYLIST_RE = /英语磨耳朵|英语演讲|BBC|TED|听力|有声书|白噪音|助眠雨声/i;
+const NON_MUSIC_PLAYLIST_RE =
+  /英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z])|听力|有声书|白噪音|助眠雨声/i;
 
 async function fetchAllUserPlaylists(uid, cookie) {
   const rawPlaylists = [];
@@ -102,7 +150,7 @@ async function fetchAllUserPlaylists(uid, cookie) {
   const limit = 100;
 
   for (let offset = 0; offset < 300; offset += limit) {
-    const plRes = await api.user_playlist({ uid, limit, offset, cookie });
+    const plRes = await callApiWithTimeout(api.user_playlist, { uid, limit, offset, cookie });
     const batch = plRes.body?.playlist || [];
     for (const p of batch) {
       if (p && p.id && !seenIds.has(p.id)) {
@@ -124,7 +172,7 @@ async function fetchPlaylistTracks(pl, cookie) {
   for (let offset = 0; offset < maxTracks; offset += pageSize) {
     const limit = Math.min(pageSize, maxTracks - offset);
     try {
-      const trRes = await api.playlist_track_all({
+      const trRes = await callApiWithTimeout(api.playlist_track_all, {
         id: pl.id,
         limit,
         offset,
@@ -158,7 +206,7 @@ async function getPlaylistTracksById(playlistId, { maxTracks = 250 } = {}) {
     const limit = Math.min(pageSize, cap - offset);
     let trRes;
     try {
-      trRes = await api.playlist_track_all({
+      trRes = await callApiWithTimeout(api.playlist_track_all, {
         id: idStr,
         limit,
         offset,
@@ -277,16 +325,22 @@ async function syncUserLibrary() {
 
 async function searchSongs(keywords, limit = 8) {
   const cookie = getCookie();
-  const res = await api.cloudsearch({ keywords, type: 1, limit, cookie });
+  const res = await callApiWithTimeout(api.cloudsearch, { keywords, type: 1, limit, cookie });
   const tracks = res.body?.result?.songs || [];
   return tracks.map(normalizeSong);
 }
 
 async function getSongUrl(id, forceRefresh = false) {
   const key = String(id);
+  const now = Date.now();
   const cached = urlCache.get(key);
-  if (!forceRefresh && cached && Date.now() - cached.ts < URL_CACHE_TTL_MS) {
-    return cached.data;
+  if (!forceRefresh && cached) {
+    if (now - cached.ts < URL_CACHE_TTL_MS) {
+      urlCache.delete(key);
+      urlCache.set(key, cached);
+      return cached.data;
+    }
+    urlCache.delete(key);
   }
 
   const cookie = getCookie();
@@ -296,7 +350,7 @@ async function getSongUrl(id, forceRefresh = false) {
   // Use api.song_url (stable eapi) instead of song_url_v1 (which errors with missing xeapi key)
   for (const br of bitrates) {
     try {
-      const res = await api.song_url({ id: key, br, cookie });
+      const res = await callApiWithTimeout(api.song_url, { id: key, br, cookie });
       const item = res.body?.data?.[0];
       if (item?.url) {
         const data = {
@@ -306,7 +360,7 @@ async function getSongUrl(id, forceRefresh = false) {
           time: item.time || 0,
           freeTrialInfo: item.freeTrialInfo || null,
         };
-        urlCache.set(key, { ts: Date.now(), data });
+        setUrlCacheEntry(key, data);
         return data;
       }
     } catch {
@@ -330,20 +384,23 @@ function isTrialOrUnavailable(urlInfo, song) {
 
 async function getSongDetail(ids) {
   const cookie = getCookie();
-  const res = await api.song_detail({ ids: Array.isArray(ids) ? ids.join(',') : String(ids), cookie });
+  const res = await callApiWithTimeout(api.song_detail, {
+    ids: Array.isArray(ids) ? ids.join(',') : String(ids),
+    cookie,
+  });
   return (res.body?.songs || []).map(normalizeSong);
 }
 
 // --- Discovery & Artist/Album Encyclopedia APIs (concurrency <= 2 managed by callers) ---
 async function getSimilarSongs(id) {
   const cookie = getCookie();
-  const res = await api.simi_song({ id: String(id), cookie });
+  const res = await callApiWithTimeout(api.simi_song, { id: String(id), cookie });
   return (res.body?.songs || []).map(normalizeSong);
 }
 
 async function getSimilarArtists(artistId) {
   const cookie = getCookie();
-  const res = await api.simi_artist({ id: String(artistId), cookie });
+  const res = await callApiWithTimeout(api.simi_artist, { id: String(artistId), cookie });
   return (res.body?.artists || []).map((a) => ({
     id: a.id,
     name: a.name || '',
@@ -354,20 +411,20 @@ async function getSimilarArtists(artistId) {
 
 async function getArtistTopSongs(artistId) {
   const cookie = getCookie();
-  const res = await api.artist_top_song({ id: String(artistId), cookie });
+  const res = await callApiWithTimeout(api.artist_top_song, { id: String(artistId), cookie });
   return (res.body?.songs || []).map(normalizeSong);
 }
 
 async function getRecommendSongs() {
   const cookie = getCookie();
-  const res = await api.recommend_songs({ cookie });
+  const res = await callApiWithTimeout(api.recommend_songs, { cookie });
   const list = res.body?.data?.dailySongs || res.body?.recommend || [];
   return list.map(normalizeSong);
 }
 
 async function getPersonalFm() {
   const cookie = getCookie();
-  const res = await api.personal_fm({ cookie });
+  const res = await callApiWithTimeout(api.personal_fm, { cookie });
   return (res.body?.data || []).map(normalizeSong);
 }
 
@@ -485,7 +542,7 @@ async function getSongWikiSummary(songId, { throwOnRateLimit = false } = {}) {
   if (!idStr) return emptySongWikiSummary();
   const cookie = getCookie();
   try {
-    const res = await api.song_wiki_summary({ id: idStr, cookie });
+    const res = await callApiWithTimeout(api.song_wiki_summary, { id: idStr, cookie });
     const body = res?.body || {};
     if (RATE_LIMIT_CODES.has(Number(body.code))) {
       if (throwOnRateLimit) {
@@ -516,7 +573,7 @@ async function getSongWikiSummary(songId, { throwOnRateLimit = false } = {}) {
 
 async function getArtistDesc(id) {
   const cookie = getCookie();
-  const res = await api.artist_desc({ id: String(id), cookie });
+  const res = await callApiWithTimeout(api.artist_desc, { id: String(id), cookie });
   return {
     briefDesc: String(res.body?.briefDesc || '').trim(),
     introduction: Array.isArray(res.body?.introduction)
@@ -534,7 +591,12 @@ async function getArtistAlbums(id, { limit = 50, maxTotal = 100 } = {}) {
   const seen = new Set();
   for (let offset = 0; offset < maxTotal; offset += limit) {
     const pageLimit = Math.min(limit, maxTotal - offset);
-    const res = await api.artist_album({ id: String(id), limit: pageLimit, offset, cookie });
+    const res = await callApiWithTimeout(api.artist_album, {
+      id: String(id),
+      limit: pageLimit,
+      offset,
+      cookie,
+    });
     const batch = res.body?.hotAlbums || [];
     for (const al of batch) {
       if (!al || !al.id || seen.has(al.id)) continue;
@@ -557,7 +619,7 @@ async function getArtistAlbums(id, { limit = 50, maxTotal = 100 } = {}) {
 
 async function getAlbum(id) {
   const cookie = getCookie();
-  const res = await api.album({ id: String(id), cookie });
+  const res = await callApiWithTimeout(api.album, { id: String(id), cookie });
   const al = res.body?.album || {};
   return {
     album: {
@@ -576,7 +638,7 @@ async function getAlbum(id) {
 
 async function searchAlbums(keywords, limit = 8) {
   const cookie = getCookie();
-  const res = await api.cloudsearch({ keywords, type: 10, limit, cookie });
+  const res = await callApiWithTimeout(api.cloudsearch, { keywords, type: 10, limit, cookie });
   return (res.body?.result?.albums || []).map((al) => ({
     id: al.id,
     name: al.name || '',
@@ -591,7 +653,7 @@ async function searchAlbums(keywords, limit = 8) {
 
 async function searchArtists(keywords, limit = 8) {
   const cookie = getCookie();
-  const res = await api.cloudsearch({ keywords, type: 100, limit, cookie });
+  const res = await callApiWithTimeout(api.cloudsearch, { keywords, type: 100, limit, cookie });
   return (res.body?.result?.artists || []).map((a) => ({
     id: a.id,
     name: a.name || '',
@@ -659,7 +721,7 @@ async function getSongLyric(id) {
 
   try {
     const cookie = getCookie();
-    const res = await api.lyric({ id: cacheKey, cookie });
+    const res = await callApiWithTimeout(api.lyric, { id: cacheKey, cookie });
     const body = res?.body || {};
     const mainLines = parseLrc(body.lrc?.lyric || '');
     const isInstrumental =
@@ -747,6 +809,9 @@ async function getLyricSnippet(songId, maxChars = 180) {
 
 module.exports = {
   NON_MUSIC_PLAYLIST_RE,
+  NETEASE_API_TIMEOUT_MS,
+  MAX_URL_CACHE,
+  callApiWithTimeout,
   createQrLogin,
   checkQrLogin,
   fetchLoginStatus,

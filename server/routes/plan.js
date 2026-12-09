@@ -1,22 +1,52 @@
 /**
- * [INPUT]: 依赖 Express Router、server/plan-service.js、server/feature-service.js、server/state.js、server/radio-engine.js
- * [OUTPUT]: 提供 createPlanRouter({ planService, featureService })，挂载 GET /api/plan、POST /api/plan/generate、POST /api/plan/slots/:id/reroll、POST /api/plan/slots/:id/listen
- * [POS]: 24 小时今日节目表独立路由层，保持 server/index.js 精简
+ * [INPUT]: 依赖 Express Router、server/plan-service.js、server/feature-service.js、server/state.js、server/radio-engine.js、server/access.js、server/broadcast.js
+ * [OUTPUT]: 提供 createPlanRouter({ planService, featureService, onSlotListen })，挂载 GET /api/plan、POST /api/plan/generate、POST /api/plan/slots/:id/reroll、POST /api/plan/slots/:id/listen
+ * [POS]: 24 小时今日节目表独立路由层，保持 server/index.js 精简，严格遵守公网只读缓存与共享直播同步
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
 const express = require('express');
 const state = require('../state');
 const radioEngine = require('../radio-engine');
+const access = require('../access');
+const broadcast = require('../broadcast');
+const hosts = require('../hosts');
 
-function createPlanRouter({ planService, featureService = null } = {}) {
+function buildBroadcastFromDj(dj, host) {
+  if (!dj || !dj.say) return null;
+  const partsList = Array.isArray(dj.parts) && dj.parts.length
+    ? dj.parts.map((p) => (typeof p === 'string' ? p : String(p?.text || '').trim())).filter(Boolean)
+    : [String(dj.say).trim()].filter(Boolean);
+  const audioUrls = Array.isArray(dj.parts) && dj.parts.length
+    ? dj.parts.map((p) => (typeof p === 'object' ? String(p?.ttsUrl || '').trim() : ''))
+    : [String(dj.ttsUrl || '').trim()];
+  if (!partsList.length) return null;
+  return {
+    kind: 'intro',
+    host: host ? hosts.toPublicHost(hosts.getHost(host.id || host)) : null,
+    segmentTitle: dj.segmentTitle || '',
+    text: String(dj.say).trim(),
+    parts: partsList,
+    audioUrls,
+    skipAppendMessage: true,
+    durationSec: Math.max(5, Math.ceil(String(dj.say).length / 4.2)),
+  };
+}
+
+function createPlanRouter({ planService, featureService = null, onSlotListen = null } = {}) {
   const router = express.Router();
 
-  router.get('/api/plan', async (_req, res) => {
+  router.get('/api/plan', async (req, res) => {
     try {
       const existing = state.getPlan();
       if (planService.isPlanValidForToday(existing)) {
         return res.json({ plan: existing, status: 'ready' });
+      }
+      const ctx = req.clientCtx || access.resolveClientContext(req);
+      const isListener = ctx.publicMode && ctx.role !== 'admin';
+      // Public listeners and zero-idle public mode strictly read cache only (zero background LLM/weather spend)
+      if (isListener || radioEngine.isPublicModeIdle()) {
+        return res.json({ plan: existing, status: existing ? 'stale' : 'empty' });
       }
       // Kick off silent background generation if not already running and songs exist
       if (state.getSongs().length > 0 && process.env.CHRISFM_DISABLE_BACKGROUND !== '1') {
@@ -51,6 +81,9 @@ function createPlanRouter({ planService, featureService = null } = {}) {
   router.post('/api/plan/slots/:id/listen', async (req, res) => {
     try {
       const body = req.body || {};
+      if (typeof onSlotListen === 'function') {
+        onSlotListen(req.params.id);
+      }
       const featureEnded = featureService ? featureService.endActive('preempted') : { ended: false };
       radioEngine.recordManualTune();
 
@@ -80,6 +113,15 @@ function createPlanRouter({ planService, featureService = null } = {}) {
           weather,
         });
         readyBridges = prep.ready || {};
+      }
+
+      if (access.isPublicModeEnabled() && Array.isArray(result.tracks) && result.tracks.length) {
+        broadcast.defaultBroadcast.syncFromAdminAction({
+          tracks: result.tracks,
+          broadcast: buildBroadcastFromDj(result.dj, result.host),
+          replaceCurrent: true,
+          preserveHotlines: true,
+        });
       }
 
       res.json({

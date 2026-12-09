@@ -34,8 +34,22 @@ const VALID_ACCENT_COLORS = new Set(['vermilion', 'cobalt', 'titanium']);
 const VALID_FONT_FAMILIES = new Set(['fusion', 'unifont', 'maple']);
 const VALID_TALK_FREQUENCIES = new Set(['normal', 'less', 'silent']);
 
+const HOST = process.env.CHRISFM_HOST || '127.0.0.1';
+const MAX_SSE_PER_IP = 5;
+const MAX_SSE_GLOBAL = 200;
+const LISTENER_RENAME_WINDOW_MS = 60 * 1000;
+const LISTENER_RENAME_MAX_PER_WINDOW = 5;
+const STREAM_IDLE_TIMEOUT_MS = 30 * 1000;
+const COVER_FETCH_TIMEOUT_MS = 8000;
+const MAX_COVER_BYTES = 2 * 1024 * 1024;
+const ALLOWED_COVER_CONTENT_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+
 let tuneStationSeq = 0;
 let activePlaylistSession = null;
+let pendingEnrichmentOnWake = false;
+const sseCountsByIp = new Map();
+let sseTotalCount = 0;
+const listenerRenameBuckets = new Map();
 
 function getEnrichModule() {
   try {
@@ -245,11 +259,174 @@ async function startPlaylistTakeover({ query = '', playlistId = null, count = 6 
   };
 }
 
+function syncBlocklistToBroadcast(bl) {
+  if (!bl) return;
+  try {
+    if (typeof broadcast.defaultBroadcast.removeBlockedTracks === 'function') {
+      broadcast.defaultBroadcast.removeBlockedTracks(bl, { skipCurrent: true });
+    } else if (typeof broadcast.defaultBroadcast.removeBlockedFromQueue === 'function') {
+      broadcast.defaultBroadcast.removeBlockedFromQueue(bl);
+    } else if (Array.isArray(broadcast.defaultBroadcast.queue)) {
+      broadcast.defaultBroadcast.queue = memory.filterBlockedTracks(broadcast.defaultBroadcast.queue, bl);
+    }
+  } catch {
+    // non-fatal broadcast queue sync
+  }
+}
+
+function protectActiveAudioCacheTrack(extraId = null) {
+  const audioCache = radioEngine.getAudioCacheModule();
+  if (!audioCache || typeof audioCache.setProtectedTrackIds !== 'function') return;
+  const ids = [];
+  if (extraId !== undefined && extraId !== null && String(extraId).trim()) ids.push(String(extraId).trim());
+  if (broadcast.defaultBroadcast.currentTrack?.id) ids.push(String(broadcast.defaultBroadcast.currentTrack.id));
+  const np = radioEngine.getNowPlaying();
+  if (np?.id) ids.push(String(np.id));
+  if (ids.length) {
+    try {
+      audioCache.setProtectedTrackIds(ids);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function buildBroadcastFromDj(djMsg, hostObj, partsOverride = null) {
+  if (!djMsg || !djMsg.say) return null;
+  const rawParts = Array.isArray(partsOverride) ? partsOverride : djMsg.parts;
+  const bcParts =
+    Array.isArray(rawParts) && rawParts.length
+      ? rawParts.map((p) => (typeof p === 'string' ? p : String(p?.text || '').trim())).filter(Boolean)
+      : [String(djMsg.say).trim()].filter(Boolean);
+  const bcUrls =
+    Array.isArray(rawParts) && rawParts.length
+      ? rawParts.map((p) => (typeof p === 'object' ? String(p?.ttsUrl || '').trim() : ''))
+      : [String(djMsg.ttsUrl || '').trim()];
+  if (!bcParts.length) return null;
+  return {
+    kind: 'intro',
+    host: hostObj ? hosts.toPublicHost(hosts.getHost(hostObj.id || hostObj)) : null,
+    segmentTitle: djMsg.segmentTitle || '',
+    text: String(djMsg.say).trim(),
+    parts: bcParts,
+    audioUrls: bcUrls,
+    skipAppendMessage: true,
+    durationSec: Math.max(5, Math.ceil(String(djMsg.say).length / 4.2)),
+  };
+}
+
+function normTrackTitleExact(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanTrackTitleForFuzzy(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[\(\[（【][^)\]）】]*[\)\]）】]/g, '')
+    .replace(/\s*[-—–]\s*(?:live|remaster(?:ed)?|acoustic|demo|radio\s*edit|version|ver\.?|feat\.?.*).*$/i, '')
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+    .trim();
+}
+
+function resolveBanTrackId(act, { nowPlaying = null } = {}) {
+  const explicitId = String(act?.trackId || '').trim();
+  if (explicitId) return explicitId;
+
+  const targetName = String(act?.name || '').trim();
+  if (!targetName) return '';
+
+  const exactTarget = normTrackTitleExact(targetName);
+  const cleanTarget = cleanTrackTitleForFuzzy(targetName);
+  const targetArtist = String(act?.artist || '').trim().toLowerCase();
+
+  // Priority order: current track -> live broadcast queue/history -> recent plays (includes outside-library songs) -> active playlist -> local library
+  const pools = [];
+  if (nowPlaying && nowPlaying.id != null) pools.push([nowPlaying]);
+  const liveTracks = [];
+  if (broadcast.defaultBroadcast.currentTrack) liveTracks.push(broadcast.defaultBroadcast.currentTrack);
+  if (Array.isArray(broadcast.defaultBroadcast.queue)) liveTracks.push(...broadcast.defaultBroadcast.queue);
+  if (Array.isArray(broadcast.defaultBroadcast.history)) liveTracks.push(...broadcast.defaultBroadcast.history);
+  if (liveTracks.length) pools.push(liveTracks);
+  const plays = state.getPlays();
+  if (Array.isArray(plays) && plays.length) pools.push(plays.slice().reverse());
+  if (activePlaylistSession?.active && Array.isArray(activePlaylistSession.tracks)) {
+    pools.push(activePlaylistSession.tracks);
+  }
+  const songs = state.getSongs();
+  if (Array.isArray(songs) && songs.length) pools.push(songs);
+
+  const flat = [];
+  const seen = new Set();
+  for (const pool of pools) {
+    for (const t of pool) {
+      if (!t || t.id === undefined || t.id === null || !t.name) continue;
+      const idStr = String(t.id).trim();
+      if (!idStr || seen.has(idStr)) continue;
+      seen.add(idStr);
+      flat.push(t);
+    }
+  }
+
+  const artistMatches = (t) =>
+    !targetArtist || String(t.artist || '').toLowerCase().includes(targetArtist);
+
+  // Pass 1: exact normalized title
+  const exactHit =
+    flat.find((t) => normTrackTitleExact(t.name) === exactTarget && artistMatches(t)) ||
+    flat.find((t) => normTrackTitleExact(t.name) === exactTarget);
+  if (exactHit) return String(exactHit.id).trim();
+
+  if (!cleanTarget) return '';
+
+  // Pass 2: subtitle-stripped exact title (e.g. "Song Name (Live)" / "Song Name - Remastered")
+  const strippedHit =
+    flat.find((t) => cleanTrackTitleForFuzzy(t.name) === cleanTarget && artistMatches(t)) ||
+    flat.find((t) => cleanTrackTitleForFuzzy(t.name) === cleanTarget);
+  if (strippedHit) return String(strippedHit.id).trim();
+
+  // Pass 3: fuzzy containment (require >= 2 cleaned chars to avoid false single-char collisions)
+  if (cleanTarget.length >= 2) {
+    let best = null;
+    let bestScore = Infinity;
+    for (const t of flat) {
+      const cleanCand = cleanTrackTitleForFuzzy(t.name);
+      if (cleanCand.length < 2) continue;
+      if (cleanCand.includes(cleanTarget) || cleanTarget.includes(cleanCand)) {
+        const delta = Math.abs(cleanCand.length - cleanTarget.length) - (artistMatches(t) ? 10 : 0);
+        if (delta < bestScore) {
+          bestScore = delta;
+          best = t;
+        }
+      }
+    }
+    if (best) return String(best.id).trim();
+  }
+
+  return '';
+}
+
+function detectSpokenTextLanguage(text) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  const cjkCount = (s.match(/[\u3400-\u9fff]/g) || []).length;
+  const latinWords = (s.match(/[A-Za-z]{2,}/g) || []).length;
+  if (cjkCount >= 3 && cjkCount >= latinWords) return 'zh';
+  if (latinWords >= 3 && cjkCount === 0) return 'en';
+  if (cjkCount > 0) return 'zh';
+  if (latinWords > 0) return 'en';
+  return '';
+}
+
 async function executeChatActions(
   validatedActions,
   { nowPlaying = null, settings: initialSettings = null, langAlreadyApplied = false } = {}
 ) {
   const executedActions = [];
+  const skippedActions = [];
+  const actionResults = [];
   const clientActions = [];
   let settings = initialSettings || state.getSettings();
   let settingsChanged = false;
@@ -282,6 +459,7 @@ async function executeChatActions(
           trackCount: takeover.tracks.length,
         };
         executedActions.push(execEntry);
+        actionResults.push({ ...execEntry, status: 'executed' });
         clientActions.push({
           type: 'play_playlist',
           playlistId: takeover.session.playlistId,
@@ -289,6 +467,14 @@ async function executeChatActions(
           tracks: takeover.tracks,
           playlistSession: takeover.session,
         });
+      } else {
+        const skipped = {
+          ...act,
+          status: 'skipped',
+          reason: takeover.error || 'playlist_not_found',
+        };
+        skippedActions.push(skipped);
+        actionResults.push(skipped);
       }
       continue;
     }
@@ -315,7 +501,9 @@ async function executeChatActions(
         });
       }
       radioEngine.emitEvent('sleep-timer-updated', sleepTimer);
-      executedActions.push({ ...act, sleepTimer });
+      const execEntry = { ...act, sleepTimer };
+      executedActions.push(execEntry);
+      actionResults.push({ ...execEntry, status: 'executed' });
       clientActions.push({
         type: 'set_sleep_timer',
         mode: act.mode,
@@ -329,27 +517,30 @@ async function executeChatActions(
     }
 
     if (act.type === 'ban_track') {
-      let resolvedTrackId = String(act.trackId || '').trim();
-      if (!resolvedTrackId && act.name) {
-        const localHit = state
-          .getSongs()
-          .find((s) => s && s.name && String(s.name).trim().toLowerCase() === String(act.name).trim().toLowerCase());
-        if (localHit && localHit.id !== undefined && localHit.id !== null) {
-          resolvedTrackId = String(localHit.id);
-        }
-      }
+      const resolvedTrackId = resolveBanTrackId(act, { nowPlaying });
       if (resolvedTrackId) {
         blocklist = memory.addBlockedTrack(resolvedTrackId);
         radioEngine.invalidateForBlocklist();
+        syncBlocklistToBroadcast(blocklist);
         radioEngine.emitEvent('blocklist-updated', blocklist);
         const skipCurrent = Boolean(nowPlaying && String(nowPlaying.id) === resolvedTrackId);
-        executedActions.push({ ...act, trackId: resolvedTrackId });
+        const execEntry = { ...act, trackId: resolvedTrackId };
+        executedActions.push(execEntry);
+        actionResults.push({ ...execEntry, status: 'executed' });
         clientActions.push({
           type: 'ban_track',
           trackId: resolvedTrackId,
           name: act.name || '',
           skipCurrent,
         });
+      } else {
+        const skipped = {
+          ...act,
+          status: 'skipped',
+          reason: '未能从当前播放、近期历史或曲库中匹配到该曲目 ID',
+        };
+        skippedActions.push(skipped);
+        actionResults.push(skipped);
       }
       continue;
     }
@@ -357,9 +548,12 @@ async function executeChatActions(
     if (act.type === 'ban_artist') {
       blocklist = memory.addBlockedArtist(act.artist);
       radioEngine.invalidateForBlocklist();
+      syncBlocklistToBroadcast(blocklist);
       radioEngine.emitEvent('blocklist-updated', blocklist);
       const skipCurrent = Boolean(nowPlaying && memory.isTrackBlocked(nowPlaying, blocklist));
-      executedActions.push({ ...act });
+      const execEntry = { ...act };
+      executedActions.push(execEntry);
+      actionResults.push({ ...execEntry, status: 'executed' });
       clientActions.push({
         type: 'ban_artist',
         artist: act.artist,
@@ -372,27 +566,54 @@ async function executeChatActions(
       const saved = memory.addMemory({ category: act.category, text: act.text });
       if (saved) {
         memoryCount = memory.listMemory().length;
-        executedActions.push({ ...act, id: saved.id });
+        const execEntry = { ...act, id: saved.id };
+        executedActions.push(execEntry);
+        actionResults.push({ ...execEntry, status: 'executed' });
         clientActions.push({ type: 'save_memory', item: saved, memoryCount });
+      } else {
+        const skipped = {
+          ...act,
+          status: 'skipped',
+          reason: '记忆内容无效或触发安全过滤',
+        };
+        skippedActions.push(skipped);
+        actionResults.push(skipped);
       }
       continue;
     }
 
     if (act.type === 'set_talk_frequency') {
       if (act.quietMinutes) {
-        const quietUntilTs = radioEngine.setQuietWindow(act.quietMinutes);
-        executedActions.push({ ...act, quietUntilTs });
+        let quietUntilTs = 0;
+        const targetFreq = act.frequency === 'silent' ? 'silent' : 'less';
+        if (typeof radioEngine.setTimedTalkMode === 'function') {
+          const timed = radioEngine.setTimedTalkMode(targetFreq, act.quietMinutes);
+          quietUntilTs = Number(timed?.untilTs) || 0;
+        } else if (typeof radioEngine.setTimedTalkFrequency === 'function') {
+          const timed = radioEngine.setTimedTalkFrequency(targetFreq, act.quietMinutes);
+          quietUntilTs = Number(timed?.untilTs) || 0;
+        } else {
+          quietUntilTs = radioEngine.setQuietWindow(act.quietMinutes, targetFreq);
+        }
+        const execEntry = { ...act, frequency: targetFreq, quietUntilTs };
+        executedActions.push(execEntry);
+        actionResults.push({ ...execEntry, status: 'executed' });
         clientActions.push({
           type: 'set_talk_frequency',
-          frequency: act.frequency,
+          frequency: targetFreq,
           quietMinutes: act.quietMinutes,
           quietUntilTs,
         });
       } else {
+        if (typeof radioEngine.setTimedTalkMode === 'function') {
+          radioEngine.setTimedTalkMode(null, 0);
+        }
         radioEngine.setQuietWindow(0);
         settings = state.updateSettings({ talkFrequency: act.frequency });
         settingsChanged = true;
-        executedActions.push({ ...act });
+        const execEntry = { ...act };
+        executedActions.push(execEntry);
+        actionResults.push({ ...execEntry, status: 'executed' });
         clientActions.push({
           type: 'set_talk_frequency',
           frequency: act.frequency,
@@ -419,7 +640,9 @@ async function executeChatActions(
         switchedHost = hosts.getHost(nextHostId);
         settingsChanged = true;
       }
-      executedActions.push({ ...act, language: lang });
+      const execEntry = { ...act, language: lang };
+      executedActions.push(execEntry);
+      actionResults.push({ ...execEntry, status: 'executed' });
       clientActions.push({
         type: 'switch_host_lang',
         language: lang,
@@ -429,6 +652,8 @@ async function executeChatActions(
 
   return {
     executedActions,
+    skippedActions,
+    actionResults,
     clientActions,
     settings,
     settingsChanged,
@@ -457,39 +682,15 @@ function getEffectiveStations() {
   return stations.getEffectiveStations({ stateApi: state });
 }
 
-function buildStationMoodShim(station, timeContext = null, weather = null) {
-  if (!station || station.id === 'now') {
-    return { x: 0, y: 0, moodQuads: null };
-  }
-  const desc = stations.describeStationForPrompt(station, { timeContext, weather });
-  const corner = {
-    key: 'bl',
-    quadrant: station.id,
-    label: station.name,
-    title: `${station.freq} ${station.name}`,
-    hint: station.sourceDesc || desc,
-    playlists: [],
-    artists: Array.isArray(station.topArtists) ? station.topArtists : [],
-    directionText: desc,
-  };
-  return {
-    x: -0.8,
-    y: -0.8,
-    moodQuads: {
-      version: 1,
-      personalized: true,
-      tl: corner,
-      tr: corner,
-      bl: corner,
-      br: corner,
-    },
-  };
-}
-
-function triggerEnrichmentAndDistillation({ forceProvisional = false } = {}) {
+function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle = false } = {}) {
   if (process.env.CHRISFM_DISABLE_BACKGROUND === '1' || process.env.NODE_ENV === 'test') {
     return;
   }
+  if (!allowIdle && radioEngine.isPublicModeIdle()) {
+    pendingEnrichmentOnWake = true;
+    return;
+  }
+  pendingEnrichmentOnWake = false;
   const songs = state.getSongs();
   if (!songs.length) return;
   const playlists = state.getPlaylists();
@@ -707,21 +908,99 @@ const coverCache = new Map();
 const MAX_COVER_CACHE = 48;
 const recentAiredBridgeKeys = new Map();
 
+const ALLOWED_COVER_HOST_RE = /^p\d+\.music\.126\.net$/i;
+
 function isAllowedCoverUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.port && parsed.port !== '80' && parsed.port !== '443') return null;
     const host = parsed.hostname.toLowerCase();
-    if (!host.endsWith('.music.126.net') && !host.endsWith('.126.net')) return null;
+    if (!ALLOWED_COVER_HOST_RE.test(host)) return null;
     return parsed;
   } catch {
     return null;
   }
 }
 
-app.use(cors());
-app.use(express.json({ limit: '2mb' }));
+function getAllowedOriginsSet() {
+  return new Set(
+    String(process.env.CHRISFM_ALLOWED_ORIGINS || '')
+      .split(/[\s,;]+/)
+      .map((s) => s.trim().replace(/\/+$/, '').toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+function isOriginAllowed(origin, req) {
+  if (!origin) return true;
+  const cleanOrigin = String(origin).trim().replace(/\/+$/, '').toLowerCase();
+  if (!cleanOrigin) return true;
+
+  // Same-origin match against Host, and X-Forwarded-Host ONLY when socket is a trusted proxy & proxy secret matches
+  const hostHeader = String(req?.headers?.host || '').trim().toLowerCase();
+  if (hostHeader && (cleanOrigin === `http://${hostHeader}` || cleanOrigin === `https://${hostHeader}`)) {
+    return true;
+  }
+  const socketIp =
+    req?.clientCtx?.socketIp || req?.socket?.remoteAddress || req?.connection?.remoteAddress || '';
+  if (access.isTrustedProxySocket(socketIp) && access.isProxySecretAuthorized(req)) {
+    const fwdHost = String(req?.headers?.['x-forwarded-host'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (fwdHost && (cleanOrigin === `http://${fwdHost}` || cleanOrigin === `https://${fwdHost}`)) {
+      return true;
+    }
+  }
+
+  // Explicit allowlist from env
+  if (getAllowedOriginsSet().has(cleanOrigin)) {
+    return true;
+  }
+
+  // Local non-public development/desktop mode allows localhost & 127.0.0.1 origins
+  if (!access.isPublicModeEnabled()) {
+    if (/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(cleanOrigin)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https://*.music.126.net http://*.music.126.net https://*.126.net",
+  "media-src 'self' blob: data:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'self'",
+].join('; ');
+
 app.use(access.attachAccessContext);
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+  next();
+});
+
+app.use(
+  cors((req, cb) => {
+    const origin = req.headers.origin;
+    if (!origin || isOriginAllowed(origin, req)) {
+      return cb(null, { origin: true });
+    }
+    return cb(null, { origin: false });
+  })
+);
+app.use(express.json({ limit: '2mb' }));
 
 // Default-deny public H5 access gate: when CHRISFM_PUBLIC_MODE=1, public listeners
 // may only read broadcast/media endpoints and submit rate-limited audience hotlines.
@@ -735,7 +1014,6 @@ const PUBLIC_LISTENER_GET_ALLOW = [
   /^\/api\/plan$/,
   /^\/api\/feature$/,
   /^\/api\/cover$/,
-  /^\/api\/music\/url\/[^/]+$/,
   /^\/api\/music\/stream\/[^/]+$/,
   /^\/api\/music\/lyric\/[^/]+$/,
   /^\/api\/tts\/.+$/,
@@ -745,6 +1023,114 @@ const PUBLIC_LISTENER_POST_ALLOW = [
   /^\/api\/hotline$/,
   /^\/api\/live\/listener-name$/,
 ];
+
+function isPublicListenerCtx(req) {
+  const ctx = req.clientCtx || access.resolveClientContext(req);
+  return Boolean(ctx.publicMode && ctx.role !== 'admin');
+}
+
+function sanitizeWeatherForListener(weather) {
+  if (!weather || typeof weather !== 'object') return weather;
+  const { lat: _lat, lon: _lon, ...safe } = weather;
+  return safe;
+}
+
+function sanitizeListenerList(listeners) {
+  if (!Array.isArray(listeners)) return [];
+  return listeners.map((l, idx) => ({
+    id: l?.id && String(l.id).startsWith('listener_') ? l.id : `listener_${idx + 1}`,
+    role: l?.role === 'admin' ? 'admin' : 'listener',
+    nickname: String(l?.nickname || (l?.role === 'admin' ? '电台主理人' : '听众')),
+  }));
+}
+
+function sanitizeLiveSnapshotForListener(snap) {
+  if (!snap || typeof snap !== 'object') return snap;
+  return {
+    ...snap,
+    listeners: sanitizeListenerList(snap.listeners),
+  };
+}
+
+function filterPublicMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  return messages.filter((m) => m && m.role !== 'user');
+}
+
+function slimStationForListener(st) {
+  if (!st || typeof st !== 'object') return st;
+  const trackCount = Array.isArray(st.trackIds)
+    ? st.trackIds.length
+    : Number.isFinite(Number(st.trackCount))
+      ? Number(st.trackCount)
+      : 0;
+  const strength = Number.isFinite(Number(st.strength))
+    ? Number(st.strength)
+    : trackCount > 0
+      ? Math.max(0.74, Math.min(0.96, 0.74 + Math.min(1, trackCount / 120) * 0.22))
+      : 0.85;
+  const { trackIds: _trackIds, ...rest } = st;
+  return {
+    ...rest,
+    trackCount,
+    strength,
+  };
+}
+
+function isTrackAllowedForPublicListener(trackId) {
+  const idStr = String(trackId ?? '').trim();
+  if (!idStr) return false;
+  const live = broadcast.defaultBroadcast;
+  if (live.currentTrack && String(live.currentTrack.id) === idStr) return true;
+  if (Array.isArray(live.queue) && live.queue.some((t) => t && String(t.id) === idStr)) {
+    return true;
+  }
+  return false;
+}
+
+function getListenerMetaSafe(clientId) {
+  const id = String(clientId || '').trim();
+  if (!id) return null;
+  if (typeof broadcast.defaultBroadcast.getListenerMeta === 'function') {
+    return broadcast.defaultBroadcast.getListenerMeta(id);
+  }
+  if (broadcast.defaultBroadcast.listeners instanceof Map) {
+    return broadcast.defaultBroadcast.listeners.get(id) || null;
+  }
+  return null;
+}
+
+function checkListenerRenameRateLimit(ip, now = Date.now()) {
+  const key = String(ip || 'unknown');
+  if (listenerRenameBuckets.size > 1000) {
+    for (const [k, stamps] of listenerRenameBuckets.entries()) {
+      const fresh = stamps.filter((ts) => now - ts < LISTENER_RENAME_WINDOW_MS);
+      if (fresh.length === 0) listenerRenameBuckets.delete(k);
+      else listenerRenameBuckets.set(k, fresh);
+    }
+    while (listenerRenameBuckets.size > 1000) {
+      const oldest = listenerRenameBuckets.keys().next().value;
+      if (oldest === undefined) break;
+      listenerRenameBuckets.delete(oldest);
+    }
+  }
+  const stamps = (listenerRenameBuckets.get(key) || []).filter(
+    (ts) => now - ts < LISTENER_RENAME_WINDOW_MS
+  );
+  if (stamps.length >= LISTENER_RENAME_MAX_PER_WINDOW) {
+    const retryAfterSec = Math.max(1, Math.ceil((LISTENER_RENAME_WINDOW_MS - (now - stamps[0])) / 1000));
+    listenerRenameBuckets.set(key, stamps);
+    return { ok: false, retryAfterSec };
+  }
+  stamps.push(now);
+  listenerRenameBuckets.set(key, stamps);
+  return { ok: true, retryAfterSec: 0 };
+}
+
+function getLiveSnapshotSafe(isListener) {
+  const snap = broadcast.defaultBroadcast.getSnapshot(Date.now(), { isListener });
+  return isListener ? sanitizeLiveSnapshotForListener(snap) : snap;
+}
 
 app.use('/api', (req, res, next) => {
   if (!access.isPublicModeEnabled()) return next();
@@ -870,16 +1256,62 @@ function triggerPreloadSafe(tracks) {
 // --- Live SSE Event Stream ---
 app.get('/api/events', (req, res) => {
   const ctx = req.clientCtx || access.resolveClientContext(req);
-  const clientId = String(req.query.clientId || '').trim() || `sse_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const ipKey = String(ctx.clientIp || 'unknown');
+  const currentIpCount = sseCountsByIp.get(ipKey) || 0;
+  if (sseTotalCount >= MAX_SSE_GLOBAL || currentIpCount >= MAX_SSE_PER_IP) {
+    return res.status(429).json({
+      error: '当前 SSE 连接数已达上限，请稍后再试',
+      code: 'SSE_LIMIT_EXCEEDED',
+    });
+  }
+
+  const clientId =
+    String(req.query.clientId || '').trim().slice(0, 64) ||
+    `sse_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const nickname = access.sanitizeListenerName(req.query.name || '');
   const isPub = access.isPublicModeEnabled();
+  const isListener = isPub && ctx.role !== 'admin';
   const connToken = isPub ? `conn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` : '';
-  const onDisconnect = isPub
-    ? () => {
-        broadcast.defaultBroadcast.unregisterListener(clientId, connToken);
-      }
-    : null;
-  const cleanupSse = radioEngine.addSseClient(res, onDisconnect ? { onClose: onDisconnect } : undefined);
+
+  let counted = false;
+  let listenerRegistered = false;
+  let cleanedUp = false;
+
+  const onDisconnect = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (counted) {
+      counted = false;
+      sseTotalCount = Math.max(0, sseTotalCount - 1);
+      const nextCnt = (sseCountsByIp.get(ipKey) || 1) - 1;
+      if (nextCnt <= 0) sseCountsByIp.delete(ipKey);
+      else sseCountsByIp.set(ipKey, nextCnt);
+    }
+    if (listenerRegistered) {
+      listenerRegistered = false;
+      broadcast.defaultBroadcast.unregisterListener(clientId, connToken);
+    }
+  };
+
+  const sseRes = radioEngine.addSseClient(res, { onClose: onDisconnect, req });
+  const sseOk =
+    typeof sseRes === 'function'
+      ? !res.destroyed && !res.writableEnded
+      : Boolean(sseRes && sseRes.ok);
+  const cleanupSse =
+    typeof sseRes === 'function'
+      ? sseRes
+      : typeof sseRes?.cleanup === 'function'
+        ? sseRes.cleanup
+        : () => {};
+
+  if (!sseOk) {
+    return;
+  }
+
+  counted = true;
+  sseTotalCount += 1;
+  sseCountsByIp.set(ipKey, currentIpCount + 1);
 
   if (isPub) {
     broadcast.defaultBroadcast.registerListener({
@@ -889,13 +1321,18 @@ app.get('/api/events', (req, res) => {
       ip: ctx.clientIp,
       connToken,
     });
-    req.on('close', onDisconnect);
-    res.on('close', onDisconnect);
-    res.on('error', onDisconnect);
+    listenerRegistered = true;
+
+    if (pendingEnrichmentOnWake) {
+      triggerEnrichmentAndDistillation({ allowIdle: true });
+    }
+
     try {
-      res.write(`event: live-state\ndata: ${JSON.stringify(broadcast.defaultBroadcast.getSnapshot())}\n\n`);
+      res.write(`event: live-session\ndata: ${JSON.stringify({ clientId, connToken })}\n\n`);
+      res.write(`event: live-state\ndata: ${JSON.stringify(getLiveSnapshotSafe(isListener))}\n\n`);
     } catch {
       cleanupSse();
+      onDisconnect();
     }
   }
 });
@@ -904,6 +1341,7 @@ app.get('/api/events', (req, res) => {
 app.get('/api/live', (req, res) => {
   res.setHeader('Cache-Control', 'private, no-store');
   const ctx = req.clientCtx || access.resolveClientContext(req);
+  const isListener = ctx.publicMode && ctx.role !== 'admin';
   const cooldownMs =
     ctx.role === 'listener' ? access.defaultHotlineLimiter.getRemainingMs(ctx.clientIp) : 0;
   res.json({
@@ -914,18 +1352,63 @@ app.get('/api/live', (req, res) => {
       hotlineCooldownMs: access.HOTLINE_COOLDOWN_MS,
       cooldownRemainingMs: cooldownMs,
     },
-    live: broadcast.defaultBroadcast.getSnapshot(),
+    live: getLiveSnapshotSafe(isListener),
   });
 });
 
 app.post('/api/live/listener-name', (req, res) => {
+  const ctx = req.clientCtx || access.resolveClientContext(req);
+  const isListener = ctx.publicMode && ctx.role !== 'admin';
+
+  if (isListener) {
+    const limit = checkListenerRenameRateLimit(ctx.clientIp);
+    if (!limit.ok) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      return res.status(429).json({
+        error: `修改昵称过于频繁，请 ${limit.retryAfterSec} 秒后再试`,
+        code: 'RENAME_RATE_LIMITED',
+        retryAfterSec: limit.retryAfterSec,
+      });
+    }
+  }
+
   const clientId = String(req.body?.clientId || '').trim();
+  const connToken = String(req.body?.connToken || '').trim();
   const nickname = access.sanitizeListenerName(req.body?.username || req.body?.name || '');
   if (!nickname) return res.status(400).json({ error: '请输入有效的用户名（1–20字）' });
-  if (clientId) {
-    broadcast.defaultBroadcast.updateListenerNickname(clientId, nickname);
+  if (memory.containsPromptInjection(nickname)) {
+    return res.status(400).json({ error: '用户名包含不允许的指令内容', code: 'PROMPT_INJECTION_REJECTED' });
   }
-  res.json({ ok: true, nickname, listeners: broadcast.defaultBroadcast.getListenersSummary() });
+
+  if (clientId) {
+    const existing = getListenerMetaSafe(clientId);
+    if (existing && isListener) {
+      const tokenMatches = Boolean(connToken && existing.connToken && existing.connToken === connToken);
+      const ipMatches = Boolean(existing.ip && ctx.clientIp && existing.ip === ctx.clientIp);
+      if (connToken ? !tokenMatches : !ipMatches) {
+        return res.status(403).json({
+          error: '无权修改其他听众的昵称',
+          code: 'LISTENER_AUTH_MISMATCH',
+        });
+      }
+    }
+    if (existing) {
+      broadcast.defaultBroadcast.updateListenerNickname(clientId, nickname, {
+        ip: ctx.clientIp,
+        connToken,
+        requireMatch: isListener,
+      });
+    }
+  }
+
+  const summary = broadcast.defaultBroadcast.getListenersSummary();
+  res.json({
+    ok: true,
+    nickname,
+    listeners: isListener
+      ? { count: summary.count, listeners: sanitizeListenerList(summary.listeners) }
+      : summary,
+  });
 });
 
 app.post('/api/live/control', access.requireAdmin, async (req, res) => {
@@ -950,9 +1433,10 @@ app.post('/api/live/control', access.requireAdmin, async (req, res) => {
 
 app.get('/api/hotline/status', (req, res) => {
   const ctx = req.clientCtx || access.resolveClientContext(req);
+  const isListener = ctx.publicMode && ctx.role !== 'admin';
   const remainingMs =
     ctx.role === 'listener' ? access.defaultHotlineLimiter.getRemainingMs(ctx.clientIp) : 0;
-  const snap = broadcast.defaultBroadcast.getSnapshot();
+  const snap = getLiveSnapshotSafe(isListener);
   res.json({
     role: ctx.role,
     cooldownMs: access.HOTLINE_COOLDOWN_MS,
@@ -965,6 +1449,23 @@ app.get('/api/hotline/status', (req, res) => {
 
 app.post('/api/hotline', (req, res) => {
   const ctx = req.clientCtx || access.resolveClientContext(req);
+  const isListener = ctx.publicMode && ctx.role !== 'admin';
+
+  if (access.isPublicModeEnabled()) {
+    if (broadcast.defaultBroadcast.status === 'paused_admin') {
+      return res.status(409).json({
+        error: '电台当前由主理人暂停中，暂不接收听众热线',
+        code: 'STATION_PAUSED',
+      });
+    }
+    if (broadcast.defaultBroadcast.getListenerCount() <= 0) {
+      return res.status(409).json({
+        error: '当前暂无活跃听众在线，请先接入电台直播后再发送热线',
+        code: 'NO_ACTIVE_LISTENERS',
+      });
+    }
+  }
+
   const rawName = req.body?.username ?? req.body?.name ?? '';
   const username =
     access.sanitizeListenerName(rawName) ||
@@ -976,6 +1477,13 @@ app.post('/api/hotline', (req, res) => {
   const message = access.sanitizeHotlineMessage(req.body?.message || '');
   if (!message) {
     return res.status(400).json({ error: '热线留言不能为空', code: 'MESSAGE_REQUIRED' });
+  }
+
+  if (memory.containsPromptInjection(message) || memory.containsPromptInjection(username)) {
+    return res.status(400).json({
+      error: '热线留言包含不允许的指令内容，请正常点歌或留言',
+      code: 'PROMPT_INJECTION_REJECTED',
+    });
   }
 
   let lease = null;
@@ -994,15 +1502,43 @@ app.post('/api/hotline', (req, res) => {
 
   try {
     const clientId = String(req.body?.clientId || '').trim();
+    const connToken = String(req.body?.connToken || '').trim();
     if (clientId) {
-      broadcast.defaultBroadcast.updateListenerNickname(clientId, username);
+      const existing = getListenerMetaSafe(clientId);
+      const canRename =
+        existing &&
+        (!isListener ||
+          (connToken
+            ? existing.connToken && existing.connToken === connToken
+            : existing.ip && existing.ip === ctx.clientIp));
+      if (canRename) {
+        broadcast.defaultBroadcast.updateListenerNickname(clientId, username);
+      }
     }
+
     const submitted = broadcast.defaultBroadcast.submitHotline({
       username,
       message,
       clientIp: ctx.clientIp,
     });
-    if (lease) lease.release();
+
+    if (lease) {
+      if (submitted?.readyPromise && typeof submitted.readyPromise.finally === 'function') {
+        let released = false;
+        const releaseOnce = () => {
+          if (released) return;
+          released = true;
+          clearTimeout(safetyTimer);
+          lease.release();
+        };
+        const safetyTimer = setTimeout(releaseOnce, 45 * 1000);
+        if (typeof safetyTimer.unref === 'function') safetyTimer.unref();
+        submitted.readyPromise.finally(releaseOnce);
+      } else {
+        lease.release();
+      }
+    }
+
     return res.status(202).json({
       ok: true,
       queued: true,
@@ -1013,7 +1549,11 @@ app.post('/api/hotline', (req, res) => {
     });
   } catch (err) {
     if (lease) lease.release();
-    return res.status(500).json({ error: err.message });
+    const status = Number(err?.statusCode) || (err?.code === 'HOTLINE_QUEUE_FULL' ? 429 : 500);
+    return res.status(status).json({
+      error: err.message,
+      ...(err?.code ? { code: err.code } : {}),
+    });
   }
 });
 
@@ -1043,35 +1583,97 @@ app.get('/api/cover', async (req, res) => {
     coverCache.delete(cacheKey);
     coverCache.set(cacheKey, hit);
     res.setHeader('Content-Type', hit.contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.setHeader('X-ChrisFM-Cover-Cache', 'HIT');
     return res.send(hit.buffer);
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), COVER_FETCH_TIMEOUT_MS);
+  if (typeof timer.unref === 'function') timer.unref();
   try {
     const upstream = await fetch(cacheKey, {
+      redirect: 'manual',
+      signal: controller.signal,
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
         Referer: 'https://music.163.com/',
       },
     });
+    if (upstream.status >= 300 && upstream.status < 400) {
+      try {
+        await upstream.body?.cancel?.();
+      } catch {}
+      return res.status(403).json({ error: '拒绝封面代理重定向' });
+    }
     if (!upstream.ok) {
+      try {
+        await upstream.body?.cancel?.();
+      } catch {}
       return res.status(502).json({ error: `封面拉取失败 (${upstream.status})` });
     }
-    const contentType = upstream.headers.get('content-type') || 'image/jpeg';
-    const buffer = Buffer.from(await upstream.arrayBuffer());
-    coverCache.set(cacheKey, { buffer, contentType });
+
+    const rawCt = String(upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!ALLOWED_COVER_CONTENT_TYPES.has(rawCt)) {
+      try {
+        await upstream.body?.cancel?.();
+      } catch {}
+      return res.status(415).json({ error: `不支持的封面 MIME 类型: ${rawCt || 'unknown'}` });
+    }
+
+    const declaredLen = Number(upstream.headers.get('content-length'));
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_COVER_BYTES) {
+      try {
+        await upstream.body?.cancel?.();
+      } catch {}
+      return res.status(413).json({ error: '封面图片体积超过 2MB 限制' });
+    }
+
+    let buffer;
+    if (upstream.body && typeof upstream.body.getReader === 'function') {
+      const reader = upstream.body.getReader();
+      const chunks = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value);
+        total += buf.length;
+        if (total > MAX_COVER_BYTES) {
+          try {
+            await reader.cancel();
+          } catch {}
+          return res.status(413).json({ error: '封面图片体积超过 2MB 限制' });
+        }
+        chunks.push(buf);
+      }
+      buffer = Buffer.concat(chunks, total);
+    } else {
+      buffer = Buffer.from(await upstream.arrayBuffer());
+      if (buffer.length > MAX_COVER_BYTES) {
+        return res.status(413).json({ error: '封面图片体积超过 2MB 限制' });
+      }
+    }
+
+    coverCache.set(cacheKey, { buffer, contentType: rawCt });
     while (coverCache.size > MAX_COVER_CACHE) {
       const oldest = coverCache.keys().next().value;
       coverCache.delete(oldest);
     }
-    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Type', rawCt);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.setHeader('X-ChrisFM-Cover-Cache', 'MISS');
     return res.send(buffer);
   } catch (err) {
+    if (err?.name === 'AbortError') {
+      return res.status(504).json({ error: '封面拉取超时' });
+    }
     return res.status(502).json({ error: err.message });
+  } finally {
+    clearTimeout(timer);
   }
 });
 
@@ -1079,32 +1681,17 @@ app.get('/api/cover', async (req, res) => {
 app.get('/api/state', async (req, res) => {
   res.setHeader('Cache-Control', 'private, no-store');
   try {
-    let user = state.getUser();
-    if (!user && state.getCookie()) {
-      user = await netease.fetchLoginStatus().catch(() => null);
-    }
+    const ctx = req.clientCtx || access.resolveClientContext(req);
+    const isListener = ctx.publicMode && ctx.role !== 'admin';
     const settings = state.getSettings();
     const activeHost = radioEngine.getActiveHost(settings);
-    const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
     const stationsData = getEffectiveStations();
     const activeStationId = stations.isValidStationId(settings.activeStationId)
       ? settings.activeStationId
       : 'now';
     const activeStation = stations.findStationById(stationsData, activeStationId);
-    const enrichStatus = getEnrichStatusSafe();
     const currentPlan = state.getPlan();
-    if (
-      state.getSongs().length > 0 &&
-      !planService.isPlanValidForToday(currentPlan) &&
-      process.env.CHRISFM_DISABLE_BACKGROUND !== '1' &&
-      process.env.NODE_ENV !== 'test'
-    ) {
-      planService.ensureToday().catch(() => {});
-    }
-
-    const ctx = req.clientCtx || access.resolveClientContext(req);
-    const isListener = ctx.publicMode && ctx.role !== 'admin';
-    const liveSnap = broadcast.defaultBroadcast.getSnapshot();
+    const liveSnap = getLiveSnapshotSafe(isListener);
     const accessInfo = {
       role: ctx.role,
       canControl: ctx.canControl,
@@ -1114,10 +1701,17 @@ app.get('/api/state', async (req, res) => {
     };
 
     if (isListener) {
+      // Strictly read-only cache for public listeners: zero external weather fetch, zero planService.ensureToday, zero NetEase status fetch
+      const cachedUser = state.getUser();
+      const cachedWeather = sanitizeWeatherForListener(radioEngine.getCachedWeather(settings));
+      const slimStations = Array.isArray(stationsData.stations)
+        ? stationsData.stations.map(slimStationForListener)
+        : [];
+      const slimActiveStation = slimStationForListener(activeStation);
       return res.json({
         access: accessInfo,
         live: liveSnap,
-        user: user ? { nickname: state.getSettings().radioName || 'ChrisFM', loggedIn: true } : null,
+        user: cachedUser ? { nickname: settings.radioName || 'ChrisFM', loggedIn: true } : null,
         settings: {
           radioName: settings.radioName,
           djLanguage: settings.djLanguage,
@@ -1135,11 +1729,10 @@ app.get('/api/state', async (req, res) => {
           talkFrequency: settings.talkFrequency,
         },
         hosts: hosts.HOST_LIST,
-        voicePresets: hosts.HOST_LIST,
         activeHost: hosts.toPublicHost(activeHost),
         pacing: radioEngine.getPacingState(),
         ttsAvailable: tts.hasApiKey(),
-        weather,
+        weather: cachedWeather,
         schedule: {
           slots: schedule.SLOT_DEFS,
           currentSlot: schedule.slotAt(),
@@ -1150,7 +1743,7 @@ app.get('/api/state', async (req, res) => {
           songs: state.getSongs().length,
           hasTaste: Boolean(state.getTaste()),
         },
-        stations: stationsData.stations,
+        stations: slimStations,
         stationsMeta: {
           distilledAt: stationsData.distilledAt,
           sourceKind: stationsData.sourceKind,
@@ -1159,12 +1752,28 @@ app.get('/api/state', async (req, res) => {
           likedCount: stationsData.likedCount,
         },
         activeStationId,
-        activeStation,
+        activeStation: slimActiveStation,
         activePlaylistSession: getPlaylistSessionSnapshot(),
         plan: currentPlan,
-        messages: state.getMessages().slice(-30),
+        messages: filterPublicMessages(state.getMessages()).slice(-30),
         playlists: [],
       });
+    }
+
+    let user = state.getUser();
+    if (!user && state.getCookie()) {
+      user = await netease.fetchLoginStatus().catch(() => null);
+    }
+    const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
+    const enrichStatus = getEnrichStatusSafe();
+    if (
+      state.getSongs().length > 0 &&
+      !planService.isPlanValidForToday(currentPlan) &&
+      !radioEngine.isPublicModeIdle() &&
+      process.env.CHRISFM_DISABLE_BACKGROUND !== '1' &&
+      process.env.NODE_ENV !== 'test'
+    ) {
+      planService.ensureToday().catch(() => {});
     }
 
     res.json({
@@ -1290,6 +1899,7 @@ app.post('/api/blocklist', (req, res) => {
       bl = memory.addBlockedArtist(body.artist);
     }
     radioEngine.invalidateForBlocklist();
+    syncBlocklistToBroadcast(bl);
     radioEngine.emitEvent('blocklist-updated', bl);
     res.json({ ok: true, ...bl, blocklist: bl });
   } catch (err) {
@@ -1416,14 +2026,25 @@ app.post('/api/playlist/exit', (_req, res) => {
 });
 
 // --- 1D 7-Station Dial & Library Enrichment Status ---
-app.get('/api/stations', (_req, res) => {
+app.get('/api/stations', (req, res) => {
   try {
+    const isListener = isPublicListenerCtx(req);
     const settings = state.getSettings();
     const stationsData = getEffectiveStations();
     const activeStationId = stations.isValidStationId(settings.activeStationId)
       ? settings.activeStationId
       : 'now';
     const activeStation = stations.findStationById(stationsData, activeStationId);
+    if (isListener) {
+      return res.json({
+        ...stationsData,
+        stations: Array.isArray(stationsData.stations)
+          ? stationsData.stations.map(slimStationForListener)
+          : [],
+        activeStationId,
+        activeStation: slimStationForListener(activeStation),
+      });
+    }
     res.json({
       ...stationsData,
       activeStationId,
@@ -1571,9 +2192,28 @@ app.post('/api/settings', (req, res) => {
 // --- Weather, Location & Onboarding ---
 app.get('/api/weather', async (req, res) => {
   try {
+    const isListener = isPublicListenerCtx(req);
     const settings = state.getSettings();
     const queryCity = typeof req.query.city === 'string' ? req.query.city.trim() : '';
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+
+    if (isListener) {
+      if (queryCity || forceRefresh) {
+        return res.status(403).json({
+          error: '公网听众仅可读取已缓存天气，禁止指定城市或强制刷新',
+          code: 'WEATHER_PARAMS_FORBIDDEN',
+        });
+      }
+      const hasLocation = Boolean(
+        settings.city || (settings.lat !== null && settings.lon !== null)
+      );
+      return res.json({
+        weather: sanitizeWeatherForListener(radioEngine.getCachedWeather(settings)),
+        configured: hasLocation,
+        cachedOnly: true,
+      });
+    }
+
     const weatherMod = radioEngine.getWeatherModule();
 
     if (!weatherMod || typeof weatherMod.getWeather !== 'function') {
@@ -1800,7 +2440,7 @@ app.post('/api/library/sync', async (req, res) => {
       stateApi: state,
       emitEvent: radioEngine.emitEvent,
     });
-    triggerEnrichmentAndDistillation();
+    triggerEnrichmentAndDistillation({ allowIdle: true });
     radioEngine.invalidatePrewarm();
     res.json({
       ...result,
@@ -1886,6 +2526,12 @@ app.get('/api/music/url/:id', async (req, res) => {
 
 app.get('/api/music/lyric/:id', async (req, res) => {
   try {
+    if (isPublicListenerCtx(req) && !isTrackAllowedForPublicListener(req.params.id)) {
+      return res.status(403).json({
+        error: '公网听众仅可获取当前直播或队列曲目的歌词',
+        code: 'TRACK_NOT_IN_LIVE_QUEUE',
+      });
+    }
     const data = await netease.getSongLyric(req.params.id);
     res.json(data);
   } catch {
@@ -1904,6 +2550,13 @@ app.post('/api/music/preload', (req, res) => {
 app.get('/api/music/stream/:id', async (req, res) => {
   try {
     const trackId = req.params.id;
+    if (isPublicListenerCtx(req) && !isTrackAllowedForPublicListener(trackId)) {
+      return res.status(403).json({
+        error: '公网听众仅可收听当前直播或队列中的曲目',
+        code: 'TRACK_NOT_IN_LIVE_QUEUE',
+      });
+    }
+    protectActiveAudioCacheTrack(trackId);
     const audioCache = radioEngine.getAudioCacheModule();
     if (audioCache && typeof audioCache.getCachedFile === 'function') {
       const cachedPath = audioCache.getCachedFile(trackId);
@@ -1942,8 +2595,17 @@ app.get('/api/music/stream/:id', async (req, res) => {
 
     const controller = new AbortController();
     const connectTimeout = setTimeout(() => controller.abort(), 20000);
+    if (typeof connectTimeout.unref === 'function') connectTimeout.unref();
+    let idleTimeout = null;
+    const clearIdleTimeout = () => {
+      if (idleTimeout) {
+        clearTimeout(idleTimeout);
+        idleTimeout = null;
+      }
+    };
     const onResClose = () => {
       clearTimeout(connectTimeout);
+      clearIdleTimeout();
       if (!res.writableEnded) controller.abort();
     };
     res.once('close', onResClose);
@@ -1965,6 +2627,9 @@ app.get('/api/music/stream/:id', async (req, res) => {
     }
 
     if (!upstream.ok && upstream.status !== 206) {
+      try {
+        await upstream.body?.cancel?.();
+      } catch {}
       return res.status(upstream.status).send('Upstream audio error');
     }
 
@@ -1980,10 +2645,24 @@ app.get('/api/music/stream/:id', async (req, res) => {
 
     if (upstream.body) {
       const nodeStream = Readable.fromWeb(upstream.body);
+      const resetIdleTimeout = () => {
+        clearIdleTimeout();
+        idleTimeout = setTimeout(() => {
+          controller.abort();
+          nodeStream.destroy(new Error('Upstream stream idle timeout'));
+          if (!res.writableEnded) res.end();
+        }, STREAM_IDLE_TIMEOUT_MS);
+        if (typeof idleTimeout.unref === 'function') idleTimeout.unref();
+      };
+      resetIdleTimeout();
+      nodeStream.on('data', resetIdleTimeout);
+      nodeStream.on('end', clearIdleTimeout);
       nodeStream.on('error', () => {
+        clearIdleTimeout();
         if (!res.writableEnded) res.end();
       });
       res.once('close', () => {
+        clearIdleTimeout();
         if (!res.writableEnded) nodeStream.destroy();
       });
       nodeStream.pipe(res);
@@ -2003,6 +2682,7 @@ app.post('/api/music/played', (req, res) => {
   if (req.body?.id && req.body?.name) {
     state.recordPlay(req.body);
     radioEngine.setNowPlaying(req.body);
+    protectActiveAudioCacheTrack(req.body.id);
     featureService.onTrackPlayed(req.body);
     if (activePlaylistSession && activePlaylistSession.active) {
       activePlaylistSession.playedIds.add(String(req.body.id));
@@ -2107,7 +2787,7 @@ app.post('/api/radio/start', async (req, res) => {
           ttsEnabled: settings.ttsEnabled,
           customSpeaker: settings.customSpeaker,
         });
-        triggerEnrichmentAndDistillation();
+        triggerEnrichmentAndDistillation({ allowIdle: true });
         radioEngine.schedulePrewarm(8000);
       } else {
         const {
@@ -2404,16 +3084,13 @@ app.post('/api/radio/tune-station', async (req, res) => {
       weather,
     });
 
-    const shim = buildStationMoodShim(station, time, weather);
     const ai = await brain.retuneByMood({
-      x: shim.x,
-      y: shim.y,
       host,
       weather,
+      station,
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
-      moodQuads: shim.moodQuads,
       songs,
       settings,
       recentPlays: plays,
@@ -2421,6 +3098,7 @@ app.post('/api/radio/tune-station', async (req, res) => {
       nowPlaying,
       candidateText: candidateSet.text,
       discoveryPool,
+      shortTermContext: radioEngine.getShortTermContext(weather, settings),
     });
 
     const sel = await resolveTracksUnified({
@@ -2692,6 +3370,7 @@ app.post('/api/radio/refill', async (req, res) => {
       recentPlays: plays,
       host,
       weather,
+      station,
       taste: state.getTaste(),
       routines: state.getRoutines(),
       moodRules: state.getMoodRules(),
@@ -2699,6 +3378,7 @@ app.post('/api/radio/refill', async (req, res) => {
       songs,
       candidateText: candidateSet.text,
       discoveryPool,
+      shortTermContext: radioEngine.getShortTermContext(weather, settings),
     });
 
     const sel = await resolveTracksUnified({
@@ -2750,7 +3430,13 @@ app.post('/api/plan/switch-slot', (_req, _res, next) => {
   clearPlaylistSession('slot_switched');
   next();
 });
-app.use(createPlanRouter({ planService, featureService }));
+app.use(
+  createPlanRouter({
+    planService,
+    featureService,
+    onSlotListen: () => clearPlaylistSession('slot_switched'),
+  })
+);
 app.post('/api/feature/start', (_req, _res, next) => {
   clearPlaylistSession('feature_preempted');
   next();
@@ -3004,6 +3690,28 @@ app.post('/api/dj/transition', async (req, res) => {
   }
 });
 
+function getActionKeyForDedup(act) {
+  if (!act || !act.type) return '';
+  if (
+    act.type === 'set_sleep_timer' ||
+    act.type === 'play_playlist' ||
+    act.type === 'set_talk_frequency' ||
+    act.type === 'switch_host_lang'
+  ) {
+    return act.type;
+  }
+  if (act.type === 'ban_track') {
+    return `ban_track:${act.trackId || cleanTrackTitleForFuzzy(act.name)}`;
+  }
+  if (act.type === 'ban_artist') {
+    return `ban_artist:${memory.normalizeArtistName(act.artist)}`;
+  }
+  if (act.type === 'save_memory') {
+    return `save_memory:${act.category}:${cleanTrackTitleForFuzzy(act.text)}`;
+  }
+  return JSON.stringify(act);
+}
+
 // --- AI DJ Chat & Zero-Latency Local Router + Phase 3 Composite Action Loop ---
 app.post('/api/chat', async (req, res) => {
   try {
@@ -3056,6 +3764,14 @@ app.post('/api/chat', async (req, res) => {
       };
       state.appendMessage({ role: 'user', text: message });
       const messages = state.appendMessage(djMsg);
+      if (access.isPublicModeEnabled() && Array.isArray(exited.tracks) && exited.tracks.length) {
+        broadcast.defaultBroadcast.syncFromAdminAction({
+          tracks: exited.tracks,
+          broadcast: buildBroadcastFromDj(djMsg, host, parts),
+          replaceCurrent: false,
+          preserveHotlines: true,
+        });
+      }
       return res.json({
         dj: djMsg,
         host: hosts.toPublicHost(host),
@@ -3073,7 +3789,10 @@ app.post('/api/chat', async (req, res) => {
         { planService }
       );
       if (!featRes.notFound && !featRes.aborted && featRes.dj) {
-        const companionActions = deterministicActions.filter((a) => a.type !== 'play_playlist');
+        const companionActions = actions.validateActions(
+          deterministicActions.filter((a) => a.type !== 'play_playlist'),
+          { playlists, currentTrack: nowPlaying, userMessage: message, hosts: hosts.HOSTS }
+        );
         const execCompanion = companionActions.length
           ? await executeChatActions(companionActions, { nowPlaying, settings: state.getSettings() })
           : null;
@@ -3084,6 +3803,14 @@ app.post('/api/chat', async (req, res) => {
           textLength: String(featRes.dj.say || '').length,
         });
         recordSpokenOutcome(featRes.dj, radioEngine.getCachedWeather());
+        if (access.isPublicModeEnabled() && Array.isArray(featRes.tracks) && featRes.tracks.length) {
+          broadcast.defaultBroadcast.syncFromAdminAction({
+            tracks: featRes.tracks,
+            broadcast: buildBroadcastFromDj(featRes.dj, featRes.host),
+            replaceCurrent: true,
+            preserveHotlines: true,
+          });
+        }
         return res.json({
           feature: featRes.feature,
           dj: featRes.dj,
@@ -3104,8 +3831,15 @@ app.post('/api/chat', async (req, res) => {
       // If artist/album wasn't found, fall through to DJ chat so host explains gracefully
     }
 
+    const validatedDetActions = actions.validateActions(deterministicActions, {
+      playlists,
+      currentTrack: nowPlaying,
+      userMessage: message,
+      hosts: hosts.HOSTS,
+    });
+
     let settings = state.getSettings();
-    const langAct = deterministicActions.find((a) => a.type === 'switch_host_lang');
+    const langAct = validatedDetActions.find((a) => a.type === 'switch_host_lang');
     if (langAct) {
       const lang = hosts.normalizeLanguage(langAct.language);
       const pool = hosts.getHostsByLanguage(lang);
@@ -3127,11 +3861,41 @@ app.post('/api/chat', async (req, res) => {
       state.appendMessage({ role: 'user', text: message });
     }
 
-    const hasDeterministicPlaylist = deterministicActions.some((a) => a.type === 'play_playlist');
+    const hasDeterministicPlaylist = validatedDetActions.some((a) => a.type === 'play_playlist');
     const meaningfulRemaining = String(routed.remainingMessage || '')
       .replace(/^[了啊吧呢哦嘛呀啦，,。！!？?\s]+|[了啊吧呢哦嘛呀啦，,。！!？?\s]+$/g, '')
       .trim();
-    const isPureControlOnly = deterministicActions.length > 0 && !meaningfulRemaining;
+    const isPureControlOnly = validatedDetActions.length > 0 && !meaningfulRemaining;
+
+    // Execute deterministic actions FIRST so brain.chatWithDJ receives accurate execution outcomes
+    const detExec = validatedDetActions.length
+      ? await executeChatActions(validatedDetActions, {
+          nowPlaying,
+          settings,
+          langAlreadyApplied: Boolean(langAct),
+        })
+      : {
+          executedActions: [],
+          skippedActions: [],
+          actionResults: [],
+          clientActions: [],
+          settings,
+          settingsChanged: false,
+          switchedHost: null,
+          blocklist: null,
+          sleepTimer: null,
+          memoryCount: null,
+          playlistSession: null,
+          playlistTracks: null,
+          featureEnded: { ended: false },
+        };
+
+    if (detExec.settingsChanged || langAct) {
+      settings = detExec.settings;
+    }
+    if (detExec.switchedHost) {
+      host = detExec.switchedHost;
+    }
 
     // Mid-session tweak while inside a themed long set updates themeAnchor without exiting
     const activeTheme = featureService.getThemeAnchor();
@@ -3145,22 +3909,8 @@ app.post('/api/chat', async (req, res) => {
     ) {
       const nudged = await featureService.nudgeThemeSet(message, { queueIds });
       if (nudged && nudged.tracks.length) {
-        const companionActions = deterministicActions.filter((a) => a.type !== 'play_playlist');
-        const execCompanion = companionActions.length
-          ? await executeChatActions(companionActions, {
-              nowPlaying,
-              settings,
-              langAlreadyApplied: Boolean(langAct),
-            })
-          : null;
-        if (execCompanion?.settingsChanged || langAct) {
-          settings = execCompanion?.settings || settings;
-        }
-        if (execCompanion?.switchedHost) {
-          host = execCompanion.switchedHost;
-        }
-        const safeTracks = execCompanion?.blocklist
-          ? memory.filterBlockedTracks(nudged.tracks, execCompanion.blocklist)
+        const safeTracks = detExec.blocklist
+          ? memory.filterBlockedTracks(nudged.tracks, detExec.blocklist)
           : nudged.tracks;
         const parts = await tts.synthesizeParts(nudged.partsText || nudged.say, host.id, {
           ttsEnabled: settings.ttsEnabled,
@@ -3181,12 +3931,20 @@ app.post('/api/chat', async (req, res) => {
           parts,
           action: 'play',
           tracks: safeTracks,
-          ...(execCompanion ? { actions: execCompanion.executedActions } : {}),
+          ...(detExec.executedActions.length ? { actions: detExec.executedActions } : {}),
           ttsUrl: parts[0]?.ttsUrl || '',
           voice: parts[0]?.voice || host.label,
         };
         const messages = state.appendMessage(djMsg);
         recordSpokenOutcome(djMsg, weather);
+        if (access.isPublicModeEnabled() && safeTracks.length) {
+          broadcast.defaultBroadcast.syncFromAdminAction({
+            tracks: safeTracks,
+            broadcast: buildBroadcastFromDj(djMsg, host, parts),
+            replaceCurrent: false,
+            preserveHotlines: true,
+          });
+        }
         return res.json({
           feature: nudged.feature,
           dj: djMsg,
@@ -3194,30 +3952,31 @@ app.post('/api/chat', async (req, res) => {
           host: hosts.toPublicHost(host),
           weather,
           messages,
-          ...(execCompanion
+          ...(detExec.executedActions.length || detExec.clientActions.length
             ? {
-                actions: execCompanion.executedActions,
-                clientActions: execCompanion.clientActions,
-                ...(execCompanion.sleepTimer ? { sleepTimer: execCompanion.sleepTimer } : {}),
-                ...(execCompanion.blocklist ? { blocklist: execCompanion.blocklist } : {}),
-                ...(execCompanion.settingsChanged || langAct ? { settings } : {}),
-                ...(execCompanion.memoryCount !== null ? { memoryCount: execCompanion.memoryCount } : {}),
+                actions: detExec.executedActions,
+                clientActions: detExec.clientActions,
+                ...(detExec.sleepTimer ? { sleepTimer: detExec.sleepTimer } : {}),
+                ...(detExec.blocklist ? { blocklist: detExec.blocklist } : {}),
+                ...(detExec.settingsChanged || langAct ? { settings } : {}),
+                ...(detExec.memoryCount !== null ? { memoryCount: detExec.memoryCount } : {}),
               }
             : {}),
         });
       }
     }
 
-    let featureEnded = { ended: false };
-    if (routed.mode === 'music' && !routed.suggestSeries && !isPureControlOnly) {
-      featureEnded = featureService.endActive('preempted');
+    let featureEnded = detExec.featureEnded?.ended ? detExec.featureEnded : { ended: false };
+    if (routed.mode === 'music' && !routed.suggestSeries && !isPureControlOnly && !detExec.playlistTracks) {
+      const preempted = featureService.endActive('preempted');
+      if (preempted.ended) featureEnded = preempted;
       radioEngine.recordManualTune();
     }
 
     const skipCandidateBuild =
       routed.mode === 'speech-only' ||
       routed.suggestSeries ||
-      hasDeterministicPlaylist ||
+      Boolean(detExec.playlistTracks) ||
       isPureControlOnly;
 
     const {
@@ -3247,6 +4006,8 @@ app.post('/api/chat', async (req, res) => {
           weather,
         });
 
+    const speechHostBeforeFallback = host;
+
     const ai = await brain.chatWithDJ({
       message,
       host,
@@ -3266,25 +4027,63 @@ app.post('/api/chat', async (req, res) => {
       themeAnchor: activeTheme,
       candidateText: candidateSet?.text || '',
       discoveryPool,
-      deterministicActions,
+      deterministicActions: detExec.actionResults,
+      actionResults: detExec.actionResults,
       shortTermContext: radioEngine.getShortTermContext(weather, settings),
     });
 
-    const mergedActions = actions.validateActions(
-      actions.mergeActions(deterministicActions, Array.isArray(ai.actions) ? ai.actions : []),
-      {
+    // Execute only genuinely NEW LLM-emitted fallback actions (never double-execute deterministic actions)
+    const handledDetKeys = new Set(validatedDetActions.map(getActionKeyForDedup).filter(Boolean));
+    const llmValidatedActions = actions
+      .validateActions(Array.isArray(ai.actions) ? ai.actions : [], {
         playlists,
         currentTrack: nowPlaying,
         userMessage: message,
         hosts: hosts.HOSTS,
-      }
-    );
+      })
+      .filter((act) => {
+        const key = getActionKeyForDedup(act);
+        return !key || !handledDetKeys.has(key);
+      });
 
-    const execRes = await executeChatActions(mergedActions, {
-      nowPlaying,
-      settings,
-      langAlreadyApplied: Boolean(langAct),
-    });
+    const fallbackExec = llmValidatedActions.length
+      ? await executeChatActions(llmValidatedActions, {
+          nowPlaying,
+          settings,
+          langAlreadyApplied: Boolean(langAct),
+        })
+      : {
+          executedActions: [],
+          skippedActions: [],
+          actionResults: [],
+          clientActions: [],
+          settings,
+          settingsChanged: false,
+          switchedHost: null,
+          blocklist: null,
+          sleepTimer: null,
+          memoryCount: null,
+          playlistSession: null,
+          playlistTracks: null,
+          featureEnded: { ended: false },
+        };
+
+    const execRes = {
+      executedActions: [...detExec.executedActions, ...fallbackExec.executedActions],
+      skippedActions: [...detExec.skippedActions, ...fallbackExec.skippedActions],
+      actionResults: [...detExec.actionResults, ...fallbackExec.actionResults],
+      clientActions: [...detExec.clientActions, ...fallbackExec.clientActions],
+      settings: fallbackExec.settingsChanged ? fallbackExec.settings : detExec.settings,
+      settingsChanged: detExec.settingsChanged || fallbackExec.settingsChanged,
+      switchedHost: fallbackExec.switchedHost || detExec.switchedHost,
+      blocklist: fallbackExec.blocklist || detExec.blocklist,
+      sleepTimer: fallbackExec.sleepTimer || detExec.sleepTimer,
+      memoryCount: fallbackExec.memoryCount !== null ? fallbackExec.memoryCount : detExec.memoryCount,
+      playlistSession: fallbackExec.playlistSession || detExec.playlistSession,
+      playlistTracks: fallbackExec.playlistTracks || detExec.playlistTracks,
+      featureEnded: fallbackExec.featureEnded?.ended ? fallbackExec.featureEnded : detExec.featureEnded,
+    };
+
     if (execRes.settingsChanged || langAct) {
       settings = execRes.settings;
     }
@@ -3328,14 +4127,25 @@ app.post('/api/chat', async (req, res) => {
       }
     }
 
-    const parts = await tts.synthesizeParts(
-      ai.parts && ai.parts.length ? ai.parts : ai.say,
-      host.id,
-      {
-        ttsEnabled: settings.ttsEnabled,
-        customSpeaker: settings.customSpeaker,
-      }
-    );
+    // If switch_host_lang came from LLM fallback after text was already generated in the old language,
+    // keep the old language's TTS voice for THIS reply instead of feeding Chinese text to an English voice (or vice versa).
+    const spokenInputForTts = ai.parts && ai.parts.length ? ai.parts : ai.say;
+    const spokenSampleText = Array.isArray(spokenInputForTts)
+      ? spokenInputForTts.join(' ')
+      : String(spokenInputForTts || '');
+    const detectedSpokenLang = detectSpokenTextLanguage(spokenSampleText);
+    const ttsHost =
+      fallbackExec.switchedHost &&
+      detectedSpokenLang &&
+      detectedSpokenLang !== host.language &&
+      detectedSpokenLang === speechHostBeforeFallback.language
+        ? speechHostBeforeFallback
+        : host;
+
+    const parts = await tts.synthesizeParts(spokenInputForTts, ttsHost.id, {
+      ttsEnabled: settings.ttsEnabled,
+      customSpeaker: settings.customSpeaker,
+    });
 
     const activeLang = hosts.normalizeLanguage(settings.djLanguage);
     if (settings.persona !== host.id && host.language === activeLang) {
@@ -3363,7 +4173,7 @@ app.post('/api/chat', async (req, res) => {
       seriesOptions,
       actions: execRes.executedActions,
       ttsUrl: parts[0]?.ttsUrl || '',
-      voice: parts[0]?.voice || host.label,
+      voice: parts[0]?.voice || ttsHost.label,
     };
     const messages = state.appendMessage(djMsg);
     radioEngine.recordPacingOutcome({
@@ -3385,6 +4195,15 @@ app.post('/api/chat', async (req, res) => {
       readyBridges = prep.ready || {};
     }
 
+    if (access.isPublicModeEnabled() && tracks.length) {
+      broadcast.defaultBroadcast.syncFromAdminAction({
+        tracks,
+        broadcast: buildBroadcastFromDj(djMsg, host, parts),
+        replaceCurrent: true,
+        preserveHotlines: true,
+      });
+    }
+
     res.json({
       dj: djMsg,
       seriesOptions,
@@ -3393,6 +4212,7 @@ app.post('/api/chat', async (req, res) => {
       readyBridges,
       messages,
       actions: execRes.executedActions,
+      actionResults: execRes.actionResults,
       clientActions: execRes.clientActions,
       ...(execRes.playlistSession
         ? { playlistSession: execRes.playlistSession, playlistTracks: execRes.playlistTracks }
@@ -3479,19 +4299,79 @@ app.post('/api/tts/speak', async (req, res) => {
   }
 });
 
-function startServer(port = PORT) {
-  const server = app.listen(port, () => {
-    console.log(`[ChrisFM] 已启动: http://localhost:${server.address().port}`);
+function resetRuntimeLimitsForTests() {
+  sseCountsByIp.clear();
+  sseTotalCount = 0;
+  listenerRenameBuckets.clear();
+  coverCache.clear();
+  pendingEnrichmentOnWake = false;
+}
+
+function startServer(port = PORT, host = HOST) {
+  const bindHost = String(host || process.env.CHRISFM_HOST || HOST || '127.0.0.1').trim();
+  const server = app.listen(port, bindHost, () => {
+    const addr = server.address();
+    const displayHost = bindHost === '0.0.0.0' || bindHost === '::' ? 'localhost' : bindHost;
+    console.log(`[ChrisFM] 已启动: http://${displayHost}:${addr && typeof addr === 'object' ? addr.port : port}`);
   });
   radioEngine.startBackgroundLoops();
-  triggerEnrichmentAndDistillation();
-  server.on('close', () => {
+  if (!radioEngine.isPublicModeIdle()) {
+    triggerEnrichmentAndDistillation();
+  } else {
+    pendingEnrichmentOnWake = true;
+  }
+
+  let shuttingDown = false;
+  let cleanedUpRuntime = false;
+  const cleanupRuntimeOnce = () => {
+    if (cleanedUpRuntime) return;
+    cleanedUpRuntime = true;
+    process.removeListener('message', onIpcMessage);
+    process.removeListener('SIGTERM', onSigTerm);
     broadcast.defaultBroadcast.destroy();
     radioEngine.stopBackgroundLoops();
     const enrichMod = getEnrichModule();
     if (enrichMod && typeof enrichMod.stopBackgroundEnrichment === 'function') {
       enrichMod.stopBackgroundEnrichment();
     }
+  };
+
+  const gracefulShutdown = (exitAfterClose = false) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    // Stop background loops & end active SSE streams before closing HTTP server so long-lived SSE doesn't stall exit
+    cleanupRuntimeOnce();
+    let fallbackExitTimer = null;
+    if (exitAfterClose) {
+      fallbackExitTimer = setTimeout(() => process.exit(0), 1000);
+      if (typeof fallbackExitTimer.unref === 'function') fallbackExitTimer.unref();
+    }
+    try {
+      server.close(() => {
+        if (fallbackExitTimer) clearTimeout(fallbackExitTimer);
+        if (exitAfterClose) process.exit(0);
+      });
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+    } catch {
+      if (fallbackExitTimer) clearTimeout(fallbackExitTimer);
+      if (exitAfterClose) process.exit(0);
+    }
+  };
+
+  const onIpcMessage = (msg) => {
+    if (msg && typeof msg === 'object' && msg.type === 'chrisfm:shutdown') {
+      gracefulShutdown(true);
+    }
+  };
+  const onSigTerm = () => gracefulShutdown(require.main === module);
+
+  process.on('message', onIpcMessage);
+  process.on('SIGTERM', onSigTerm);
+
+  server.on('close', () => {
+    cleanupRuntimeOnce();
   });
   return server;
 }
@@ -3502,5 +4382,14 @@ if (require.main === module) {
 
 module.exports = {
   app,
+  HOST,
+  MAX_SSE_PER_IP,
+  MAX_SSE_GLOBAL,
   startServer,
+  isOriginAllowed,
+  isAllowedCoverUrl,
+  resolveBanTrackId,
+  detectSpokenTextLanguage,
+  isTrackAllowedForPublicListener,
+  resetRuntimeLimitsForTests,
 };

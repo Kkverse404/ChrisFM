@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 Express Router、server/feature-service.js、server/state.js、server/radio-engine.js
+ * [INPUT]: 依赖 Express Router、server/feature-service.js、server/state.js、server/radio-engine.js、server/access.js、server/broadcast.js
  * [OUTPUT]: 提供 createFeatureRouter({ planService })，挂载 GET /api/feature、POST /api/feature/start、POST /api/feature/exit
- * [POS]: 深度特辑与主题长专场独立路由层，保持 server/index.js 精简
+ * [POS]: 深度特辑与主题长专场独立路由层，保持 server/index.js 精简，并同步共享直播队列
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -9,6 +9,30 @@ const express = require('express');
 const state = require('../state');
 const radioEngine = require('../radio-engine');
 const featureService = require('../feature-service');
+const access = require('../access');
+const broadcast = require('../broadcast');
+const hosts = require('../hosts');
+
+function buildFeatureBroadcast(dj, host) {
+  if (!dj || !dj.say) return null;
+  const partsList = Array.isArray(dj.parts) && dj.parts.length
+    ? dj.parts.map((p) => (typeof p === 'string' ? p : String(p?.text || '').trim())).filter(Boolean)
+    : [String(dj.say).trim()].filter(Boolean);
+  const audioUrls = Array.isArray(dj.parts) && dj.parts.length
+    ? dj.parts.map((p) => (typeof p === 'object' ? String(p?.ttsUrl || '').trim() : ''))
+    : [String(dj.ttsUrl || '').trim()];
+  if (!partsList.length) return null;
+  return {
+    kind: 'intro',
+    host: host ? hosts.toPublicHost(hosts.getHost(host.id || host)) : null,
+    segmentTitle: dj.segmentTitle || '',
+    text: String(dj.say).trim(),
+    parts: partsList,
+    audioUrls,
+    skipAppendMessage: true,
+    durationSec: Math.max(5, Math.ceil(String(dj.say).length / 4.2)),
+  };
+}
 
 function createFeatureRouter({ planService = null } = {}) {
   const router = express.Router();
@@ -53,6 +77,15 @@ function createFeatureRouter({ planService = null } = {}) {
         });
       }
 
+      if (access.isPublicModeEnabled() && Array.isArray(result.tracks) && result.tracks.length) {
+        broadcast.defaultBroadcast.syncFromAdminAction({
+          tracks: result.tracks,
+          broadcast: buildFeatureBroadcast(result.dj, result.host),
+          replaceCurrent: true,
+          preserveHotlines: true,
+        });
+      }
+
       res.json({
         feature: result.feature,
         tracks: result.tracks || [],
@@ -84,6 +117,16 @@ function createFeatureRouter({ planService = null } = {}) {
         });
         readyBridges = prep.ready || {};
       }
+
+      if (access.isPublicModeEnabled() && Array.isArray(result.tracks) && result.tracks.length) {
+        broadcast.defaultBroadcast.syncFromAdminAction({
+          tracks: result.tracks,
+          broadcast: null,
+          replaceCurrent: false,
+          preserveHotlines: true,
+        });
+      }
+
       res.json({
         ended: true,
         featureId: result.featureId,

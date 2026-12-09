@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { Readable } = require('stream');
+const { Readable, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 const state = require('./state');
 const netease = require('./netease');
@@ -8,12 +8,17 @@ const rotation = require('./rotation');
 
 const AUDIO_CACHE_DIR = path.join(state.DATA_DIR, 'audio_cache');
 const MIN_AUDIO_BYTES = 16 * 1024;
+const MAX_SINGLE_FILE_BYTES = 40 * 1024 * 1024;
 const MAX_CACHE_FILES = 18;
 const MAX_CACHE_BYTES = 180 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 45000;
 const STALE_TMP_MS = 5 * 60 * 1000;
 const UNPLAYABLE_TTL_MS = 5 * 60 * 1000;
-const NON_MUSIC_PLAYLIST_RE = /英语磨耳朵|英语演讲|BBC|TED|听力|有声书|白噪音|助眠雨声/i;
+const MAX_UNPLAYABLE_MEMO = 1000;
+const PLAYABILITY_PROBE_CONCURRENCY = 3;
+const NON_MUSIC_PLAYLIST_RE =
+  netease.NON_MUSIC_PLAYLIST_RE ||
+  /英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z])|听力|有声书|白噪音|助眠雨声/i;
 
 const AUDIO_HEADERS = {
   'User-Agent':
@@ -22,6 +27,7 @@ const AUDIO_HEADERS = {
 
 const inFlight = new Map();
 const unplayableMemo = new Map();
+let protectedTrackIds = new Set();
 
 function ensureCacheDir() {
   fs.mkdirSync(AUDIO_CACHE_DIR, { recursive: true });
@@ -40,6 +46,53 @@ function normalizeTrackIdOut(idStr) {
 
 function getCacheFilePath(idStr) {
   return path.join(AUDIO_CACHE_DIR, `${idStr}.mp3`);
+}
+
+function setProtectedTrackIds(ids = []) {
+  const next = new Set();
+  const list = ids instanceof Set ? Array.from(ids) : Array.isArray(ids) ? ids : [ids];
+  for (const id of list) {
+    const clean = safeTrackId(id && typeof id === 'object' ? id.id : id);
+    if (clean) next.add(clean);
+  }
+  protectedTrackIds = next;
+  return Array.from(protectedTrackIds);
+}
+
+function getProtectedTrackIds() {
+  return Array.from(protectedTrackIds);
+}
+
+function cleanupStaleTempFiles({ cleanForeign = false, now = Date.now() } = {}) {
+  if (!fs.existsSync(AUDIO_CACHE_DIR)) return 0;
+  let names = [];
+  try {
+    names = fs.readdirSync(AUDIO_CACHE_DIR);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!name.endsWith('.tmp')) continue;
+    const filePath = path.join(AUDIO_CACHE_DIR, name);
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    const isOwnActive = name.includes(`.${process.pid}.`) && now - stat.mtimeMs <= STALE_TMP_MS;
+    if ((cleanForeign && !isOwnActive) || now - stat.mtimeMs > STALE_TMP_MS) {
+      try {
+        fs.unlinkSync(filePath);
+        removed += 1;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return removed;
 }
 
 function getCachedFile(trackId) {
@@ -62,13 +115,26 @@ function getCachedFile(trackId) {
   }
 }
 
-function evictLruIfNeeded(protectedPath = '') {
+function evictLruIfNeeded(protectedPath = '', extraProtectedIds = null) {
   if (!fs.existsSync(AUDIO_CACHE_DIR)) return;
   let names = [];
   try {
     names = fs.readdirSync(AUDIO_CACHE_DIR);
   } catch {
     return;
+  }
+
+  const protectedPaths = new Set();
+  if (protectedPath) protectedPaths.add(path.resolve(protectedPath));
+  for (const pid of protectedTrackIds) {
+    protectedPaths.add(path.resolve(getCacheFilePath(pid)));
+  }
+  if (extraProtectedIds) {
+    const extras = extraProtectedIds instanceof Set ? Array.from(extraProtectedIds) : Array.isArray(extraProtectedIds) ? extraProtectedIds : [extraProtectedIds];
+    for (const pid of extras) {
+      const clean = safeTrackId(pid && typeof pid === 'object' ? pid.id : pid);
+      if (clean) protectedPaths.add(path.resolve(getCacheFilePath(clean)));
+    }
   }
 
   const now = Date.now();
@@ -97,7 +163,7 @@ function evictLruIfNeeded(protectedPath = '') {
     }
 
     if (!name.endsWith('.mp3')) continue;
-    entries.push({ filePath, size: stat.size, mtimeMs: stat.mtimeMs });
+    entries.push({ filePath: path.resolve(filePath), size: stat.size, mtimeMs: stat.mtimeMs });
     totalBytes += stat.size;
   }
 
@@ -108,8 +174,8 @@ function evictLruIfNeeded(protectedPath = '') {
   entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
 
   while ((entries.length > MAX_CACHE_FILES || totalBytes > MAX_CACHE_BYTES) && entries.length > 0) {
-    let idx = entries.findIndex((e) => e.filePath !== protectedPath);
-    if (idx === -1) idx = 0;
+    const idx = entries.findIndex((e) => !protectedPaths.has(e.filePath));
+    if (idx === -1) break;
     const [victim] = entries.splice(idx, 1);
     totalBytes -= victim.size;
     try {
@@ -121,17 +187,38 @@ function evictLruIfNeeded(protectedPath = '') {
 }
 
 function markUnplayable(idStr, reason) {
-  unplayableMemo.set(idStr, { ts: Date.now(), reason });
+  const clean = safeTrackId(idStr);
+  if (!clean) return;
+  if (unplayableMemo.has(clean)) unplayableMemo.delete(clean);
+  unplayableMemo.set(clean, { ts: Date.now(), reason });
+  while (unplayableMemo.size > MAX_UNPLAYABLE_MEMO) {
+    const oldest = unplayableMemo.keys().next().value;
+    if (oldest === undefined) break;
+    unplayableMemo.delete(oldest);
+  }
 }
 
 function isMemoizedUnplayable(idStr) {
-  const hit = unplayableMemo.get(idStr);
+  const clean = safeTrackId(idStr);
+  if (!clean) return null;
+  const hit = unplayableMemo.get(clean);
   if (!hit) return null;
   if (Date.now() - hit.ts > UNPLAYABLE_TTL_MS) {
-    unplayableMemo.delete(idStr);
+    unplayableMemo.delete(clean);
     return null;
   }
   return hit;
+}
+
+function clearUnplayableMemo() {
+  unplayableMemo.clear();
+}
+
+// Startup cleanup of stale/foreign .tmp download files
+try {
+  cleanupStaleTempFiles({ cleanForeign: true });
+} catch {
+  // non-fatal startup cleanup
 }
 
 async function fetchAudioStream(url) {
@@ -142,11 +229,25 @@ async function fetchAudioStream(url) {
       headers: AUDIO_HEADERS,
       signal: controller.signal,
     });
-    return { res, cleanup: () => clearTimeout(timer) };
+    return { res, controller, cleanup: () => clearTimeout(timer) };
   } catch (err) {
     clearTimeout(timer);
     throw err;
   }
+}
+
+function createMaxBytesLimiter(maxBytes) {
+  let received = 0;
+  return new Transform({
+    transform(chunk, _enc, cb) {
+      received += chunk.length;
+      if (received > maxBytes) {
+        cb(new Error(`Downloaded file exceeds max size (${maxBytes} bytes)`));
+        return;
+      }
+      cb(null, chunk);
+    },
+  });
 }
 
 async function downloadToCache(idStr, urlInfo, trackObj, attempt = 0) {
@@ -163,17 +264,25 @@ async function downloadToCache(idStr, urlInfo, trackObj, attempt = 0) {
   try {
     fetched = await fetchAudioStream(activeUrlInfo.url);
     if (fetched.res.status === 403 || fetched.res.status === 404) {
+      try {
+        await fetched.res.body?.cancel?.();
+      } catch {
+        // ignore body cancel errors
+      }
       fetched.cleanup();
+      fetched = null;
       activeUrlInfo = await netease.getSongUrl(idStr, true);
       if (netease.isTrialOrUnavailable(activeUrlInfo, trackObj)) {
         const isTrial = Boolean(activeUrlInfo?.url);
+        const reason = isTrial ? 'trial_clip' : 'unavailable';
+        markUnplayable(idStr, reason);
         return {
           ok: false,
           trackId: normalizeTrackIdOut(idStr),
           playable: false,
           isTrial,
           cachedPath: null,
-          reason: isTrial ? 'trial_clip' : 'unavailable',
+          reason,
         };
       }
       fetched = await fetchAudioStream(activeUrlInfo.url);
@@ -181,16 +290,31 @@ async function downloadToCache(idStr, urlInfo, trackObj, attempt = 0) {
 
     const { res } = fetched;
     if (!res.ok || !res.body) {
+      try {
+        await res.body?.cancel?.();
+      } catch {}
       throw new Error(`Upstream HTTP ${res.status}`);
     }
 
     const contentType = String(res.headers.get('content-type') || '').toLowerCase();
     if (contentType.includes('text/html') || contentType.includes('application/json')) {
+      try {
+        await res.body?.cancel?.();
+      } catch {}
       throw new Error(`Unexpected content-type: ${contentType}`);
     }
 
+    const declaredLen = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_SINGLE_FILE_BYTES) {
+      try {
+        await res.body?.cancel?.();
+      } catch {}
+      throw new Error(`Upstream audio too large (${declaredLen} bytes)`);
+    }
+
     const ws = fs.createWriteStream(tmpPath);
-    await pipeline(Readable.fromWeb(res.body), ws);
+    const limiter = createMaxBytesLimiter(MAX_SINGLE_FILE_BYTES);
+    await pipeline(Readable.fromWeb(res.body), limiter, ws);
 
     const stat = fs.statSync(tmpPath);
     if (stat.size <= MIN_AUDIO_BYTES) {
@@ -246,6 +370,9 @@ async function downloadToCache(idStr, urlInfo, trackObj, attempt = 0) {
       /terminated|aborted|ECONNRESET|ETIMEDOUT|socket|network|fetch failed/i.test(msg);
     if (isTransientStreamDrop) {
       if (fetched) {
+        try {
+          await fetched.res?.body?.cancel?.();
+        } catch {}
         fetched.cleanup();
         fetched = null;
       }
@@ -253,6 +380,19 @@ async function downloadToCache(idStr, urlInfo, trackObj, attempt = 0) {
         const refreshed = await netease.getSongUrl(idStr, true);
         if (refreshed?.url && !netease.isTrialOrUnavailable(refreshed, trackObj)) {
           return await downloadToCache(idStr, refreshed, trackObj, attempt + 1);
+        }
+        if (netease.isTrialOrUnavailable(refreshed, trackObj)) {
+          const isTrial = Boolean(refreshed?.url);
+          const reason = isTrial ? 'trial_clip' : 'unavailable';
+          markUnplayable(idStr, reason);
+          return {
+            ok: false,
+            trackId: normalizeTrackIdOut(idStr),
+            playable: false,
+            isTrial,
+            cachedPath: null,
+            reason,
+          };
         }
       } catch {
         // fall through to failure result
@@ -294,6 +434,18 @@ async function preloadTrack(track) {
       isTrial: false,
       cachedPath,
       reason: 'cached',
+    };
+  }
+
+  const memo = isMemoizedUnplayable(idStr);
+  if (memo) {
+    return {
+      ok: false,
+      trackId: normalizeTrackIdOut(idStr),
+      playable: false,
+      isTrial: memo.reason === 'trial_clip',
+      cachedPath: null,
+      reason: memo.reason || 'unplayable_cached',
     };
   }
 
@@ -502,6 +654,28 @@ function hasArtistCollision(track, blockedArtists) {
   return tokens.some((a) => blockedArtists.has(a));
 }
 
+async function findFirstPlayable(candidates, isPlayableFn, concurrency = PLAYABILITY_PROBE_CONCURRENCY) {
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (!list.length) return null;
+  const batchSize = Math.max(1, Math.min(6, Math.floor(Number(concurrency) || PLAYABILITY_PROBE_CONCURRENCY)));
+
+  for (let i = 0; i < list.length; i += batchSize) {
+    const batch = list.slice(i, i + batchSize);
+    const checks = await Promise.all(
+      batch.map((cand) =>
+        Promise.resolve()
+          .then(() => isPlayableFn(cand))
+          .then((ok) => Boolean(ok))
+          .catch(() => false)
+      )
+    );
+    for (let j = 0; j < checks.length; j++) {
+      if (checks[j]) return batch[j];
+    }
+  }
+  return null;
+}
+
 async function pickPlayableSubstitute({
   localSongs,
   candidatePool = null,
@@ -515,6 +689,7 @@ async function pickPlayableSubstitute({
   pool = 'library',
   rng = Math.random,
   isPlayableFn = isTrackPlayable,
+  concurrency = PLAYABILITY_PROBE_CONCURRENCY,
 }) {
   const effectiveBlocked = blockedIds instanceof Set ? blockedIds : new Set(Array.from(blockedIds || []).map(String));
 
@@ -535,11 +710,11 @@ async function pickPlayableSubstitute({
       scored.push({ song: s, score: w + rng() * 0.15 });
     }
     scored.sort((a, b) => b.score - a.score);
-    for (let i = 0; i < Math.min(20, scored.length); i++) {
-      const cand = scored[i].song;
-      if (await isPlayableFn(cand)) return cand;
-    }
-    return null;
+    return await findFirstPlayable(
+      scored.slice(0, 20).map((x) => x.song),
+      isPlayableFn,
+      concurrency
+    );
   }
 
   const library = Array.isArray(localSongs) ? localSongs : [];
@@ -589,17 +764,16 @@ async function pickPlayableSubstitute({
 
   const ordered = [...tier1.slice(0, 10), ...tier2.slice(0, 14), ...fallbackTier.slice(0, 6)];
   const tried = new Set();
+  const deduped = [];
   for (const entry of ordered) {
     const cand = entry.song;
     const idStr = String(cand.id);
     if (tried.has(idStr)) continue;
     tried.add(idStr);
-    if (await isPlayableFn(cand)) {
-      return cand;
-    }
+    deduped.push(cand);
   }
 
-  return null;
+  return await findFirstPlayable(deduped, isPlayableFn, concurrency);
 }
 
 async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = []) {
@@ -683,13 +857,8 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = 
               Number(artistsOverlap(b.artist, qArtist)) - Number(artistsOverlap(a.artist, qArtist))
           );
         }
-        for (const cand of matching.slice(0, 3)) {
-          if (!cand || !cand.id || currentBlocked.has(String(cand.id))) continue;
-          if (await isPlayableFn(cand)) {
-            chosen = cand;
-            break;
-          }
-        }
+        const topMatches = matching.slice(0, 3).filter((cand) => cand && cand.id && !currentBlocked.has(String(cand.id)));
+        chosen = await findFirstPlayable(topMatches, isPlayableFn, PLAYABILITY_PROBE_CONCURRENCY);
       } catch {
         // Fall through to local substitution
       }
@@ -740,7 +909,17 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = 
 
 module.exports = {
   AUDIO_CACHE_DIR,
+  MAX_SINGLE_FILE_BYTES,
+  MAX_CACHE_FILES,
+  MAX_CACHE_BYTES,
   getCachedFile,
+  setProtectedTrackIds,
+  getProtectedTrackIds,
+  evictLruIfNeeded,
+  cleanupStaleTempFiles,
+  markUnplayable,
+  isMemoizedUnplayable,
+  clearUnplayableMemo,
   preloadTrack,
   preloadTracks,
   isTrackPlayable,
@@ -748,6 +927,7 @@ module.exports = {
   artistsOverlap,
   findLocalMatch,
   isReasonableSearchMatch,
+  findFirstPlayable,
   pickPlayableSubstitute,
   resolvePlayableTracks,
 };

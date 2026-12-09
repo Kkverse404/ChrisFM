@@ -4,9 +4,30 @@ const path = require('path');
 const WEATHER_CACHE_TTL_MS = 10 * 60 * 1000;
 const GEOCODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 12000;
+const MAX_WEATHER_CACHE = 64;
+const MAX_GEOCODE_CACHE = 128;
 
 const weatherCache = new Map();
 const geocodeCache = new Map();
+
+function setBoundedCache(map, key, entry, maxSize, ttlMs, now = Date.now()) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, entry);
+  if (map.size > maxSize) {
+    for (const [k, v] of map.entries()) {
+      if (now - v.ts >= ttlMs) {
+        map.delete(k);
+      } else if (map.size <= maxSize) {
+        break;
+      }
+    }
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+}
 
 const SKYCON_MAP = {
   CLEAR_DAY: { fxKind: 'clear_day', label: '晴' },
@@ -91,10 +112,55 @@ function isTransientFetchError(err) {
   return true;
 }
 
-async function fetchJson(url, maxRetries = 1) {
+function createAbortError(reason) {
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'The operation was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function waitWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError(signal.reason));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal.reason));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchJson(url, maxRetries = 1, { signal: externalSignal = null } = {}) {
+  const retries =
+    typeof maxRetries === 'object' && maxRetries !== null
+      ? Math.max(0, Number(maxRetries.maxRetries ?? 1))
+      : Math.max(0, Number(maxRetries ?? 1));
+  const extSignal =
+    typeof maxRetries === 'object' && maxRetries !== null && maxRetries.signal
+      ? maxRetries.signal
+      : externalSignal;
+
+  if (extSignal?.aborted) {
+    throw createAbortError(extSignal.reason);
+  }
+
   let lastErr = null;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (extSignal?.aborted) {
+      throw createAbortError(extSignal.reason);
+    }
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(extSignal.reason);
+    if (extSignal) {
+      extSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
       const res = await fetch(url, {
@@ -113,21 +179,27 @@ async function fetchJson(url, maxRetries = 1) {
       return await res.json();
     } catch (err) {
       lastErr = err;
-      if (attempt < maxRetries && isTransientFetchError(err)) {
-        await new Promise((resolve) => setTimeout(resolve, FETCH_RETRY_DELAY_MS));
+      if (extSignal?.aborted) {
+        throw createAbortError(extSignal.reason);
+      }
+      if (attempt < retries && isTransientFetchError(err)) {
+        await waitWithSignal(FETCH_RETRY_DELAY_MS, extSignal);
         continue;
       }
       throw err;
     } finally {
       clearTimeout(timer);
+      if (extSignal) {
+        extSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
   throw lastErr;
 }
 
-async function queryOpenMeteoGeocode(q) {
+async function queryOpenMeteoGeocode(q, { signal = null } = {}) {
   const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=5&language=zh&format=json`;
-  const data = await fetchJson(url);
+  const data = await fetchJson(url, 1, { signal });
   return Array.isArray(data?.results) ? data.results : [];
 }
 
@@ -147,17 +219,22 @@ function pickBestGeocodeHit(results, query) {
   return scored[0].r;
 }
 
-async function geocodeCity(cityName) {
+async function geocodeCity(cityName, { signal = null } = {}) {
   const q = String(cityName || '').trim();
   if (!q) throw new Error('请输入城市名称');
 
   const cacheKey = q.toLowerCase();
   const cached = geocodeCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < GEOCODE_CACHE_TTL_MS) {
-    return { ...cached.data };
+  if (cached) {
+    if (Date.now() - cached.ts < GEOCODE_CACHE_TTL_MS) {
+      geocodeCache.delete(cacheKey);
+      geocodeCache.set(cacheKey, cached);
+      return { ...cached.data };
+    }
+    geocodeCache.delete(cacheKey);
   }
 
-  let results = await queryOpenMeteoGeocode(q);
+  let results = await queryOpenMeteoGeocode(q, { signal });
   const stripped = q.replace(/[市区县]+$/, '').trim();
   const hasCjk = /[\u4e00-\u9fff]/.test(q);
 
@@ -171,7 +248,7 @@ async function geocodeCity(cityName) {
     (!['CN', 'HK', 'TW', 'MO'].includes(firstHit.country_code) || !(Number(firstHit.population) > 0));
 
   if ((!results.length || looksSuspicious) && stripped && stripped !== q) {
-    const retryResults = await queryOpenMeteoGeocode(stripped);
+    const retryResults = await queryOpenMeteoGeocode(stripped, { signal });
     if (retryResults.length) {
       results = looksSuspicious ? [...retryResults, ...results] : retryResults;
     }
@@ -190,7 +267,7 @@ async function geocodeCity(cityName) {
     lon: Number(best.longitude),
   };
 
-  geocodeCache.set(cacheKey, { ts: Date.now(), data });
+  setBoundedCache(geocodeCache, cacheKey, { ts: Date.now(), data }, MAX_GEOCODE_CACHE, GEOCODE_CACHE_TTL_MS);
   return { ...data };
 }
 
@@ -335,10 +412,11 @@ async function getWeather(options = {}) {
   let lat = opts.lat !== undefined && opts.lat !== null && opts.lat !== '' ? Number(opts.lat) : NaN;
   let lon = opts.lon !== undefined && opts.lon !== null && opts.lon !== '' ? Number(opts.lon) : NaN;
   const forceRefresh = Boolean(opts.forceRefresh);
+  const signal = opts.signal || null;
 
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
     if (!city) throw new Error('请提供城市名称或经纬度坐标');
-    const geo = await geocodeCity(city);
+    const geo = await geocodeCity(city, { signal });
     city = geo.city || city;
     lat = geo.lat;
     lon = geo.lon;
@@ -346,13 +424,18 @@ async function getWeather(options = {}) {
 
   const cacheKey = `${lat.toFixed(3)},${lon.toFixed(3)}`;
   const cached = weatherCache.get(cacheKey);
-  if (!forceRefresh && cached && Date.now() - cached.ts < WEATHER_CACHE_TTL_MS) {
-    const hit = { ...cached.data };
-    if (city && !hit.city) {
-      hit.city = city;
-      hit.radioBrief = buildRadioBrief(hit);
+  if (!forceRefresh && cached) {
+    if (Date.now() - cached.ts < WEATHER_CACHE_TTL_MS) {
+      weatherCache.delete(cacheKey);
+      weatherCache.set(cacheKey, cached);
+      const hit = { ...cached.data };
+      if (city && !hit.city) {
+        hit.city = city;
+        hit.radioBrief = buildRadioBrief(hit);
+      }
+      return hit;
     }
-    return hit;
+    weatherCache.delete(cacheKey);
   }
 
   const apiKey = getCaiyunApiKey();
@@ -361,7 +444,7 @@ async function getWeather(options = {}) {
   }
 
   const url = `https://api.caiyunapp.com/v2.6/${encodeURIComponent(apiKey)}/${lon},${lat}/weather?dailysteps=2&hourlysteps=12&alert=true`;
-  const payload = await fetchJson(url);
+  const payload = await fetchJson(url, 1, { signal });
 
   if (payload?.status !== 'ok' || !payload?.result?.realtime) {
     throw new Error(`彩云天气返回异常：${payload?.error || payload?.status || 'unknown'}`);
@@ -416,12 +499,21 @@ async function getWeather(options = {}) {
   };
   weather.radioBrief = buildRadioBrief(weather);
 
-  weatherCache.set(cacheKey, { ts: weather.fetchedAt, data: weather });
+  setBoundedCache(
+    weatherCache,
+    cacheKey,
+    { ts: weather.fetchedAt, data: weather },
+    MAX_WEATHER_CACHE,
+    WEATHER_CACHE_TTL_MS,
+    weather.fetchedAt
+  );
   return { ...weather };
 }
 
 module.exports = {
   WEATHER_CACHE_TTL_MS,
+  MAX_WEATHER_CACHE,
+  MAX_GEOCODE_CACHE,
   geocodeCity,
   getWeather,
   normalizeSkyconToFx,

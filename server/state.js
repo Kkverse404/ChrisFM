@@ -110,14 +110,57 @@ const DEFAULT_MOOD_RULES = `# 情绪规则
 `;
 
 const jsonCache = new Map();
+const backedUpCorruptFiles = new Set();
 let songsIndexRef = null;
 let songsByIdMap = null;
 
-function readJson(file, fallback) {
-  if (!fs.existsSync(file)) return fallback;
+function backupCorruptJsonFile(filePath, err) {
+  const target = path.resolve(filePath);
+  let fingerprint = target;
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    const st = fs.statSync(target);
+    fingerprint = `${target}:${st.mtimeMs}:${st.size}`;
   } catch {
+    // file may no longer exist
+  }
+
+  let backupPath = '';
+  if (!backedUpCorruptFiles.has(fingerprint)) {
+    const nonce = crypto.randomBytes(3).toString('hex');
+    backupPath = `${target}.corrupt-${Date.now()}-${nonce}`;
+    try {
+      fs.copyFileSync(target, backupPath);
+      backedUpCorruptFiles.add(fingerprint);
+    } catch (copyErr) {
+      backupPath = '';
+      console.warn(
+        `[ChrisFM State] 备份损坏 JSON 文件失败 (${target}): ${copyErr?.message || copyErr}`
+      );
+    }
+  }
+
+  console.warn(
+    `[ChrisFM State] 读取/解析 JSON 失败 (${target}): ${err?.message || err}${
+      backupPath ? `；已保留损坏备份: ${backupPath}` : ''
+    }`
+  );
+  return backupPath;
+}
+
+function readJson(file, fallback) {
+  const target = path.resolve(file);
+  let raw;
+  try {
+    raw = fs.readFileSync(target, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return fallback;
+    backupCorruptJsonFile(target, err);
+    return fallback;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    backupCorruptJsonFile(target, err);
     return fallback;
   }
 }
@@ -127,8 +170,10 @@ function readJsonCached(file, fallback) {
   let stat;
   try {
     stat = fs.statSync(target);
-  } catch {
+  } catch (err) {
     jsonCache.delete(target);
+    if (err && err.code === 'ENOENT') return fallback;
+    backupCorruptJsonFile(target, err);
     return fallback;
   }
   const hit = jsonCache.get(target);
@@ -139,8 +184,10 @@ function readJsonCached(file, fallback) {
     const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
     jsonCache.set(target, { mtimeMs: stat.mtimeMs, size: stat.size, value: parsed });
     return parsed;
-  } catch {
+  } catch (err) {
     jsonCache.delete(target);
+    if (err && err.code === 'ENOENT') return fallback;
+    backupCorruptJsonFile(target, err);
     return fallback;
   }
 }
@@ -156,14 +203,13 @@ function invalidateJsonCache(file) {
 
 let atomicWriteSeq = 0;
 
-function writeJsonAtomic(filePath, data) {
+function writeFileAtomic(filePath, payload) {
   const target = path.resolve(filePath);
   const dir = path.dirname(target);
   fs.mkdirSync(dir, { recursive: true });
   atomicWriteSeq = (atomicWriteSeq + 1) % 1000000;
   const nonce = crypto.randomBytes(4).toString('hex');
   const tmpPath = path.join(dir, `.${path.basename(target)}.${process.pid}.${Date.now()}.${atomicWriteSeq}.${nonce}.tmp`);
-  const payload = JSON.stringify(data, null, 2);
 
   try {
     fs.writeFileSync(tmpPath, payload, 'utf8');
@@ -182,7 +228,6 @@ function writeJsonAtomic(filePath, data) {
       }
     }
     if (lastErr) throw lastErr;
-    invalidateJsonCache(target);
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -193,18 +238,29 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
+function writeJsonAtomic(filePath, data) {
+  const target = path.resolve(filePath);
+  const payload = JSON.stringify(data, null, 2);
+  writeFileAtomic(target, payload);
+  invalidateJsonCache(target);
+}
+
 function writeJson(file, data) {
   writeJsonAtomic(file, data);
 }
 
 function readText(file, fallback = '') {
-  if (!fs.existsSync(file)) return fallback;
-  return fs.readFileSync(file, 'utf8');
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return fallback;
+    console.warn(`[ChrisFM State] 读取文本失败 (${file}): ${err?.message || err}`);
+    return fallback;
+  }
 }
 
 function writeText(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, String(text ?? ''), 'utf8');
+  writeFileAtomic(file, String(text ?? ''));
 }
 
 function clampVolume(value, fallback) {
@@ -384,6 +440,9 @@ module.exports = {
   DEFAULT_ROUTINES,
   DEFAULT_MOOD_RULES,
   writeJsonAtomic,
+  readJson,
+  readText,
+  writeText,
   normalizeSettings,
 
   getCookie: () => readText(FILES.cookie, '').trim(),
@@ -490,7 +549,26 @@ module.exports = {
   },
   saveTrackTags: (data) => writeJsonAtomic(FILES.trackTags, data),
 
-  getStations: () => readJsonCached(FILES.stations, null),
+  getStations: () => {
+    const raw = readJsonCached(FILES.stations, null);
+    if (!raw || typeof raw !== 'object') return null;
+    return {
+      ...raw,
+      ...(Array.isArray(raw.stations)
+        ? {
+            stations: raw.stations.map((st) =>
+              st && typeof st === 'object'
+                ? {
+                    ...st,
+                    ...(Array.isArray(st.trackIds) ? { trackIds: st.trackIds.slice() } : {}),
+                    ...(Array.isArray(st.topArtists) ? { topArtists: st.topArtists.slice() } : {}),
+                  }
+                : st
+            ),
+          }
+        : {}),
+    };
+  },
   saveStations: (data) => writeJsonAtomic(FILES.stations, data),
 
   getEnrichProgress: () => {
