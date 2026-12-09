@@ -20,8 +20,8 @@
   ]);
 
   const GLYPHS = '  .:;-~=+*#%@';
-  const FRAME_INTERVAL_MS = 50; // ~20fps calm cadence for low browser CPU overhead
-  const BORDER_POLL_INTERVAL_MS = 1500;
+  const FRAME_INTERVAL_MS = 50; // ~20fps calm cadence when active
+  const PAUSED_FRAME_INTERVAL_MS = 250; // ~4fps ultra-low CPU cadence while paused/idle
 
   const FONT_PRESETS = {
     fusion: { family: '"Fusion Pixel 12px", Consolas, monospace', size: 12 },
@@ -29,11 +29,11 @@
     maple: { family: '"Maple Mono CN", "JetBrains Mono", Consolas, monospace', size: 11 },
   };
 
-  // Intensity levels 1 (克制底纹 ~0.20 max) / 2 (均衡氛围 ~0.33 max) / 3 (浓郁原版 ~0.48 max)
+  // Intensity levels 1 (克制底纹 ~0.15 max) / 2 (均衡氛围 ~0.23 max) / 3 (浓郁原版 ~0.35 max)
   const STRENGTH_MAP = {
-    1: { alphaMul: 0.60, maxFieldAlpha: 0.21, ambAlpha: 0.038, rainAlpha: 0.24, snowAlpha: 0.28, fogAlpha: 0.16, starAlpha: 0.30 },
-    2: { alphaMul: 0.96, maxFieldAlpha: 0.33, ambAlpha: 0.056, rainAlpha: 0.32, snowAlpha: 0.36, fogAlpha: 0.22, starAlpha: 0.42 },
-    3: { alphaMul: 1.40, maxFieldAlpha: 0.48, ambAlpha: 0.080, rainAlpha: 0.48, snowAlpha: 0.52, fogAlpha: 0.30, starAlpha: 0.56 },
+    1: { alphaMul: 0.46, maxFieldAlpha: 0.15, ambAlpha: 0.026, rainAlpha: 0.22, snowAlpha: 0.25, fogAlpha: 0.095, starAlpha: 0.26 },
+    2: { alphaMul: 0.72, maxFieldAlpha: 0.23, ambAlpha: 0.040, rainAlpha: 0.30, snowAlpha: 0.33, fogAlpha: 0.135, starAlpha: 0.38 },
+    3: { alphaMul: 1.08, maxFieldAlpha: 0.35, ambAlpha: 0.060, rainAlpha: 0.44, snowAlpha: 0.46, fogAlpha: 0.20, starAlpha: 0.50 },
   };
 
   function clamp(val, min, max) {
@@ -349,7 +349,7 @@
         y: (i + 0.5) / 12,
         x: Math.random(),
         speed: (0.012 + Math.random() * 0.018) * (i % 2 === 0 ? 1 : -0.7),
-        text: ['~ ~ ~  ·  ~ ~ ~', '· ·  ---  · ·', '~~~  ---  ~~~', '· - ~ ~ - ·', '--  ···  --'][i % 5],
+        text: ['·  ~ ~  ·', '·  --  ·', '~  ·  ~', '· - ·', '--  ·  --'][i % 5],
       }));
 
       this.flashEnergy = 0;
@@ -633,10 +633,8 @@
     }
 
     _pollBorderRects(force = false) {
-      if (!this._borderRectsProvider) return;
-      const now = nowMs();
-      if (!force && now - this._lastBorderPollTs < BORDER_POLL_INTERVAL_MS) return;
-      this._lastBorderPollTs = now;
+      if (!force || !this._borderRectsProvider) return;
+      this._lastBorderPollTs = nowMs();
       try {
         const res = this._borderRectsProvider();
         this._borderRects = Array.isArray(res) ? res : [];
@@ -713,13 +711,22 @@
       }
     }
 
+    _isActiveCadence() {
+      if (this.playing || this.speaking) return true;
+      if (this.ripples.length > 0 || this.sparks.length > 0 || this.hover.active) return true;
+      if (Math.abs(this.stationEnergy - this.currentEnergy) > 0.006) return true;
+      if (this.flashEnergy > 0.01 || this.boltTTL > 0) return true;
+      return false;
+    }
+
     _onFrame(ts) {
       this.rafId = null;
       if (!this._shouldRun()) return;
       const now = Number.isFinite(ts) ? ts : nowMs();
+      const targetInterval = this._isActiveCadence() ? FRAME_INTERVAL_MS : PAUSED_FRAME_INTERVAL_MS;
       const elapsed = now - this.lastFrameTs;
-      if (elapsed >= FRAME_INTERVAL_MS - 2) {
-        const dt = Math.min(0.06, Math.max(0.008, elapsed / 1000));
+      if (elapsed >= targetInterval - 2) {
+        const dt = Math.min(0.12, Math.max(0.008, elapsed / 1000));
         this.lastFrameTs = now;
         this._renderFrame(dt);
       }
@@ -738,8 +745,6 @@
       fCtx.fillRect(0, 0, w, h);
 
       if (!this.enabled || this.mode === 'off') return;
-
-      this._pollBorderRects(false);
 
       // Smooth morph across the 4 sculptural terrains driven by 1D station energy + clusterStyle
       if (dt > 0) {
@@ -907,10 +912,10 @@
           let baseVal = (imgTipsy * kT + imgCath * kC + imgDrive * kD + imgPeace * kP) * beatPulse;
           baseVal += Math.pow(Math.sin(dist * 7.2 - time * 1.35 * speed) * 0.5 + 0.5, 3) * 0.18 * Math.exp(-dist * 0.45);
 
-          // Subtle mist band enrichment in fog mode
+          // Subtle mist band enrichment in fog mode (kept airy so foreground lyrics/tuner stay crisp)
           if (this.mode === 'fog') {
-            const mistBand = Math.sin(r * 0.26 - time * 0.42 + Math.sin(c * 0.08 + time * 0.28) * 1.5) * 0.5 + 0.5;
-            baseVal = Math.min(1, baseVal + Math.pow(mistBand, 1.8) * 0.26);
+            const mistBand = Math.sin(r * 0.24 - time * 0.36 + Math.sin(c * 0.08 + time * 0.24) * 1.4) * 0.5 + 0.5;
+            baseVal = Math.min(1, baseVal + Math.pow(mistBand, 2.6) * 0.13);
           }
 
           // Subtle border condensation near dynamic ASCII borders
@@ -958,8 +963,9 @@
             flashBoost = this.flashEnergy * (0.34 + Math.exp(-bDist * bDist * 1.6) * 0.64);
           }
 
-          const val = Math.min(1, (baseVal + nearBorder * 0.16 + rippleHit * 0.8 + hoverBoost) * duck + flashBoost);
-          if (val < 0.15) {
+          const val = Math.min(1, (baseVal + nearBorder * 0.14 + rippleHit * 0.8 + hoverBoost) * duck + flashBoost);
+          const minThreshold = this.mode === 'fog' ? 0.19 : 0.15;
+          if (val < minThreshold) {
             const farCh = farSnowMap.get(key);
             if (farCh) {
               fCtx.fillStyle = `rgba(232, 236, 242, ${(cfg.snowAlpha * 0.65).toFixed(2)})`;
@@ -968,17 +974,21 @@
             continue;
           }
 
-          const gIdx = Math.min(GLYPHS.length - 1, Math.floor(val * GLYPHS.length));
+          const gIdx = Math.min(
+            this.mode === 'fog' ? GLYPHS.length - 3 : GLYPHS.length - 1,
+            Math.floor(val * GLYPHS.length)
+          );
           const chGlyph = GLYPHS[gIdx];
           if (chGlyph === ' ') continue;
 
           // Strictly monochrome silver-gray -> chalk-white sculptural field
           const hi = Math.min(1, flashBoost * 1.1 + localBurst * 0.65 + hoverBoost * 0.45 + nearBorder * 0.25);
-          const cr = Math.round(220 + (248 - 220) * hi);
-          const cg = Math.round(224 + (250 - 224) * hi);
-          const cb = Math.round(230 + (252 - 230) * hi);
+          const cr = Math.round(212 + (246 - 212) * hi);
+          const cg = Math.round(216 + (248 - 216) * hi);
+          const cb = Math.round(222 + (250 - 222) * hi);
 
-          const fieldAlpha = Math.min(cfg.maxFieldAlpha, (0.05 + (val - 0.12) * 0.31) * cfg.alphaMul);
+          const fogMul = this.mode === 'fog' ? 0.78 : 1.0;
+          const fieldAlpha = Math.min(cfg.maxFieldAlpha * fogMul, (0.04 + (val - 0.14) * 0.26) * cfg.alphaMul * fogMul);
           const alpha = Math.min(0.82, fieldAlpha + flashBoost * 0.35);
           fCtx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${alpha.toFixed(3)})`;
           fCtx.fillText(chGlyph, x, y);
@@ -997,8 +1007,8 @@
             if (fb.x > 1.25) fb.x = -0.25;
             if (fb.x < -0.25) fb.x = 1.25;
           }
-          const a = cfg.fogAlpha * (0.55 + 0.45 * Math.sin(time * 0.7 + fb.y * 8));
-          fCtx.fillStyle = `rgba(222, 226, 232, ${a.toFixed(2)})`;
+          const a = cfg.fogAlpha * (0.45 + 0.35 * Math.sin(time * 0.65 + fb.y * 8));
+          fCtx.fillStyle = `rgba(216, 220, 226, ${a.toFixed(2)})`;
           fCtx.fillText(fb.text, fb.x * w, fb.y * h);
         }
       } else if (hasSnow) {

@@ -41,7 +41,35 @@
     }
   }
 
+  function isNativeMediaPlaybackOnly() {
+    const nav = globalScope && globalScope.navigator;
+    if (!nav) return false;
+    const ua = String(nav.userAgent || '');
+    const platform = String(nav.platform || '');
+    const maxTouch = Number(nav.maxTouchPoints) || 0;
+    const isIOS = /iP(?:hone|od|ad)/i.test(ua) || (platform === 'MacIntel' && maxTouch > 1);
+    const isWeChat = /MicroMessenger/i.test(ua);
+    const isIOSWKWebView = Boolean(
+      isIOS && globalScope && globalScope.webkit && globalScope.webkit.messageHandlers
+    );
+    return isIOS || isWeChat || isIOSWKWebView;
+  }
+
+  function holdParamAtTime(param, t) {
+    if (!param) return;
+    if (typeof param.cancelAndHoldAtTime === 'function') {
+      try {
+        param.cancelAndHoldAtTime(t);
+        return;
+      } catch {}
+    }
+    const current = param.value;
+    param.cancelScheduledValues(t);
+    param.setValueAtTime(current, t);
+  }
+
   function createAudioContext() {
+    if (isNativeMediaPlaybackOnly()) return null;
     const AC = globalScope.AudioContext || globalScope.webkitAudioContext;
     if (typeof AC !== 'function') return null;
     try {
@@ -55,12 +83,18 @@
     }
   }
 
-  function makeChannel(el, filterSetup, { hasFadeStage = false } = {}) {
+  function makeChannel(el, filterSetup, { hasFadeStage = false, nativeOnly = false } = {}) {
+    const initVol = clamp01(el ? el.volume : 1);
     return {
       el,
-      volume: clamp01(el ? el.volume : 1),
+      volume: initVol,
+      targetVolume: initVol,
+      targetVolumeEndMs: 0,
       fade: 1,
+      targetFade: 1,
+      targetFadeEndMs: 0,
       hasFadeStage: Boolean(hasFadeStage),
+      nativeOnly: Boolean(nativeOnly),
       expectedElVolume: el ? el.volume : 1,
       routed: false,
       fadeGain: null,
@@ -107,7 +141,7 @@
   }
 
   function routeChannel(g, ch) {
-    if (!ch.el || ch.routed || !g.ctx || g.ctx.state !== 'running') return false;
+    if (!ch.el || ch.routed || ch.nativeOnly || g.nativeOnly || !g.ctx || g.ctx.state !== 'running') return false;
     if (!isSameOriginSrc(ch.el)) return false;
     try {
       let source = SOURCE_CACHE.get(ch.el);
@@ -142,10 +176,42 @@
       filter.connect(bandAnalyser);
       bandAnalyser.connect(g.sink);
 
+      const now = nowMs();
+      const remainingFadeSec = ch.targetFadeEndMs > now ? (ch.targetFadeEndMs - now) / 1000 : 0;
+      const remainingVolSec = ch.targetVolumeEndMs > now ? (ch.targetVolumeEndMs - now) / 1000 : 0;
       cancelFallbackRamp(ch);
       cancelFallbackFadeRamp(ch);
-      if (fadeGain) fadeGain.gain.value = ch.fade;
-      gain.gain.value = ch.volume;
+
+      const t = g.ctx.currentTime;
+      if (fadeGain) {
+        const curFade = clamp01(ch.fade);
+        const goalFade = clamp01(ch.targetFade);
+        fadeGain.gain.value = curFade;
+        fadeGain.gain.setValueAtTime(curFade, t);
+        if (remainingFadeSec > 0.01 && Math.abs(goalFade - curFade) >= 0.004) {
+          fadeGain.gain.linearRampToValueAtTime(goalFade, t + remainingFadeSec);
+          ch.fade = goalFade;
+        } else {
+          fadeGain.gain.value = goalFade;
+          fadeGain.gain.setValueAtTime(goalFade, t);
+          ch.fade = goalFade;
+          ch.targetFadeEndMs = 0;
+        }
+      }
+      const curVol = clamp01(ch.volume);
+      const goalVol = clamp01(ch.targetVolume);
+      gain.gain.value = curVol;
+      gain.gain.setValueAtTime(curVol, t);
+      if (remainingVolSec > 0.01 && Math.abs(goalVol - curVol) >= 0.004) {
+        gain.gain.setTargetAtTime(goalVol, t, Math.max(0.02, remainingVolSec / 3));
+        ch.volume = goalVol;
+      } else {
+        gain.gain.value = goalVol;
+        gain.gain.setValueAtTime(goalVol, t);
+        ch.volume = goalVol;
+        ch.targetVolumeEndMs = 0;
+      }
+
       ch.fadeGain = fadeGain;
       ch.gain = gain;
       ch.analyser = analyser;
@@ -163,10 +229,12 @@
   function setChannelVolume(g, ch, v) {
     const vol = clamp01(v);
     ch.volume = vol;
+    ch.targetVolume = vol;
+    ch.targetVolumeEndMs = 0;
     cancelFallbackRamp(ch);
     if (ch.routed) {
       const t = g.ctx.currentTime;
-      ch.gain.gain.cancelScheduledValues(t);
+      holdParamAtTime(ch.gain.gain, t);
       ch.gain.gain.setValueAtTime(vol, t);
       writeElVolume(ch, 1);
     } else {
@@ -178,16 +246,17 @@
     const vol = clamp01(target);
     const dur = Math.max(0, Number(durationSec) || 0);
     const startVol = ch.volume;
-    ch.volume = vol;
+    ch.targetVolume = vol;
+    ch.targetVolumeEndMs = dur > 0 ? nowMs() + dur * 1000 : 0;
     cancelFallbackRamp(ch);
     if (ch.routed) {
+      ch.volume = vol;
       const t = g.ctx.currentTime;
       const param = ch.gain.gain;
-      const current = param.value;
-      param.cancelScheduledValues(t);
-      param.setValueAtTime(current, t);
+      holdParamAtTime(param, t);
       if (dur <= 0) {
         param.setValueAtTime(vol, t);
+        ch.targetVolumeEndMs = 0;
       } else {
         // Audio-clock driven: recovers even when rAF is paused or the window is hidden.
         param.setTargetAtTime(vol, t, Math.max(0.02, dur / 3));
@@ -195,9 +264,15 @@
       writeElVolume(ch, 1);
       return;
     }
-    if (!ch.el) return;
+    if (!ch.el) {
+      ch.volume = vol;
+      ch.targetVolumeEndMs = 0;
+      return;
+    }
     // Fallback: timer-driven ramp mutating only `ch.volume`, preserving `ch.fade` independently.
     if (dur <= 0 || Math.abs(startVol - vol) < 0.004) {
+      ch.volume = vol;
+      ch.targetVolumeEndMs = 0;
       writeElVolume(ch, effectiveFallbackVolume(ch));
       return;
     }
@@ -211,6 +286,8 @@
       writeElVolume(ch, effectiveFallbackVolume(ch));
       if (p >= 1) {
         ch.volume = vol;
+        ch.targetVolume = vol;
+        ch.targetVolumeEndMs = 0;
         writeElVolume(ch, effectiveFallbackVolume(ch));
         cancelFallbackRamp(ch);
       }
@@ -220,10 +297,12 @@
   function setChannelFade(g, ch, v) {
     const fade = clamp01(v);
     ch.fade = fade;
+    ch.targetFade = fade;
+    ch.targetFadeEndMs = 0;
     cancelFallbackFadeRamp(ch);
     if (ch.routed && ch.fadeGain) {
       const t = g.ctx.currentTime;
-      ch.fadeGain.gain.cancelScheduledValues(t);
+      holdParamAtTime(ch.fadeGain.gain, t);
       ch.fadeGain.gain.setValueAtTime(fade, t);
       writeElVolume(ch, 1);
     } else if (!ch.routed) {
@@ -235,24 +314,31 @@
     const fade = clamp01(target);
     const dur = Math.max(0, Number(durationSec) || 0);
     const startFade = ch.fade;
-    ch.fade = fade;
+    ch.targetFade = fade;
+    ch.targetFadeEndMs = dur > 0 ? nowMs() + dur * 1000 : 0;
     cancelFallbackFadeRamp(ch);
     if (ch.routed && ch.fadeGain) {
+      ch.fade = fade;
       const t = g.ctx.currentTime;
       const param = ch.fadeGain.gain;
-      const current = param.value;
-      param.cancelScheduledValues(t);
-      param.setValueAtTime(current, t);
+      holdParamAtTime(param, t);
       if (dur <= 0) {
         param.setValueAtTime(fade, t);
+        ch.targetFadeEndMs = 0;
       } else {
         param.linearRampToValueAtTime(fade, t + dur);
       }
       writeElVolume(ch, 1);
       return;
     }
-    if (!ch.el) return;
+    if (!ch.el) {
+      ch.fade = fade;
+      ch.targetFadeEndMs = 0;
+      return;
+    }
     if (dur <= 0 || Math.abs(startFade - fade) < 0.004) {
+      ch.fade = fade;
+      ch.targetFadeEndMs = 0;
       writeElVolume(ch, effectiveFallbackVolume(ch));
       return;
     }
@@ -265,6 +351,8 @@
       writeElVolume(ch, effectiveFallbackVolume(ch));
       if (p >= 1) {
         ch.fade = fade;
+        ch.targetFade = fade;
+        ch.targetFadeEndMs = 0;
         writeElVolume(ch, effectiveFallbackVolume(ch));
         cancelFallbackFadeRamp(ch);
       }
@@ -302,8 +390,10 @@
   }
 
   function buildGraph(musicEl, ttsEl) {
+    const nativeOnly = isNativeMediaPlaybackOnly();
     const g = {
-      ctx: createAudioContext(),
+      nativeOnly,
+      ctx: nativeOnly ? null : createAudioContext(),
       sink: null,
       music: makeChannel(
         musicEl,
@@ -312,13 +402,17 @@
           f.frequency.value = 160;
           f.Q.value = 0.7;
         },
-        { hasFadeStage: true }
+        { hasFadeStage: true, nativeOnly }
       ),
-      voice: makeChannel(ttsEl, (f) => {
-        f.type = 'bandpass';
-        f.frequency.value = 1100;
-        f.Q.value = 0.6;
-      }),
+      voice: makeChannel(
+        ttsEl,
+        (f) => {
+          f.type = 'bandpass';
+          f.frequency.value = 1100;
+          f.Q.value = 0.6;
+        },
+        { nativeOnly }
+      ),
     };
     if (g.ctx) {
       try {
@@ -333,15 +427,25 @@
     return g;
   }
 
+  function isChannelRoutingComplete(ch) {
+    return !ch.el || ch.routed || ch.nativeOnly;
+  }
+
+  function isAllRouted(g) {
+    return isChannelRoutingComplete(g.music) && isChannelRoutingComplete(g.voice);
+  }
+
   function tryRouteAll(g) {
-    if (!g.ctx || g.ctx.state !== 'running') return;
+    if (!g.ctx || g.ctx.state !== 'running') return false;
     routeChannel(g, g.music);
     routeChannel(g, g.voice);
+    return isAllRouted(g);
   }
 
   function createController(g) {
     let destroyed = false;
     const listeners = [];
+    const gestureListeners = [];
 
     function listen(target, type, fn, opts) {
       if (!target || typeof target.addEventListener !== 'function') return;
@@ -349,10 +453,26 @@
       listeners.push(() => target.removeEventListener(type, fn, opts));
     }
 
+    function listenGesture(target, type, fn, opts) {
+      if (!target || typeof target.addEventListener !== 'function') return;
+      target.addEventListener(type, fn, opts);
+      gestureListeners.push(() => target.removeEventListener(type, fn, opts));
+    }
+
+    function clearGestureListeners() {
+      while (gestureListeners.length) gestureListeners.pop()();
+    }
+
+    function routeAndCleanup() {
+      if (tryRouteAll(g)) {
+        clearGestureListeners();
+      }
+    }
+
     function resume() {
-      if (destroyed || !g.ctx) return Promise.resolve(false);
+      if (destroyed || g.nativeOnly || !g.ctx) return Promise.resolve(false);
       if (g.ctx.state === 'running') {
-        tryRouteAll(g);
+        routeAndCleanup();
         return Promise.resolve(true);
       }
       if (g.ctx.state === 'closed') return Promise.resolve(false);
@@ -364,7 +484,7 @@
       }
       return Promise.resolve(pending)
         .then(() => {
-          tryRouteAll(g);
+          routeAndCleanup();
           return g.ctx.state === 'running';
         })
         .catch(() => false);
@@ -382,34 +502,45 @@
       } else {
         cancelFallbackRamp(ch);
         ch.volume = v;
+        ch.targetVolume = v;
+        ch.targetVolumeEndMs = 0;
         ch.expectedElVolume = v;
       }
     };
 
-    if (typeof document !== 'undefined') {
-      listen(document, 'pointerdown', onGesture, { capture: true, passive: true });
-      listen(document, 'keydown', onGesture, { capture: true, passive: true });
-      listen(document, 'touchend', onGesture, { capture: true, passive: true });
+    if (typeof document !== 'undefined' && !g.nativeOnly && g.ctx && !isAllRouted(g)) {
+      listenGesture(document, 'pointerdown', onGesture, { capture: true, passive: true });
+      listenGesture(document, 'keydown', onGesture, { capture: true, passive: true });
+      listenGesture(document, 'touchend', onGesture, { capture: true, passive: true });
     }
     for (const ch of [g.music, g.voice]) {
       if (!ch.el) continue;
-      listen(ch.el, 'play', onGesture);
-      listen(ch.el, 'playing', onGesture);
+      if (!g.nativeOnly && g.ctx) {
+        listen(ch.el, 'play', onGesture);
+        listen(ch.el, 'playing', onGesture);
+      }
       listen(ch.el, 'volumechange', onVolumeChange(ch));
     }
     if (g.ctx) {
       listen(g.ctx, 'statechange', () => {
         if (g.ctx.state === 'running') {
-          tryRouteAll(g);
+          routeAndCleanup();
           return;
         }
         // Interrupted while audio plays (device change, OS sleep): try to recover right away.
         const playing = [g.music, g.voice].some((ch) => ch.routed && ch.el && !ch.el.paused);
         if (playing && g.ctx.state !== 'closed') resume();
       });
+      if (typeof document !== 'undefined') {
+        listen(document, 'visibilitychange', () => {
+          if (document.hidden || g.ctx.state === 'running' || g.ctx.state === 'closed') return;
+          const playing = [g.music, g.voice].some((ch) => ch.el && !ch.el.paused && !ch.el.ended);
+          if (playing) resume();
+        });
+      }
     }
 
-    tryRouteAll(g);
+    routeAndCleanup();
 
     const api = {
       get musicFadeGain() {
@@ -461,12 +592,16 @@
       getVoiceEnergy() {
         return readEnergy(g, g.voice, 7);
       },
+      isNativeOnly() {
+        return Boolean(g.nativeOnly);
+      },
       isActive() {
         return Boolean(g.ctx && g.ctx.state === 'running' && (g.music.routed || g.voice.routed));
       },
       destroy() {
         if (destroyed) return;
         destroyed = true;
+        clearGestureListeners();
         while (listeners.length) listeners.pop()();
         cancelFallbackRamp(g.music);
         cancelFallbackFadeRamp(g.music);
@@ -491,7 +626,7 @@
     return controller;
   }
 
-  const ChrisAudioGraph = { init };
+  const ChrisAudioGraph = { init, isNativeMediaPlaybackOnly };
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = ChrisAudioGraph;

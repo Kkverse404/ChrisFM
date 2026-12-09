@@ -1147,6 +1147,177 @@ async function runEgmGuards() {
 
     const midNoSnap = computeEdgeSnapBounds({ x: 500, y: 400, width: 540, height: 38 }, workArea);
     assert.strictEqual(midNoSnap, null, 'Center drag must not snap');
+
+    // Verify reduced-motion never sets transform: none on .slimbar-ticker
+    const rmBlocks = extractMediaBlocks(styleCss, /prefers-reduced-motion\s*:\s*reduce/);
+    for (const block of rmBlocks) {
+      for (const rule of parseCssRules(block.body)) {
+        if (rule.selectors.some((s) => /\.slimbar-ticker\b/.test(s))) {
+          assert.ok(
+            !/\btransform\s*:\s*none\b/i.test(rule.body),
+            'prefers-reduced-motion must NOT set transform: none on .slimbar-ticker (breaks horizontal speech scroll)'
+          );
+        }
+      }
+    }
+
+    assert.ok(
+      /ResizeObserver[\s\S]{0,160}slimbarTicker[\s\S]{0,160}refreshScroll|slimbarTicker[\s\S]{0,240}ResizeObserver[\s\S]{0,160}refreshScroll/.test(appJs),
+      'public/app.js must observe #slimbarTicker resize to recalculate horizontal scroll in real time'
+    );
+    assert.ok(/function\s+applyWindowPosition\b/.test(mainJs) && /setPosition\s*\(/.test(mainJs), 'electron/main.js must use setPosition() for edge snapping');
+    assert.ok(/suppressProgrammaticEventUntil/.test(mainJs), 'electron/main.js must guard async programmatic resize/move events');
+    assert.ok(/mainWindow\.on\(\s*['"]move['"][\s\S]{0,200}scheduleTopSnapCheck/.test(mainJs), 'electron/main.js must schedule edge-snap fallback on move');
+  });
+
+  // MOBILE-IOS-H5-01: iOS/WeChat audio pass-through, MediaSession, safe areas, input zoom, drawer bracket & autoplay unlock
+  await test('MOBILE-IOS-H5-01: iOS/WeChat native audio, MediaSession, safe-area 100dvh, >=16px inputs, drawer bracket & silent join', () => {
+    assert.ok(/viewport-fit=cover/i.test(indexHtml), 'index.html viewport must include viewport-fit=cover');
+    assert.ok(/name=["']theme-color["']/i.test(indexHtml), 'index.html must include meta theme-color');
+    assert.ok(/name=["']apple-mobile-web-app-capable["']/i.test(indexHtml), 'index.html must include apple-mobile-web-app-capable');
+    assert.ok(
+      /<button\b[^>]*class="[^"]*\bdesktop-only\b[^"]*"[^>]*id="miniModeBtn"|<button\b[^>]*id="miniModeBtn"[^>]*class="[^"]*\bdesktop-only\b/.test(indexHtml),
+      '#miniModeBtn must carry class desktop-only so non-Electron web browsers hide desktop-only window modes'
+    );
+
+    const cleanCss = stripCssComments(styleCss);
+    assert.ok(/height\s*:\s*100dvh/i.test(cleanCss), 'style.css must declare height: 100dvh');
+    assert.ok(/env\(\s*safe-area-inset-top\b/.test(cleanCss), 'style.css must apply env(safe-area-inset-top)');
+    assert.ok(/env\(\s*safe-area-inset-bottom\b/.test(cleanCss), 'style.css must apply env(safe-area-inset-bottom)');
+
+    const mobileBlocks = extractMediaBlocks(styleCss, /max-width\s*:\s*580px/);
+    let saw16pxInput = false;
+    for (const block of mobileBlocks) {
+      for (const rule of parseCssRules(block.body)) {
+        if (rule.selectors.some((s) => /\.drawer-tab::after\b/.test(s))) {
+          assert.fail('Mobile @media must NOT override .drawer-tab::after (clobbers active "]" bracket)');
+        }
+        if (
+          rule.selectors.some((s) => /\binput\b|#chatInput\b/.test(s)) &&
+          /font-size\s*:\s*1[6-9]px/i.test(rule.declarations)
+        ) {
+          saw16pxInput = true;
+        }
+      }
+    }
+    assert.ok(saw16pxInput, '@media (max-width: 580px) must set text input font-size >= 16px to prevent iOS Safari auto-zoom');
+
+    const small460Blocks = extractMediaBlocks(styleCss, /max-width\s*:\s*460px/);
+    for (const block of small460Blocks) {
+      for (const rule of parseCssRules(block.body)) {
+        if (rule.selectors.some((s) => /\.hero-lyrics-pane\b/.test(s))) {
+          assert.ok(
+            !/max-height\s*:\s*122px/i.test(rule.declarations),
+            '<=460px .hero-lyrics-pane must not clip lyrics at max-height: 122px'
+          );
+        }
+      }
+    }
+
+    assert.ok(/MicroMessenger/i.test(audioGraphJs) && /iP\(\?:hone\|od\|ad\)|iPhone/i.test(audioGraphJs), 'audio-graph.js must detect iOS/iPadOS & WeChat WKWebView');
+    assert.ok(/cancelAndHoldAtTime/.test(audioGraphJs), 'audio-graph.js must prefer cancelAndHoldAtTime');
+    assert.ok(/targetVolume/.test(audioGraphJs) && /targetFade/.test(audioGraphJs), 'audio-graph.js must track targetVolume/targetFade for route handoff');
+
+    assert.ok(/navigator\.mediaSession/.test(appJs) && /new\s+MediaMetadata\s*\(/.test(appJs), 'app.js must wire navigator.mediaSession and MediaMetadata');
+    const msBody = extractFnBody(appJs, 'syncMediaSessionHandlers');
+    assert.ok(/isPublicListener\(\)/.test(msBody) && /nexttrack['"]\s*,\s*null/.test(msBody), 'syncMediaSessionHandlers must clear nexttrack/previoustrack/seekto for public listeners');
+
+    const unlockBody = extractFnBody(appJs, 'armAutoplayUnlock');
+    assert.ok(/['"]click['"]/.test(unlockBody) && /['"]touchend['"]/.test(unlockBody) && /WeixinJSBridgeReady/.test(unlockBody), 'armAutoplayUnlock must listen to click, touchend, keydown & WeixinJSBridgeReady');
+    assert.ok(/#listenerJoinModal/.test(unlockBody), 'armAutoplayUnlock must ignore clicks inside #listenerJoinModal');
+    assert.ok(/applyLiveSnapshot\([\s\S]{0,80}forceAudioSync\s*:\s*true/.test(unlockBody), 'armAutoplayUnlock must re-align public live timeline on unlock');
+    assert.ok(/listenerJoinSilentBtn[\s\S]{0,280}disarmAutoplayUnlock[\s\S]{0,200}musicAudio\.pause\(\)[\s\S]{0,120}ttsAudio\.pause\(\)/.test(appJs), '#listenerJoinSilentBtn must pause music & TTS and clear pendingAutoplay');
+  });
+
+  // LIVE-SYNC-RECOVERY-01: bootId reset, monotonic drift sync, live-sync SSE, iOS seekable & reconnect self-healing
+  await test('LIVE-SYNC-RECOVERY-01: bootId revision reset, 5s drift sync, live-sync SSE, iOS seekable & backoff reconnect recovery', () => {
+    const snapBody = extractFnBody(appJs, 'applyLiveSnapshot');
+    assert.ok(/live\.bootId/.test(snapBody) && /appState\.liveRevision\s*=\s*-1/.test(snapBody), 'applyLiveSnapshot must reset liveRevision on bootId change');
+    assert.ok(/isTimeSeekable\s*\(\s*musicAudio/.test(snapBody), 'applyLiveSnapshot must check seekable ranges before setting didInitialSeek = true (iOS fix)');
+
+    const targetBody = extractFnBody(appJs, 'computeLiveTargetSec');
+    assert.ok(/monoNowMs\s*\(/.test(targetBody) && /serverNowMs/.test(targetBody), 'computeLiveTargetSec must calibrate using monotonic clock & serverNowMs');
+
+    const connectBody = extractFnBody(appJs, 'connectEvents');
+    assert.ok(/['"]live-sync['"]/.test(connectBody), 'connectEvents must subscribe to SSE live-sync');
+    assert.ok(/['"]live-session['"]/.test(connectBody), 'connectEvents must capture connToken from SSE live-session');
+    assert.ok(/es\.onopen\s*=/.test(connectBody) && /resyncLiveFromServer/.test(connectBody), 'SSE reconnect onopen must resync /api/live or /api/state');
+    assert.ok(/addEventListener\(\s*['"]online['"]/.test(appJs), 'app.js must resync on window online event');
+    assert.ok(/scheduleLiveResyncBackoff/.test(appJs), 'Stall/error recovery must perform exponential backoff /api/live resync');
+    assert.ok(/reconcileLivePlaybackDrift\s*\(/.test(appJs), 'timeupdate & live-sync must run drift reconciliation');
+  });
+
+  // READONLY-BANDWIDTH-01: Read-only isolation, localStorage listener prefs, no 11MB maple force-download & bug fixes
+  await test('READONLY-BANDWIDTH-01: Public read-only isolation, local listener prefs, no maple force-download & zero duplicate station-drifted', () => {
+    const cleanCss = stripCssComments(styleCss);
+    assert.strictEqual(/\.plan-slot-actions\b/.test(cleanCss), false, 'Fake .plan-slot-actions class must be replaced by real plan action classes');
+    assert.ok(/body\.is-listener\s+\.slot-action-btn\b/.test(cleanCss) && /body\.is-listener\s+\.slot-special-btn\b/.test(cleanCss), 'style.css must hide .slot-action-btn & .slot-special-btn under body.is-listener');
+    for (const sel of ['.plan-track-row', '.queue-peek-item', '.hero-lyric-row', '.track-tile']) {
+      assert.ok(new RegExp(`body\\.is-listener\\s+\\${sel}\\b`).test(cleanCss), `style.css must disable interactive state on ${sel} under body.is-listener`);
+    }
+
+    assert.ok(/isListenerReadOnly/.test(programClientJs), 'program-client.js must enforce listener read-only guards');
+    assert.strictEqual(/['"]station-drifted['"]/.test(programClientJs), false, 'Duplicate station-drifted listener must be removed from program-client.js');
+
+    const persistBody = extractFnBody(appJs, 'scheduleSettingsPersist');
+    assert.ok(/if\s*\(\s*isPublicListener\(\)\s*\)[\s\S]{0,120}saveListenerLocalPrefs/.test(persistBody), 'Public listeners must persist volume/layout locally without POST /api/settings');
+
+    assert.ok(/MODAL_Z_ORDER\s*=\s*\[[^\]]*['"]listenerJoinModal['"]/.test(appJs), 'listenerJoinModal must be in MODAL_Z_ORDER for Esc/shortcut blocking');
+    const accessBody = extractFnBody(appJs, 'applyAccessModeUI');
+    assert.ok(/removeAttribute\(\s*['"]tabindex['"]\s*\)/.test(accessBody), 'applyAccessModeUI must remove tabindex on tuner/scrubber in read-only listener mode');
+
+    const loadBody = extractFnBody(appJs, 'loadState');
+    assert.ok(/isPublicListener\(\)[\s\S]{0,200}loadListenerLocalPrefs/.test(loadBody), 'loadState must isolate public listener font/prefs so admin maple font never forces 11MB download');
+    assert.strictEqual(/\bappState\.fontFamily\b|\bappState\.accentColor\b/.test(appJs), false, 'Stale appState.fontFamily / appState.accentColor reads must be replaced with appState.settings.*');
+  });
+
+  // AUDIO-PERF-READABILITY-01: Ducking race fix, CSS vars, 0% idle tuner CPU, 4fps paused weather, memory caps & QR leak fix
+  await test('AUDIO-PERF-READABILITY-01: Ducking race fix, --bg-soft/--line-soft, 0% idle tuner, paused weather 4fps, memory caps & QR guard', () => {
+    const cleanCss = stripCssComments(styleCss);
+    assert.ok(/--bg-soft\s*:/.test(cleanCss) && /--line-soft\s*:/.test(cleanCss), 'style.css :root must define --bg-soft and --line-soft for memory/blocklist panels');
+
+    const playTrackBody = extractFnBody(appJs, 'playTrackAt');
+    assert.ok(/await\s+musicAudio\.play\(\)[\s\S]{0,300}isAnyVoicePlaying\(\)/.test(playTrackBody), 'playTrackAt must check isAnyVoicePlaying() after play() resolves to prevent stuck 30% ducking');
+
+    const playDjBody = extractFnBody(appJs, 'playDjParts');
+    assert.ok(/noAudioSeq\s*!==\s*speechSeq\s*\|\|\s*appState\.sleepStopped/.test(playDjBody), 'playDjParts no-TTS onMidpoint timer must guard speechSeq & sleepStopped');
+
+    const finishDjBody = extractFnBody(appJs, 'finishDjSpeech');
+    assert.ok(/maybeConsumePendingManualIntro/.test(finishDjBody), 'finishDjSpeech must consume pendingManualIntroKey when voice finishes');
+
+    const qrBody = extractFnBody(appJs, 'startQrLogin');
+    assert.ok(/qrLoginSeq/.test(qrBody), 'startQrLogin must use sequence guard against concurrent/closed-modal timer leaks');
+
+    const desktopBody = extractFnBody(appJs, 'initDesktopBridge');
+    assert.ok(/onPowerResume[\s\S]{0,260}resumeAudioGraph\s*\(/.test(desktopBody), 'onPowerResume must call resumeAudioGraph() and refresh SSE/weather');
+
+    assert.strictEqual(/\bfunction\s+syncWeatherGeometry\b/.test(appJs), false, 'Dead syncWeatherGeometry() must be removed from public/app.js');
+    assert.ok(/function\s+pruneSessionMemory\b/.test(appJs), 'app.js must implement sliding-window pruneSessionMemory()');
+    assert.ok(/function\s+isRecentRelevantDjMessage\b/.test(appJs), 'app.js must guard stale historical DJ messages on cold/public wake');
+
+    assert.strictEqual(/BORDER_POLL_INTERVAL_MS/.test(weatherFxJs), false, 'WeatherFxEngine must not poll getBoundingClientRect() inside RAF');
+    assert.ok(/PAUSED_FRAME_INTERVAL_MS\s*=\s*250/.test(weatherFxJs), 'WeatherFxEngine must throttle paused idle rendering to ~4 FPS');
+
+    // Runtime check: MechanicalFmTuner stops RAF (0% idle CPU) when stationary & locked
+    const hw = require(path.join(ROOT, 'public/hardware-widgets.js'));
+    const noopCtx = {
+      setTransform() {}, clearRect() {}, fillRect() {}, fillText() {}, save() {}, restore() {},
+      beginPath() {}, stroke() {}, fill() {}, measureText: () => ({ width: 40 }),
+    };
+    const fakeCanvas = {
+      width: 472, height: 68, clientWidth: 472, clientHeight: 68, style: {},
+      getContext: () => noopCtx,
+      getBoundingClientRect: () => ({ width: 472, height: 68 }),
+      getClientRects: () => [{ width: 472, height: 68 }],
+      addEventListener() {}, removeEventListener() {}, setAttribute() {},
+    };
+    const tuner = new hw.MechanicalFmTuner(fakeCanvas);
+    assert.strictEqual(tuner._shouldRun(), false, 'Stationary locked MechanicalFmTuner must not run RAF loop (0% idle CPU)');
+    tuner.setBusy(true);
+    assert.strictEqual(tuner._shouldRun(), true, 'Busy MechanicalFmTuner must animate');
+    tuner.setBusy(false);
+    assert.strictEqual(tuner._shouldRun(), false, 'Settled MechanicalFmTuner must stop RAF again');
+    tuner.destroy();
   });
 
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);

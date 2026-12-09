@@ -1636,10 +1636,8 @@
       if (this.destroyed || this.suspended || isDocHidden()) return false;
       if (!this.canvas || !this.ctx || !isElementVisible(this.canvas)) return false;
       const gliding = Math.abs(this.targetScroll - this.scrollPos) > 0.002;
-      if (this.reducedMotion) {
-        return this.dragging || gliding || this.busy;
-      }
-      return true;
+      const hasStatic = !this.reducedMotion && this.tunerStatic > 0.01;
+      return this.dragging || gliding || this.busy || hasStatic;
     }
 
     _syncLoop() {

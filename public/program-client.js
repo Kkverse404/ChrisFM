@@ -19,6 +19,13 @@
     listeningSlotId: '',
   };
 
+  function isListenerReadOnly() {
+    return Boolean(
+      (typeof app.isPublicListener === 'function' && app.isPublicListener()) ||
+        (typeof document !== 'undefined' && document.body && document.body.classList.contains('is-listener'))
+    );
+  }
+
   function escapeHtml(str) {
     return typeof app.escapeHtml === 'function'
       ? app.escapeHtml(str)
@@ -66,6 +73,7 @@
       btn.title = opt.subtitle || opt.query || opt.title;
       btn.textContent = `[ 0${i + 1} ${opt.title} ]`;
       btn.addEventListener('click', () => {
+        if (isListenerReadOnly()) return;
         hideSeriesOptions();
         startFeature({
           kind: 'theme_set',
@@ -194,6 +202,7 @@
   }
 
   async function startFeature(payload = {}) {
+    if (isListenerReadOnly()) return null;
     if (clientState.pendingFeatureStart) return null;
     clientState.pendingFeatureStart = true;
     syncSpecialButtonUI();
@@ -229,6 +238,7 @@
   }
 
   async function exitFeature() {
+    if (isListenerReadOnly()) return null;
     if (clientState.pendingFeatureExit) return null;
     clientState.pendingFeatureExit = true;
     syncSpecialButtonUI();
@@ -266,7 +276,7 @@
   }
 
   $('specialBtn')?.addEventListener('click', () => {
-    if (document.body.classList.contains('is-listener')) return;
+    if (isListenerReadOnly()) return;
     if (clientState.activeFeature && clientState.activeFeature.status !== 'idle') {
       exitFeature();
     } else {
@@ -275,7 +285,7 @@
   });
 
   $('featureExitBtn')?.addEventListener('click', () => {
-    if (document.body.classList.contains('is-listener')) return;
+    if (isListenerReadOnly()) return;
     exitFeature();
   });
 
@@ -389,8 +399,14 @@
       })
       .join('');
 
+    const readOnly = isListenerReadOnly();
     content.querySelectorAll('[data-plan-track]').forEach((el) => {
+      if (readOnly) {
+        el.setAttribute('aria-disabled', 'true');
+        el.setAttribute('tabindex', '-1');
+      }
       el.addEventListener('click', () => {
+        if (isListenerReadOnly()) return;
         try {
           const track = JSON.parse(el.dataset.planTrack);
           app.playOrJumpTrack?.(track);
@@ -400,15 +416,22 @@
     });
 
     content.querySelectorAll('[data-slot-listen]').forEach((btn) => {
-      btn.addEventListener('click', () => listenSlot(btn.dataset.slotListen));
+      btn.addEventListener('click', () => {
+        if (isListenerReadOnly()) return;
+        listenSlot(btn.dataset.slotListen);
+      });
     });
 
     content.querySelectorAll('[data-slot-reroll]').forEach((btn) => {
-      btn.addEventListener('click', () => rerollSlot(btn.dataset.slotReroll));
+      btn.addEventListener('click', () => {
+        if (isListenerReadOnly()) return;
+        rerollSlot(btn.dataset.slotReroll);
+      });
     });
 
     content.querySelectorAll('[data-plan-special]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (isListenerReadOnly()) return;
         try {
           const sp = JSON.parse(btn.dataset.planSpecial);
           app.closeModal?.('planModal');
@@ -435,6 +458,7 @@
   }
 
   async function generateFullPlan() {
+    if (isListenerReadOnly()) return;
     if (clientState.generatingPlan) return;
     clientState.generatingPlan = true;
     const btn = $('generatePlanBtn');
@@ -467,6 +491,7 @@
   }
 
   async function rerollSlot(slotId) {
+    if (isListenerReadOnly()) return;
     if (!slotId || clientState.rerollingSlotId) return;
     clientState.rerollingSlotId = slotId;
     renderPlanV2();
@@ -487,6 +512,7 @@
   }
 
   async function listenSlot(slotId) {
+    if (isListenerReadOnly()) return;
     if (!slotId || clientState.listeningSlotId) return;
     clientState.listeningSlotId = slotId;
     renderPlanV2();
@@ -529,12 +555,14 @@
   });
 
   $('generatePlanBtn')?.addEventListener('click', () => {
+    if (isListenerReadOnly()) return;
     generateFullPlan();
   });
 
   $('planDayToneInput')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
+      if (isListenerReadOnly()) return;
       generateFullPlan();
     }
   });
@@ -580,14 +608,6 @@
               }),
           });
         }
-      } catch {}
-    });
-
-    es.addEventListener('station-drifted', (ev) => {
-      try {
-        const data = JSON.parse(ev.data);
-        if (!data || !data.stationId) return;
-        app.applyStationDrift?.(data);
       } catch {}
     });
 

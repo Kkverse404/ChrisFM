@@ -14,7 +14,7 @@ async function run() {
     console.log(`  [PASS] ${name}`);
   }
 
-  console.log('Running playback-director & dual-gain test suite (D1-D4)...');
+  console.log('Running playback-director & dual-gain test suite (D1-D6)...');
 
   // D1: All 3 planSegue degradation rules
   await test('D1: planSegue enforces intro, tail, and cross degradation rules accurately', () => {
@@ -163,6 +163,181 @@ async function run() {
     graph.setMusicFade(1.0);
     assert.ok(Math.abs(mockMusic.volume - 0.80) < 0.0001, `Expected 0.80, got ${mockMusic.volume}`);
     graph.destroy();
+  });
+
+  // D5: iOS / iPadOS / WeChat WKWebView never calls createMediaElementSource on musicEl (lock-screen safe)
+  await test('D5: audio-graph.js bypasses createMediaElementSource on iOS, iPadOS & WeChat while routing desktop', () => {
+    const audioGraphSrc = fs.readFileSync(path.join(ROOT, 'public', 'audio-graph.js'), 'utf8');
+
+    function runWithEnv(navigatorObj) {
+      let createMediaCalls = 0;
+      let createCtxCalls = 0;
+      const makeParam = () => ({
+        value: 1,
+        cancelAndHoldAtTime() {},
+        cancelScheduledValues() {},
+        setValueAtTime(v) { this.value = v; },
+        linearRampToValueAtTime() {},
+        setTargetAtTime() {},
+      });
+      class FakeAudioContext {
+        constructor() {
+          createCtxCalls += 1;
+          this.state = 'running';
+          this.currentTime = 1.0;
+          this.destination = {};
+        }
+        createMediaElementSource() {
+          createMediaCalls += 1;
+          return { context: this, connect() {} };
+        }
+        createGain() { return { gain: makeParam(), connect() {} }; }
+        createAnalyser() { return { fftSize: 1024, smoothingTimeConstant: 0, connect() {} }; }
+        createBiquadFilter() { return { type: '', frequency: { value: 0 }, Q: { value: 0 }, connect() {} }; }
+        addEventListener() {}
+        removeEventListener() {}
+        resume() { return Promise.resolve(); }
+      }
+      const sandbox = {
+        window: {},
+        globalThis: {},
+        navigator: navigatorObj,
+        AudioContext: FakeAudioContext,
+        Float32Array,
+        console,
+        setInterval,
+        clearInterval,
+      };
+      sandbox.window = sandbox;
+      sandbox.globalThis = sandbox;
+      vm.runInNewContext(audioGraphSrc, sandbox);
+      const mockMusic = { volume: 0.8, addEventListener() {}, removeEventListener() {} };
+      const mockTts = { volume: 0.9, addEventListener() {}, removeEventListener() {} };
+      const g = sandbox.ChrisAudioGraph.init(mockMusic, mockTts);
+      const result = {
+        createCtxCalls,
+        createMediaCalls,
+        isNativeOnly: g.isNativeOnly(),
+        isActive: g.isActive(),
+      };
+      g.destroy();
+      return result;
+    }
+
+    const ios = runWithEnv({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15', platform: 'iPhone', maxTouchPoints: 5 });
+    assert.strictEqual(ios.isNativeOnly, true);
+    assert.strictEqual(ios.createMediaCalls, 0, 'iPhone Safari must never call createMediaElementSource');
+    assert.strictEqual(ios.createCtxCalls, 0, 'iPhone Safari must stay native-only');
+
+    const ipad = runWithEnv({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15', platform: 'MacIntel', maxTouchPoints: 5 });
+    assert.strictEqual(ipad.isNativeOnly, true);
+    assert.strictEqual(ipad.createMediaCalls, 0, 'iPadOS desktop-UA must never call createMediaElementSource');
+
+    const wechat = runWithEnv({ userAgent: 'Mozilla/5.0 (Linux; Android 14) MicroMessenger/8.0.48', platform: 'Linux armv8l', maxTouchPoints: 5 });
+    assert.strictEqual(wechat.isNativeOnly, true);
+    assert.strictEqual(wechat.createMediaCalls, 0, 'WeChat WKWebView/WebView must never call createMediaElementSource');
+
+    const desktop = runWithEnv({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0', platform: 'Win32', maxTouchPoints: 0 });
+    assert.strictEqual(desktop.isNativeOnly, false);
+    assert.strictEqual(desktop.createMediaCalls, 2, 'Desktop browser must route both music and voice channels');
+    assert.strictEqual(desktop.isActive, true);
+  });
+
+  // D6: audio-graph.js smooth ramp handoff on routeChannel(), cancelAndHoldAtTime & gesture listener removal
+  await test('D6: audio-graph.js hands off pending ramps on routeChannel(), uses cancelAndHoldAtTime & cleans document gesture listeners', async () => {
+    const audioGraphSrc = fs.readFileSync(path.join(ROOT, 'public', 'audio-graph.js'), 'utf8');
+    const ops = [];
+    const docListeners = new Map();
+    const fakeDocument = {
+      hidden: false,
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+    const makeParam = (name) => ({
+      value: 1,
+      cancelAndHoldAtTime(t) { ops.push(`${name}:hold@${t}`); },
+      cancelScheduledValues(t) { ops.push(`${name}:cancel@${t}`); },
+      setValueAtTime(v, t) { this.value = v; ops.push(`${name}:set=${v.toFixed(2)}@${t}`); },
+      linearRampToValueAtTime(v, t) { ops.push(`${name}:linear=${v.toFixed(2)}@${t.toFixed(2)}`); },
+      setTargetAtTime(v, t) { ops.push(`${name}:target=${v.toFixed(2)}@${t.toFixed(2)}`); },
+    });
+    let gainIdx = 0;
+    const gainNames = ['sink', 'musicFade', 'musicVol', 'voiceVol'];
+    class SuspendedThenRunningCtx {
+      constructor() {
+        this.state = 'suspended';
+        this.currentTime = 2.0;
+        this.destination = {};
+      }
+      createMediaElementSource() { return { context: this, connect() {} }; }
+      createGain() {
+        const name = gainNames[gainIdx++] || `g${gainIdx}`;
+        return { gain: makeParam(name), connect() {} };
+      }
+      createAnalyser() { return { fftSize: 1024, smoothingTimeConstant: 0, connect() {} }; }
+      createBiquadFilter() { return { type: '', frequency: { value: 0 }, Q: { value: 0 }, connect() {} }; }
+      addEventListener() {}
+      removeEventListener() {}
+      resume() {
+        this.state = 'running';
+        return Promise.resolve();
+      }
+    }
+    const sandbox = {
+      window: {},
+      globalThis: {},
+      document: fakeDocument,
+      navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/124', platform: 'Win32', maxTouchPoints: 0 },
+      AudioContext: SuspendedThenRunningCtx,
+      Float32Array,
+      console,
+      setInterval,
+      clearInterval,
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(audioGraphSrc, sandbox);
+
+    const mockMusic = { volume: 0.8, addEventListener() {}, removeEventListener() {} };
+    const mockTts = { volume: 0.9, addEventListener() {}, removeEventListener() {} };
+    const g = sandbox.ChrisAudioGraph.init(mockMusic, mockTts);
+
+    assert.strictEqual(docListeners.get('pointerdown')?.size, 1, 'Document gesture listener must be registered before routing');
+
+    // Start fallback ramps BEFORE routing completes
+    g.setMusicFade(0);
+    g.rampMusicFade(1, 0.8);
+    g.rampMusicVolume(0.24, 0.8);
+
+    // Resume triggers routeChannel(), which must smoothly hand off the in-flight fade & volume ramps
+    await g.resume();
+    assert.strictEqual(g.isActive(), true);
+    assert.ok(
+      ops.some((o) => o.startsWith('musicFade:linear=1.00@')),
+      `Expected pending fade ramp to continue smoothly on AudioParam, got ${JSON.stringify(ops)}`
+    );
+    assert.ok(
+      ops.some((o) => o.startsWith('musicVol:target=0.24@')),
+      `Expected pending volume ramp to continue smoothly on AudioParam, got ${JSON.stringify(ops)}`
+    );
+
+    // Document gesture listeners must be removed once both channels are routed
+    assert.strictEqual(docListeners.get('pointerdown')?.size || 0, 0, 'pointerdown listener must be removed after routing completes');
+    assert.strictEqual(docListeners.get('keydown')?.size || 0, 0, 'keydown listener must be removed after routing completes');
+    assert.strictEqual(docListeners.get('touchend')?.size || 0, 0, 'touchend listener must be removed after routing completes');
+
+    // Subsequent ramp must prefer cancelAndHoldAtTime over cancelScheduledValues
+    ops.length = 0;
+    g.rampMusicVolume(0.8, 0.5);
+    assert.ok(ops.includes('musicVol:hold@2'), `Expected cancelAndHoldAtTime to be called, got ${JSON.stringify(ops)}`);
+    assert.strictEqual(ops.some((o) => o.includes(':cancel@')), false, 'Should not fall back to cancelScheduledValues when cancelAndHoldAtTime exists');
+
+    g.destroy();
   });
 
   console.log(`\nAll ${passed} playback-director tests passed!`);
