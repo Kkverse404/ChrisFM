@@ -825,22 +825,37 @@ async function run() {
       assert.strictEqual(rDel.body.artists.includes('100%'), false);
     });
 
-    // P15: access.js hardening (empty DEFAULT_ADMIN_IPS, XFF right-to-left, proxy secret, fail-closed, bounded limiter)
-    await test('P15: access.js removes hardcoded IPs, strips XFF right-to-left, enforces CHRISFM_PROXY_SECRET & fail-closed, bounds limiter', () => {
+    // P15: access.js hardening (empty DEFAULT_ADMIN_IPS, XFF right-to-left, proxy & admin-gate secret isolation, CF opt-in, proxied loopback denied, fail-closed, bounded limiter)
+    await test('P15: access.js enforces secret-gated proxy/admin-gate headers, CF opt-in, proxied loopback deny, fail-closed & bounded limiter', () => {
       const prevPub = process.env.CHRISFM_PUBLIC_MODE;
       const prevAdminIps = process.env.CHRISFM_ADMIN_IPS;
       const prevSecret = process.env.CHRISFM_PROXY_SECRET;
+      const prevGateSecret = process.env.CHRISFM_ADMIN_GATE_SECRET;
+      const prevTrustCf = process.env.CHRISFM_TRUST_CF_HEADER;
       const prevProxies = process.env.CHRISFM_TRUSTED_PROXIES;
       process.env.CHRISFM_PUBLIC_MODE = '1';
       delete process.env.CHRISFM_ADMIN_IPS;
       delete process.env.CHRISFM_PROXY_SECRET;
+      delete process.env.CHRISFM_ADMIN_GATE_SECRET;
+      delete process.env.CHRISFM_TRUST_CF_HEADER;
       delete process.env.CHRISFM_TRUSTED_PROXIES;
       try {
         assert.deepStrictEqual(access.DEFAULT_ADMIN_IPS, []);
         assert.strictEqual(access.isTrustedAdminIp('179.255.126.9'), false, 'former hardcoded IP must not be admin by default');
+        assert.strictEqual(
+          access.isProxySecretAuthorized({ headers: {} }),
+          false,
+          'isProxySecretAuthorized must return false when CHRISFM_PROXY_SECRET is unset'
+        );
 
         process.env.CHRISFM_ADMIN_IPS = '203.0.113.99';
         assert.strictEqual(access.isTrustedAdminIp('203.0.113.99'), true);
+        assert.strictEqual(access.isTrustedAdminIp('127.0.0.1', { allowLoopback: false }), false);
+        assert.strictEqual(access.isTrustedAdminIp('127.0.0.5', { allowLoopback: false }), false);
+        assert.strictEqual(access.isTrustedAdminIp('::1', { allowLoopback: false }), false);
+        assert.strictEqual(access.isTrustedAdminIp('0:0:0:0:0:0:0:1', { allowLoopback: false }), false);
+        assert.strictEqual(access.isTrustedAdminIp('::ffff:127.0.0.1', { allowLoopback: false }), false);
+        assert.strictEqual(access.isTrustedAdminIp('::ffff:7f00:1', { allowLoopback: false }), false);
 
         // isTrustedProxySocket trusts loopback + Tailscale/WG tunnels + explicit CHRISFM_TRUSTED_PROXIES only (not arbitrary LAN)
         assert.strictEqual(access.isTrustedProxySocket('127.0.0.1'), true);
@@ -863,12 +878,94 @@ async function run() {
         assert.strictEqual(xffSpoof.role, 'listener');
         assert.strictEqual(xffSpoof.clientIp, '203.0.113.45');
 
+        // Whitelisted public admin IP via XFF works without secrets
+        const xffAdmin = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: { 'x-forwarded-for': '203.0.113.99' },
+        });
+        assert.strictEqual(xffAdmin.role, 'admin');
+        assert.strictEqual(xffAdmin.clientIp, '203.0.113.99');
+        assert.strictEqual(xffAdmin.viaProxy, true);
+
+        // Unkeyed mode: X-ChrisFM-Admin-Gate: 1 MUST be rejected even with a valid X-Forwarded-For
+        const unkeyedGate = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: { 'x-forwarded-for': '203.0.113.45', 'x-chrisfm-admin-gate': '1' },
+        });
+        assert.strictEqual(unkeyedGate.role, 'listener', 'X-ChrisFM-Admin-Gate without CHRISFM_ADMIN_GATE_SECRET must fail-closed');
+        assert.strictEqual(unkeyedGate.canControl, false);
+
+        // Unkeyed mode: spoofed X-ChrisFM-Client-IP: 127.0.0.1 & CF-Connecting-IP: 127.0.0.1 MUST be ignored in favor of X-Forwarded-For
+        const spoofCustomAndCf = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: {
+            'x-chrisfm-client-ip': '127.0.0.1',
+            'cf-connecting-ip': '127.0.0.1',
+            'x-chrisfm-admin-gate': '1',
+            'x-forwarded-for': '203.0.113.45',
+          },
+        });
+        assert.strictEqual(spoofCustomAndCf.role, 'listener', 'spoofed X-ChrisFM-Client-IP/CF-Connecting-IP must never elevate to admin');
+        assert.strictEqual(spoofCustomAndCf.canControl, false);
+        assert.strictEqual(spoofCustomAndCf.clientIp, '203.0.113.45', 'must fall back to X-Forwarded-For when secret/CF flag unset');
+
+        // Unkeyed mode: X-ChrisFM-Client-IP / CF-Connecting-IP alone without X-Forwarded-For fail-closed
+        for (const loneSpoof of [
+          { 'x-chrisfm-client-ip': '203.0.113.99' },
+          { 'x-chrisfm-client-ip': '127.0.0.1' },
+          { 'cf-connecting-ip': '203.0.113.99' },
+          { 'cf-connecting-ip': '127.0.0.1' },
+        ]) {
+          const ctx = access.resolveClientContext({
+            socket: { remoteAddress: '100.102.77.82' },
+            headers: loneSpoof,
+          });
+          assert.strictEqual(ctx.role, 'listener', `unkeyed ${JSON.stringify(loneSpoof)} without XFF must fail-closed`);
+          assert.strictEqual(ctx.clientIp, 'unknown');
+        }
+
+        // Proxied loopback (viaProxy === true) MUST NEVER be treated as admin
+        for (const loopbackXff of [
+          '127.0.0.1',
+          '127.0.0.5',
+          '::1',
+          '0:0:0:0:0:0:0:1',
+          '::ffff:127.0.0.1',
+          '::ffff:7f00:1',
+          '127.0.0.1, 100.102.77.82',
+        ]) {
+          const ctx = access.resolveClientContext({
+            socket: { remoteAddress: '100.102.77.82' },
+            headers: { 'x-forwarded-for': loopbackXff },
+          });
+          assert.strictEqual(ctx.role, 'listener', `proxied loopback XFF "${loopbackXff}" must downgrade to listener`);
+          assert.strictEqual(ctx.canControl, false);
+          assert.strictEqual(ctx.viaProxy, true);
+        }
+
+        // Opt-in CHRISFM_TRUST_CF_HEADER=1 reads CF-Connecting-IP, but still denies loopback
+        process.env.CHRISFM_TRUST_CF_HEADER = '1';
+        const cfAdmin = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: { 'cf-connecting-ip': '203.0.113.99', 'x-forwarded-for': '203.0.113.45' },
+        });
+        assert.strictEqual(cfAdmin.role, 'admin');
+        assert.strictEqual(cfAdmin.clientIp, '203.0.113.99');
+
+        const cfLoopback = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: { 'cf-connecting-ip': '127.0.0.1' },
+        });
+        assert.strictEqual(cfLoopback.role, 'listener', 'CF-Connecting-IP: 127.0.0.1 must still never be admin');
+        delete process.env.CHRISFM_TRUST_CF_HEADER;
+
         // Fail-closed: proxy indicator headers without client IP MUST resolve to listener (never admin!)
         for (const badHeaders of [
           { via: '1.1 caddy' },
           { 'x-forwarded-proto': 'https' },
           { 'x-forwarded-host': 'fm.kverse.cc' },
           { 'x-chrisfm-admin-gate': '1' },
+          { 'x-chrisfm-admin-gate-secret': 'anything' },
         ]) {
           const ctx = access.resolveClientContext({
             socket: { remoteAddress: '127.0.0.1' },
@@ -884,24 +981,117 @@ async function run() {
           headers: {},
         });
         assert.strictEqual(directLoopback.role, 'admin');
+        assert.strictEqual(directLoopback.viaProxy, false);
 
-        // CHRISFM_PROXY_SECRET enforcement
+        // CHRISFM_PROXY_SECRET gates x-chrisfm-client-ip, NEVER enables x-chrisfm-admin-gate by itself
         process.env.CHRISFM_PROXY_SECRET = 'super-secret-proxy-token';
         const missingSec = access.resolveClientContext({
           socket: { remoteAddress: '127.0.0.1' },
-          headers: { 'x-chrisfm-client-ip': '203.0.113.99', 'x-chrisfm-admin-gate': '1' },
+          headers: { 'x-chrisfm-client-ip': '203.0.113.99', 'x-forwarded-for': '203.0.113.99' },
         });
         assert.strictEqual(missingSec.role, 'listener', 'missing CHRISFM_PROXY_SECRET must fail-closed');
 
-        const validSec = access.resolveClientContext({
+        const validProxySecAdminIp = access.resolveClientContext({
           socket: { remoteAddress: '127.0.0.1' },
           headers: {
             'x-chrisfm-client-ip': '203.0.113.99',
+            'x-chrisfm-proxy-secret': 'super-secret-proxy-token',
+          },
+        });
+        assert.strictEqual(validProxySecAdminIp.role, 'admin');
+        assert.strictEqual(validProxySecAdminIp.clientIp, '203.0.113.99');
+
+        const validProxySecLoopback = access.resolveClientContext({
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: {
+            'x-chrisfm-client-ip': '127.0.0.1',
+            'x-chrisfm-proxy-secret': 'super-secret-proxy-token',
+          },
+        });
+        assert.strictEqual(validProxySecLoopback.role, 'listener', 'x-chrisfm-client-ip: 127.0.0.1 must still downgrade to listener');
+
+        const validProxySecNoGateSecret = access.resolveClientContext({
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: {
+            'x-chrisfm-client-ip': '203.0.113.45',
             'x-chrisfm-admin-gate': '1',
             'x-chrisfm-proxy-secret': 'super-secret-proxy-token',
           },
         });
-        assert.strictEqual(validSec.role, 'admin');
+        assert.strictEqual(
+          validProxySecNoGateSecret.role,
+          'listener',
+          'CHRISFM_PROXY_SECRET alone must NOT authorize x-chrisfm-admin-gate'
+        );
+
+        // Reusing CHRISFM_PROXY_SECRET as CHRISFM_ADMIN_GATE_SECRET must completely disable admin-gate
+        process.env.CHRISFM_ADMIN_GATE_SECRET = 'super-secret-proxy-token';
+        assert.strictEqual(access.isAdminGateConfigured(), false);
+        const reusedSecretGate = access.resolveClientContext({
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: {
+            'x-chrisfm-client-ip': '203.0.113.45',
+            'x-chrisfm-admin-gate': '1',
+            'x-chrisfm-proxy-secret': 'super-secret-proxy-token',
+            'x-chrisfm-admin-gate-secret': 'super-secret-proxy-token',
+          },
+        });
+        assert.strictEqual(
+          reusedSecretGate.role,
+          'listener',
+          'CHRISFM_ADMIN_GATE_SECRET equal to CHRISFM_PROXY_SECRET must disable admin-gate'
+        );
+
+        // Dedicated distinct CHRISFM_ADMIN_GATE_SECRET authorizes x-chrisfm-admin-gate: 1
+        process.env.CHRISFM_ADMIN_GATE_SECRET = 'dedicated-admin-gate-secret';
+        assert.strictEqual(access.isAdminGateConfigured(), true);
+        const wrongGateSec = access.resolveClientContext({
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: {
+            'x-chrisfm-client-ip': '203.0.113.45',
+            'x-chrisfm-admin-gate': '1',
+            'x-chrisfm-proxy-secret': 'super-secret-proxy-token',
+            'x-chrisfm-admin-gate-secret': 'wrong-gate-secret',
+          },
+        });
+        assert.strictEqual(wrongGateSec.role, 'listener');
+
+        const validGateSec = access.resolveClientContext({
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: {
+            'x-chrisfm-client-ip': '203.0.113.45',
+            'x-chrisfm-admin-gate': '1',
+            'x-chrisfm-proxy-secret': 'super-secret-proxy-token',
+            'x-chrisfm-admin-gate-secret': 'dedicated-admin-gate-secret',
+          },
+        });
+        assert.strictEqual(validGateSec.role, 'admin');
+        assert.strictEqual(validGateSec.clientIp, '203.0.113.45');
+
+        // Untrusted socket with valid secrets must still fail-closed
+        const untrustedSocketWithSecrets = access.resolveClientContext({
+          socket: { remoteAddress: '198.51.100.88' },
+          headers: {
+            'x-chrisfm-client-ip': '203.0.113.99',
+            'x-chrisfm-admin-gate': '1',
+            'x-chrisfm-proxy-secret': 'super-secret-proxy-token',
+            'x-chrisfm-admin-gate-secret': 'dedicated-admin-gate-secret',
+          },
+        });
+        assert.strictEqual(untrustedSocketWithSecrets.role, 'listener');
+
+        // Dedicated CHRISFM_ADMIN_GATE_SECRET also works with X-Forwarded-For when CHRISFM_PROXY_SECRET is unset
+        delete process.env.CHRISFM_PROXY_SECRET;
+        const gateWithXff = access.resolveClientContext({
+          socket: { remoteAddress: '100.102.77.82' },
+          headers: {
+            'x-forwarded-for': '203.0.113.45',
+            'x-chrisfm-admin-gate': '1',
+            'x-chrisfm-admin-gate-secret': 'dedicated-admin-gate-secret',
+          },
+        });
+        assert.strictEqual(gateWithXff.role, 'admin');
+        assert.strictEqual(gateWithXff.clientIp, '203.0.113.45');
 
         // Bounded HotlineRateLimiter eviction under high IP cardinality
         const limiter = new access.HotlineRateLimiter({ cooldownMs: 10000, maxEntries: 100 });
@@ -919,6 +1109,10 @@ async function run() {
         else process.env.CHRISFM_ADMIN_IPS = prevAdminIps;
         if (prevSecret === undefined) delete process.env.CHRISFM_PROXY_SECRET;
         else process.env.CHRISFM_PROXY_SECRET = prevSecret;
+        if (prevGateSecret === undefined) delete process.env.CHRISFM_ADMIN_GATE_SECRET;
+        else process.env.CHRISFM_ADMIN_GATE_SECRET = prevGateSecret;
+        if (prevTrustCf === undefined) delete process.env.CHRISFM_TRUST_CF_HEADER;
+        else process.env.CHRISFM_TRUST_CF_HEADER = prevTrustCf;
         if (prevProxies === undefined) delete process.env.CHRISFM_TRUSTED_PROXIES;
         else process.env.CHRISFM_TRUSTED_PROXIES = prevProxies;
       }
@@ -958,6 +1152,17 @@ async function run() {
           'untrusted socket must NOT trust X-Forwarded-Host for CORS'
         );
 
+        // Without CHRISFM_PROXY_SECRET configured, even loopback socket must NOT trust X-Forwarded-Host for CORS
+        const rUnkeyedFwd = await httpRequest(port, 'GET', '/api/stations', null, {
+          Origin: 'https://spoof.attacker.example',
+          'X-Forwarded-Host': 'spoof.attacker.example',
+        });
+        assert.strictEqual(
+          rUnkeyedFwd.headers['access-control-allow-origin'],
+          undefined,
+          'X-Forwarded-Host when CHRISFM_PROXY_SECRET is unset must NOT grant CORS'
+        );
+
         // Even from a loopback socket, missing CHRISFM_PROXY_SECRET must NOT trust X-Forwarded-Host
         process.env.CHRISFM_PROXY_SECRET = 'cors-proxy-secret';
         const rSpoofFwd = await httpRequest(port, 'GET', '/api/stations', null, {
@@ -995,7 +1200,7 @@ async function run() {
       broadcast.defaultBroadcast.currentTrack = { id: '1001', name: 'Harbor Mist', artist: 'Velvet Fog', durationSec: 200 };
       broadcast.defaultBroadcast.queue = [{ id: '1002', name: 'Night Train', artist: 'Solar Echo', durationSec: 200 }];
 
-      const pubHeaders = { 'X-ChrisFM-Client-IP': '203.0.113.50', 'X-ChrisFM-Admin-Gate': '0' };
+      const pubHeaders = { 'X-Forwarded-For': '203.0.113.50' };
       try {
         const rUrl = await httpRequest(port, 'GET', '/api/music/url/1001', null, pubHeaders);
         assert.strictEqual(rUrl.status, 403, 'public listener must never access /api/music/url/:id');
@@ -1131,7 +1336,7 @@ async function run() {
         connToken: 'tok_secret_1',
       });
 
-      const pubHeaders = { 'X-ChrisFM-Client-IP': '203.0.113.60', 'X-ChrisFM-Admin-Gate': '0' };
+      const pubHeaders = { 'X-Forwarded-For': '203.0.113.60' };
       try {
         // /api/state: hides weather.lat/lon, filters role==='user', masks listener clientId, triggers 0 external calls
         const rState = await httpRequest(port, 'GET', '/api/state', null, pubHeaders);
@@ -1195,8 +1400,8 @@ async function run() {
       serverMod.resetRuntimeLimitsForTests();
       access.defaultHotlineLimiter.reset();
 
-      const ownerHeaders = { 'X-ChrisFM-Client-IP': '203.0.113.71', 'X-ChrisFM-Admin-Gate': '0' };
-      const intruderHeaders = { 'X-ChrisFM-Client-IP': '203.0.113.72', 'X-ChrisFM-Admin-Gate': '0' };
+      const ownerHeaders = { 'X-Forwarded-For': '203.0.113.71' };
+      const intruderHeaders = { 'X-Forwarded-For': '203.0.113.72' };
       try {
         // 1. Hotline with 0 active listeners -> 409 NO_ACTIVE_LISTENERS
         broadcast.defaultBroadcast.listeners.clear();
@@ -1345,8 +1550,7 @@ async function run() {
           return { ok: false, cleanup: () => {} };
         };
         const rFail = await httpRequest(port, 'GET', '/api/events?clientId=zombie_1', null, {
-          'X-ChrisFM-Client-IP': '203.0.113.80',
-          'X-ChrisFM-Admin-Gate': '0',
+          'X-Forwarded-For': '203.0.113.80',
         });
         assert.strictEqual(rFail.status, 500);
         assert.strictEqual(broadcast.defaultBroadcast.getListenerCount(), 0, 'failed SSE must never leave zombie listener');
@@ -1363,8 +1567,7 @@ async function run() {
                 path: `/api/events?clientId=sse_cap_${idx}`,
                 method: 'GET',
                 headers: {
-                  'X-ChrisFM-Client-IP': '203.0.113.81',
-                  'X-ChrisFM-Admin-Gate': '0',
+                  'X-Forwarded-For': '203.0.113.81',
                 },
               },
               (res) => {
@@ -1383,8 +1586,7 @@ async function run() {
           assert.strictEqual(opened.status, 200, `SSE connection #${i + 1} should succeed`);
         }
         const sixth = await httpRequest(port, 'GET', '/api/events?clientId=sse_cap_6', null, {
-          'X-ChrisFM-Client-IP': '203.0.113.81',
-          'X-ChrisFM-Admin-Gate': '0',
+          'X-Forwarded-For': '203.0.113.81',
         });
         assert.strictEqual(sixth.status, 429, '6th concurrent SSE from same IP must be rejected with 429');
         assert.strictEqual(sixth.body.code, 'SSE_LIMIT_EXCEEDED');
