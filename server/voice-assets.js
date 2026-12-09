@@ -330,7 +330,7 @@ function buildVoiceSig(host, settings = {}) {
       ? hosts.getHost(host)
       : host && typeof host === 'object' && host.id
         ? host
-        : hosts.getHost(settings?.pinnedHost || settings?.persona || 'luyunzhou');
+        : hosts.getHost(settings?.pinnedHost || settings?.persona || 'hean');
 
   const customSpeaker = String(settings?.customSpeaker || '').trim();
   const speaker = customSpeaker || h.speaker || hosts.HOSTS[h.id]?.speaker || '';

@@ -690,7 +690,7 @@ async function executeChatActions(
         settingsChanged = true;
       } else {
         const pool = hosts.getHostsByLanguage(lang);
-        const nextHostId = pool[0]?.id || 'luyunzhou';
+        const nextHostId = pool[0]?.id || 'hean';
         settings = state.updateSettings({
           djLanguage: lang,
           pinnedHost: '',
@@ -2278,7 +2278,7 @@ app.post('/api/settings', (req, res) => {
       const nextHostId =
         candHost && candHost.language === nextLang
           ? candHost.id
-          : pool[0]?.id || 'luyunzhou';
+          : pool[0]?.id || 'hean';
       radioEngine.setLastHostId(nextHostId);
       patch.persona = nextHostId;
     }
@@ -4061,7 +4061,7 @@ app.post('/api/chat', async (req, res) => {
     if (langAct) {
       const lang = hosts.normalizeLanguage(langAct.language);
       const pool = hosts.getHostsByLanguage(lang);
-      const nextHostId = pool[0]?.id || 'luyunzhou';
+      const nextHostId = pool[0]?.id || 'hean';
       settings = state.updateSettings({
         djLanguage: lang,
         pinnedHost: '',

@@ -618,7 +618,7 @@ function getClientCount() {
 function getLastHostId() {
   if (!lastHostId) {
     const s = state.getSettings();
-    lastHostId = hosts.mapLegacyPersona(s.pinnedHost || s.persona) || 'luyunzhou';
+    lastHostId = hosts.mapLegacyPersona(s.pinnedHost || s.persona) || 'hean';
   }
   return lastHostId;
 }
@@ -641,7 +641,7 @@ function getActiveHost(settings = null) {
     return curHost;
   }
   const pool = hosts.getHostsByLanguage(s.djLanguage);
-  return pool[0] || hosts.HOSTS.luyunzhou;
+  return pool[0] || hosts.HOSTS.hean;
 }
 
 function selectNextHost(settings = null, slot = '') {
@@ -1250,6 +1250,10 @@ function pickHostWithTrackAffinity({ track = null, settings = null, seedHostId =
   }
 
   const lang = hosts.normalizeLanguage(s.djLanguage);
+  const langPool = hosts.getHostsByLanguage(lang);
+  if (langPool.length === 1) {
+    return { host: langPool[0], isRotationMode: false, acrossHostsCount: 0 };
+  }
   const customSpeaker = String(s.customSpeaker || '').trim();
   const avoidHostId = hosts.mapLegacyPersona(seedHostId || getLastHostId());
   const timeSlot = slotId || brain.getTimeContext().slotId;
@@ -1600,7 +1604,8 @@ async function getOrCreateTrackLiner({
 
   const s = settings || state.getSettings();
   const pinnedNorm = hosts.mapLegacyPersona(s.pinnedHost);
-  const isRotationMode = !pinnedNorm;
+  const langPool = hosts.getHostsByLanguage(s.djLanguage);
+  const isRotationMode = !pinnedNorm && langPool.length > 1;
   const requireAudio = s.ttsEnabled !== false;
   const customSpeaker = String(s.customSpeaker || '').trim();
 

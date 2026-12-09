@@ -491,7 +491,7 @@ async function runTests() {
       try {
         let tinyErr = null;
         try {
-          await tts.synthesize('听一首《アイネクライネ》吧', 'luyunzhou');
+          await tts.synthesize('听一首《アイネクライネ》吧', 'hean');
         } catch (err) {
           tinyErr = err;
         }

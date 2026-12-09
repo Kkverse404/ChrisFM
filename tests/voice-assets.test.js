@@ -116,7 +116,7 @@ async function runTests() {
 
       try {
         // Default TTS synthesis -> writes to TTS_DIR, returns /api/tts/<16hex>.mp3 + file + bytes
-        const defRes = await tts.synthesize('这是一段默认目录合成测试。', 'linwan');
+        const defRes = await tts.synthesize('这是一段默认目录合成测试。', 'hean');
         assert.ok(defRes && /^\/api\/tts\/[a-f0-9]{16}\.mp3$/.test(defRes.url), `unexpected default url: ${defRes?.url}`);
         assert.strictEqual(defRes.file, path.basename(defRes.url));
         assert.strictEqual(defRes.bytes, 1400);
@@ -124,11 +124,11 @@ async function runTests() {
 
         // Permanent track parts synthesis -> content-addressed ${prefix}_p${idx}_${hash8}.mp3
         const tracksDir = voiceAssets.getBucketDir('tracks');
-        const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {});
+        const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {});
         const prefix = voiceAssets.buildTrackFilePrefix(sig, '1001', 'arrangement');
         const partsA = await tts.synthesizeParts(
           ['木吉他扫弦很干净，鼓组收得很克制。', '人声贴近麦克风，尾音留足呼吸感。'],
-          'linwan',
+          'hean',
           {
             targetDir: tracksDir,
             urlPrefix: '/api/tts/assets/tracks',
@@ -151,7 +151,7 @@ async function runTests() {
         // Changing text yields a different 8-char content hash (immutable 30d safe!)
         const partsB = await tts.synthesizeParts(
           ['电钢琴和贝斯线交错推进，层次清晰。'],
-          'linwan',
+          'hean',
           {
             targetDir: tracksDir,
             urlPrefix: '/api/tts/assets/tracks',
@@ -266,15 +266,15 @@ async function runTests() {
 
     await test('buildVoiceSig, buildWeatherBucket (null & all 9 fxKinds incl. sleet) & buildStingerBucketKey', () => {
       // buildVoiceSig strictly uses host.speechRate, never settings.speechRate
-      const sig1 = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {});
-      const sig2 = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, { speechRate: 99 });
+      const sig1 = voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {});
+      const sig2 = voiceAssets.buildVoiceSig(hosts.HOSTS.hean, { speechRate: 99 });
       assert.strictEqual(sig1.hash, sig2.hash, 'settings.speechRate must be ignored');
-      assert.strictEqual(sig1.rate, hosts.HOSTS.linwan.speechRate);
+      assert.strictEqual(sig1.rate, hosts.HOSTS.hean.speechRate);
 
-      const sigPublic = voiceAssets.buildVoiceSig(hosts.toPublicHost(hosts.HOSTS.linwan), {});
+      const sigPublic = voiceAssets.buildVoiceSig(hosts.toPublicHost(hosts.HOSTS.hean), {});
       assert.strictEqual(sigPublic.hash, sig1.hash, 'toPublicHost must produce identical voiceSig hash');
 
-      const sigCustom = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, { customSpeaker: 'S_custom_voice_01' });
+      const sigCustom = voiceAssets.buildVoiceSig(hosts.HOSTS.hean, { customSpeaker: 'S_custom_voice_01' });
       assert.notStrictEqual(sigCustom.hash, sig1.hash, 'customSpeaker must change voiceSig hash');
 
       // buildWeatherBucket: null -> none, all 9 fxKinds + unknown, tempBands, rainFlag, no sunset_soon
@@ -401,7 +401,7 @@ async function runTests() {
 
     await test('VA-03: 3-version progressive accumulation, text-only audio hydration & partial TTS failure cleanup gate', () => {
       voiceAssets.clearAssets('all');
-      const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {});
+      const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {});
       const track = { id: 2001, name: 'Harbor Mist', artist: 'Nebula Quartet', album: 'Dockside' };
       const tracksDir = voiceAssets.getBucketDir('tracks');
 
@@ -589,35 +589,35 @@ async function runTests() {
       const featuresDir = voiceAssets.getBucketDir('features');
       const track = { id: 3001, name: 'Velvet Horizon', artist: 'Nebula Quartet' };
 
-      const sigLinwan = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {});
-      const sigHean = voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {});
+      const sigTim = voiceAssets.buildVoiceSig(hosts.HOSTS.tim, {});
+      const sigStokie = voiceAssets.buildVoiceSig(hosts.HOSTS.stokie, {});
 
-      // Seed 2 versions on linwan + 1 version on hean = 3 across hosts
+      // Seed 2 versions on tim + 1 version on stokie = 3 across en rotation hosts
       for (const [sig, angle, fname] of [
-        [sigLinwan, 'arrangement', 'va04_lw_arr_p0_11111111.mp3'],
-        [sigLinwan, 'lore', 'va04_lw_lore_p0_22222222.mp3'],
-        [sigHean, 'arrangement', 'va04_ha_arr_p0_33333333.mp3'],
+        [sigTim, 'arrangement', 'va04_tm_arr_p0_11111111.mp3'],
+        [sigTim, 'lore', 'va04_tm_lore_p0_22222222.mp3'],
+        [sigStokie, 'arrangement', 'va04_sk_arr_p0_33333333.mp3'],
       ]) {
         writeMp3(tracksDir, fname, 1600);
         const r = voiceAssets.saveTrackLiner({
           track,
           angle,
           voiceSig: sig,
-          say: `测试 ${angle}`,
-          parts: [{ text: `测试 ${angle}`, file: fname, ttsUrl: `/api/tts/assets/tracks/${fname}` }],
+          say: `Test ${angle}`,
+          parts: [{ text: `Test ${angle}`, file: fname, ttsUrl: `/api/tts/assets/tracks/${fname}` }],
         });
         assert.strictEqual(r.saved, true);
         voiceAssets.markTrackVersionPlayed(r.key, angle);
         voiceAssets.markTrackVersionPlayed(r.key, angle);
       }
 
-      const across = voiceAssets.countTrackVersionsAcrossHosts(track.id, { language: 'zh' });
+      const across = voiceAssets.countTrackVersionsAcrossHosts(track.id, { language: 'en' });
       assert.strictEqual(across, 3);
 
       // Rotation mode per-host cap (2) and across-host cap (3)
-      const lwEntry = voiceAssets.getTrackEntry(track.id, sigLinwan);
+      const timEntry = voiceAssets.getTrackEntry(track.id, sigTim);
       assert.strictEqual(
-        voiceAssets.shouldGenerateNextTrackAngle(lwEntry, { isRotationMode: true, acrossHostsCount: 2 }),
+        voiceAssets.shouldGenerateNextTrackAngle(timEntry, { isRotationMode: true, acrossHostsCount: 2 }),
         false,
         'rotation mode caps single host at 2 versions'
       );
@@ -627,13 +627,13 @@ async function runTests() {
         'rotation mode caps total versions across hosts at 3'
       );
 
-      // findCachedTrackHosts finds both zh hosts & enables picking non-lastHostId host
-      const cachedHosts = voiceAssets.findCachedTrackHosts(track.id, { language: 'zh' });
+      // findCachedTrackHosts finds both en hosts & enables picking non-lastHostId host
+      const cachedHosts = voiceAssets.findCachedTrackHosts(track.id, { language: 'en' });
       assert.strictEqual(cachedHosts.length, 2);
-      const nonLast = cachedHosts.find((h) => h.hostId !== 'linwan');
-      assert.ok(nonLast && nonLast.hostId === 'hean', 'must be able to reuse non-lastHostId cached host');
+      const nonLast = cachedHosts.find((h) => h.hostId !== 'tim');
+      assert.ok(nonLast && nonLast.hostId === 'stokie', 'must be able to reuse non-lastHostId cached host');
       assert.strictEqual(
-        voiceAssets.findCachedTrackHosts(track.id, { language: 'zh', customSpeaker: 'S_other_99' }).length,
+        voiceAssets.findCachedTrackHosts(track.id, { language: 'en', customSpeaker: 'S_other_99' }).length,
         0,
         'customSpeaker must isolate cached host lookup'
       );
@@ -668,7 +668,7 @@ async function runTests() {
         featureKey: 'theme:night',
         kind: 'theme_set',
         title: '深夜场景',
-        voiceSig: sigLinwan,
+        voiceSig: sigTim,
         chapters: [{ index: 0, tracks: [{ id: 3001 }], parts: [{ text: 'a', ttsUrl: '' }] }],
         closing: { parts: [{ text: 'b', ttsUrl: '' }] },
         requireAudio: false,
@@ -682,7 +682,7 @@ async function runTests() {
         featureKey: 'album:9999',
         kind: 'album',
         title: 'Broken Album',
-        voiceSig: sigLinwan,
+        voiceSig: sigTim,
         chapters: [
           {
             index: 0,
@@ -703,7 +703,7 @@ async function runTests() {
         kind: 'album',
         title: 'Dockside',
         artist: 'Nebula Quartet',
-        voiceSig: sigLinwan,
+        voiceSig: sigTim,
         factFingerprint: fp1,
         chapters,
         closing,
@@ -712,18 +712,18 @@ async function runTests() {
       assert.strictEqual(savedFeat.saved, true);
 
       const affHost = voiceAssets.findCachedFeatureHost('album:9001', {
-        language: 'zh',
+        language: 'en',
         factFingerprint: fp1,
         requireAudio: true,
       });
-      assert.ok(affHost && affHost.hostId === 'linwan', 'rotation affinity must pick cached feature host');
+      assert.ok(affHost && affHost.hostId === 'tim', 'rotation affinity must pick cached feature host');
       assert.strictEqual(affHost.feature.chapters.length, 2);
 
       // Fingerprint change (e.g. blocked track removed) invalidates cache hit
       const fpChanged = voiceAssets.buildFeatureFactFingerprint([chapters[0]]);
       assert.notStrictEqual(fp1, fpChanged);
       assert.strictEqual(
-        voiceAssets.findCachedFeatureHost('album:9001', { language: 'zh', factFingerprint: fpChanged }),
+        voiceAssets.findCachedFeatureHost('album:9001', { language: 'en', factFingerprint: fpChanged }),
         null,
         'fingerprint mismatch must invalidate feature hit'
       );
@@ -734,7 +734,7 @@ async function runTests() {
       const tracksDir = voiceAssets.getBucketDir('tracks');
       const featuresDir = voiceAssets.getBucketDir('features');
       const stingersDir = voiceAssets.getBucketDir('stingers');
-      const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.shencan, {});
+      const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {});
 
       // 1. clearEpoch prevents stale in-flight writeback after clearAssets
       const trackEpochBefore = voiceAssets.getEpoch('tracks');

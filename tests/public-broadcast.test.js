@@ -143,7 +143,7 @@ async function runTests() {
       radioEngine: {
         emitEvent: (t, p) => emitted.push({ t, p }),
         getCachedWeather: () => null,
-        getActiveHost: () => ({ id: 'luyunzhou', name: '陆云舟', speaker: 'zh' }),
+        getActiveHost: () => ({ id: 'hean', name: '何安', speaker: 'zh' }),
         setNowPlaying: () => {},
         getAudioCacheModule: () => null,
       },
@@ -228,7 +228,7 @@ async function runTests() {
     });
 
     const split = splitBroadcastIntoOutroAndIntro({
-      host: { id: 'luyunzhou', name: '陆云舟' },
+      host: { id: 'hean', name: '何安' },
       segmentTitle: '观众热线 · Alice',
       text: '刚才听众 Alice 打进热线点歌。 接下来送出《晴天》。',
       parts: ['刚才听众 Alice 打进热线点歌。', '接下来送出《晴天》。'],
@@ -1371,7 +1371,7 @@ async function runTests() {
         composeOpeningBroadcast: async ({ track }) => {
           composeCalled += 1;
           return {
-            host: { id: 'linwan', name: '林晚', label: '林晚 · 微醺女声' },
+            host: { id: 'hean', name: '何安', label: '何安 · 温柔小何' },
             segmentTitle: '组合开播',
             segmentType: 'cold_open',
             segueStyle: 'intro',
@@ -1432,7 +1432,7 @@ async function runTests() {
         },
       },
       hosts: {
-        getHost: (id) => ({ id: id || 'hean', name: id === 'linwan' ? '林晚' : '何安', label: '何安' }),
+        getHost: (id) => ({ id: id || 'hean', name: '何安', label: '何安' }),
         toPublicHost: (h) => ({ id: h.id, name: h.name, label: h.label || h.name }),
       },
     });
@@ -1453,7 +1453,7 @@ async function runTests() {
     assert.strictEqual(legacyOpenCalled, 0, '_prepareOpeningBroadcast must not fall back to brain.openStation when composeOpeningBroadcast exists');
     const openEvt = emitted.find((e) => e.t === 'live-broadcast');
     assert.ok(openEvt && openEvt.p.audioUrls.length === 2);
-    assert.strictEqual(openEvt.p.host.id, 'linwan');
+    assert.strictEqual(openEvt.p.host.id, 'hean');
 
     // 2) Modular stitched (segueStyle: 'intro') -> pendingOutro === null, ALL parts & audioUrls intact in pendingIntro
     bridgeMode = 'modular_stitched';

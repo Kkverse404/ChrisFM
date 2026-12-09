@@ -963,7 +963,7 @@ async function run() {
     //      HTTP POST /api/feature/start passthrough, feature-final dual payload & program-client direct consumption
     await test('F13: album/artist features archive evergreen chapters, hit cache with 0 chapter LLM/TTS, prepend feature_open stinger & deliver readyBridges/returnTracks over HTTP', async () => {
       voiceAssets.clearAssets('all');
-      state.updateSettings({ djLanguage: 'zh', pinnedHost: 'luyunzhou', ttsEnabled: true });
+      state.updateSettings({ djLanguage: 'zh', pinnedHost: 'hean', ttsEnabled: true });
 
       const dailySongs = [
         { id: 51001, name: 'Daily Breeze', artist: 'Velvet Quartet', album: 'Daily Tape' },
@@ -1008,9 +1008,9 @@ async function run() {
           ttsUrl: `/api/tts/assets/stingers/stinger_${stingerSeq}.mp3`,
           file: `stingers/stinger_${stingerSeq}.mp3`,
           bytes: 900,
-          voice: '陆云舟',
-          hostId: opts.host?.id || 'luyunzhou',
-          hostName: opts.host?.name || '陆云舟',
+          voice: '何安',
+          hostId: opts.host?.id || 'hean',
+          hostName: opts.host?.name || '何安',
           cached: false,
         };
       };
@@ -1061,7 +1061,7 @@ async function run() {
         assert.strictEqual(stingerCalls[0].priority, 'interactive');
         assert.strictEqual(run1.dj.parts[0].text, '晚风刚好，先进入这一期专辑精听。', 'Opening playback must prepend dynamic feature_open stinger');
 
-        const hostObj = hosts.getHost('luyunzhou');
+        const hostObj = hosts.getHost('hean');
         const voiceSig = voiceAssets.buildVoiceSig(hostObj, state.getSettings());
         const savedOk = await waitUntil(
           () => Boolean(voiceAssets.getFeatureAsset('album:9101', voiceSig, { requireAudio: true })),
@@ -1485,7 +1485,7 @@ async function run() {
     // F16: Evergreen rewrite guard, Chapter 2 failure rollback, isPublicModeIdle() interruption & partial TTS cleanup
     await test('F16: rejects persistence and cleans up all leftover MP3s on Chapter 2 failure, isPublicModeIdle() interruption, evergreen violation or partial TTS failure', async () => {
       voiceAssets.clearAssets('all');
-      state.updateSettings({ djLanguage: 'zh', pinnedHost: 'luyunzhou', ttsEnabled: true });
+      state.updateSettings({ djLanguage: 'zh', pinnedHost: 'hean', ttsEnabled: true });
       state.setSongs([
         { id: 54001, name: 'Return Song 1', artist: 'Velvet Quartet' },
         { id: 54002, name: 'Return Song 2', artist: 'Velvet Quartet' },
@@ -1494,7 +1494,7 @@ async function run() {
       const origSynthParts = tts.synthesizeParts;
       const origHasApiKey = tts.hasApiKey;
       const origIsPublicIdle = radioEngine.isPublicModeIdle;
-      const hostObj = hosts.getHost('luyunzhou');
+      const hostObj = hosts.getHost('hean');
       const voiceSig = voiceAssets.buildVoiceSig(hostObj, state.getSettings());
 
       try {

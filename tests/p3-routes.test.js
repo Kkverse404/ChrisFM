@@ -225,21 +225,21 @@ async function run() {
       angle,
       parts: [`接下来听《${track?.name || '未知曲目'}》，留意编曲里的空间层次。`],
       say: `接下来听《${track?.name || '未知曲目'}》，留意编曲里的空间层次。`,
-      hostId: host?.id || 'luyunzhou',
-      hostName: host?.name || '陆云舟',
+      hostId: host?.id || 'hean',
+      hostName: host?.name || '何安',
     });
     brain.generateTimeWeatherStinger = async ({ host, contextKind = 'opening' }) => ({
       text: '这里是 ChrisFM，频率此刻稳稳亮着。',
       segmentTitle: '此刻频率',
       contextKind,
-      hostId: host?.id || 'luyunzhou',
-      hostName: host?.name || '陆云舟',
+      hostId: host?.id || 'hean',
+      hostName: host?.name || '何安',
     });
     brain.rewriteEvergreenLiner = async ({ host, draftText }) => ({
       parts: [String(draftText || '听听这段编曲。')],
       say: String(draftText || '听听这段编曲。'),
-      hostId: host?.id || 'luyunzhou',
-      hostName: host?.name || '陆云舟',
+      hostId: host?.id || 'hean',
+      hostName: host?.name || '何安',
     });
 
     const serverMod = require(path.join(ROOT, 'server', 'index.js'));
@@ -661,7 +661,7 @@ async function run() {
 
       const rAired = await httpRequest(port, 'POST', '/api/radio/bridge-aired', {
         key: '1005->1006',
-        hostId: 'linwan',
+        hostId: 'hean',
         segmentType: 'bridge',
         segmentTitle: '雨夜过渡',
         say: '窗外的小雨还没停，接着听下一首。',
@@ -736,8 +736,8 @@ async function run() {
     // P12: LLM fallback switch_host_lang updates persona & returned host without reverting to old language
     await test('P12: LLM fallback switch_host_lang keeps settings.persona & response host aligned to target language', async () => {
       const hostsMod = require(path.join(ROOT, 'server', 'hosts.js'));
-      state.updateSettings({ djLanguage: 'zh', pinnedHost: '', persona: 'linwan' });
-      radioEngine.setLastHostId('linwan');
+      state.updateSettings({ djLanguage: 'zh', pinnedHost: '', persona: 'hean' });
+      radioEngine.setLastHostId('hean');
 
       // Message does NOT match regex switch_host_lang; LLM emits it as fallback action
       nextChatAiReply = {
@@ -766,7 +766,7 @@ async function run() {
       assert.strictEqual(state.getSettings().persona, res.body.host.id);
 
       // Reset back to zh
-      state.updateSettings({ djLanguage: 'zh', pinnedHost: '', persona: 'luyunzhou' });
+      state.updateSettings({ djLanguage: 'zh', pinnedHost: '', persona: 'hean' });
     });
 
     // P13: activePlaylistSession preemption on chat music request, feature_exit, plan/switch-slot, and silent transition parity
@@ -1755,7 +1755,7 @@ async function run() {
         feature: { id: 'feat_sync_1', kind: 'artist', title: 'Solar Echo 特辑' },
         dj: { role: 'dj', say: '欢迎进入 Solar Echo 专题。', segmentType: 'cold_open', parts: [{ text: '欢迎进入 Solar Echo 专题。', ttsUrl: '' }] },
         tracks: [seedSongs[1], seedSongs[2]],
-        host: { id: 'luyunzhou', name: '陆云舟', language: 'zh' },
+        host: { id: 'hean', name: '何安', language: 'zh' },
       });
       featureService.exitFeature = async () => ({
         featureId: 'feat_sync_1',
@@ -1849,8 +1849,8 @@ async function run() {
         assert.ok(lastChatArgs.actionResults[0].reason, 'skipped action must carry skip reason');
 
         // 3. LLM fallback switch_host_lang with Chinese reply keeps Chinese voice for TTS (never feeds Chinese to English voice)
-        state.updateSettings({ djLanguage: 'zh', pinnedHost: 'linwan', persona: 'linwan' });
-        radioEngine.setLastHostId('linwan');
+        state.updateSettings({ djLanguage: 'zh', pinnedHost: 'hean', persona: 'hean' });
+        radioEngine.setLastHostId('hean');
         const origSynthParts = tts.synthesizeParts;
         let ttsHostUsed = '';
         tts.synthesizeParts = async (parts, hostId) => {
@@ -1874,10 +1874,10 @@ async function run() {
           });
           assert.strictEqual(rLangMismatch.status, 200);
           assert.strictEqual(state.getSettings().djLanguage, 'en', 'settings.djLanguage switches to en');
-          assert.strictEqual(ttsHostUsed, 'linwan', 'Chinese reply text must still use Chinese host TTS voice');
+          assert.strictEqual(ttsHostUsed, 'hean', 'Chinese reply text must still use Chinese host TTS voice');
         } finally {
           tts.synthesizeParts = origSynthParts;
-          state.updateSettings({ djLanguage: 'zh', pinnedHost: '', persona: 'luyunzhou' });
+          state.updateSettings({ djLanguage: 'zh', pinnedHost: '', persona: 'hean' });
         }
 
         // 4. Timed talkFrequency:'less' delegates to radioEngine.setTimedTalkMode when available (not silent)
@@ -1949,7 +1949,7 @@ async function run() {
       fs.writeFileSync(path.join(voiceAssets.getVoiceAssetsDir(), 'index.json'), '{"secret":true}');
       fs.writeFileSync(path.join(tracksDir, 'leak.mp3.tmp'), mp3Buf);
 
-      const sig = voiceAssets.buildVoiceSig(hostsMod.HOSTS.linwan, {});
+      const sig = voiceAssets.buildVoiceSig(hostsMod.HOSTS.hean, {});
       const savedTr = voiceAssets.saveTrackLiner({
         track: seedSongs[0],
         angle: 'arrangement',

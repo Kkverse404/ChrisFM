@@ -8,22 +8,27 @@ const { execFileSync } = require('child_process');
 const ROOT = path.join(__dirname, '..');
 
 const EXPECTED_HOSTS = [
-  ['linwan', '林晚', '林晚 · 微醺女声', '林晚', 'zh', 'zh_female_meilinvyou_uranus_bigtts', -7, ['evening', 'night']],
-  ['hean', '何安', '何安 · 温柔小何', '何安', 'zh', 'zh_female_xiaohe_uranus_bigtts', -6, ['morning', 'afternoon', 'night']],
-  ['shencan', '沈灿', '沈灿 · 知性灿灿', '沈灿', 'zh', 'zh_female_cancan_uranus_bigtts', -4, ['morning', 'focus', 'afternoon']],
-  ['luyunzhou', '陆云舟', '陆云舟 · 深夜云舟', '陆云舟', 'zh', 'zh_male_m191_uranus_bigtts', -8, ['evening', 'night', 'focus']],
-  ['guyichen', '顾逸辰', '顾逸辰 · 书卷逸辰', '顾逸辰', 'zh', 'zh_male_ruyayichen_uranus_bigtts', -5, ['morning', 'focus', 'afternoon', 'evening']],
+  ['hean', '何安', '何安 · 温柔小何', '何安', 'zh', 'zh_female_xiaohe_uranus_bigtts', -6, ['morning', 'focus', 'afternoon', 'evening', 'night']],
   ['tim', 'Tim', 'Tim · 伦敦深夜', 'Tim', 'en', 'en_male_tim_uranus_bigtts', -6, ['evening', 'night']],
   ['stokie', 'Stokie', 'Stokie · 纽约唱片店', 'Stokie', 'en', 'en_female_stokie_uranus_bigtts', -6, ['focus', 'evening', 'night']],
   ['dacey', 'Dacey', 'Dacey · 加州午后', 'Dacey', 'en', 'en_female_dacey_uranus_bigtts', -4, ['morning', 'afternoon']],
 ];
 
 const EXPECTED_LEGACY_MAP = [
+  ['linwan', 'hean'],
+  ['shencan', 'hean'],
+  ['luyunzhou', 'hean'],
+  ['guyichen', 'hean'],
   ['late_night_female', 'hean'],
-  ['yunzhou_night', 'luyunzhou'],
-  ['meili_tipsy', 'linwan'],
-  ['cancan_focus', 'shencan'],
-  ['ruya_yichen', 'guyichen'],
+  ['yunzhou_night', 'hean'],
+  ['meili_tipsy', 'hean'],
+  ['cancan_focus', 'hean'],
+  ['ruya_yichen', 'hean'],
+  ['warm_male', 'hean'],
+  ['dayi_podcast', 'hean'],
+  ['mizai_story', 'hean'],
+  ['yizhipian_cinema', 'hean'],
+  ['tvb_retro', 'hean'],
   ['bilingual_fm', 'tim'],
   ['stokie_indie', 'stokie'],
   ['dacey_breeze', 'dacey'],
@@ -78,15 +83,16 @@ async function runTests() {
     }
   });
 
-  await test('hosts.js defines exact 8 curated hosts (5 zh + 3 en) with complete metadata', () => {
+  await test('hosts.js defines exact 4 curated hosts (1 zh: hean + 3 en) with complete metadata', () => {
     const hosts = require('../server/hosts');
     const allIds = Object.keys(hosts.HOSTS);
-    assert.strictEqual(allIds.length, 8, 'HOSTS must contain exactly 8 hosts');
-    assert.strictEqual(hosts.HOST_LIST.length, 8, 'HOST_LIST must contain exactly 8 hosts');
+    assert.strictEqual(allIds.length, 4, 'HOSTS must contain exactly 4 hosts');
+    assert.strictEqual(hosts.HOST_LIST.length, 4, 'HOST_LIST must contain exactly 4 hosts');
 
     const zhHosts = hosts.getHostsByLanguage('zh');
     const enHosts = hosts.getHostsByLanguage('en');
-    assert.strictEqual(zhHosts.length, 5, 'Chinese pool must have 5 hosts');
+    assert.strictEqual(zhHosts.length, 1, 'Chinese pool must have strictly 1 host (hean)');
+    assert.strictEqual(zhHosts[0].id, 'hean');
     assert.strictEqual(enHosts.length, 3, 'English pool must have 3 hosts');
 
     for (const [id, name, label, shortLabel, language, speaker, speechRate, preferredSlots] of EXPECTED_HOSTS) {
@@ -122,27 +128,22 @@ async function runTests() {
     }
     assert.strictEqual(hosts.mapLegacyPersona(''), '');
     assert.strictEqual(hosts.mapLegacyPersona('nonexistent_id'), '');
-    assert.strictEqual(hosts.getHost('nonexistent_id').id, 'luyunzhou');
+    assert.strictEqual(hosts.getHost('nonexistent_id').id, 'hean');
   });
 
-  await test('hosts.js pickHost respects pinnedHost and rotates without repeating lastHostId', () => {
+  await test('hosts.js pickHost keeps zh exclusively on hean and rotates en without repeating lastHostId', () => {
     const hosts = require('../server/hosts');
 
-    // Pinned host always wins (including legacy alias)
-    assert.strictEqual(hosts.pickHost({ djLanguage: 'zh', pinnedHost: 'linwan', lastHostId: 'linwan' }).id, 'linwan');
+    // Pinned host always wins (including retired Chinese host alias -> hean)
+    assert.strictEqual(hosts.pickHost({ djLanguage: 'zh', pinnedHost: 'linwan', lastHostId: 'hean' }).id, 'hean');
     assert.strictEqual(hosts.pickHost({ djLanguage: 'en', pinnedHost: 'bilingual_fm', lastHostId: 'tim' }).id, 'tim');
 
-    // Chinese rotation: 60 consecutive picks must stay in zh pool and NEVER repeat back-to-back
-    let lastZh = '';
-    const seenZh = new Set();
-    for (let i = 0; i < 60; i++) {
-      const picked = hosts.pickHost({ djLanguage: 'zh', pinnedHost: '', lastHostId: lastZh, slot: 'night' });
+    // Chinese sole host: always returns hean regardless of slot/lastHostId
+    for (const slot of ['morning', 'focus', 'afternoon', 'evening', 'night']) {
+      const picked = hosts.pickHost({ djLanguage: 'zh', pinnedHost: '', lastHostId: 'hean', slot });
       assert.strictEqual(picked.language, 'zh');
-      assert.notStrictEqual(picked.id, lastZh, `zh host repeated back-to-back: ${picked.id}`);
-      seenZh.add(picked.id);
-      lastZh = picked.id;
+      assert.strictEqual(picked.id, 'hean');
     }
-    assert.ok(seenZh.size >= 3, `Expected variety in zh pool, got ${Array.from(seenZh).join(',')}`);
 
     // English rotation: 40 consecutive picks must stay in en pool and NEVER repeat back-to-back
     let lastEn = '';
@@ -162,8 +163,8 @@ async function runTests() {
     const hosts = require('../server/hosts');
 
     assert.strictEqual(tts.VOICE_PRESETS, hosts.HOSTS);
-    assert.strictEqual(tts.listVoicePresets().length, 8);
-    assert.strictEqual(tts.getPreset('meili_tipsy').id, 'linwan');
+    assert.strictEqual(tts.listVoicePresets().length, 4);
+    assert.strictEqual(tts.getPreset('meili_tipsy').id, 'hean');
     assert.strictEqual(typeof tts.synthesizeParts, 'function');
     assert.strictEqual(typeof tts.synthesizeCaller, 'function');
     assert.strictEqual(tts.CALLER_VOICES.zh.speaker, 'zh_male_taocheng_uranus_bigtts');
@@ -174,7 +175,7 @@ async function runTests() {
 
     // Multi-sentence Chinese with tiny 2-char fragments merged cleanly
     const zhNarration =
-      '好。夜深了，这里是 ChrisFM，我是林晚。窗外上海的小雨大概还有一小时就会停下来，空气凉得很舒服。把灯光调暗一点，先听这张 1998 年的旧唱片。嗯。';
+      '好。夜深了，这里是 ChrisFM，我是何安。窗外上海的小雨大概还有一小时就会停下来，空气凉得很舒服。把灯光调暗一点，先听这张 1998 年的旧唱片。嗯。';
     const zhParts = tts.splitSpeechParts(zhNarration);
     assert.ok(zhParts.length >= 2 && zhParts.length <= 5, `Expected 2-5 zh parts, got ${zhParts.length}`);
     for (const p of zhParts) {
@@ -198,14 +199,14 @@ async function runTests() {
     assert.ok(capped.length <= 5 && capped.length >= 2, `Expected capped 2-5 parts, got ${capped.length}`);
 
     // synthesizeParts with ttsEnabled: false returns structured part objects with host info
-    const silentParts = await tts.synthesizeParts(zhNarration, 'linwan', { ttsEnabled: false });
+    const silentParts = await tts.synthesizeParts(zhNarration, 'hean', { ttsEnabled: false });
     assert.strictEqual(silentParts.length, zhParts.length);
     for (const item of silentParts) {
-      assert.strictEqual(item.hostId, 'linwan');
-      assert.strictEqual(item.hostName, '林晚');
+      assert.strictEqual(item.hostId, 'hean');
+      assert.strictEqual(item.hostName, '何安');
       assert.strictEqual(item.ttsUrl, '');
       assert.ok(item.text.length >= 6);
-      assert.ok(item.voice.includes('林晚'));
+      assert.ok(item.voice.includes('何安'));
     }
   });
 
@@ -251,7 +252,7 @@ async function runTests() {
     assert.strictEqual(brain.resolvePersonaId('bilingual_fm'), 'tim');
     assert.strictEqual(brain.isEnglishPersona('tim'), true);
     assert.strictEqual(brain.isEnglishPersona('bilingual_fm'), true);
-    assert.strictEqual(brain.isEnglishPersona('linwan'), false);
+    assert.strictEqual(brain.isEnglishPersona('hean'), false);
 
     const time = brain.getTimeContext(new Date(2026, 11, 7, 23, 15));
     assert.strictEqual(time.slotId, 'night');
@@ -292,7 +293,7 @@ async function runTests() {
       assert.strictEqual(d.radioName, 'ChrisFM');
       assert.strictEqual(d.djLanguage, 'zh');
       assert.strictEqual(d.pinnedHost, '');
-      assert.strictEqual(d.persona, 'luyunzhou');
+      assert.strictEqual(d.persona, 'hean');
       assert.strictEqual(d.city, '');
       assert.strictEqual(d.lat, null);
       assert.strictEqual(d.lon, null);
@@ -423,22 +424,22 @@ async function runTests() {
 
       // 1. GET /api/state
       const stateRes = await fetch(`${base}/api/state`).then((r) => r.json());
-      assert.strictEqual(stateRes.hosts.length, 8);
-      assert.strictEqual(stateRes.voicePresets.length, 8);
+      assert.strictEqual(stateRes.hosts.length, 4);
+      assert.strictEqual(stateRes.voicePresets.length, 4);
       assert.ok(stateRes.activeHost && stateRes.activeHost.id);
       assert.strictEqual(stateRes.settings.djLanguage, 'zh');
       assert.strictEqual(stateRes.settings.onboarded, false);
 
-      // 2. POST /api/settings (language switch clears cross-language pin)
+      // 2. POST /api/settings (retired zh host migrates to hean; language switch clears cross-language pin)
       const s1 = await fetch(`${base}/api/settings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pinnedHost: 'linwan', callerVoiceEnabled: true, weatherFxOverride: 'snow' }),
       }).then((r) => r.json());
-      assert.strictEqual(s1.settings.pinnedHost, 'linwan');
+      assert.strictEqual(s1.settings.pinnedHost, 'hean');
       assert.strictEqual(s1.settings.callerVoiceEnabled, true);
       assert.strictEqual(s1.settings.weatherFxOverride, 'snow');
-      assert.strictEqual(s1.activeHost.id, 'linwan');
+      assert.strictEqual(s1.activeHost.id, 'hean');
 
       const s2 = await fetch(`${base}/api/settings`, {
         method: 'POST',
@@ -621,25 +622,25 @@ async function runTests() {
       await fetch(`${base}/api/settings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ djLanguage: 'zh', pinnedHost: '' }),
+        body: JSON.stringify({ djLanguage: 'en', pinnedHost: '' }),
       });
-      radioEngine.setLastHostId('shencan');
-      assert.strictEqual(radioEngine.getActiveHost().id, 'shencan');
+      radioEngine.setLastHostId('tim');
+      assert.strictEqual(radioEngine.getActiveHost().id, 'tim');
 
-      // Saving unrelated settings (with stale persona) while in auto-rotation must keep activeHost === shencan
+      // Saving unrelated settings (with stale persona) while in auto-rotation must keep activeHost === tim
       const saveFx = await fetch(`${base}/api/settings`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          djLanguage: 'zh',
+          djLanguage: 'en',
           pinnedHost: '',
-          persona: 'linwan',
+          persona: 'stokie',
           weatherFxOverride: 'rain',
         }),
       }).then((r) => r.json());
       assert.strictEqual(saveFx.settings.weatherFxOverride, 'rain');
-      assert.strictEqual(saveFx.activeHost.id, 'shencan');
-      assert.strictEqual(radioEngine.getLastHostId(), 'shencan');
+      assert.strictEqual(saveFx.activeHost.id, 'tim');
+      assert.strictEqual(radioEngine.getLastHostId(), 'tim');
 
       // Background bridge pre-synthesis picks a rotating future host WITHOUT mutating global lastHostId
       // Covers BOTH 80% modular_track branch and 20% live_bridge branch
@@ -690,7 +691,7 @@ async function runTests() {
           prevTrack: { id: 7001, name: 'Track 1', artist: 'Amber Trio' },
           nextTrack: { id: 7002, name: 'Track 2', artist: 'Echo Ensemble' },
           settings: { ...saveFx.settings, ttsEnabled: false },
-          seedHostId: 'shencan',
+          seedHostId: 'tim',
         });
         assert.strictEqual(b1.segueStyle, 'intro', 'Modular bridge must use segueStyle intro');
         assert.ok(
@@ -698,10 +699,10 @@ async function runTests() {
           `Expected modular assetSource, got ${b1.assetSource}`
         );
         assert.ok(linerCalls >= 1, 'Modular branch must invoke generateEvergreenTrackLiner');
-        assert.notStrictEqual(b1.hostId, 'shencan', 'Future modular bridge should rotate away from current host');
+        assert.notStrictEqual(b1.hostId, 'tim', 'Future modular bridge should rotate away from current host');
         assert.strictEqual(
           radioEngine.getLastHostId(),
-          'shencan',
+          'tim',
           'Background bridge pre-synthesis must NOT mutate global lastHostId'
         );
 
@@ -710,20 +711,20 @@ async function runTests() {
           prevTrack: { id: 7003, name: 'Track 3', artist: 'Velvet Fog' },
           nextTrack: { id: 7004, name: 'Track 4', artist: 'Solar Echo' },
           settings: { ...saveFx.settings, ttsEnabled: false },
-          seedHostId: 'shencan',
+          seedHostId: 'tim',
           modularStreak: 4,
         });
         assert.strictEqual(bLive.assetSource, 'live_bridge', 'Streak >= 4 must trigger live_bridge');
         assert.strictEqual(liveBridgeCalls, 1, 'Live bridge branch must invoke brain.generateBridge');
-        assert.notStrictEqual(bLive.hostId, 'shencan', 'Future live bridge should rotate away from current host');
+        assert.notStrictEqual(bLive.hostId, 'tim', 'Future live bridge should rotate away from current host');
         assert.strictEqual(
           radioEngine.getLastHostId(),
-          'shencan',
+          'tim',
           'Background live bridge pre-synthesis must NOT mutate global lastHostId'
         );
 
         const stateAfterBridge = await fetch(`${base}/api/state`).then((r) => r.json());
-        assert.strictEqual(stateAfterBridge.activeHost.id, 'shencan');
+        assert.strictEqual(stateAfterBridge.activeHost.id, 'tim');
 
         // 12. Bridge payload contract guard: cached bridge is returned in BOTH ready and bridges
         const cachedBr = await fetch(`${base}/api/radio/bridges`, {
@@ -834,8 +835,8 @@ async function runTests() {
           key: '8003->8004',
           prevId: 8003,
           nextId: 8004,
-          hostId: 'linwan',
-          hostName: '林晚',
+          hostId: 'hean',
+          hostName: '何安',
           segmentType: 'bridge',
           segmentTitle: '微醺换碟',
           say: '尾音刚好散开，换下一首。',
@@ -851,8 +852,8 @@ async function runTests() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           key: '8003->8004',
-          hostId: 'linwan',
-          hostName: '林晚',
+          hostId: 'hean',
+          hostName: '何安',
           segmentType: 'bridge',
           say: '尾音刚好散开，换下一首。',
         }),
@@ -1020,7 +1021,7 @@ async function runTests() {
     const forcedBridge = await brain.generateBridge({
       prevTrack: { id: 1, name: 'Ladyfingers', artist: 'Herb Alpert' },
       nextTrack: { id: 2, name: 'Night Breeze', artist: 'Indie Ensemble' },
-      host: 'linwan',
+      host: 'hean',
       recentMessages: longColdOpen,
       pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
       callModel: async () => JSON.stringify({ segmentType: 'silence', segmentTitle: '', parts: [], say: '' }),
@@ -1091,7 +1092,7 @@ async function runTests() {
     const tailSchema = '## 本次任务：必须保留\n{"tracks":[]}';
     const assembled = brain.assembleBudgetedPrompt({
       sections: [
-        { key: 'head', text: '## Host\n林晚', pinned: true },
+        { key: 'head', text: '## Host\n何安', pinned: true },
         { key: 'candidates', text: hugeCandidates, pinned: false, trimOrder: 10, minChars: 200, mode: 'candidates' },
         { key: 'task', text: tailSchema, pinned: true },
       ],
@@ -1116,7 +1117,7 @@ async function runTests() {
     const silentNormal = await brain.generateBridge({
       prevTrack: { id: 1, name: 'A', artist: 'X' },
       nextTrack: { id: 2, name: 'B', artist: 'Y' },
-      host: 'linwan',
+      host: 'hean',
       pacing: { consecutiveSpokenTracks: 3, consecutiveSilentTracks: 0 },
       settings: { talkFrequency: 'normal' },
       callModel: async () => {
@@ -1132,7 +1133,7 @@ async function runTests() {
     const featBridge = await brain.generateBridge({
       prevTrack: { id: 1, name: 'A', artist: 'X' },
       nextTrack: { id: 2, name: 'B', artist: 'Y' },
-      host: 'linwan',
+      host: 'hean',
       pacing: { consecutiveSpokenTracks: 3, consecutiveSilentTracks: 0 },
       featureContext: { bandName: 'Test Band', chapterIndex: 1, totalTracks: 3, previousBeats: ['early days'] },
       callModel: async (p) => {
@@ -1336,7 +1337,7 @@ async function runTests() {
       const linerOut = await brain.generateEvergreenTrackLiner({
         track: { id: 4001, name: 'Harbor Mist', artist: 'Velvet Fog', album: 'Dockside' },
         angle: 'arrangement',
-        host: hosts.HOSTS.linwan,
+        host: hosts.HOSTS.hean,
         settings: { radioName: 'ChrisFM' },
         priority: 'interactive',
         callModel: async (prompt, opts) => {
@@ -1382,7 +1383,7 @@ async function runTests() {
         const br = await radioEngine.generateAndStoreSingleBridge({
           prevTrack: { id: 5100 + i, name: `Prev ${i}`, artist: `Band P${i}` },
           nextTrack: { id: 5200 + i, name: `Next ${i}`, artist: `Band N${i}` },
-          settings: { djLanguage: 'zh', pinnedHost: 'linwan', ttsEnabled: false, talkFrequency: 'normal', autoDj: true },
+          settings: { djLanguage: 'zh', pinnedHost: 'hean', ttsEnabled: false, talkFrequency: 'normal', autoDj: true },
           pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
           callModel: async () =>
             JSON.stringify({
@@ -1432,7 +1433,7 @@ async function runTests() {
           { prevTrack: { id: 6102, name: 'B2', artist: 'A2' }, nextTrack: { id: 6103, name: 'B3', artist: 'A3' } },
           { prevTrack: { id: 6103, name: 'B3', artist: 'A3' }, nextTrack: { id: 6104, name: 'B4', artist: 'A4' } },
         ],
-        settings: { djLanguage: 'zh', pinnedHost: 'linwan', ttsEnabled: false, talkFrequency: 'normal', autoDj: true },
+        settings: { djLanguage: 'zh', pinnedHost: 'hean', ttsEnabled: false, talkFrequency: 'normal', autoDj: true },
         weather: { city: '上海', skyconLabel: '小雨', fxKind: 'rain', temperature: 16 },
         initialPacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
         initialModularStreak: 4,
@@ -1495,8 +1496,8 @@ async function runTests() {
       let hydLlmCalls = 0;
       const textOnlyLiner = await radioEngine.getOrCreateTrackLiner({
         track: { id: 6301, name: 'Analog Dust', artist: 'Tape Loop' },
-        host: hosts.HOSTS.linwan,
-        settings: { pinnedHost: 'linwan', ttsEnabled: false },
+        host: hosts.HOSTS.hean,
+        settings: { pinnedHost: 'hean', ttsEnabled: false },
         callModel: async () => {
           hydLlmCalls += 1;
           return JSON.stringify({
@@ -1526,8 +1527,8 @@ async function runTests() {
       };
       const hydrated = await radioEngine.getOrCreateTrackLiner({
         track: { id: 6301, name: 'Analog Dust', artist: 'Tape Loop' },
-        host: hosts.HOSTS.linwan,
-        settings: { pinnedHost: 'linwan', ttsEnabled: true },
+        host: hosts.HOSTS.hean,
+        settings: { pinnedHost: 'hean', ttsEnabled: true },
         callModel: async () => {
           hydLlmCalls += 1;
           throw new Error('Must not call LLM during audio hydration');
@@ -1562,8 +1563,8 @@ async function runTests() {
       };
       const partialRes = await radioEngine.getOrCreateTrackLiner({
         track: { id: 6302, name: 'Half Synth', artist: 'Split Signal' },
-        host: hosts.HOSTS.linwan,
-        settings: { pinnedHost: 'linwan', ttsEnabled: true },
+        host: hosts.HOSTS.hean,
+        settings: { pinnedHost: 'hean', ttsEnabled: true },
         callModel: async () =>
           JSON.stringify({
             segmentTitle: '分段测试',
@@ -1573,7 +1574,7 @@ async function runTests() {
       });
       assert.strictEqual(partialRes.savedToAssets, false);
       assert.strictEqual(
-        voiceAssets.getTrackEntry(6302, voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {})),
+        voiceAssets.getTrackEntry(6302, voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {})),
         null,
         'Partial TTS failure must not enter permanent index'
       );
@@ -1593,12 +1594,12 @@ async function runTests() {
       let stingerLlmCount = 0;
       const st1 = await radioEngine.getOrCreateStinger({
         contextKind: 'opening',
-        host: hosts.HOSTS.linwan,
+        host: hosts.HOSTS.hean,
         weather: { city: '上海', skyconLabel: '晴', fxKind: 'clear_night', temperature: 20 },
         settings: { city: '上海', radioName: 'ChrisFM', ttsEnabled: true },
         callModel: async () => {
           stingerLlmCount += 1;
-          return JSON.stringify({ segmentTitle: '晴夜开播', text: '这里是 ChrisFM，我是林晚，上海夜色很静。' });
+          return JSON.stringify({ segmentTitle: '晴夜开播', text: '这里是 ChrisFM，我是何安，上海夜色很静。' });
         },
       });
       assert.strictEqual(stingerLlmCount, 1);
@@ -1607,7 +1608,7 @@ async function runTests() {
 
       const st2 = await radioEngine.getOrCreateStinger({
         contextKind: 'opening',
-        host: hosts.HOSTS.linwan,
+        host: hosts.HOSTS.hean,
         weather: { city: '上海', skyconLabel: '晴', fxKind: 'clear_night', temperature: 20 },
         settings: { city: '上海', radioName: 'ChrisFM', ttsEnabled: true },
         callModel: async () => {
@@ -1667,7 +1668,7 @@ async function runTests() {
       try {
         radioEngine.invalidateForBlocklist();
         assert.strictEqual(
-          voiceAssets.getTrackEntry(6301, voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {})),
+          voiceAssets.getTrackEntry(6301, voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {})),
           null,
           'invalidateForBlocklist must remove blocked track voice assets'
         );

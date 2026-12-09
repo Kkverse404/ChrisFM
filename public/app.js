@@ -26,11 +26,7 @@ const DEFAULT_STATIONS = [
 
 // Built-in fallback roster mirroring server/hosts.js (overridden by /api/state)
 const FALLBACK_HOSTS = [
-  { id: 'linwan', name: '林晚', label: '林晚 · 微醺女声', shortLabel: '林晚', language: 'zh', desc: '午夜清吧主理人，慵懒带气声，聊微醺爵士、城市夜色与旧唱片' },
   { id: 'hean', name: '何安', label: '何安 · 温柔小何', shortLabel: '何安', language: 'zh', desc: '温柔细腻的慢电台主播，擅长把日常细碎情绪和独立民谣轻轻缝在一起' },
-  { id: 'shencan', name: '沈灿', label: '沈灿 · 知性灿灿', shortLabel: '沈灿', language: 'zh', desc: '清醒克制的白日主理人，专注时段挑器乐和聊编曲质感干脆利落' },
-  { id: 'luyunzhou', name: '陆云舟', label: '陆云舟 · 深夜云舟', shortLabel: '陆云舟', language: 'zh', desc: '低沉松弛的深夜黑胶藏家，话少有分量，最懂摇滚、说唱与情绪暗涌' },
-  { id: 'guyichen', name: '顾逸辰', label: '顾逸辰 · 书卷逸辰', shortLabel: '顾逸辰', language: 'zh', desc: '温润带书卷气的音乐专栏编辑，擅长讲年代背景、电影感与古典跨界' },
   { id: 'tim', name: 'Tim', label: 'Tim · 伦敦深夜', shortLabel: 'Tim', language: 'en', desc: '伦敦深夜独立电台男主播，低沉克制、带一点英伦冷幽默' },
   { id: 'stokie', name: 'Stokie', label: 'Stokie · 纽约唱片店', shortLabel: 'Stokie', language: 'en', desc: '纽约布鲁克林唱片店女声，颗粒感强、松弛洒脱，专攻独立与迷幻放克' },
   { id: 'dacey', name: 'Dacey', label: 'Dacey · 加州午后', shortLabel: 'Dacey', language: 'en', desc: '加州公路午后电台女主播，温暖明朗、自带微风与日落氛围' },
@@ -184,7 +180,7 @@ const appState = {
     radioName: 'ChrisFM',
     djLanguage: 'zh',
     pinnedHost: '',
-    persona: 'luyunzhou',
+    persona: 'hean',
     city: '',
     lat: null,
     lon: null,
@@ -2545,8 +2541,8 @@ function resolveHostById(id) {
 function setActiveHost(hostInfo) {
   if (!hostInfo) return;
   const matched = resolveHostById(hostInfo.id || hostInfo.hostId);
-  const nextName = hostInfo.name || hostInfo.hostName || matched?.name || matched?.shortLabel || appState.activeHost?.name || '陆云舟';
-  const nextId = hostInfo.id || hostInfo.hostId || matched?.id || appState.activeHost?.id || 'luyunzhou';
+  const nextName = hostInfo.name || hostInfo.hostName || matched?.name || matched?.shortLabel || appState.activeHost?.name || '何安';
+  const nextId = hostInfo.id || hostInfo.hostId || matched?.id || appState.activeHost?.id || 'hean';
   appState.activeHost = {
     id: nextId,
     name: nextName,
@@ -7150,7 +7146,7 @@ async function auditionVoice(target, { customSpeaker = '' } = {}) {
   appState.previewState = { target, loading: true, playing: false };
   updatePreviewButtonsUI();
 
-  const hostId = target === '__custom__' ? appState.activeHost?.id || 'luyunzhou' : target;
+  const hostId = target === '__custom__' ? appState.activeHost?.id || 'hean' : target;
 
   try {
     const payload = { persona: hostId };
@@ -7194,9 +7190,12 @@ function renderHostRosterGrid(container, { language, pinnedHost, onSelectPinned 
   if (!container) return;
   const lang = normalizeHostLang(language);
   const hosts = getHostsByLanguage(lang);
-  const isAuto = !pinnedHost || !hosts.some((h) => h.id === pinnedHost);
+  const isSingleHost = hosts.length === 1;
+  const isAuto = !isSingleHost && (!pinnedHost || !hosts.some((h) => h.id === pinnedHost));
 
-  const autoCardHtml = `
+  const autoCardHtml = isSingleHost
+    ? ''
+    : `
     <div class="persona-card full-span ${isAuto ? 'selected' : ''}" role="button" tabindex="0" data-host-pick="">
       <div class="persona-card-head">
         <div class="persona-card-title">自动随机轮班（推荐）</div>
@@ -7206,21 +7205,22 @@ function renderHostRosterGrid(container, { language, pinnedHost, onSelectPinned 
         ${
           lang === 'en'
             ? '3 位欧美双语主播（Tim / Stokie / Dacey）按时段自然轮班，不会连续重复'
-            : '5 位中文电台主播（林晚 / 何安 / 沈灿 / 陆云舟 / 顾逸辰）按时段自然轮班'
+            : `${hosts.length} 位中文电台主播按时段自然轮班`
         }
       </div>
     </div>`;
 
   const hostCardsHtml = hosts
     .map((h) => {
-      const pinned = !isAuto && pinnedHost === h.id;
+      const pinned = isSingleHost || (!isAuto && pinnedHost === h.id);
+      const roleSuffix = isSingleHost ? ' · 专属当班' : pinned ? ' · 已固定当班' : '';
       return `
-      <div class="persona-card ${pinned ? 'selected' : ''}" role="button" tabindex="0" data-host-pick="${escapeHtml(h.id)}">
+      <div class="persona-card ${isSingleHost ? 'full-span ' : ''}${pinned ? 'selected' : ''}" role="button" tabindex="0" data-host-pick="${escapeHtml(h.id)}">
         <div class="persona-card-head">
           <div class="persona-card-title">${escapeHtml(h.label || h.name)}</div>
           <button type="button" class="voice-preview-btn" data-preview-pid="${escapeHtml(h.id)}" title="试听 ${escapeHtml(h.name)}">▶ 试听</button>
         </div>
-        <div class="persona-card-sub">${escapeHtml(h.desc || '')}${pinned ? ' · 已固定当班' : ''}</div>
+        <div class="persona-card-sub">${escapeHtml(h.desc || '')}${roleSuffix}</div>
       </div>`;
     })
     .join('');
@@ -7229,6 +7229,10 @@ function renderHostRosterGrid(container, { language, pinnedHost, onSelectPinned 
 
   container.querySelectorAll('[data-host-pick]').forEach((card) => {
     const handlePick = () => {
+      if (isSingleHost) {
+        onSelectPinned(hosts[0].id);
+        return;
+      }
       const picked = card.dataset.hostPick || '';
       const nextPinned = picked && picked === pinnedHost ? '' : picked;
       onSelectPinned(nextPinned);
@@ -8208,7 +8212,7 @@ $('saveSettingsBtn')?.addEventListener('click', async () => {
   if (pinnedHost) {
     settingsPayload.persona = pinnedHost;
   } else if (djLanguage !== prevLang) {
-    settingsPayload.persona = getHostsByLanguage(djLanguage)[0]?.id || appState.settings.persona || 'luyunzhou';
+    settingsPayload.persona = getHostsByLanguage(djLanguage)[0]?.id || appState.settings.persona || 'hean';
   }
 
   const tasks = [
@@ -8329,10 +8333,14 @@ function renderOnboardingSummary() {
   const weatherTxt = appState.onboarding.weather
     ? `${appState.onboarding.weather.skyconLabel || ''} ${Math.round(Number(appState.onboarding.weather.temperature))}°C`
     : '待获取实况';
-  const langTxt = appState.onboarding.djLanguage === 'en' ? '欧美双语电台 (Tim / Stokie / Dacey)' : '中文电台 (5 位主播)';
-  const hostTxt = appState.onboarding.pinnedHost
-    ? `固定主播：${resolveHostById(appState.onboarding.pinnedHost)?.name || appState.onboarding.pinnedHost}`
-    : '轮班模式：自动随机轮班';
+  const langHosts = getHostsByLanguage(appState.onboarding.djLanguage);
+  const langTxt = appState.onboarding.djLanguage === 'en' ? '欧美双语电台 (Tim / Stokie / Dacey)' : '中文电台 (何安)';
+  const hostTxt =
+    langHosts.length === 1
+      ? `专属主播：${langHosts[0].name}`
+      : appState.onboarding.pinnedHost
+        ? `固定主播：${resolveHostById(appState.onboarding.pinnedHost)?.name || appState.onboarding.pinnedHost}`
+        : '轮班模式：自动随机轮班';
 
   box.innerHTML = `
     <div>称呼：${escapeHtml(callName)}</div>

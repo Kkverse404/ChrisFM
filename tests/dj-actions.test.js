@@ -647,7 +647,7 @@ async function run() {
 
       // Context injected into brain includes explicit prohibition sentence
       const suppressedCtx = brain.buildSharedContext({
-        host: 'linwan',
+        host: 'hean',
         weather: rainWeather,
         settings: { talkFrequency: 'normal' },
         shortTermContext: radioEngine.getShortTermContext(rainWeather, { talkFrequency: 'normal' }, t0 + 20 * 60 * 1000),
@@ -703,7 +703,7 @@ async function run() {
       let stingerPromptCalls = 0;
       const modularBridges = await radioEngine.generateBridgeBatch({
         pairs: batchPairs,
-        settings: { djLanguage: 'zh', pinnedHost: 'linwan', ttsEnabled: false, talkFrequency: 'normal' },
+        settings: { djLanguage: 'zh', pinnedHost: 'hean', ttsEnabled: false, talkFrequency: 'normal' },
         weather: rainWeather,
         initialPacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
         callModel: async (prompt) => {
@@ -844,7 +844,7 @@ async function run() {
       const br = await brain.generateBridge({
         prevTrack: { id: 1, name: 'A', artist: 'X' },
         nextTrack: { id: 2, name: 'B', artist: 'Y' },
-        host: 'linwan',
+        host: 'hean',
         settings: { talkFrequency: 'silent' },
         pacing: { consecutiveSilentTracks: 2, forceSpeak: true },
         callModel: async () => {
@@ -860,7 +860,7 @@ async function run() {
       const trNoRefill = await brain.generateTransition({
         prevTrack: { id: 1, name: 'A', artist: 'X' },
         nextTrack: { id: 2, name: 'B', artist: 'Y' },
-        host: 'linwan',
+        host: 'hean',
         settings: { talkFrequency: 'silent' },
         pacing: { consecutiveSilentTracks: 3, forceSpeak: true },
         needMoreTracks: false,
@@ -875,7 +875,7 @@ async function run() {
       const trRefill = await brain.generateTransition({
         prevTrack: { id: 1, name: 'A', artist: 'X' },
         nextTrack: null,
-        host: 'linwan',
+        host: 'hean',
         settings: { talkFrequency: 'silent' },
         pacing: { consecutiveSilentTracks: 3, forceSpeak: true },
         needMoreTracks: true,

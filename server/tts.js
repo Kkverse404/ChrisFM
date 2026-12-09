@@ -48,7 +48,7 @@ const CALLER_VOICES = {
 const inFlight = new Map();
 const envFileKeyCache = new Map();
 
-function getPreset(personaId = 'luyunzhou') {
+function getPreset(personaId = 'hean') {
   return hosts.getHost(personaId);
 }
 
@@ -658,7 +658,7 @@ async function synthesizeCore({
   }
 }
 
-async function synthesize(text, personaId = 'luyunzhou', options = {}) {
+async function synthesize(text, personaId = 'hean', options = {}) {
   const cleanText = String(text || '').trim();
   if (!cleanText) return null;
 
@@ -693,7 +693,7 @@ async function synthesize(text, personaId = 'luyunzhou', options = {}) {
   });
 }
 
-async function synthesizeParts(partsOrText, hostId = 'luyunzhou', opts = {}) {
+async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
   const host = getPreset(hostId);
   let partTexts = [];
   if (Array.isArray(partsOrText)) {

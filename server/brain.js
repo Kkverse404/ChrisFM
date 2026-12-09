@@ -41,7 +41,7 @@ let cachedPersonaDoc = null;
 let cachedPersonaMtimeMs = 0;
 
 function resolvePersonaId(personaId) {
-  return hosts.mapLegacyPersona(personaId) || 'luyunzhou';
+  return hosts.mapLegacyPersona(personaId) || 'hean';
 }
 
 function isEnglishPersona(personaId) {

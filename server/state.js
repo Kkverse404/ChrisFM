@@ -81,7 +81,7 @@ const DEFAULT_SETTINGS = {
   radioName: 'ChrisFM',
   djLanguage: 'zh',
   pinnedHost: '',
-  persona: 'luyunzhou',
+  persona: 'hean',
   city: '',
   lat: null,
   lon: null,
