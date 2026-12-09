@@ -476,6 +476,14 @@ async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, addi
   return Buffer.concat(chunks);
 }
 
+function sanitizeFileNamePrefix(prefix) {
+  return String(prefix || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 120);
+}
+
 async function synthesizeCore({
   cachePrefix,
   cleanText,
@@ -487,6 +495,10 @@ async function synthesizeCore({
   personaId,
   resourceId,
   timeoutMs = DEFAULT_SINGLE_TIMEOUT_MS,
+  targetDir,
+  urlPrefix,
+  fileNamePrefix,
+  skipDefaultCleanup,
 }) {
   if (!cleanText) return null;
 
@@ -498,8 +510,20 @@ async function synthesizeCore({
     )
     .digest('hex')
     .slice(0, 16);
-  const fileName = `${hash}.mp3`;
-  const filePath = path.join(TTS_DIR, fileName);
+
+  const defaultDir = path.resolve(TTS_DIR);
+  const effectiveDir = targetDir ? path.resolve(targetDir) : defaultDir;
+  const isDefaultDir = effectiveDir === defaultDir;
+  const effectiveUrlPrefix =
+    String(urlPrefix || '/api/tts')
+      .trim()
+      .replace(/\/+$/, '') || '/api/tts';
+  const safePrefix = sanitizeFileNamePrefix(fileNamePrefix);
+  const fileName = safePrefix ? `${safePrefix}_${hash.slice(0, 8)}.mp3` : `${hash}.mp3`;
+  const filePath = path.join(effectiveDir, fileName);
+  const inFlightKey = `${effectiveDir}::${fileName}`;
+  const shouldSkipCleanup =
+    skipDefaultCleanup !== undefined ? Boolean(skipDefaultCleanup) : !isDefaultDir;
 
   if (fs.existsSync(filePath)) {
     try {
@@ -512,7 +536,9 @@ async function synthesizeCore({
           // ignore mtime touch errors
         }
         return {
-          url: `/api/tts/${fileName}`,
+          url: `${effectiveUrlPrefix}/${fileName}`,
+          file: fileName,
+          bytes: stat.size,
           voice: voiceLabel,
           persona: personaId,
           speaker,
@@ -527,8 +553,8 @@ async function synthesizeCore({
   const apiKey = getDoubaoApiKey();
   if (!apiKey) return null;
 
-  if (inFlight.has(hash)) {
-    return inFlight.get(hash);
+  if (inFlight.has(inFlightKey)) {
+    return inFlight.get(inFlightKey);
   }
 
   const effectiveTimeoutMs = Math.max(3000, Math.min(30000, Number(timeoutMs) || DEFAULT_SINGLE_TIMEOUT_MS));
@@ -570,11 +596,25 @@ async function synthesizeCore({
       throw new Error(`豆包语音返回音频过小 (${audioBuffer?.length || 0} bytes)`);
     }
 
-    fs.mkdirSync(TTS_DIR, { recursive: true });
+    fs.mkdirSync(effectiveDir, { recursive: true });
     const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     try {
       fs.writeFileSync(tmpPath, audioBuffer);
-      fs.renameSync(tmpPath, filePath);
+      let lastErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          fs.renameSync(tmpPath, filePath);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (err && (err.code === 'EPERM' || err.code === 'EACCES') && attempt < 2) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (lastErr) throw lastErr;
     } catch (writeErr) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -584,14 +624,25 @@ async function synthesizeCore({
       throw writeErr;
     }
 
+    let writtenBytes = audioBuffer.length;
     try {
-      cleanupTtsCache({ protectedPath: filePath });
+      writtenBytes = fs.statSync(filePath).size;
     } catch {
-      // non-fatal cache cleanup error
+      // fallback to buffer length
+    }
+
+    if (!shouldSkipCleanup) {
+      try {
+        cleanupTtsCache({ protectedPath: filePath });
+      } catch {
+        // non-fatal cache cleanup error
+      }
     }
 
     return {
-      url: `/api/tts/${fileName}`,
+      url: `${effectiveUrlPrefix}/${fileName}`,
+      file: fileName,
+      bytes: writtenBytes,
       voice: voiceLabel,
       persona: personaId,
       speaker,
@@ -599,11 +650,11 @@ async function synthesizeCore({
     };
   })();
 
-  inFlight.set(hash, work);
+  inFlight.set(inFlightKey, work);
   try {
     return await work;
   } finally {
-    inFlight.delete(hash);
+    inFlight.delete(inFlightKey);
   }
 }
 
@@ -635,6 +686,10 @@ async function synthesize(text, personaId = 'luyunzhou', options = {}) {
     personaId: preset.id,
     resourceId: options.resourceId,
     timeoutMs: options.timeoutMs,
+    targetDir: options.targetDir,
+    urlPrefix: options.urlPrefix,
+    fileNamePrefix: options.fileNamePrefix,
+    skipDefaultCleanup: options.skipDefaultCleanup,
   });
 }
 
@@ -653,11 +708,14 @@ async function synthesizeParts(partsOrText, hostId = 'luyunzhou', opts = {}) {
   const ttsEnabled = opts.ttsEnabled !== false;
   const customSpeaker = typeof opts.customSpeaker === 'string' ? opts.customSpeaker.trim() : '';
   const defaultVoiceLabel = customSpeaker ? `${host.shortLabel} · 自定义音色` : host.label;
+  const safeBasePrefix = sanitizeFileNamePrefix(opts.fileNamePrefix);
 
   if (!ttsEnabled || !getDoubaoApiKey()) {
     return partTexts.map((text) => ({
       text,
       ttsUrl: '',
+      file: '',
+      bytes: 0,
       voice: defaultVoiceLabel,
       hostId: host.id,
       hostName: host.name,
@@ -679,6 +737,7 @@ async function synthesizeParts(partsOrText, hostId = 'luyunzhou', opts = {}) {
     while (cursor < partTexts.length) {
       const idx = cursor++;
       const text = partTexts[idx];
+      const partPrefix = safeBasePrefix ? `${safeBasePrefix}_p${idx}` : '';
       let synth = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         const remaining = deadline - Date.now();
@@ -689,6 +748,7 @@ async function synthesizeParts(partsOrText, hostId = 'luyunzhou', opts = {}) {
         try {
           synth = await synthesize(text, host.id, {
             ...opts,
+            fileNamePrefix: partPrefix,
             timeoutMs: Math.min(perPartTimeoutMs, remaining),
           });
           break;
@@ -706,6 +766,8 @@ async function synthesizeParts(partsOrText, hostId = 'luyunzhou', opts = {}) {
       results[idx] = {
         text,
         ttsUrl: synth?.url || '',
+        file: synth?.file || '',
+        bytes: Number(synth?.bytes) || 0,
         voice: synth?.voice || defaultVoiceLabel,
         hostId: host.id,
         hostName: host.name,
@@ -764,6 +826,7 @@ module.exports = {
   buildDoubaoAdditions,
   cleanupTtsCache,
   extractJsonObjects,
+  sanitizeFileNamePrefix,
   splitSpeechParts,
   synthesize,
   synthesizeParts,

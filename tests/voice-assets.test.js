@@ -1,0 +1,997 @@
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const ROOT = path.join(__dirname, '..');
+
+function writeMp3(dir, fileName, sizeBytes = 1200, fill = 0x41) {
+  fs.mkdirSync(dir, { recursive: true });
+  const abs = path.join(dir, fileName);
+  fs.writeFileSync(abs, Buffer.alloc(sizeBytes, fill));
+  return abs;
+}
+
+async function runTests() {
+  let passed = 0;
+  const test = async (name, fn) => {
+    await fn();
+    passed += 1;
+    console.log(`  [PASS] ${name}`);
+  };
+
+  console.log('Running Slice 1 voice-assets & multi-dir TTS offline test suite (VA-01..04, VA-08)...');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-voice-assets-'));
+  const prevDataDir = process.env.CHRISFM_DATA_DIR;
+  const prevDoubaoKey = process.env.DOUBAO_API_KEY;
+  const prevMaxMb = process.env.CHRISFM_VOICE_ASSETS_MAX_MB;
+
+  const modsToReset = [
+    'server/state.js',
+    'server/hosts.js',
+    'server/memory.js',
+    'server/tts.js',
+    'server/voice-assets.js',
+  ].map((rel) => require.resolve(path.join(ROOT, rel)));
+
+  try {
+    process.env.CHRISFM_DATA_DIR = tmpDir;
+    delete process.env.CHRISFM_VOICE_ASSETS_MAX_MB;
+    for (const id of modsToReset) delete require.cache[id];
+
+    const state = require('../server/state');
+    const hosts = require('../server/hosts');
+    const tts = require('../server/tts');
+    const voiceAssets = require('../server/voice-assets');
+
+    await test('Syntax check & P10 zero hardcoded personal artist names guard', () => {
+      const owned = [
+        'server/state.js',
+        'server/tts.js',
+        'server/voice-assets.js',
+        'tests/voice-assets.test.js',
+      ];
+      for (const rel of owned) {
+        execFileSync(process.execPath, ['--check', path.join(ROOT, rel)], { stdio: 'pipe' });
+      }
+      const forbidden = [
+        '\u843d\u65e5\u98de\u8f66',
+        ['deca', 'joins'].join(' '),
+        ['Drewkey', '5000'].join(''),
+        '\u8349\u4e1c',
+        ['Ruben', 'Wan'].join(' '),
+      ];
+      for (const rel of ['server/voice-assets.js', 'tests/voice-assets.test.js']) {
+        const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+        for (const term of forbidden) {
+          assert.strictEqual(src.includes(term), false, `${rel} must not contain hardcoded personal artist name`);
+        }
+      }
+    });
+
+    await test('VA-01: physical isolation, index outside static root, content-hashed multi-dir TTS & cross-dir inFlight safety', async () => {
+      // 1. Index file strictly in DATA_DIR root, outside VOICE_ASSETS_DIR
+      const assetsDir = path.resolve(state.VOICE_ASSETS_DIR);
+      const indexFile = path.resolve(state.VOICE_ASSETS_INDEX_FILE);
+      assert.strictEqual(path.dirname(indexFile), path.resolve(state.DATA_DIR));
+      assert.strictEqual(
+        indexFile.startsWith(assetsDir + path.sep),
+        false,
+        'VOICE_ASSETS_INDEX_FILE must live outside VOICE_ASSETS_DIR'
+      );
+      assert.strictEqual(fs.existsSync(assetsDir), true, 'VOICE_ASSETS_DIR must be created');
+
+      // Lazy bucket directory creation
+      for (const bucket of ['tracks', 'features', 'stingers']) {
+        const dir = state.ensureVoiceAssetDir(bucket);
+        assert.strictEqual(fs.existsSync(dir), true, `${bucket} subdir must exist after lazy creation`);
+      }
+      assert.throws(() => state.ensureVoiceAssetDir('../evil'), /Invalid voice asset bucket/);
+
+      // Path normalization strictly blocks traversal, index.json, .tmp and non-.mp3
+      assert.strictEqual(voiceAssets.normalizeRelAssetFile('/api/tts/assets/index.json'), '');
+      assert.strictEqual(voiceAssets.normalizeRelAssetFile('/api/tts/assets/tracks/foo.mp3.tmp'), '');
+      assert.strictEqual(voiceAssets.normalizeRelAssetFile('../voice-assets-index.json'), '');
+      assert.strictEqual(voiceAssets.normalizeRelAssetFile('tracks/../stingers/a.mp3'), '');
+      assert.strictEqual(voiceAssets.normalizeRelAssetFile('/api/tts/assets/tracks/ok_1_p0_abcd1234.mp3'), 'tracks/ok_1_p0_abcd1234.mp3');
+
+      // 2. Multi-dir TTS content-addressed naming & cross-dir inFlight isolation
+      process.env.DOUBAO_API_KEY = 'offline-test-key';
+      tts.clearEnvCache();
+      const origFetch = global.fetch;
+      let fetchCalls = 0;
+      const fakeAudioB64 = Buffer.alloc(1400, 0x55).toString('base64');
+
+      global.fetch = async () => {
+        fetchCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ code: 0, data: fakeAudioB64 }),
+        };
+      };
+
+      try {
+        // Default TTS synthesis -> writes to TTS_DIR, returns /api/tts/<16hex>.mp3 + file + bytes
+        const defRes = await tts.synthesize('这是一段默认目录合成测试。', 'linwan');
+        assert.ok(defRes && /^\/api\/tts\/[a-f0-9]{16}\.mp3$/.test(defRes.url), `unexpected default url: ${defRes?.url}`);
+        assert.strictEqual(defRes.file, path.basename(defRes.url));
+        assert.strictEqual(defRes.bytes, 1400);
+        assert.strictEqual(fs.existsSync(path.join(state.TTS_DIR, defRes.file)), true);
+
+        // Permanent track parts synthesis -> content-addressed ${prefix}_p${idx}_${hash8}.mp3
+        const tracksDir = voiceAssets.getBucketDir('tracks');
+        const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {});
+        const prefix = voiceAssets.buildTrackFilePrefix(sig, '1001', 'arrangement');
+        const partsA = await tts.synthesizeParts(
+          ['木吉他扫弦很干净，鼓组收得很克制。', '人声贴近麦克风，尾音留足呼吸感。'],
+          'linwan',
+          {
+            targetDir: tracksDir,
+            urlPrefix: '/api/tts/assets/tracks',
+            fileNamePrefix: prefix,
+            skipDefaultCleanup: true,
+          }
+        );
+        assert.strictEqual(partsA.length, 2);
+        assert.ok(
+          new RegExp(`^/api/tts/assets/tracks/${prefix}_p0_[a-f0-9]{8}\\.mp3$`).test(partsA[0].ttsUrl),
+          `unexpected part 0 url: ${partsA[0].ttsUrl}`
+        );
+        assert.ok(
+          new RegExp(`^/api/tts/assets/tracks/${prefix}_p1_[a-f0-9]{8}\\.mp3$`).test(partsA[1].ttsUrl),
+          `unexpected part 1 url: ${partsA[1].ttsUrl}`
+        );
+        assert.strictEqual(partsA[0].bytes, 1400);
+        assert.strictEqual(partsA[0].file, path.basename(partsA[0].ttsUrl));
+
+        // Changing text yields a different 8-char content hash (immutable 30d safe!)
+        const partsB = await tts.synthesizeParts(
+          ['电钢琴和贝斯线交错推进，层次清晰。'],
+          'linwan',
+          {
+            targetDir: tracksDir,
+            urlPrefix: '/api/tts/assets/tracks',
+            fileNamePrefix: prefix,
+            skipDefaultCleanup: true,
+          }
+        );
+        assert.notStrictEqual(partsB[0].file, partsA[0].file, 'different text must produce a different content hash');
+
+        // Cross-directory inFlight isolation: same text concurrently into TTS_DIR and voice_assets/stingers
+        fetchCalls = 0;
+        const stingersDir = voiceAssets.getBucketDir('stingers');
+        const sharedText = '并发跨目录去重键隔离测试语句。';
+        const [rDefault, rStinger, rStingerDup] = await Promise.all([
+          tts.synthesize(sharedText, 'hean'),
+          tts.synthesize(sharedText, 'hean', {
+            targetDir: stingersDir,
+            urlPrefix: '/api/tts/assets/stingers',
+            fileNamePrefix: 'iso_v0',
+            skipDefaultCleanup: true,
+          }),
+          tts.synthesize(sharedText, 'hean', {
+            targetDir: stingersDir,
+            urlPrefix: '/api/tts/assets/stingers',
+            fileNamePrefix: 'iso_v0',
+            skipDefaultCleanup: true,
+          }),
+        ]);
+        assert.strictEqual(fetchCalls, 2, 'cross-dir calls must not collide while same-dir+file calls must coalesce');
+        assert.ok(rDefault.url.startsWith('/api/tts/') && !rDefault.url.includes('/assets/'));
+        assert.ok(rStinger.url.startsWith('/api/tts/assets/stingers/iso_v0_'));
+        assert.strictEqual(rStinger.url, rStingerDup.url);
+        assert.strictEqual(fs.existsSync(path.join(state.TTS_DIR, rDefault.file)), true);
+        assert.strictEqual(fs.existsSync(path.join(stingersDir, rStinger.file)), true);
+
+        // cleanupTtsCache() wipes TTS_DIR without touching voice_assets/
+        tts.cleanupTtsCache({
+          dir: state.TTS_DIR,
+          now: Date.now() + 10 * 24 * 60 * 60 * 1000,
+          maxFiles: 0,
+          maxBytes: 0,
+          ttlMs: 1,
+        });
+        assert.strictEqual(fs.existsSync(path.join(state.TTS_DIR, rDefault.file)), false);
+        assert.strictEqual(fs.existsSync(path.join(tracksDir, partsA[0].file)), true, 'cleanupTtsCache must never touch voice_assets');
+        assert.strictEqual(fs.existsSync(path.join(stingersDir, rStinger.file)), true, 'cleanupTtsCache must never touch stingers');
+      } finally {
+        global.fetch = origFetch;
+        tts.clearEnvCache();
+      }
+    });
+
+    await test('VA-02: validateEvergreenText catches live time/weather/prev-track with zero false positives', () => {
+      // Zero false positives on safe music commentary & masked titles/artists
+      const safeCases = [
+        { text: '这首歌有一点温柔，木吉他和人声贴得很近。', opts: {} },
+        { text: '从两点细节能听出编曲的克制与空间感。', opts: {} },
+        { text: '整首歌带着深夜爵士质感，低音提琴松弛沉稳。', opts: {} },
+        { text: '午后木吉他的扫弦像胶片颗粒一样温润。', opts: {} },
+        { text: '前奏雨声采样慢慢铺开，紧接着切入电钢琴。', opts: {} },
+        { text: '这是一首湿冷后朋克风格的作品，贝斯线条很有张力。', opts: {} },
+        { text: '《晴天》的木吉他扫弦一出来就很有画面感。', opts: { maskedTerms: ['晴天'] } },
+        { text: '《晚安》里只保留了钢琴与轻声和声。', opts: { maskedTerms: ['晚安'] } },
+        { text: '来自 Sunday 的这首作品把合成器层叠得很通透。', opts: { maskedTerms: ['Sunday'] } },
+        {
+          text: 'Nebula Quartet 和 Sunday 合作的《晴天》出自专辑《Midnight》，吉他音色非常干净。',
+          opts: {
+            track: {
+              name: '晴天 (Live)',
+              artist: 'Nebula Quartet / Sunday',
+              album: 'Midnight',
+            },
+          },
+        },
+        {
+          text: '上一首刚听完，这一章继续展开乐队早期的录音室实验。',
+          opts: { forbidPrevTrack: false },
+        },
+      ];
+      for (const c of safeCases) {
+        const res = voiceAssets.validateEvergreenText(c.text, c.opts);
+        assert.strictEqual(
+          res.ok,
+          true,
+          `Expected safe evergreen text to pass: "${c.text}", got violations: ${JSON.stringify(res.violations)}`
+        );
+      }
+
+      // Real violations MUST be caught
+      const rejectCases = [
+        { text: '现在三点半，来听这首安静的曲子。', expectedType: 'time' },
+        { text: '晚上9点，适合放一首慢歌。', expectedType: 'time' },
+        { text: '14:30 的房间里适合听这张黑胶。', expectedType: 'time' },
+        { text: '今晚这首歌很适合慢慢听。', expectedType: 'time' },
+        { text: '周末来听一首老唱片。', expectedType: 'time' },
+        { text: '窗外还在下雨，放一首温和的吉他小品。', expectedType: 'weather' },
+        { text: '此刻湿冷，外面刮风降温了。', expectedType: 'weather' },
+        { text: 'Good evening, right now it is raining outside.', expectedType: 'time' },
+        { text: 'Good evening, right now it is raining outside.', expectedType: 'weather' },
+        { text: '上一首刚听完，接着切到这首。', expectedType: 'prev_track' },
+        { text: 'Coming off that last track, here is a warm groove.', expectedType: 'prev_track' },
+      ];
+      for (const c of rejectCases) {
+        const res = voiceAssets.validateEvergreenText(c.text, { forbidPrevTrack: true });
+        assert.strictEqual(res.ok, false, `Expected violation for "${c.text}"`);
+        assert.ok(
+          res.violations.some((v) => v.type === c.expectedType),
+          `Expected violation type "${c.expectedType}" for "${c.text}", got ${JSON.stringify(res.violations)}`
+        );
+      }
+    });
+
+    await test('buildVoiceSig, buildWeatherBucket (null & all 9 fxKinds incl. sleet) & buildStingerBucketKey', () => {
+      // buildVoiceSig strictly uses host.speechRate, never settings.speechRate
+      const sig1 = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {});
+      const sig2 = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, { speechRate: 99 });
+      assert.strictEqual(sig1.hash, sig2.hash, 'settings.speechRate must be ignored');
+      assert.strictEqual(sig1.rate, hosts.HOSTS.linwan.speechRate);
+
+      const sigPublic = voiceAssets.buildVoiceSig(hosts.toPublicHost(hosts.HOSTS.linwan), {});
+      assert.strictEqual(sigPublic.hash, sig1.hash, 'toPublicHost must produce identical voiceSig hash');
+
+      const sigCustom = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, { customSpeaker: 'S_custom_voice_01' });
+      assert.notStrictEqual(sigCustom.hash, sig1.hash, 'customSpeaker must change voiceSig hash');
+
+      // buildWeatherBucket: null -> none, all 9 fxKinds + unknown, tempBands, rainFlag, no sunset_soon
+      assert.strictEqual(voiceAssets.buildWeatherBucket(null), 'none');
+      assert.strictEqual(voiceAssets.buildWeatherBucket(undefined), 'none');
+      for (const fx of ['clear_day', 'clear_night', 'cloudy', 'rain', 'storm', 'snow', 'sleet', 'fog', 'wind']) {
+        const b = voiceAssets.buildWeatherBucket({ fxKind: fx, temperature: 20, sunset: '17:30' });
+        assert.strictEqual(b, `${fx}_mild_none`);
+        assert.strictEqual(b.includes('sunset_soon'), false, 'must not contain redundant sunset_soon');
+      }
+      assert.strictEqual(voiceAssets.buildWeatherBucket({ fxKind: 'alien_fx', temperature: 5 }), 'unknown_cold_none');
+      assert.strictEqual(voiceAssets.buildWeatherBucket({ fxKind: 'rain', temperature: 14, hourlyRainHint: '预计约 2 小时后（16:00 前后）雨停' }), 'rain_cool_rain_stopping');
+      assert.strictEqual(voiceAssets.buildWeatherBucket({ fxKind: 'cloudy', temperature: 28, rainHint: '预计约 3 小时后转中雨' }), 'cloudy_warm_rain_starting');
+      assert.strictEqual(voiceAssets.buildWeatherBucket({ fxKind: 'cloudy', temperature: null, hourlyRainHint: '未来两小时不会下雨，放心出门吧' }), 'cloudy_mild_none');
+
+      // buildStingerBucketKey: cityHash6, radioHash4, hourly-only _h<HH>
+      const kTransSh = voiceAssets.buildStingerBucketKey({
+        voiceSig: sig1,
+        contextKind: 'transition',
+        slotId: 'night',
+        hour: 22,
+        city: '上海',
+        radioName: 'ChrisFM',
+        weatherBucket: 'rain_cool_none',
+      });
+      const kTransBj = voiceAssets.buildStingerBucketKey({
+        voiceSig: sig1,
+        contextKind: 'transition',
+        slotId: 'night',
+        hour: 22,
+        city: '北京',
+        radioName: 'ChrisFM',
+        weatherBucket: 'rain_cool_none',
+      });
+      const kTransRename = voiceAssets.buildStingerBucketKey({
+        voiceSig: sig1,
+        contextKind: 'transition',
+        slotId: 'night',
+        hour: 22,
+        city: '上海',
+        radioName: 'MidnightFM',
+        weatherBucket: 'rain_cool_none',
+      });
+      const kHourly22 = voiceAssets.buildStingerBucketKey({
+        voiceSig: sig1,
+        contextKind: 'hourly',
+        slotId: 'night',
+        hour: 22,
+        city: '上海',
+        radioName: 'ChrisFM',
+        weatherBucket: 'rain_cool_none',
+      });
+      const kHourly23 = voiceAssets.buildStingerBucketKey({
+        voiceSig: sig1,
+        contextKind: 'hourly',
+        slotId: 'night',
+        hour: 23,
+        city: '上海',
+        radioName: 'ChrisFM',
+        weatherBucket: 'rain_cool_none',
+      });
+      assert.strictEqual(kTransSh.includes('_h22'), false, 'non-hourly bucket must not append _h<HH>');
+      assert.ok(kHourly22.includes(':night_h22:'), `hourly bucket must append _h22, got ${kHourly22}`);
+      assert.notStrictEqual(kHourly22, kHourly23);
+      assert.notStrictEqual(kTransSh, kTransBj, 'city change must isolate stinger bucket');
+      assert.notStrictEqual(kTransSh, kTransRename, 'radioName change must isolate stinger bucket');
+
+      // Stinger pool lifecycle: requireAudio:false skips disk, cap 2, playCount>=2 unlocks 2nd, single broken variant self-heals
+      voiceAssets.clearAssets('stingers');
+      const stingersDir = voiceAssets.getBucketDir('stingers');
+      const skipRes = voiceAssets.saveStinger({
+        bucketKey: kTransSh,
+        contextKind: 'transition',
+        slotId: 'night',
+        weatherBucket: 'rain_cool_none',
+        text: '纯文本不落盘。',
+        requireAudio: false,
+      });
+      assert.strictEqual(skipRes.saved, false);
+      assert.strictEqual(skipRes.reason, 'tts_disabled');
+
+      assert.strictEqual(voiceAssets.shouldGenerateNextStinger(kTransSh, 5000), true);
+      const stV0 = 'stinger_life_v0_11111111.mp3';
+      const stV1 = 'stinger_life_v1_22222222.mp3';
+      writeMp3(stingersDir, stV0, 1200);
+      writeMp3(stingersDir, stV1, 1200);
+      assert.strictEqual(
+        voiceAssets.saveStinger({
+          bucketKey: kTransSh,
+          contextKind: 'transition',
+          slotId: 'night',
+          weatherBucket: 'rain_cool_none',
+          text: '夜色刚好，听下一首。',
+          file: stV0,
+          ttsUrl: `/api/tts/assets/stingers/${stV0}`,
+          now: 5000,
+        }).saved,
+        true
+      );
+      assert.strictEqual(voiceAssets.shouldGenerateNextStinger(kTransSh, 5100), false, 'playCount=0 must reuse 1st stinger');
+      voiceAssets.markStingerPlayed(kTransSh, stV0, 5200);
+      assert.strictEqual(voiceAssets.shouldGenerateNextStinger(kTransSh, 5300), false, 'playCount=1 must reuse 1st stinger');
+      voiceAssets.markStingerPlayed(kTransSh, stV0, 5400);
+      assert.strictEqual(voiceAssets.shouldGenerateNextStinger(kTransSh, 5500), true, 'playCount>=2 unlocks 2nd stinger');
+      assert.strictEqual(
+        voiceAssets.saveStinger({
+          bucketKey: kTransSh,
+          contextKind: 'transition',
+          slotId: 'night',
+          weatherBucket: 'rain_cool_none',
+          text: '细雨微凉，继续听歌。',
+          file: stV1,
+          ttsUrl: `/api/tts/assets/stingers/${stV1}`,
+          now: 5600,
+        }).saved,
+        true
+      );
+      assert.strictEqual(voiceAssets.shouldGenerateNextStinger(kTransSh, 5700), false, 'bucket capped at 2 stingers');
+      // Delete stV0 from disk -> single broken variant self-heals while keeping stV1
+      fs.unlinkSync(path.join(stingersDir, stV0));
+      const healedStinger = voiceAssets.getStinger(kTransSh, { now: 5800, requireAudio: true });
+      assert.ok(healedStinger && healedStinger.file === `stingers/${stV1}` && healedStinger.variantsCount === 1);
+    });
+
+    await test('VA-03: 3-version progressive accumulation, text-only audio hydration & partial TTS failure cleanup gate', () => {
+      voiceAssets.clearAssets('all');
+      const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {});
+      const track = { id: 2001, name: 'Harbor Mist', artist: 'Nebula Quartet', album: 'Dockside' };
+      const tracksDir = voiceAssets.getBucketDir('tracks');
+
+      // 1. Progressive 3-version accumulation: arrangement -> lore -> quick_touch
+      assert.strictEqual(voiceAssets.shouldGenerateNextTrackAngle(null, { isDiscovery: false }), true);
+      assert.strictEqual(voiceAssets.pickNextTrackAngle(null), 'arrangement');
+
+      const fArr = 'va03_arr_p0_11111111.mp3';
+      writeMp3(tracksDir, fArr, 2000);
+      const saved1 = voiceAssets.saveTrackLiner({
+        track,
+        angle: 'arrangement',
+        voiceSig: sig,
+        segmentType: 'track_story',
+        segmentTitle: '编曲质感',
+        say: '木吉他与低音提琴贴得很近。',
+        parts: [{ text: '木吉他与低音提琴贴得很近。', file: fArr, ttsUrl: `/api/tts/assets/tracks/${fArr}` }],
+        now: 1000,
+      });
+      assert.strictEqual(saved1.saved, true);
+
+      let entry = voiceAssets.getTrackEntry(track.id, sig);
+      assert.strictEqual(voiceAssets.shouldGenerateNextTrackAngle(entry), false, 'playCount=0 must not generate 2nd angle');
+      voiceAssets.markTrackVersionPlayed(saved1.key, 'arrangement', 1100);
+      entry = voiceAssets.getTrackEntry(track.id, sig);
+      assert.strictEqual(voiceAssets.shouldGenerateNextTrackAngle(entry), false, 'playCount=1 must not generate 2nd angle');
+      voiceAssets.markTrackVersionPlayed(saved1.key, 'arrangement', 1200);
+      entry = voiceAssets.getTrackEntry(track.id, sig);
+      assert.strictEqual(voiceAssets.shouldGenerateNextTrackAngle(entry), true, 'playCount>=2 must unlock 2nd angle');
+      assert.strictEqual(voiceAssets.pickNextTrackAngle(entry), 'lore');
+
+      const fLore = 'va03_lore_p0_22222222.mp3';
+      writeMp3(tracksDir, fLore, 2200);
+      voiceAssets.saveTrackLiner({
+        track,
+        angle: 'lore',
+        voiceSig: sig,
+        say: '这是乐队在海港录音室一次录完的版本。',
+        parts: [{ text: '这是乐队在海港录音室一次录完的版本。', file: fLore, ttsUrl: `/api/tts/assets/tracks/${fLore}` }],
+        now: 1300,
+      });
+
+      // getTrackLiner picks lowest playCount (lore=0 < arrangement=2)
+      const hitLowest = voiceAssets.getTrackLiner(track.id, sig);
+      assert.strictEqual(hitLowest.angle, 'lore');
+      assert.strictEqual(voiceAssets.shouldGenerateNextTrackAngle(hitLowest.entry), false, 'lore playCount=0 blocks 3rd angle');
+
+      voiceAssets.markTrackVersionPlayed(saved1.key, 'lore', 1400);
+      voiceAssets.markTrackVersionPlayed(saved1.key, 'lore', 1500);
+      entry = voiceAssets.getTrackEntry(track.id, sig);
+      assert.strictEqual(voiceAssets.shouldGenerateNextTrackAngle(entry), true);
+      assert.strictEqual(voiceAssets.pickNextTrackAngle(entry), 'quick_touch');
+
+      const fQuick = 'va03_quick_p0_33333333.mp3';
+      writeMp3(tracksDir, fQuick, 1600);
+      voiceAssets.saveTrackLiner({
+        track,
+        angle: 'quick_touch',
+        voiceSig: sig,
+        say: '轻缓推进的一段弦乐小品。',
+        parts: [{ text: '轻缓推进的一段弦乐小品。', file: fQuick, ttsUrl: `/api/tts/assets/tracks/${fQuick}` }],
+        now: 1600,
+      });
+
+      voiceAssets.markTrackVersionPlayed(saved1.key, 'quick_touch', 1700);
+      voiceAssets.markTrackVersionPlayed(saved1.key, 'quick_touch', 1800);
+      entry = voiceAssets.getTrackEntry(track.id, sig);
+      assert.strictEqual(entry.versions.length, 3);
+      assert.strictEqual(voiceAssets.shouldGenerateNextTrackAngle(entry), false, 'frozen at 3 versions');
+      assert.strictEqual(voiceAssets.pickNextTrackAngle(entry), null);
+
+      // Tie-break when all playCount === 2: picks earliest lastUsedAt (arrangement=1200)
+      const tieHit = voiceAssets.getTrackLiner(track.id, sig);
+      assert.strictEqual(tieHit.angle, 'arrangement');
+
+      // Single-version self-healing: deleting arrangement MP3 only removes arrangement, keeping lore & quick_touch
+      fs.unlinkSync(path.join(tracksDir, fArr));
+      const healedHit = voiceAssets.getTrackLiner(track.id, sig);
+      assert.ok(healedHit && healedHit.angle === 'lore', 'broken single version must self-heal without hurting sibling versions');
+      assert.strictEqual(healedHit.entry.versions.length, 2);
+
+      // 2. Discovery track caps strictly at 1 version
+      const discTrack = { id: 2002, name: 'Drifting Echo', artist: 'Studio Band', isDiscovery: true };
+      const fDisc = 'va03_disc_p0_44444444.mp3';
+      writeMp3(tracksDir, fDisc, 1500);
+      const savedDisc = voiceAssets.saveTrackLiner({
+        track: discTrack,
+        angle: 'arrangement',
+        voiceSig: sig,
+        say: '干净的合成器铺底。',
+        parts: [{ text: '干净的合成器铺底。', file: fDisc, ttsUrl: `/api/tts/assets/tracks/${fDisc}` }],
+      });
+      voiceAssets.markTrackVersionPlayed(savedDisc.key, 'arrangement');
+      voiceAssets.markTrackVersionPlayed(savedDisc.key, 'arrangement');
+      assert.strictEqual(
+        voiceAssets.shouldGenerateNextTrackAngle(voiceAssets.getTrackEntry(discTrack.id, sig), { isDiscovery: true }),
+        false,
+        'discovery track must cap at 1 version'
+      );
+
+      // 3. Text-only (ttsEnabled: false) -> Audio hydration (ttsEnabled: true) with 0 LLM
+      const textTrack = { id: 2003, name: 'Silent Paper', artist: 'Studio Band' };
+      const savedText = voiceAssets.saveTrackLiner({
+        track: textTrack,
+        angle: 'arrangement',
+        voiceSig: sig,
+        say: '原声钢琴的颗粒感非常温润。',
+        parts: [{ text: '原声钢琴的颗粒感非常温润。', ttsUrl: '' }],
+        requireAudio: false,
+      });
+      assert.strictEqual(savedText.saved, true);
+      assert.strictEqual(savedText.version.hasAudio, false);
+
+      assert.strictEqual(voiceAssets.getTrackLiner(textTrack.id, sig, { requireAudio: true }), null);
+      const needsHydrate = voiceAssets.getTrackLiner(textTrack.id, sig, {
+        requireAudio: true,
+        allowTextHydration: true,
+      });
+      assert.ok(needsHydrate && needsHydrate.needsAudioHydration === true);
+      assert.strictEqual(needsHydrate.parts[0].text, '原声钢琴的颗粒感非常温润。');
+
+      // Failed hydration with tiny file must unlink temp file and keep text-only version intact
+      const fTinyHydrate = 'va03_hydrate_tiny_p0_55555555.mp3';
+      const tinyAbs = writeMp3(tracksDir, fTinyHydrate, 300);
+      const badHydrate = voiceAssets.hydrateTrackVersionAudio({
+        trackId: textTrack.id,
+        voiceSig: sig,
+        angle: 'arrangement',
+        parts: [{ text: '原声钢琴的颗粒感非常温润。', file: fTinyHydrate, ttsUrl: `/api/tts/assets/tracks/${fTinyHydrate}` }],
+      });
+      assert.strictEqual(badHydrate.saved, false);
+      assert.strictEqual(fs.existsSync(tinyAbs), false, 'failed hydration must delete tiny file');
+      assert.ok(voiceAssets.getTrackLiner(textTrack.id, sig, { requireAudio: false }), 'text-only version must survive failed hydration');
+
+      // Successful hydration backfills audio in place
+      const fGoodHydrate = 'va03_hydrate_ok_p0_66666666.mp3';
+      writeMp3(tracksDir, fGoodHydrate, 2400);
+      const okHydrate = voiceAssets.hydrateTrackVersionAudio({
+        trackId: textTrack.id,
+        voiceSig: sig,
+        angle: 'arrangement',
+        parts: [{ text: '原声钢琴的颗粒感非常温润。', file: fGoodHydrate, ttsUrl: `/api/tts/assets/tracks/${fGoodHydrate}` }],
+      });
+      assert.strictEqual(okHydrate.saved, true);
+      const hydratedHit = voiceAssets.getTrackLiner(textTrack.id, sig, { requireAudio: true });
+      assert.ok(hydratedHit && hydratedHit.hasAudio === true && hydratedHit.needsAudioHydration === false);
+      assert.strictEqual(hydratedHit.parts[0].bytes, 2400);
+
+      // 4. Partial TTS failure gate: part 0 ok (>500B), part 1 empty ttsUrl -> delete part 0 MP3 & reject save
+      const partialTrack = { id: 2004, name: 'Half Broken', artist: 'Studio Band' };
+      const fPart0 = 'va03_partial_p0_77777777.mp3';
+      const part0Abs = writeMp3(tracksDir, fPart0, 1800);
+      const partialRes = voiceAssets.saveTrackLiner({
+        track: partialTrack,
+        angle: 'arrangement',
+        voiceSig: sig,
+        parts: [
+          { text: '第一句成功落盘。', file: fPart0, ttsUrl: `/api/tts/assets/tracks/${fPart0}` },
+          { text: '第二句合成超时为空。', file: '', ttsUrl: '' },
+        ],
+        requireAudio: true,
+      });
+      assert.strictEqual(partialRes.saved, false);
+      assert.strictEqual(partialRes.reason, 'incomplete_audio');
+      assert.strictEqual(fs.existsSync(part0Abs), false, 'partial TTS failure must clean up sibling MP3s');
+      assert.strictEqual(voiceAssets.getTrackEntry(partialTrack.id, sig), null);
+
+      // <= 500B file must also be rejected and deleted
+      const fSmall = 'va03_small_p0_88888888.mp3';
+      const smallAbs = writeMp3(tracksDir, fSmall, 500);
+      const smallRes = voiceAssets.saveTrackLiner({
+        track: partialTrack,
+        angle: 'arrangement',
+        voiceSig: sig,
+        parts: [{ text: '文件恰好 500B 应拒收。', file: fSmall, ttsUrl: `/api/tts/assets/tracks/${fSmall}` }],
+        requireAudio: true,
+      });
+      assert.strictEqual(smallRes.saved, false);
+      assert.strictEqual(fs.existsSync(smallAbs), false, '<=500B audio must be deleted and rejected');
+    });
+
+    await test('VA-04: rotation cache affinity, cross-host cap <= 3 & feature host affinity / fingerprint invalidation', () => {
+      voiceAssets.clearAssets('all');
+      const tracksDir = voiceAssets.getBucketDir('tracks');
+      const featuresDir = voiceAssets.getBucketDir('features');
+      const track = { id: 3001, name: 'Velvet Horizon', artist: 'Nebula Quartet' };
+
+      const sigLinwan = voiceAssets.buildVoiceSig(hosts.HOSTS.linwan, {});
+      const sigHean = voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {});
+
+      // Seed 2 versions on linwan + 1 version on hean = 3 across hosts
+      for (const [sig, angle, fname] of [
+        [sigLinwan, 'arrangement', 'va04_lw_arr_p0_11111111.mp3'],
+        [sigLinwan, 'lore', 'va04_lw_lore_p0_22222222.mp3'],
+        [sigHean, 'arrangement', 'va04_ha_arr_p0_33333333.mp3'],
+      ]) {
+        writeMp3(tracksDir, fname, 1600);
+        const r = voiceAssets.saveTrackLiner({
+          track,
+          angle,
+          voiceSig: sig,
+          say: `测试 ${angle}`,
+          parts: [{ text: `测试 ${angle}`, file: fname, ttsUrl: `/api/tts/assets/tracks/${fname}` }],
+        });
+        assert.strictEqual(r.saved, true);
+        voiceAssets.markTrackVersionPlayed(r.key, angle);
+        voiceAssets.markTrackVersionPlayed(r.key, angle);
+      }
+
+      const across = voiceAssets.countTrackVersionsAcrossHosts(track.id, { language: 'zh' });
+      assert.strictEqual(across, 3);
+
+      // Rotation mode per-host cap (2) and across-host cap (3)
+      const lwEntry = voiceAssets.getTrackEntry(track.id, sigLinwan);
+      assert.strictEqual(
+        voiceAssets.shouldGenerateNextTrackAngle(lwEntry, { isRotationMode: true, acrossHostsCount: 2 }),
+        false,
+        'rotation mode caps single host at 2 versions'
+      );
+      assert.strictEqual(
+        voiceAssets.shouldGenerateNextTrackAngle(null, { isRotationMode: true, acrossHostsCount: 3 }),
+        false,
+        'rotation mode caps total versions across hosts at 3'
+      );
+
+      // findCachedTrackHosts finds both zh hosts & enables picking non-lastHostId host
+      const cachedHosts = voiceAssets.findCachedTrackHosts(track.id, { language: 'zh' });
+      assert.strictEqual(cachedHosts.length, 2);
+      const nonLast = cachedHosts.find((h) => h.hostId !== 'linwan');
+      assert.ok(nonLast && nonLast.hostId === 'hean', 'must be able to reuse non-lastHostId cached host');
+      assert.strictEqual(
+        voiceAssets.findCachedTrackHosts(track.id, { language: 'zh', customSpeaker: 'S_other_99' }).length,
+        0,
+        'customSpeaker must isolate cached host lookup'
+      );
+
+      // Feature persistence, host affinity, fingerprint invalidation & theme_set/incomplete rejection
+      const chapters = [
+        {
+          index: 0,
+          title: '序章 · Velvet Horizon',
+          tracks: [{ id: 3001, name: 'Velvet Horizon', artist: 'Nebula Quartet' }],
+          say: '序章开场。',
+          parts: [{ text: '序章开场。', file: 'va04_f_ch0_p0_11111111.mp3', ttsUrl: '/api/tts/assets/features/va04_f_ch0_p0_11111111.mp3' }],
+        },
+        {
+          index: 1,
+          title: '第二章 · Starlight Tape',
+          tracks: [{ id: 3002, name: 'Starlight Tape', artist: 'Nebula Quartet' }],
+          say: '第二章展开。',
+          parts: [{ text: '第二章展开。', file: 'va04_f_ch1_p0_22222222.mp3', ttsUrl: '/api/tts/assets/features/va04_f_ch1_p0_22222222.mp3' }],
+        },
+      ];
+      const closing = {
+        say: '特辑收尾。',
+        parts: [{ text: '特辑收尾。', file: 'va04_f_end_p0_33333333.mp3', ttsUrl: '/api/tts/assets/features/va04_f_end_p0_33333333.mp3' }],
+      };
+      writeMp3(featuresDir, 'va04_f_ch0_p0_11111111.mp3', 2000);
+      writeMp3(featuresDir, 'va04_f_ch1_p0_22222222.mp3', 2000);
+      writeMp3(featuresDir, 'va04_f_end_p0_33333333.mp3', 1800);
+
+      // theme_set must be rejected (and NOT saved)
+      const themeReject = voiceAssets.saveFeatureAsset({
+        featureKey: 'theme:night',
+        kind: 'theme_set',
+        title: '深夜场景',
+        voiceSig: sigLinwan,
+        chapters: [{ index: 0, tracks: [{ id: 3001 }], parts: [{ text: 'a', ttsUrl: '' }] }],
+        closing: { parts: [{ text: 'b', ttsUrl: '' }] },
+        requireAudio: false,
+      });
+      assert.strictEqual(themeReject.saved, false);
+      assert.strictEqual(themeReject.reason, 'unsupported_kind');
+
+      // Incomplete closing audio deletes all chapter files & rejects save
+      const badCh0 = writeMp3(featuresDir, 'va04_bad_ch0_p0_aaaaaaaa.mp3', 1800);
+      const badFeat = voiceAssets.saveFeatureAsset({
+        featureKey: 'album:9999',
+        kind: 'album',
+        title: 'Broken Album',
+        voiceSig: sigLinwan,
+        chapters: [
+          {
+            index: 0,
+            tracks: [{ id: 3001 }],
+            parts: [{ text: '序章', file: 'va04_bad_ch0_p0_aaaaaaaa.mp3', ttsUrl: '/api/tts/assets/features/va04_bad_ch0_p0_aaaaaaaa.mp3' }],
+          },
+        ],
+        closing: { parts: [{ text: '收尾失败', file: '', ttsUrl: '' }] },
+        requireAudio: true,
+      });
+      assert.strictEqual(badFeat.saved, false);
+      assert.strictEqual(fs.existsSync(badCh0), false, 'incomplete feature save must clean up chapter MP3s');
+
+      // Valid album feature saves and matches rotation host affinity 100%
+      const fp1 = voiceAssets.buildFeatureFactFingerprint(chapters);
+      const savedFeat = voiceAssets.saveFeatureAsset({
+        featureKey: 'album:9001',
+        kind: 'album',
+        title: 'Dockside',
+        artist: 'Nebula Quartet',
+        voiceSig: sigLinwan,
+        factFingerprint: fp1,
+        chapters,
+        closing,
+        requireAudio: true,
+      });
+      assert.strictEqual(savedFeat.saved, true);
+
+      const affHost = voiceAssets.findCachedFeatureHost('album:9001', {
+        language: 'zh',
+        factFingerprint: fp1,
+        requireAudio: true,
+      });
+      assert.ok(affHost && affHost.hostId === 'linwan', 'rotation affinity must pick cached feature host');
+      assert.strictEqual(affHost.feature.chapters.length, 2);
+
+      // Fingerprint change (e.g. blocked track removed) invalidates cache hit
+      const fpChanged = voiceAssets.buildFeatureFactFingerprint([chapters[0]]);
+      assert.notStrictEqual(fp1, fpChanged);
+      assert.strictEqual(
+        voiceAssets.findCachedFeatureHost('album:9001', { language: 'zh', factFingerprint: fpChanged }),
+        null,
+        'fingerprint mismatch must invalidate feature hit'
+      );
+    });
+
+    await test('VA-08: clearEpoch anti-writeback, 500MB LRU eviction priority + protectedFiles, blocklist purge, single-flight & stats', async () => {
+      voiceAssets.clearAssets('all');
+      const tracksDir = voiceAssets.getBucketDir('tracks');
+      const featuresDir = voiceAssets.getBucketDir('features');
+      const stingersDir = voiceAssets.getBucketDir('stingers');
+      const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.shencan, {});
+
+      // 1. clearEpoch prevents stale in-flight writeback after clearAssets
+      const trackEpochBefore = voiceAssets.getEpoch('tracks');
+      const stingerEpochBefore = voiceAssets.getEpoch('stingers');
+
+      // Clearing stingers only must NOT invalidate tracks epoch
+      voiceAssets.clearAssets('stingers');
+      assert.strictEqual(voiceAssets.getEpoch('tracks'), trackEpochBefore);
+      assert.strictEqual(voiceAssets.getEpoch('stingers'), stingerEpochBefore + 1);
+
+      // Clearing tracks invalidates trackEpochBefore
+      voiceAssets.clearAssets('tracks');
+      const staleFile = 'va08_stale_p0_11111111.mp3';
+      const staleAbs = writeMp3(tracksDir, staleFile, 2000);
+      const staleSave = voiceAssets.saveTrackLiner({
+        track: { id: 4001, name: 'Ghost Song', artist: 'Studio Band' },
+        angle: 'arrangement',
+        voiceSig: sig,
+        parts: [{ text: '幽灵回写应被拒绝。', file: staleFile, ttsUrl: `/api/tts/assets/tracks/${staleFile}` }],
+        startEpoch: trackEpochBefore,
+      });
+      assert.strictEqual(staleSave.saved, false);
+      assert.strictEqual(staleSave.reason, 'stale_epoch');
+      assert.strictEqual(fs.existsSync(staleAbs), false, 'stale epoch writeback must unlink newly written MP3');
+      assert.strictEqual(voiceAssets.getAssetStats().trackVersionCount, 0);
+
+      // clearAssets('all') increments every scope
+      const epAllBefore = voiceAssets.getClearEpochs();
+      voiceAssets.clearAssets('all');
+      const epAllAfter = voiceAssets.getClearEpochs();
+      for (const s of ['all', 'tracks', 'features', 'stingers']) {
+        assert.strictEqual(epAllAfter[s], epAllBefore[s] + 1, `clearAssets('all') must increment ${s} epoch`);
+      }
+
+      // 2. Eviction order: expired stingers -> orphan .mp3 & >5m .tmp -> non-protected LRU tracks -> non-protected LRU features
+      const baseNow = Date.now();
+      const bucketKey = voiceAssets.buildStingerBucketKey({
+        voiceSig: sig,
+        contextKind: 'transition',
+        slotId: 'evening',
+        city: '杭州',
+        radioName: 'ChrisFM',
+        weatherBucket: 'clear_day_mild_none',
+      });
+      const fExpStinger = 'va08_exp_stinger_v0_11111111.mp3';
+      const expStingerAbs = writeMp3(stingersDir, fExpStinger, 1500);
+      voiceAssets.saveStinger({
+        bucketKey,
+        contextKind: 'transition',
+        slotId: 'evening',
+        weatherBucket: 'clear_day_mild_none',
+        voiceSig: sig,
+        text: '傍晚微风刚好。',
+        file: fExpStinger,
+        ttsUrl: `/api/tts/assets/stingers/${fExpStinger}`,
+        now: baseNow - voiceAssets.STINGER_TTL_MS - 60_000, // expired >90m
+      });
+
+      // Hourly stinger TTL is strictly 55m
+      const hourlyKey = voiceAssets.buildStingerBucketKey({
+        voiceSig: sig,
+        contextKind: 'hourly',
+        slotId: 'evening',
+        hour: 19,
+        city: '杭州',
+        radioName: 'ChrisFM',
+        weatherBucket: 'clear_day_mild_none',
+      });
+      const fHourly = 'va08_hourly_v0_22222222.mp3';
+      const hourlyAbs = writeMp3(stingersDir, fHourly, 1500);
+      voiceAssets.saveStinger({
+        bucketKey: hourlyKey,
+        contextKind: 'hourly',
+        slotId: 'evening',
+        weatherBucket: 'clear_day_mild_none',
+        voiceSig: sig,
+        text: '七点整，继续听歌。',
+        file: fHourly,
+        ttsUrl: `/api/tts/assets/stingers/${fHourly}`,
+        now: baseNow - voiceAssets.HOURLY_STINGER_TTL_MS - 10_000, // expired >55m
+      });
+
+      // Seed stale orphan .mp3 (>5m), fresh in-flight .mp3 (<5m), stale .tmp (>5m), fresh .tmp (<5m)
+      const orphanAbs = writeMp3(tracksDir, 'orphan_unindexed_99999999.mp3', 1400);
+      const freshOrphanAbs = writeMp3(tracksDir, 'inflight_part0_88888888.mp3', 1400);
+      const staleTmpAbs = writeMp3(tracksDir, 'old_leftover.mp3.tmp-1234', 900);
+      const freshTmpAbs = writeMp3(tracksDir, 'active_write.mp3.tmp-5678', 900);
+      const tenMinAgo = new Date(baseNow - 10 * 60 * 1000);
+      const oneMinAgo = new Date(baseNow - 60 * 1000);
+      fs.utimesSync(orphanAbs, tenMinAgo, tenMinAgo);
+      fs.utimesSync(freshOrphanAbs, oneMinAgo, oneMinAgo);
+      fs.utimesSync(staleTmpAbs, tenMinAgo, tenMinAgo);
+      fs.utimesSync(freshTmpAbs, oneMinAgo, oneMinAgo);
+
+      // Seed 3 tracks (each 3000B): t1 oldest (PROTECTED!), t2 middle (unprotected), t3 newest (unprotected)
+      const fT1 = 'va08_t1_p0_11111111.mp3';
+      const fT2 = 'va08_t2_p0_22222222.mp3';
+      const fT3 = 'va08_t3_p0_33333333.mp3';
+      const t1Abs = writeMp3(tracksDir, fT1, 3000);
+      const t2Abs = writeMp3(tracksDir, fT2, 3000);
+      const t3Abs = writeMp3(tracksDir, fT3, 3000);
+
+      voiceAssets.saveTrackLiner({
+        track: { id: 4101, name: 'Protected Oldest', artist: 'Nebula Quartet' },
+        angle: 'arrangement',
+        voiceSig: sig,
+        parts: [{ text: '正在播放受保护曲目。', file: fT1, ttsUrl: `/api/tts/assets/tracks/${fT1}` }],
+        now: baseNow - 5000,
+      });
+      voiceAssets.saveTrackLiner({
+        track: { id: 4102, name: 'Unprotected Mid', artist: 'Nebula Quartet' },
+        angle: 'arrangement',
+        voiceSig: sig,
+        parts: [{ text: '第二老曲目。', file: fT2, ttsUrl: `/api/tts/assets/tracks/${fT2}` }],
+        now: baseNow - 4000,
+      });
+      voiceAssets.saveTrackLiner({
+        track: { id: 4103, name: 'Newest Track', artist: 'Studio Band' },
+        angle: 'arrangement',
+        voiceSig: sig,
+        parts: [{ text: '最新曲目。', file: fT3, ttsUrl: `/api/tts/assets/tracks/${fT3}` }],
+        now: baseNow - 1000,
+      });
+
+      // Seed 1 feature (4000B total)
+      const fFeat0 = 'va08_feat_ch0_p0_11111111.mp3';
+      const fFeatEnd = 'va08_feat_end_p0_22222222.mp3';
+      const feat0Abs = writeMp3(featuresDir, fFeat0, 2000);
+      const featEndAbs = writeMp3(featuresDir, fFeatEnd, 2000);
+      voiceAssets.saveFeatureAsset({
+        featureKey: 'album:4201',
+        kind: 'album',
+        title: 'Evict Test Album',
+        artist: 'Nebula Quartet',
+        voiceSig: sig,
+        chapters: [
+          {
+            index: 0,
+            tracks: [{ id: 4101, artist: 'Nebula Quartet' }],
+            parts: [{ text: '特辑首章', file: fFeat0, ttsUrl: `/api/tts/assets/features/${fFeat0}` }],
+          },
+        ],
+        closing: { parts: [{ text: '特辑收尾', file: fFeatEnd, ttsUrl: `/api/tts/assets/features/${fFeatEnd}` }] },
+        now: baseNow - 6000, // even older than t2, yet Stage 3 must evict tracks BEFORE Stage 4 features!
+      });
+
+      // Protect t1 via provider returning URL format
+      voiceAssets.setProtectedFilesProvider(() => [`/api/tts/assets/tracks/${fT1}`]);
+
+      // Budget = 7500B: after expired stingers (3000B) removed, remaining = t1(3000)+t2(3000)+t3(3000)+feat(4000) = 13000B.
+      // Stage 3 evicts t2(3000) -> 10000B, then t3(3000) -> 7000B <= 7500B! Feature survives because Stage 3 runs before Stage 4, and t1 survives because it is protected!
+      const ev1 = voiceAssets.evictIfNeeded({ maxBytes: 7500, now: baseNow });
+      assert.strictEqual(ev1.removedExpiredStingers, 2, 'both normal (>90m) and hourly (>55m) expired stingers must be removed');
+      assert.strictEqual(ev1.removedOrphans, 1, 'stale orphan .mp3 must be removed');
+      assert.strictEqual(ev1.removedTmp, 1, 'stale >5m .tmp must be removed');
+      assert.strictEqual(fs.existsSync(expStingerAbs), false);
+      assert.strictEqual(fs.existsSync(hourlyAbs), false);
+      assert.strictEqual(fs.existsSync(orphanAbs), false);
+      assert.strictEqual(fs.existsSync(freshOrphanAbs), true, 'fresh <5m in-flight .mp3 must NOT be removed');
+      assert.strictEqual(fs.existsSync(staleTmpAbs), false);
+      assert.strictEqual(fs.existsSync(freshTmpAbs), true, 'active <5m .tmp must NOT be removed');
+      assert.strictEqual(ev1.removedTrackVersions, 2);
+      assert.strictEqual(ev1.removedFeatures, 0, 'Stage 3 tracks must evict before Stage 4 features');
+      assert.strictEqual(fs.existsSync(t1Abs), true, 'protected oldest track t1 MUST NEVER be evicted');
+      assert.strictEqual(fs.existsSync(t2Abs), false);
+      assert.strictEqual(fs.existsSync(t3Abs), false);
+      assert.strictEqual(fs.existsSync(feat0Abs), true);
+      assert.strictEqual(fs.existsSync(featEndAbs), true);
+
+      // Now tighten budget further to 3500B -> Stage 4 evicts unprotected feature while protected t1 STILL survives!
+      const ev2 = voiceAssets.evictIfNeeded({ maxBytes: 3500, now: baseNow });
+      assert.strictEqual(ev2.removedFeatures, 1);
+      assert.strictEqual(fs.existsSync(feat0Abs), false);
+      assert.strictEqual(fs.existsSync(featEndAbs), false);
+      assert.strictEqual(fs.existsSync(t1Abs), true, 'protected t1 survives Stage 4 eviction');
+
+      voiceAssets.setProtectedFilesProvider(null);
+
+      // 3. removeBlockedAssets purges blocked trackIds & blocked artists (including multi-artist & features)
+      const fKeep = 'va08_keep_p0_44444444.mp3';
+      const fBanAr = 'va08_banar_p0_55555555.mp3';
+      const keepAbs = writeMp3(tracksDir, fKeep, 1500);
+      const banArAbs = writeMp3(tracksDir, fBanAr, 1500);
+      voiceAssets.saveTrackLiner({
+        track: { id: 4200, name: 'Safe Track', artist: 'Solar Echo' },
+        angle: 'arrangement',
+        voiceSig: sig,
+        parts: [{ text: '保留曲目。', file: fKeep, ttsUrl: `/api/tts/assets/tracks/${fKeep}` }],
+      });
+      voiceAssets.saveTrackLiner({
+        track: { id: 4201, name: 'Collab Track', artist: 'Solar Echo / Banned Duo' },
+        angle: 'arrangement',
+        voiceSig: sig,
+        parts: [{ text: '包含拉黑艺人。', file: fBanAr, ttsUrl: `/api/tts/assets/tracks/${fBanAr}` }],
+      });
+      const purged = voiceAssets.removeBlockedAssets({ trackIds: ['4101'], artists: ['Banned Duo'] });
+      assert.strictEqual(purged.removedTracks, 2);
+      assert.strictEqual(fs.existsSync(t1Abs), false);
+      assert.strictEqual(fs.existsSync(banArAbs), false);
+      assert.strictEqual(fs.existsSync(keepAbs), true, 'unblocked track must survive blocklist purge');
+
+      // 4. getAssetStats exact shape (no hitStats) & debounced flush persistence
+      const stats = voiceAssets.getAssetStats();
+      assert.deepStrictEqual(
+        Object.keys(stats).sort(),
+        ['featureCount', 'maxBytes', 'stingerCount', 'totalBytes', 'trackCount', 'trackVersionCount']
+      );
+      assert.strictEqual('hitStats' in stats, false, 'getAssetStats must not include unowned hitStats');
+      assert.strictEqual(stats.trackCount, 1);
+      assert.strictEqual(stats.trackVersionCount, 1);
+      assert.strictEqual(stats.totalBytes, 1500);
+
+      // markTrackVersionPlayed + flushIndex persists cleanly across reload
+      const key4200 = voiceAssets.makeTrackKey(sig, 4200);
+      voiceAssets.markTrackVersionPlayed(key4200, 'arrangement', baseNow + 100);
+      assert.strictEqual(voiceAssets.flushIndex(), true);
+      voiceAssets.resetForTests({ clearEpochsToo: false });
+      const reloaded = voiceAssets.getTrackLiner(4200, sig);
+      assert.ok(reloaded && reloaded.playCount === 1, 'playCount must survive reload after flushIndex');
+
+      // 5. runSingleFlight coalesces concurrent async work
+      let sfRuns = 0;
+      const sfWork = () =>
+        voiceAssets.runSingleFlight('sf:track:4200', async () => {
+          sfRuns += 1;
+          await new Promise((r) => setTimeout(r, 20));
+          return { ok: true, run: sfRuns };
+        });
+      const [a, b, c] = await Promise.all([sfWork(), sfWork(), sfWork()]);
+      assert.strictEqual(sfRuns, 1, 'concurrent runSingleFlight calls must coalesce into 1 execution');
+      assert.deepStrictEqual(a, b);
+      assert.deepStrictEqual(b, c);
+      const d = await sfWork();
+      assert.strictEqual(sfRuns, 2, 'subsequent call after settlement must run again');
+      assert.strictEqual(d.run, 2);
+    });
+
+    console.log(`\nAll ${passed} Slice 1 voice-assets tests passed!`);
+  } finally {
+    try {
+      const va = require('../server/voice-assets');
+      va.resetForTests();
+    } catch {
+      // ignore
+    }
+    if (prevDataDir === undefined) delete process.env.CHRISFM_DATA_DIR;
+    else process.env.CHRISFM_DATA_DIR = prevDataDir;
+    if (prevDoubaoKey === undefined) delete process.env.DOUBAO_API_KEY;
+    else process.env.DOUBAO_API_KEY = prevDoubaoKey;
+    if (prevMaxMb === undefined) delete process.env.CHRISFM_VOICE_ASSETS_MAX_MB;
+    else process.env.CHRISFM_VOICE_ASSETS_MAX_MB = prevMaxMb;
+    for (const id of modsToReset) delete require.cache[id];
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+runTests().catch((err) => {
+  console.error('\nTEST FAILED:', err);
+  process.exit(1);
+});

@@ -7,9 +7,26 @@ const DATA_DIR = process.env.CHRISFM_DATA_DIR
   ? path.resolve(process.env.CHRISFM_DATA_DIR)
   : path.join(__dirname, '..', 'data');
 const TTS_DIR = path.join(DATA_DIR, 'tts');
+const VOICE_ASSETS_DIR = path.join(DATA_DIR, 'voice_assets');
+const VOICE_ASSETS_INDEX_FILE = path.join(DATA_DIR, 'voice-assets-index.json');
+const VOICE_ASSETS_SUBDIRS = Object.freeze(['tracks', 'features', 'stingers']);
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(TTS_DIR, { recursive: true });
+fs.mkdirSync(VOICE_ASSETS_DIR, { recursive: true });
+
+function ensureVoiceAssetDir(bucket = '', baseDir = VOICE_ASSETS_DIR) {
+  const root = baseDir ? path.resolve(baseDir) : VOICE_ASSETS_DIR;
+  fs.mkdirSync(root, { recursive: true });
+  if (!bucket) return root;
+  const safeBucket = String(bucket).trim();
+  if (!VOICE_ASSETS_SUBDIRS.includes(safeBucket)) {
+    throw new Error(`Invalid voice asset bucket: ${safeBucket}`);
+  }
+  const subDir = path.join(root, safeBucket);
+  fs.mkdirSync(subDir, { recursive: true });
+  return subDir;
+}
 
 const FILES = {
   cookie: path.join(DATA_DIR, 'netease_cookie.txt'),
@@ -32,6 +49,7 @@ const FILES = {
   enrichProgress: path.join(DATA_DIR, 'enrich-progress.json'),
   memory: path.join(DATA_DIR, 'memory.json'),
   blocklist: path.join(DATA_DIR, 'blocklist.json'),
+  voiceAssetsIndex: VOICE_ASSETS_INDEX_FILE,
 };
 
 const PLAY_HISTORY_LIMIT = 500;
@@ -433,6 +451,10 @@ function getPlayStats() {
 module.exports = {
   DATA_DIR,
   TTS_DIR,
+  VOICE_ASSETS_DIR,
+  VOICE_ASSETS_INDEX_FILE,
+  VOICE_ASSETS_SUBDIRS,
+  ensureVoiceAssetDir,
   FILES,
   PLAY_HISTORY_LIMIT,
   VALID_DISCOVERY_MODES,
