@@ -30,13 +30,45 @@ const MIN_QUEUE_BUFFER = 3;
 
 function normalizeDurationSec(track) {
   if (!track) return DEFAULT_TRACK_DURATION_SEC;
+  const msVal = Number(track.durationMs);
   const raw =
     Number(track.durationSec) ||
+    (msVal > 0 ? msVal / 1000 : 0) ||
     (Number(track.duration) > 1000 ? Number(track.duration) / 1000 : Number(track.duration)) ||
     (Number(track.dt) > 1000 ? Number(track.dt) / 1000 : Number(track.dt)) ||
     0;
   if (!Number.isFinite(raw) || raw < MIN_TRACK_DURATION_SEC) return DEFAULT_TRACK_DURATION_SEC;
   return Math.min(MAX_TRACK_DURATION_SEC, Math.round(raw));
+}
+
+function normalizeBroadcastPartsAndUrls(rawParts, rawAudioUrls, fallbackText = '') {
+  const urlsIn = Array.isArray(rawAudioUrls) ? rawAudioUrls.map((u) => String(u || '').trim()) : [];
+  const partsOut = [];
+  const urlsOut = [];
+  if (Array.isArray(rawParts)) {
+    for (let i = 0; i < rawParts.length; i++) {
+      const item = rawParts[i];
+      if (item && typeof item === 'object') {
+        const txt = String(item.text || '').trim();
+        if (!txt) continue;
+        partsOut.push(txt);
+        urlsOut.push(String(item.ttsUrl || urlsIn[i] || '').trim());
+      } else {
+        const txt = String(item || '').trim();
+        if (!txt) continue;
+        partsOut.push(txt);
+        urlsOut.push(String(urlsIn[i] || '').trim());
+      }
+    }
+  }
+  if (!partsOut.length) {
+    const clean = String(fallbackText || '').trim();
+    if (clean) {
+      partsOut.push(clean);
+      urlsOut.push(String(urlsIn[0] || '').trim());
+    }
+  }
+  return { parts: partsOut, audioUrls: urlsOut };
 }
 
 function normalizeLiveTrack(raw, meta = {}) {
@@ -113,7 +145,7 @@ function detectBandOrFeatureRequest(message, localSongs = []) {
 
   // 1. Reuse router feature detection if explicit
   const routed = router.route(text);
-  if (routed && routed.type === 'feature' && routed.featureKind === 'artist' && routed.query) {
+  if (routed && (routed.action === 'feature' || routed.type === 'feature') && (routed.kind === 'artist' || routed.featureKind === 'artist') && routed.query) {
     return { kind: 'band_feature', query: routed.query.trim(), explicitFeature: true };
   }
 
@@ -257,9 +289,17 @@ class LiveBroadcastController {
 
     this._idleTimer = null;
     this._tickTimer = null;
+    this._tickInFlight = false;
+    this._advancingPromise = null;
     this._hotlineChain = Promise.resolve();
     this._startingPromise = null;
     this._refillingPromise = null;
+    this._preparingBridgeKeys = new Set();
+    this._openingInFlight = false;
+    this.autoStationDj =
+      typeof deps.autoStationDj === 'boolean'
+        ? deps.autoStationDj
+        : process.env.CHRISFM_DISABLE_BACKGROUND !== '1' && process.env.NODE_ENV !== 'test';
   }
 
   _now() {
@@ -361,7 +401,7 @@ class LiveBroadcastController {
     }
   }
 
-  registerListener({ clientId, role = 'listener', nickname = '', ip = '' } = {}) {
+  registerListener({ clientId, role = 'listener', nickname = '', ip = '', connToken = '' } = {}) {
     const id = String(clientId || `l_${this._now()}_${Math.random().toString(36).slice(2, 7)}`);
     const prevCount = this.listeners.size;
     this.listeners.set(id, {
@@ -369,6 +409,7 @@ class LiveBroadcastController {
       role,
       nickname: nickname || (role === 'admin' ? '电台主理人' : '听众'),
       ip,
+      connToken: String(connToken || ''),
       connectedAt: this._now(),
       lastSeen: this._now(),
     });
@@ -398,8 +439,13 @@ class LiveBroadcastController {
     return true;
   }
 
-  unregisterListener(clientId) {
-    if (!this.listeners.has(clientId)) return;
+  unregisterListener(clientId, connToken = '') {
+    const existing = this.listeners.get(clientId);
+    if (!existing) return;
+    if (connToken && existing.connToken && existing.connToken !== String(connToken)) {
+      // Stale SSE socket closed after a newer reconnect already replaced this clientId
+      return;
+    }
     this.listeners.delete(clientId);
     this._emit('listeners-updated', this.getListenersSummary());
 
@@ -534,6 +580,8 @@ class LiveBroadcastController {
       }
       this._preloadAhead();
       this._broadcastState();
+      this._prepareOpeningBroadcast(first).catch(() => {});
+      this._prepareNextStationBridge().catch(() => {});
       return this.getSnapshot();
     })().finally(() => {
       this._startingPromise = null;
@@ -566,6 +614,7 @@ class LiveBroadcastController {
         }
       }
       this._preloadAhead();
+      this._prepareNextStationBridge().catch(() => {});
     })()
       .catch(() => {})
       .finally(() => {
@@ -576,32 +625,44 @@ class LiveBroadcastController {
 
   _emitBroadcastSegment(segment, trackId = null) {
     if (!segment) return null;
+    const { parts, audioUrls } = normalizeBroadcastPartsAndUrls(segment.parts, segment.audioUrls, segment.text);
+    const cleanText = String(segment.text || parts.join(' ')).trim();
+    if (!cleanText && !parts.length) return null;
+
     this.broadcastSeq += 1;
     const payload = {
       id: `bc_${this.broadcastSeq}_${this._now()}`,
       kind: segment.kind || 'intro',
       host: segment.host || null,
       segmentTitle: segment.segmentTitle || '',
-      text: segment.text || '',
-      parts: segment.parts || [],
-      audioUrls: segment.audioUrls || [],
+      text: cleanText,
+      parts,
+      audioUrls,
       callerName: segment.callerName || '',
       isHotline: Boolean(segment.isHotline),
       hotlineId: segment.hotlineId || null,
       featureLabel: segment.featureLabel || '',
       forTrackId: trackId || null,
       startedAtMs: this._now(),
-      durationSec: Number(segment.durationSec) || 8,
+      durationSec: Number(segment.durationSec) || Math.max(5, Math.ceil(cleanText.length / 4.2)),
     };
     this.activeBroadcast = payload;
     this._emit('live-broadcast', payload);
-    if (payload.text) {
+    if (payload.text && !segment.skipAppendMessage) {
       try {
+        const structuredParts = payload.parts.map((text, idx) => ({
+          text,
+          ttsUrl: payload.audioUrls[idx] || '',
+          voice: payload.host?.label || payload.host?.name || '',
+          hostId: payload.host?.id || '',
+          hostName: payload.host?.name || '',
+        }));
         this.deps.state.appendMessage({
           role: 'dj',
           say: payload.text,
-          parts: payload.parts,
+          parts: structuredParts,
           audioUrls: payload.audioUrls,
+          ttsUrl: payload.audioUrls[0] || '',
           segmentTitle: payload.segmentTitle,
           segmentType: payload.isHotline ? 'hotline' : 'bridge',
           hostId: payload.host?.id || '',
@@ -616,38 +677,207 @@ class LiveBroadcastController {
     return payload;
   }
 
+  async _prepareOpeningBroadcast(firstTrack) {
+    if (!this.autoStationDj || !firstTrack || this._openingInFlight) return;
+    if (this.listeners.size === 0 || this.activeBroadcast) return;
+    const re = this.deps.radioEngine;
+    const st = this.deps.state;
+    const hostMod = this.deps.hosts;
+    const settings = st.getSettings();
+    if (settings.autoDj === false) return;
+    if (typeof re.isQuietActive === 'function' && re.isQuietActive(settings)) return;
+    if (typeof re.isSleepStopped === 'function' && re.isSleepStopped()) return;
+
+    this._openingInFlight = true;
+    try {
+      const host = re.getActiveHost(settings);
+      const publicHost = hostMod.toPublicHost(host);
+      let parts = [];
+      let audioUrls = [];
+      let segmentTitle = '';
+      let sayText = '';
+
+      if (typeof re.consumePrewarmed === 'function') {
+        const slotId = typeof this.deps.brain?.getTimeContext === 'function' ? this.deps.brain.getTimeContext().slotId : undefined;
+        const pre = re.consumePrewarmed({
+          djLanguage: settings.djLanguage || 'zh',
+          pinnedHost: settings.pinnedHost || '',
+          slotId,
+        });
+        if (pre?.ai && (pre.ai.say || (Array.isArray(pre.parts) && pre.parts.length))) {
+          const norm = normalizeBroadcastPartsAndUrls(pre.parts, [], pre.ai.say || pre.ai.reply || '');
+          parts = norm.parts;
+          audioUrls = norm.audioUrls;
+          sayText = String(pre.ai.say || parts.join(' ')).trim();
+          segmentTitle = pre.ai.segmentTitle || '';
+        }
+      }
+
+      if (!parts.length && typeof this.deps.brain?.openStation === 'function') {
+        const weather = re.getCachedWeather(settings);
+        const ai = await this.deps.brain.openStation({
+          host,
+          weather,
+          songs: [firstTrack, ...this.queue.slice(0, 4)],
+          playlists: st.getPlaylists(),
+          taste: typeof st.getTaste === 'function' ? st.getTaste() : '',
+          routines: typeof st.getRoutines === 'function' ? st.getRoutines() : '',
+          moodRules: typeof st.getMoodRules === 'function' ? st.getMoodRules() : '',
+          settings,
+          recentMessages: typeof st.getMessages === 'function' ? st.getMessages() : [],
+        });
+        if (ai && ai.segmentType !== 'silence' && ((Array.isArray(ai.parts) && ai.parts.length) || ai.say)) {
+          const rawList = Array.isArray(ai.parts) && ai.parts.length ? ai.parts : [ai.say];
+          parts = rawList.map((p) => String(p || '').trim()).filter(Boolean);
+          sayText = String(ai.say || parts.join(' ')).trim();
+          segmentTitle = ai.segmentTitle || '';
+          audioUrls = await this._synthesizePartsSafe(parts, host, settings);
+        }
+      }
+
+      if (!parts.length) return;
+      // Only air if we are still on the opening track within the first 25s and no broadcast aired yet
+      if (!this.currentTrack || String(this.currentTrack.id) !== String(firstTrack.id)) return;
+      if (this.activeBroadcast || this.getCurrentPositionSec() > 25) return;
+
+      this._emitBroadcastSegment(
+        {
+          kind: 'intro',
+          host: publicHost,
+          segmentTitle,
+          text: sayText,
+          parts,
+          audioUrls,
+          durationSec: Math.max(5, Math.min(35, Math.ceil(sayText.length / 4.2))),
+        },
+        firstTrack.id
+      );
+      if (typeof re.recordPacingOutcome === 'function') {
+        re.recordPacingOutcome({ spoke: true, segmentType: 'cold_open', textLength: sayText.length });
+      }
+      this._broadcastState();
+    } catch (err) {
+      console.warn(`[ChrisFM Broadcast] 开场播报准备失败: ${err?.message || err}`);
+    } finally {
+      this._openingInFlight = false;
+    }
+  }
+
+  async _prepareNextStationBridge() {
+    if (!this.autoStationDj || !this.currentTrack || !this.queue.length) return;
+    const prevTrack = this.currentTrack;
+    const nextTrack = this.queue[0];
+    if (!prevTrack?.id || !nextTrack?.id) return;
+    // Never overwrite hotline/feature or already-prepared broadcasts
+    if (nextTrack.pendingOutro || nextTrack.pendingIntro || isProtectedQueueItem(nextTrack)) return;
+
+    const re = this.deps.radioEngine;
+    if (typeof re.generateAndStoreSingleBridge !== 'function') return;
+
+    const st = this.deps.state;
+    const settings = st.getSettings();
+    if (settings.autoDj === false) return;
+    if (typeof re.isQuietActive === 'function' && re.isQuietActive(settings)) return;
+    if (typeof re.isSleepStopped === 'function' && re.isSleepStopped()) return;
+
+    const key = `${prevTrack.id}->${nextTrack.id}`;
+    if (this._preparingBridgeKeys.has(key)) return;
+    this._preparingBridgeKeys.add(key);
+
+    try {
+      const weather = re.getCachedWeather(settings);
+      const bridge = await re.generateAndStoreSingleBridge({
+        prevTrack,
+        nextTrack,
+        settings,
+        weather,
+      });
+      if (!bridge) return;
+      const isSilence =
+        bridge.segmentType === 'silence' ||
+        (!(bridge.parts && bridge.parts.length) && !String(bridge.say || '').trim());
+      if (isSilence) {
+        if (typeof re.recordPacingOutcome === 'function') {
+          re.recordPacingOutcome({ spoke: false, segmentType: 'silence', textLength: 0 });
+        }
+        return;
+      }
+
+      // Re-verify nextTrack is still upcoming and untouched
+      const liveNext = this.queue.find((t) => String(t.id) === String(nextTrack.id));
+      if (!liveNext || liveNext.pendingOutro || liveNext.pendingIntro) return;
+
+      const { parts, audioUrls } = normalizeBroadcastPartsAndUrls(bridge.parts, [], bridge.say);
+      if (!parts.length) return;
+
+      const hostObj =
+        (bridge.hostId && typeof this.deps.hosts?.getHost === 'function'
+          ? this.deps.hosts.toPublicHost(this.deps.hosts.getHost(bridge.hostId))
+          : null) || this.deps.hosts.toPublicHost(re.getActiveHost(settings));
+
+      const { outro, intro } = splitBroadcastIntoOutroAndIntro({
+        host: hostObj,
+        segmentTitle: bridge.segmentTitle || '',
+        text: bridge.say || parts.join(' '),
+        parts,
+        audioUrls,
+        isHotline: false,
+      });
+      liveNext.pendingOutro = outro;
+      liveNext.pendingIntro = intro;
+      if (typeof re.recordPacingOutcome === 'function') {
+        re.recordPacingOutcome({
+          spoke: true,
+          segmentType: bridge.segmentType || 'bridge',
+          textLength: String(bridge.say || parts.join(' ')).length,
+        });
+      }
+      this._broadcastState();
+    } catch (err) {
+      console.warn(`[ChrisFM Broadcast] 常规串场生成失败 (${key}): ${err?.message || err}`);
+    } finally {
+      this._preparingBridgeKeys.delete(key);
+    }
+  }
+
   async tick() {
+    if (this._tickInFlight) return;
     if (this.status !== 'playing' || !this.currentTrack) return;
     if (this.listeners.size === 0) return;
 
-    const now = this._now();
-    const pos = this.getCurrentPositionSec(now);
-    const remaining = this.currentTrack.durationSec - pos;
-    const nextTrack = this.queue[0] || null;
+    this._tickInFlight = true;
+    try {
+      const now = this._now();
+      const pos = this.getCurrentPositionSec(now);
+      const remaining = this.currentTrack.durationSec - pos;
+      const nextTrack = this.queue[0] || null;
 
-    // Phase 1: Outro cue near the end of current track (if track is long enough and next track has a queued outro broadcast)
-    if (
-      !this.currentTrackOutroFired &&
-      nextTrack &&
-      nextTrack.pendingOutro &&
-      this.currentTrack.durationSec >= MIN_OUTRO_TRACK_SEC &&
-      remaining <= this.outroLeadSec &&
-      remaining > 2.5
-    ) {
-      this.currentTrackOutroFired = true;
-      const outroSeg = nextTrack.pendingOutro;
-      nextTrack.pendingOutro = null;
-      if (nextTrack.hotlineId) {
-        this._updateHotlineStatus(nextTrack.hotlineId, 'airing');
+      // Phase 1: Outro cue near the end of current track (if track is long enough and next track has a queued outro broadcast)
+      if (
+        !this.currentTrackOutroFired &&
+        nextTrack &&
+        nextTrack.pendingOutro &&
+        this.currentTrack.durationSec >= MIN_OUTRO_TRACK_SEC &&
+        remaining <= this.outroLeadSec &&
+        remaining > 2.5
+      ) {
+        this.currentTrackOutroFired = true;
+        const outroSeg = nextTrack.pendingOutro;
+        nextTrack.pendingOutro = null;
+        if (nextTrack.hotlineId) {
+          this._updateHotlineStatus(nextTrack.hotlineId, 'airing');
+        }
+        this._emitBroadcastSegment(outroSeg, nextTrack.id);
+        this._broadcastState();
+        return;
       }
-      this._emitBroadcastSegment(outroSeg, nextTrack.id);
-      this._broadcastState();
-      return;
-    }
 
-    // Phase 2: Current track finished -> switch track and deliver intro broadcast
-    if (remaining <= 0.35) {
-      await this.advanceToNextTrack({ reason: 'ended' });
+      // Phase 2: Current track finished -> switch track and deliver intro broadcast
+      if (remaining <= 0.35) {
+        await this.advanceToNextTrack({ reason: 'ended' });
+      }
+    } finally {
+      this._tickInFlight = false;
     }
   }
 
@@ -664,6 +894,14 @@ class LiveBroadcastController {
   }
 
   async advanceToNextTrack({ reason = 'ended' } = {}) {
+    if (this._advancingPromise) return this._advancingPromise;
+    this._advancingPromise = this._advanceToNextTrackInternal({ reason }).finally(() => {
+      this._advancingPromise = null;
+    });
+    return this._advancingPromise;
+  }
+
+  async _advanceToNextTrackInternal({ reason = 'ended' } = {}) {
     if (this.currentTrack) {
       this.history.unshift(this.currentTrack);
       if (this.history.length > MAX_HISTORY_TRACKS) this.history.length = MAX_HISTORY_TRACKS;
@@ -725,6 +963,7 @@ class LiveBroadcastController {
     this._preloadAhead();
     this._broadcastState();
     this._ensureQueueBuffer().catch(() => {});
+    this._prepareNextStationBridge().catch(() => {});
     return this.getSnapshot();
   }
 
@@ -858,17 +1097,28 @@ class LiveBroadcastController {
     this.queue = [...preservedHotlines, ...tail];
 
     if (this.listeners.size > 0 && this.status !== 'paused_admin') {
+      const wasPlaying = this.status === 'playing';
       this.status = 'playing';
-      this.trackStartedAtMs = this._now();
+      if (replaceCurrent || !wasPlaying) {
+        this.trackStartedAtMs = replaceCurrent ? this._now() : this._now() - this.pausedOffsetSec * 1000;
+      }
       this._ensureTickLoop();
     }
 
     if (broadcast && broadcast.text) {
-      this._emitBroadcastSegment(broadcast, this.currentTrack?.id || null);
+      if (replaceCurrent) {
+        this._emitBroadcastSegment(broadcast, this.currentTrack?.id || null);
+      } else if (tail.length > 0) {
+        const nextTarget = this.queue.find((t) => String(t.id) === String(tail[0].id));
+        if (nextTarget && !nextTarget.pendingIntro) {
+          nextTarget.pendingIntro = { ...broadcast, kind: 'intro' };
+        }
+      }
     }
 
     this._preloadAhead();
     this._broadcastState();
+    this._prepareNextStationBridge().catch(() => {});
     return this.getSnapshot();
   }
 
@@ -1036,12 +1286,20 @@ class LiveBroadcastController {
   async _synthesizePartsSafe(parts, host, settings) {
     if (!this.deps.tts.hasApiKey() || !settings.ttsEnabled || !parts.length) return [];
     try {
-      const res = await this.deps.tts.synthesizeParts(parts, {
-        persona: host?.id,
-        speaker: settings.customSpeaker || host?.speaker,
+      const hostId = host?.id || settings.pinnedHost || settings.persona || 'hean';
+      const res = await this.deps.tts.synthesizeParts(parts, hostId, {
+        customSpeaker: settings.customSpeaker || '',
+        ttsEnabled: settings.ttsEnabled !== false,
       });
-      return Array.isArray(res?.audioUrls) ? res.audioUrls : [];
-    } catch {
+      if (Array.isArray(res)) {
+        return res.map((item) => (typeof item === 'string' ? item : String(item?.ttsUrl || '').trim()));
+      }
+      if (Array.isArray(res?.audioUrls)) {
+        return res.audioUrls.map((u) => String(u || '').trim());
+      }
+      return [];
+    } catch (err) {
+      console.warn(`[ChrisFM Broadcast] 播报语音合成失败: ${err?.message || err}`);
       return [];
     }
   }
@@ -1094,7 +1352,7 @@ class LiveBroadcastController {
           if (ai && Array.isArray(ai.parts) && ai.parts.length >= 2) {
             parts = ai.parts.slice(0, 3);
           } else if (ai && ai.say && ai.say.length >= 10) {
-            parts = this.deps.tts.splitSpeechParts(ai.say, 3);
+            parts = this.deps.tts.splitSpeechParts(ai.say, { maxParts: 3 });
             if (parts.length < 2) {
               parts = [`收到听众「${entry.username}」的 ${bandIntent.query} 特辑点播。`, ai.say];
             }

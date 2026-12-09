@@ -290,8 +290,11 @@ async function getSongUrl(id, forceRefresh = false) {
   }
 
   const cookie = getCookie();
+  // Public WAN mode prefers 192/128kbps (~40-60% smaller payloads) for fast browser buffering; local desktop keeps 320kbps
+  const bitrates =
+    process.env.CHRISFM_PUBLIC_MODE === '1' ? [192000, 128000, 320000] : [320000, 128000];
   // Use api.song_url (stable eapi) instead of song_url_v1 (which errors with missing xeapi key)
-  for (const br of [320000, 128000]) {
+  for (const br of bitrates) {
     try {
       const res = await api.song_url({ id: key, br, cookie });
       const item = res.body?.data?.[0];

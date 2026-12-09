@@ -437,6 +437,234 @@ async function runTests() {
     }
   });
 
+  // B7: normalizeDurationSec reads durationMs accurately (never hardcoding 215s), and tick() prevents async re-entrancy
+  await test('B7: durationMs is respected accurately & tick() guards against async re-entrancy double-advance', async () => {
+    let fakeNow = 1_700_000_000_000;
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      autoStationDj: false,
+      state: {
+        getSettings: () => ({ ttsEnabled: false, activeStationId: 'now', djLanguage: 'zh' }),
+        getSongs: () => [
+          { id: '901', name: 'Long Song', artist: 'Band A', durationMs: 310160 },
+          { id: '902', name: 'Short Song', artist: 'Band B', durationMs: 145200 },
+          { id: '903', name: 'Mid Song', artist: 'Band C', durationMs: 240000 },
+        ],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      memory: {
+        getBlocklist: () => ({ version: 1, trackIds: [], artists: [] }),
+        isTrackBlocked: () => false,
+        filterBlockedTracks: (arr) => arr,
+      },
+      radioEngine: {
+        emitEvent: () => {},
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安' }),
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => null,
+      },
+    });
+
+    ctrl.registerListener({ clientId: 'u-dur', role: 'listener', nickname: 'DurTester' });
+    ctrl.syncFromAdminAction({
+      tracks: [
+        { id: '901', name: 'Long Song', artist: 'Band A', durationMs: 310160 },
+        { id: '902', name: 'Short Song', artist: 'Band B', durationMs: 145200 },
+      ],
+      replaceCurrent: true,
+    });
+    assert.strictEqual(ctrl.currentTrack.durationSec, 310, '310160ms must normalize to 310s, not 215s');
+    assert.strictEqual(ctrl.queue[0].durationSec, 145, '145200ms must normalize to 145s, not 215s');
+
+    // Simulate slow queue refill during advanceToNextTrack & fire concurrent tick() calls -> must advance only ONCE
+    ctrl.queue = [];
+    let advanceCalls = 0;
+    const origAdvance = ctrl.advanceToNextTrack.bind(ctrl);
+    ctrl.advanceToNextTrack = async (opts) => {
+      advanceCalls++;
+      return origAdvance(opts);
+    };
+    ctrl._ensureQueueBuffer = async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      if (ctrl.queue.length === 0) {
+        ctrl.queue.push(
+          { id: '902', name: 'Short Song', artist: 'Band B', durationSec: 145, origin: 'station' },
+          { id: '903', name: 'Mid Song', artist: 'Band C', durationSec: 240, origin: 'station' },
+          { id: '904', name: 'Fourth Song', artist: 'Band D', durationSec: 200, origin: 'station' },
+          { id: '905', name: 'Fifth Song', artist: 'Band E', durationSec: 210, origin: 'station' }
+        );
+      }
+    };
+    fakeNow += 310_000;
+    await Promise.all([ctrl.tick(), ctrl.tick(), ctrl.tick()]);
+    assert.strictEqual(advanceCalls, 1, 'Re-entrant ticks must NOT trigger duplicate advanceToNextTrack');
+    assert.strictEqual(ctrl.currentTrack.id, '902');
+  });
+
+  // B8: _synthesizePartsSafe matches real tts.synthesizeParts(parts, hostId, opts) signature & returns real audioUrls
+  await test('B8: _synthesizePartsSafe invokes tts.synthesizeParts(parts, hostId, opts) & preserves audioUrls', async () => {
+    let capturedArgs = null;
+    const ctrl = new LiveBroadcastController({
+      autoStationDj: false,
+      tts: {
+        hasApiKey: () => true,
+        synthesizeParts: async (parts, hostId, opts) => {
+          capturedArgs = { parts, hostId, opts };
+          return parts.map((text, idx) => ({
+            text,
+            ttsUrl: `/api/tts/mock_${idx}.mp3`,
+            voice: '何安 · 温柔小何',
+            hostId,
+            hostName: '何安',
+          }));
+        },
+      },
+    });
+
+    const urls = await ctrl._synthesizePartsSafe(['第一句。', '第二句。'], { id: 'hean', name: '何安' }, { ttsEnabled: true });
+    assert.strictEqual(capturedArgs.hostId, 'hean', 'Second argument to tts.synthesizeParts must be string hostId');
+    assert.deepStrictEqual(urls, ['/api/tts/mock_0.mp3', '/api/tts/mock_1.mp3']);
+  });
+
+  // B9: Auto station DJ generates & attaches regular inter-track broadcasts with real audioUrls & object parts normalize cleanly
+  await test('B9: autoStationDj prepares regular station bridges with TTS audioUrls and object parts normalize cleanly', async () => {
+    const fakeNow = 1_700_000_000_000;
+    const emitted = [];
+    const savedMessages = [];
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      autoStationDj: true,
+      state: {
+        getSettings: () => ({ ttsEnabled: true, autoDj: true, activeStationId: 'now', djLanguage: 'zh' }),
+        getSongs: () => [],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: (m) => {
+          savedMessages.push(m);
+          return savedMessages;
+        },
+      },
+      radioEngine: {
+        emitEvent: (t, p) => emitted.push({ t, p }),
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安', label: '何安 · 温柔小何' }),
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => null,
+        isQuietActive: () => false,
+        isSleepStopped: () => false,
+        recordPacingOutcome: () => {},
+        generateAndStoreSingleBridge: async ({ prevTrack, nextTrack }) => ({
+          key: `${prevTrack.id}->${nextTrack.id}`,
+          hostId: 'hean',
+          hostName: '何安',
+          segmentType: 'bridge',
+          segmentTitle: '清晨过渡',
+          say: '刚听完上一首，接着听下一首。',
+          parts: [
+            { text: '刚听完上一首，', ttsUrl: '/api/tts/outro_1.mp3', voice: '何安', hostId: 'hean', hostName: '何安' },
+            { text: '接着听下一首。', ttsUrl: '/api/tts/intro_2.mp3', voice: '何安', hostId: 'hean', hostName: '何安' },
+          ],
+        }),
+      },
+      hosts: {
+        getHost: () => ({ id: 'hean', name: '何安', label: '何安 · 温柔小何' }),
+        toPublicHost: (h) => ({ id: h.id, name: h.name, label: h.label || h.name }),
+      },
+    });
+
+    ctrl.registerListener({ clientId: 'u-dj', role: 'listener', nickname: 'DJTester' });
+    ctrl.syncFromAdminAction({
+      tracks: [
+        { id: '1001', name: 'Track One', artist: 'Artist 1', durationMs: 210000 },
+        { id: '1002', name: 'Track Two', artist: 'Artist 2', durationMs: 220000 },
+      ],
+      broadcast: {
+        kind: 'intro',
+        host: { id: 'hean', name: '何安' },
+        text: '开场白。',
+        parts: [{ text: '开场白。', ttsUrl: '/api/tts/open_0.mp3' }],
+        audioUrls: [],
+      },
+      replaceCurrent: true,
+    });
+
+    // Verify object parts in syncFromAdminAction normalized into clean string parts + audioUrls
+    const openBc = emitted.find((e) => e.t === 'live-broadcast');
+    assert.ok(openBc, 'Opening broadcast must emit');
+    assert.deepStrictEqual(openBc.p.parts, ['开场白。']);
+    assert.deepStrictEqual(openBc.p.audioUrls, ['/api/tts/open_0.mp3']);
+
+    // Wait briefly for async _prepareNextStationBridge to attach pendingOutro & pendingIntro to Track Two
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(ctrl.queue[0].pendingOutro, 'Regular station track must receive auto-generated pendingOutro');
+    assert.ok(ctrl.queue[0].pendingIntro, 'Regular station track must receive auto-generated pendingIntro');
+    assert.deepStrictEqual(ctrl.queue[0].pendingOutro.audioUrls, ['/api/tts/outro_1.mp3']);
+    assert.deepStrictEqual(ctrl.queue[0].pendingIntro.audioUrls, ['/api/tts/intro_2.mp3']);
+  });
+
+  // B10: Stale SSE reconnect connToken does not evict active listener & replaceCurrent:false preserves playback clock
+  await test('B10: SSE connToken prevents stale disconnect eviction & syncFromAdminAction(replaceCurrent:false) preserves current clock', () => {
+    let fakeNow = 1_700_000_000_000;
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      idleGraceMs: 0,
+      autoStationDj: false,
+      state: {
+        getSettings: () => ({ ttsEnabled: false, activeStationId: 'now', djLanguage: 'zh' }),
+        getSongs: () => [],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      radioEngine: {
+        emitEvent: () => {},
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安' }),
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => null,
+      },
+    });
+
+    ctrl.registerListener({ clientId: 'same-id', role: 'listener', nickname: 'A', connToken: 'tok-old' });
+    ctrl.syncFromAdminAction({
+      tracks: [{ id: '1', name: 'Current', artist: 'X', durationMs: 240000 }],
+      replaceCurrent: true,
+    });
+    // Advance 90s into Current
+    fakeNow += 90_000;
+    assert.strictEqual(ctrl.getCurrentPositionSec(fakeNow), 90);
+
+    // Reconnect with same clientId + new connToken, then stale socket closes
+    ctrl.registerListener({ clientId: 'same-id', role: 'listener', nickname: 'A', connToken: 'tok-new' });
+    ctrl.unregisterListener('same-id', 'tok-old');
+    assert.strictEqual(ctrl.getListenerCount(), 1, 'Stale socket close must NOT evict newer connection with same clientId');
+    assert.strictEqual(ctrl.status, 'playing');
+
+    // Admin queues next station without replacing current track -> clock MUST stay at 90s (not rewind to 0s!)
+    ctrl.syncFromAdminAction({
+      tracks: [{ id: '2', name: 'Next Station Song', artist: 'Y', durationMs: 200000 }],
+      broadcast: { kind: 'intro', text: '下一首换台', parts: ['下一首换台'], audioUrls: ['/api/tts/next.mp3'] },
+      replaceCurrent: false,
+    });
+    assert.strictEqual(ctrl.getCurrentPositionSec(fakeNow), 90, 'replaceCurrent:false must preserve live track position');
+    assert.ok(ctrl.queue[0].pendingIntro, 'Next-mode broadcast must queue on upcoming track instead of airing mid-song');
+  });
+
   console.log(`\nAll ${passed} public-broadcast tests passed!`);
 }
 

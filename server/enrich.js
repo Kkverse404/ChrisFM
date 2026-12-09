@@ -9,10 +9,13 @@ const netease = require('./netease');
 
 const LLM_BATCH_SIZE = 35;
 const CHECKPOINT_INTERVAL = 15;
-const DEFAULT_DELAY_RANGE_MS = [220, 350];
+const DEFAULT_CONCURRENCY = 3;
+const DEFAULT_DELAY_RANGE_MS = [60, 120];
 const DEFAULT_BASE_BACKOFF_MS = 1000;
 const DEFAULT_MAX_BACKOFF_MS = 8000;
 const DEFAULT_MAX_RETRIES = 3;
+const MAX_TRACK_FAIL_ATTEMPTS = 3;
+const ARTIST_DESC_COOLDOWN_STEPS_MS = [60000, 180000];
 const MAX_ARTIST_BRIEF_CHARS = 120;
 const MAX_LYRIC_HINT_CHARS = 120;
 
@@ -653,10 +656,13 @@ function getSongPlaylists(song) {
 }
 
 /**
- * Prioritize liked (isLiked) songs first, followed by other user-created music playlists,
- * then collected music playlists. Deduplicates by track ID.
+ * Select tracks for enrichment:
+ * - When `likedOnly` is true (default) and liked tracks exist, strictly returns ONLY liked tracks
+ *   (preserving any previously saved non-liked entries in track-tags.json untouched).
+ * - Falls back to user-created / collected music playlists only when likedOnly is false or liked is empty.
+ * - Deduplicates by track ID.
  */
-function orderTracksForEnrichment(songs = [], playlists = []) {
+function orderTracksForEnrichment(songs = [], playlists = [], { likedOnly = true } = {}) {
   const likedNames = new Set(
     (Array.isArray(playlists) ? playlists : [])
       .filter((p) => p && p.isLiked && p.name)
@@ -702,8 +708,9 @@ function orderTracksForEnrichment(songs = [], playlists = []) {
     }
   }
 
+  const ordered = likedOnly && liked.length > 0 ? liked : [...liked, ...ownOther, ...collected];
   return {
-    ordered: [...liked, ...ownOther, ...collected],
+    ordered,
     likedIds: new Set(liked.map((s) => String(s.id))),
     likedArtistFreq,
   };
@@ -719,8 +726,7 @@ function isRetryableError(err) {
 }
 
 function createAbortableSleep(customSleep) {
-  let pendingTimer = null;
-  let pendingResolve = null;
+  const pending = new Set();
 
   const sleep = (ms, reason = 'jitter') => {
     const duration = Math.max(0, Math.round(Number(ms) || 0));
@@ -729,25 +735,21 @@ function createAbortableSleep(customSleep) {
     }
     if (duration <= 0) return Promise.resolve();
     return new Promise((resolve) => {
-      pendingResolve = resolve;
-      pendingTimer = setTimeout(() => {
-        pendingTimer = null;
-        pendingResolve = null;
+      const entry = { timer: null, resolve };
+      entry.timer = setTimeout(() => {
+        pending.delete(entry);
         resolve();
       }, duration);
-      if (typeof pendingTimer.unref === 'function') pendingTimer.unref();
+      if (typeof entry.timer.unref === 'function') entry.timer.unref();
+      pending.add(entry);
     });
   };
 
   const cancel = () => {
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      pendingTimer = null;
-    }
-    if (pendingResolve) {
-      const r = pendingResolve;
-      pendingResolve = null;
-      r();
+    for (const entry of Array.from(pending)) {
+      clearTimeout(entry.timer);
+      pending.delete(entry);
+      entry.resolve();
     }
   };
 
@@ -797,6 +799,8 @@ function startBackgroundEnrichment(options = {}) {
   const onComplete = typeof options.onComplete === 'function' ? options.onComplete : null;
   const customEmit = typeof options.emitEvent === 'function' ? options.emitEvent : null;
   const force = Boolean(options.force);
+  const likedOnly = options.likedOnly !== false;
+  const concurrency = Math.max(1, Math.min(6, Math.floor(Number(options.concurrency ?? DEFAULT_CONCURRENCY))));
   const delayRangeMs = Array.isArray(options.delayRangeMs) ? options.delayRangeMs : DEFAULT_DELAY_RANGE_MS;
   const baseBackoffMs = Math.max(0, Number(options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS));
   const maxBackoffMs = Math.max(baseBackoffMs, Number(options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS));
@@ -817,154 +821,218 @@ function startBackgroundEnrichment(options = {}) {
     let saveCheckpoint = null;
     try {
       const songs = Array.isArray(options.songs) ? options.songs : stateApi.getSongs();
-    const playlists = Array.isArray(options.playlists) ? options.playlists : stateApi.getPlaylists();
-    const trackTags = stateApi.getTrackTags();
-    if (!trackTags.tracks || typeof trackTags.tracks !== 'object') {
-      trackTags.tracks = {};
-    }
-    const prevProgress = stateApi.getEnrichProgress();
-    const failedIds = { ...(prevProgress.failedIds || {}) };
-    const artistBriefCache = new Map();
-
-    // Hydrate persisted artistId -> brief cache from previous checkpoints
-    if (prevProgress.artistBriefs && typeof prevProgress.artistBriefs === 'object') {
-      for (const [aid, brief] of Object.entries(prevProgress.artistBriefs)) {
-        artistBriefCache.set(String(aid), String(brief || ''));
+      const playlists = Array.isArray(options.playlists) ? options.playlists : stateApi.getPlaylists();
+      const trackTags = stateApi.getTrackTags();
+      if (!trackTags.tracks || typeof trackTags.tracks !== 'object') {
+        trackTags.tracks = {};
       }
-    }
+      const prevProgress = stateApi.getEnrichProgress();
+      const failedIds = { ...(prevProgress.failedIds || {}) };
+      const artistBriefCache = new Map();
 
-    const { ordered, likedIds, likedArtistFreq } = orderTracksForEnrichment(songs, playlists);
-    const total = ordered.length;
-    const pendingTracks = force
-      ? ordered
-      : ordered.filter((t) => !trackTags.tracks[String(t.id)]);
-
-    let tier1Count = 0;
-    let tier2Count = 0;
-    let fallbackCount = 0;
-    let llmCalls = 0;
-    let processedThisRun = 0;
-    let sinceLastCheckpoint = 0;
-    let networkCallsMade = 0;
-    const ambiguousQueue = [];
-
-    const buildStatus = (status, phase) => {
-      const done = ordered.filter((t) => Boolean(trackTags.tracks[String(t.id)])).length;
-      const snapshot = {
-        version: 1,
-        status,
-        phase,
-        total,
-        done,
-        processedThisRun,
-        tier1Count,
-        tier2Count,
-        fallbackCount,
-        llmCalls,
-        pendingReview: ambiguousQueue.length,
-        failedCount: Object.keys(failedIds).length,
-        percent: total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100,
-        updatedAt: nowFn(),
-      };
-      lastStatus = snapshot;
-      lastStatusStateApi = stateApi;
-      return snapshot;
-    };
-
-    saveCheckpoint = (status, phase) => {
-      const snapshot = buildStatus(status, phase);
-      const artistBriefsObj = Object.fromEntries(artistBriefCache.entries());
-      stateApi.saveTrackTags(trackTags);
-      stateApi.saveEnrichProgress({
-        version: 1,
-        status: snapshot.status,
-        total: snapshot.total,
-        done: snapshot.done,
-        failedIds,
-        artistBriefs: artistBriefsObj,
-        updatedAt: snapshot.updatedAt,
-      });
-      emitProgressEvent(snapshot, customEmit);
-      if (onProgress) onProgress(snapshot);
-      sinceLastCheckpoint = 0;
-      return snapshot;
-    };
-
-    const waitJitterIfNeeded = async () => {
-      if (networkCallsMade > 0 && !job.stopRequested) {
-        const ms = pickJitterMs(delayRangeMs, randomFn);
-        if (ms > 0) await sleepCtrl.sleep(ms, 'jitter');
-      }
-      networkCallsMade++;
-    };
-
-    const callWithBackoff = async (fn) => {
-      let attempt = 0;
-      while (true) {
-        if (job.stopRequested) return { aborted: true, value: null };
-        await waitJitterIfNeeded();
-        if (job.stopRequested) return { aborted: true, value: null };
-        try {
-          const value = await fn();
-          return { aborted: false, value };
-        } catch (err) {
-          if (isRetryableError(err) && attempt < maxRetries && !job.stopRequested) {
-            const backoffMs = Math.min(maxBackoffMs, baseBackoffMs * Math.pow(2, attempt));
-            attempt++;
-            await sleepCtrl.sleep(backoffMs, 'backoff');
-            continue;
-          }
-          throw err;
+      // Hydrate persisted artistId -> brief cache from previous checkpoints
+      if (prevProgress.artistBriefs && typeof prevProgress.artistBriefs === 'object') {
+        for (const [aid, brief] of Object.entries(prevProgress.artistBriefs)) {
+          artistBriefCache.set(String(aid), String(brief || ''));
         }
       }
-    };
 
-    const flushAmbiguousBatch = async (count) => {
-      const slice = ambiguousQueue.splice(0, count);
-      if (!slice.length) return;
-      const reviewRes = await reviewAmbiguousBatch(slice, {
-        callModel: options.callModel,
-        batchSize,
-        effort: options.effort || 'low',
-        timeoutMs: options.timeoutMs || 90000,
-        nowFn,
-      });
-      llmCalls += reviewRes.llmCalls;
-      tier2Count += reviewRes.reviewedCount;
-      fallbackCount += reviewRes.fallbackCount;
-      for (const [idStr, tag] of Object.entries(reviewRes.results)) {
-        trackTags.tracks[idStr] = tag;
-        delete failedIds[idStr];
-        sinceLastCheckpoint++;
+      const { ordered, likedIds, likedArtistFreq } = orderTracksForEnrichment(songs, playlists, { likedOnly });
+      const total = ordered.length;
+      const pendingTracks = force
+        ? ordered
+        : ordered.filter(
+            (t) =>
+              !trackTags.tracks[String(t.id)] &&
+              (Number(failedIds[String(t.id)]) || 0) < MAX_TRACK_FAIL_ATTEMPTS
+          );
+
+      let tier1Count = 0;
+      let tier2Count = 0;
+      let fallbackCount = 0;
+      let llmCalls = 0;
+      let processedThisRun = 0;
+      let sinceLastCheckpoint = 0;
+      let networkCallsMade = 0;
+      const ambiguousQueue = [];
+
+      // Circuit breaker & in-flight deduplication for optional artist_desc endpoint (prevents 405 retry storms)
+      const artistDescInFlight = new Map();
+      const artistDescSkippedIds = new Set();
+      let artistDescRateLimitTrips = 0;
+      let artistDescCooldownUntil = 0;
+      let artistDescDisabled = false;
+      let lyricCooldownUntil = 0;
+
+      // Non-blocking pipelined Tier-2 LLM chain (serializes LLM batches without halting NetEase fetches)
+      let llmChain = Promise.resolve();
+
+      const buildStatus = (status, phase) => {
+        const done = ordered.filter((t) => Boolean(trackTags.tracks[String(t.id)])).length;
+        const snapshot = {
+          version: 1,
+          status,
+          phase,
+          likedOnly,
+          total,
+          done,
+          processedThisRun,
+          tier1Count,
+          tier2Count,
+          fallbackCount,
+          llmCalls,
+          pendingReview: ambiguousQueue.length,
+          failedCount: Object.keys(failedIds).length,
+          artistDescSkipped: artistDescSkippedIds.size,
+          artistDescDisabled,
+          percent: total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100,
+          updatedAt: nowFn(),
+        };
+        lastStatus = snapshot;
+        lastStatusStateApi = stateApi;
+        return snapshot;
+      };
+
+      saveCheckpoint = (status, phase) => {
+        const snapshot = buildStatus(status, phase);
+        const artistBriefsObj = Object.fromEntries(artistBriefCache.entries());
+        stateApi.saveTrackTags(trackTags);
+        stateApi.saveEnrichProgress({
+          version: 1,
+          status: snapshot.status,
+          likedOnly,
+          total: snapshot.total,
+          done: snapshot.done,
+          failedIds,
+          artistBriefs: artistBriefsObj,
+          updatedAt: snapshot.updatedAt,
+        });
+        emitProgressEvent(snapshot, customEmit);
+        if (onProgress) onProgress(snapshot);
+        sinceLastCheckpoint = 0;
+        return snapshot;
+      };
+
+      const waitJitterIfNeeded = async () => {
+        const callIndex = networkCallsMade++;
+        if (callIndex > 0 && !job.stopRequested) {
+          const ms = pickJitterMs(delayRangeMs, randomFn);
+          if (ms > 0) await sleepCtrl.sleep(ms, 'jitter');
+        }
+      };
+
+      const callWithBackoff = async (fn, { retries = maxRetries } = {}) => {
+        let attempt = 0;
+        while (true) {
+          if (job.stopRequested) return { aborted: true, value: null };
+          await waitJitterIfNeeded();
+          if (job.stopRequested) return { aborted: true, value: null };
+          try {
+            const value = await fn();
+            return { aborted: false, value };
+          } catch (err) {
+            if (isRetryableError(err) && attempt < retries && !job.stopRequested) {
+              const backoffMs = Math.min(maxBackoffMs, baseBackoffMs * Math.pow(2, attempt));
+              attempt++;
+              await sleepCtrl.sleep(backoffMs, 'backoff');
+              continue;
+            }
+            throw err;
+          }
+        }
+      };
+
+      const fetchArtistBriefSafe = async (artistId) => {
+        if (!artistId) return '';
+        if (artistBriefCache.has(artistId)) return artistBriefCache.get(artistId);
+        if (artistDescDisabled || artistDescSkippedIds.has(artistId)) return '';
+        if (nowFn() < artistDescCooldownUntil) return '';
+        if (artistDescInFlight.has(artistId)) return artistDescInFlight.get(artistId);
+
+        const p = (async () => {
+          try {
+            // Optional metadata: 0 retries on rate-limit — fail fast & trip circuit breaker instead of burning 9s/song
+            const descRes = await callWithBackoff(() => neteaseApi.getArtistDesc(artistId), { retries: 0 });
+            if (descRes.aborted) return '';
+            const brief = summarizeArtistBrief(descRes.value);
+            artistBriefCache.set(artistId, brief);
+            artistDescRateLimitTrips = 0;
+            return brief;
+          } catch (err) {
+            artistDescSkippedIds.add(artistId);
+            if (isRetryableError(err)) {
+              const now = nowFn();
+              // Count at most ONE trip per cooldown window so concurrent workers failing in one burst don't instantly trip all levels
+              if (now >= artistDescCooldownUntil) {
+                artistDescRateLimitTrips += 1;
+                if (artistDescRateLimitTrips > ARTIST_DESC_COOLDOWN_STEPS_MS.length) {
+                  artistDescDisabled = true;
+                } else {
+                  const cd = ARTIST_DESC_COOLDOWN_STEPS_MS[artistDescRateLimitTrips - 1];
+                  artistDescCooldownUntil = now + cd;
+                }
+              }
+            }
+            return '';
+          } finally {
+            artistDescInFlight.delete(artistId);
+          }
+        })();
+        artistDescInFlight.set(artistId, p);
+        return p;
+      };
+
+      const flushAmbiguousSlice = async (slice) => {
+        if (!slice.length) return;
+        const reviewRes = await reviewAmbiguousBatch(slice, {
+          callModel: options.callModel,
+          batchSize,
+          effort: options.effort || 'low',
+          timeoutMs: options.timeoutMs || 90000,
+          nowFn,
+        });
+        llmCalls += reviewRes.llmCalls;
+        tier2Count += reviewRes.reviewedCount;
+        fallbackCount += reviewRes.fallbackCount;
+        for (const [idStr, tag] of Object.entries(reviewRes.results)) {
+          trackTags.tracks[idStr] = tag;
+          delete failedIds[idStr];
+          sinceLastCheckpoint++;
+        }
+        saveCheckpoint(job.stopRequested ? 'stopped' : 'running', 'review');
+      };
+
+      const scheduleAmbiguousBatch = (slice) => {
+        if (!slice.length) return;
+        llmChain = llmChain.then(() => flushAmbiguousSlice(slice)).catch(() => {});
+      };
+
+      // Fast path: nothing new to enrich (incremental no-op)
+      if (pendingTracks.length === 0) {
+        const finalSnapshot = saveCheckpoint('done', 'done');
+        if (activeJob === job) {
+          activeJob = null;
+        }
+        if (onComplete) onComplete(finalSnapshot);
+        return finalSnapshot;
       }
-      saveCheckpoint(job.stopRequested ? 'stopped' : 'running', 'review');
-    };
 
-    // Fast path: nothing new to enrich (incremental no-op)
-    if (pendingTracks.length === 0) {
-      const finalSnapshot = saveCheckpoint('done', 'done');
-      if (activeJob === job) {
-        activeJob = null;
-      }
-      if (onComplete) onComplete(finalSnapshot);
-      return finalSnapshot;
-    }
+      const initialStatus = buildStatus('running', 'fetch');
+      emitProgressEvent(initialStatus, customEmit);
+      if (onProgress) onProgress(initialStatus);
 
-    const initialStatus = buildStatus('running', 'fetch');
-    emitProgressEvent(initialStatus, customEmit);
-    if (onProgress) onProgress(initialStatus);
-
-      for (const track of pendingTracks) {
-        if (job.stopRequested) break;
+      let cursor = 0;
+      const processOneTrack = async (track) => {
+        if (job.stopRequested) return;
         const idStr = String(track.id);
 
-        // 1. Fetch song wiki summary with gentle jitter + exponential backoff
+        // 1. Fetch song wiki summary with jitter + exponential backoff
         let wiki;
         try {
           const wikiRes = await callWithBackoff(() =>
             neteaseApi.getSongWikiSummary(track.id, { throwOnRateLimit: true })
           );
-          if (wikiRes.aborted) break;
+          if (wikiRes.aborted) return;
           wiki = wikiRes.value || { genres: [], bpm: null, tags: [], language: '', similarSongs: [] };
         } catch {
           failedIds[idStr] = (failedIds[idStr] || 0) + 1;
@@ -973,63 +1041,71 @@ function startBackgroundEnrichment(options = {}) {
           if (sinceLastCheckpoint >= checkpointEvery) {
             saveCheckpoint('running', 'fetch');
           }
-          continue;
+          return;
         }
 
-        if (job.stopRequested) break;
+        if (job.stopRequested) return;
 
-        // 2. Fetch artist brief (strictly deduped by primary artistId)
-        let artistBrief = '';
         const primaryArtistId =
           Array.isArray(track.artistIds) && track.artistIds.length > 0 && Number(track.artistIds[0]) > 0
             ? String(track.artistIds[0])
             : '';
-
-        if (primaryArtistId) {
-          if (artistBriefCache.has(primaryArtistId)) {
-            artistBrief = artistBriefCache.get(primaryArtistId);
-          } else {
-            try {
-              const descRes = await callWithBackoff(() => neteaseApi.getArtistDesc(primaryArtistId));
-              if (descRes.aborted) break;
-              artistBrief = summarizeArtistBrief(descRes.value);
-              artistBriefCache.set(primaryArtistId, artistBrief);
-            } catch {
-              // Non-fatal: do not poison artistBriefCache on transient rate-limit
-              artistBrief = '';
-            }
-          }
-        }
-
-        if (job.stopRequested) break;
-
-        // 3. Only sample short lyric snippet when BOTH wiki genres and artistBrief are blank
-        let lyricHint = '';
-        const hasWikiGenres = Array.isArray(wiki.genres) && wiki.genres.length > 0;
-        if (!hasWikiGenres && !artistBrief && typeof neteaseApi.getLyricSnippet === 'function') {
-          try {
-            const lyricRes = await callWithBackoff(() =>
-              neteaseApi.getLyricSnippet(track.id, MAX_LYRIC_HINT_CHARS)
-            );
-            if (lyricRes.aborted) break;
-            lyricHint = String(lyricRes.value || '').trim().slice(0, MAX_LYRIC_HINT_CHARS);
-          } catch {
-            lyricHint = '';
-          }
-        }
-
-        if (job.stopRequested) break;
-
-        // 4. Tier 1 rule classification
         const primaryArtistName = String(track.artist || '').split(/\s*\/\s*/)[0].trim().toLowerCase();
         const isLooseLiked =
           likedIds.has(idStr) && primaryArtistName && (likedArtistFreq.get(primaryArtistName) || 0) === 1;
 
-        const ruleResult = classifyTrackRule(track, wiki, artistBrief, {
-          lyricHint,
+        // 2. Fast Tier-1 pre-check BEFORE fetching artist_desc:
+        //    ~70% of tracks resolve cleanly from song_wiki_summary alone -> skip artist_desc completely!
+        let artistBrief = primaryArtistId && artistBriefCache.has(primaryArtistId)
+          ? artistBriefCache.get(primaryArtistId)
+          : '';
+        const preRule = classifyTrackRule(track, wiki, artistBrief, {
+          lyricHint: '',
           isLooseLiked,
           now: nowFn(),
         });
+
+        let ruleResult = preRule;
+        let lyricHint = '';
+
+        if (!preRule.clear) {
+          // Only fetch artist_desc for ambiguous tracks that don't have a cached brief yet
+          if (primaryArtistId && !artistBriefCache.has(primaryArtistId)) {
+            artistBrief = await fetchArtistBriefSafe(primaryArtistId);
+          }
+          if (job.stopRequested) return;
+
+          // 3. Only sample short lyric snippet when BOTH wiki genres and artistBrief are blank (0 retries on rate-limit)
+          const hasWikiGenres = Array.isArray(wiki.genres) && wiki.genres.length > 0;
+          if (
+            !hasWikiGenres &&
+            !artistBrief &&
+            nowFn() >= lyricCooldownUntil &&
+            typeof neteaseApi.getLyricSnippet === 'function'
+          ) {
+            try {
+              const lyricRes = await callWithBackoff(
+                () => neteaseApi.getLyricSnippet(track.id, MAX_LYRIC_HINT_CHARS),
+                { retries: 0 }
+              );
+              if (lyricRes.aborted) return;
+              lyricHint = String(lyricRes.value || '').trim().slice(0, MAX_LYRIC_HINT_CHARS);
+            } catch (err) {
+              if (isRetryableError(err)) {
+                lyricCooldownUntil = nowFn() + 60000;
+              }
+              lyricHint = '';
+            }
+          }
+
+          if (job.stopRequested) return;
+
+          ruleResult = classifyTrackRule(track, wiki, artistBrief, {
+            lyricHint,
+            isLooseLiked,
+            now: nowFn(),
+          });
+        }
 
         processedThisRun++;
 
@@ -1051,17 +1127,35 @@ function startBackgroundEnrichment(options = {}) {
             ruleFallback: ruleResult.tag,
             reason: ruleResult.reason,
           });
-          // Flush full batches of 35 incrementally so long jobs persist Tier 2 progress too
+          // Pipeline Tier-2 LLM review in background without blocking NetEase fetch workers
           if (ambiguousQueue.length >= batchSize) {
-            await flushAmbiguousBatch(batchSize);
+            const slice = ambiguousQueue.splice(0, batchSize);
+            scheduleAmbiguousBatch(slice);
           }
         }
-      }
+      };
 
-      // Flush remaining ambiguous tracks if not stopped
-      if (!job.stopRequested && ambiguousQueue.length > 0) {
-        await flushAmbiguousBatch(ambiguousQueue.length);
+      const workerCount = Math.min(concurrency, pendingTracks.length);
+      const workers = [];
+      for (let w = 0; w < workerCount; w++) {
+        workers.push(
+          (async () => {
+            while (!job.stopRequested) {
+              const idx = cursor++;
+              if (idx >= pendingTracks.length) break;
+              await processOneTrack(pendingTracks[idx]);
+            }
+          })()
+        );
       }
+      await Promise.all(workers);
+
+      // Flush remaining ambiguous tracks if not stopped, and wait for all pipelined LLM batches
+      if (!job.stopRequested && ambiguousQueue.length > 0) {
+        const rest = ambiguousQueue.splice(0, ambiguousQueue.length);
+        scheduleAmbiguousBatch(rest);
+      }
+      await llmChain;
 
       const finalStatus = job.stopRequested ? 'stopped' : 'done';
       const finalPhase = job.stopRequested ? 'stopped' : 'done';
@@ -1104,22 +1198,27 @@ function getEnrichStatus(stateApi = state) {
   if (activeJob && lastStatus && lastStatusStateApi === stateApi) {
     return { ...lastStatus, running: true };
   }
-  if (lastStatus && lastStatusStateApi === stateApi) {
-    const savedTags = stateApi.getTrackTags();
-    const diskDone = Object.keys(savedTags.tracks || {}).length;
-    if (diskDone === lastStatus.done || lastStatus.total > 0) {
-      return { ...lastStatus, running: false };
-    }
-  }
   const progress = stateApi.getEnrichProgress();
   const tags = stateApi.getTrackTags();
   const songs = stateApi.getSongs();
-  const total = progress.total || songs.length;
-  const done = Object.keys(tags.tracks || {}).length;
+  const playlists = stateApi.getPlaylists();
+  const { ordered } = orderTracksForEnrichment(songs, playlists, { likedOnly: true });
+  const total = ordered.length || progress.total || songs.length;
+  const done = ordered.length
+    ? ordered.filter((t) => Boolean(tags.tracks?.[String(t.id)])).length
+    : Object.keys(tags.tracks || {}).length;
+  // Never falsely report 'running' when no activeJob is executing in memory
+  const effectiveStatus =
+    total > 0 && done >= total
+      ? 'done'
+      : progress.status === 'running'
+        ? 'idle'
+        : progress.status || 'idle';
   return {
     version: 1,
-    status: progress.status || 'idle',
-    phase: progress.status === 'done' ? 'done' : 'idle',
+    status: effectiveStatus,
+    phase: effectiveStatus === 'done' ? 'done' : 'idle',
+    likedOnly: true,
     running: false,
     total,
     done,
@@ -1134,8 +1233,10 @@ module.exports = {
   CLUSTER_META,
   LLM_BATCH_SIZE,
   CHECKPOINT_INTERVAL,
+  DEFAULT_CONCURRENCY,
   DEFAULT_DELAY_RANGE_MS,
   DEFAULT_MAX_BACKOFF_MS,
+  MAX_TRACK_FAIL_ATTEMPTS,
   normalizeLanguage,
   summarizeArtistBrief,
   orderTracksForEnrichment,

@@ -1814,13 +1814,41 @@ function deriveMoodQuadsFromLibrary({ playlists = [], songs = [], user = null } 
   };
 }
 
-async function distillDeepTaste({ user, playlists = [], songs = [], trackTags = null, callAgy }) {
+function filterLikedOnlyLibrary(playlists = [], songs = [], user = null) {
+  const classified = classifyPlaylists(playlists, user);
+  const likedPlaylists = classified.filter((p) => p && p.isLiked);
+  if (!likedPlaylists.length) {
+    return { playlists, songs, likedOnlyApplied: false };
+  }
+  const likedNames = new Set(likedPlaylists.map((p) => p.name).filter(Boolean));
+  const likedSongs = (Array.isArray(songs) ? songs : []).filter((s) => {
+    if (!s) return false;
+    if (s.isLiked) return true;
+    const pls = Array.isArray(s.fromPlaylists)
+      ? s.fromPlaylists
+      : s.fromPlaylist
+        ? [s.fromPlaylist]
+        : [];
+    return pls.some((name) => likedNames.has(name));
+  });
+  if (!likedSongs.length) {
+    return { playlists, songs, likedOnlyApplied: false };
+  }
+  return {
+    playlists: likedPlaylists,
+    songs: likedSongs,
+    likedOnlyApplied: true,
+  };
+}
+
+async function distillDeepTaste({ user, playlists = [], songs = [], trackTags = null, callAgy, likedOnly = false }) {
   if (typeof callAgy !== 'function') {
     throw new Error('distillDeepTaste requires a callAgy function');
   }
 
-  const profile = buildLibraryProfile(playlists, songs, { user, trackTags });
-  const moodQuads = deriveMoodQuadsFromLibrary({ playlists, songs, user });
+  const scoped = likedOnly ? filterLikedOnlyLibrary(playlists, songs, user) : { playlists, songs, likedOnlyApplied: false };
+  const profile = buildLibraryProfile(scoped.playlists, scoped.songs, { user, trackTags });
+  const moodQuads = deriveMoodQuadsFromLibrary({ playlists: scoped.playlists, songs: scoped.songs, user });
   const prompt = buildDistillPrompt({ user, profile });
   const raw = await callAgy(prompt, { effort: 'low', timeoutMs: 180000 });
   const { taste, routines, moodRules } = parseDistillResponse(raw, profile, user);
@@ -1831,6 +1859,7 @@ async function distillDeepTaste({ user, playlists = [], songs = [], trackTags = 
     moodRules,
     moodQuads,
     profile,
+    likedOnlyApplied: scoped.likedOnlyApplied,
   };
 }
 
@@ -1839,5 +1868,6 @@ module.exports = {
   normalizeMoodQuads,
   deriveMoodQuadsFromLibrary,
   buildLibraryProfile,
+  filterLikedOnlyLibrary,
   distillDeepTaste,
 };

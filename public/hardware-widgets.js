@@ -66,7 +66,7 @@
   const FONT_PRESETS = {
     fusion: {
       key: 'fusion',
-      family: '"Fusion Pixel 12px", "Maple Mono CN", Consolas, monospace',
+      family: '"Fusion Pixel 12px", Consolas, monospace',
       tunerSpec: 12,
       tunerRuler: 12,
       tunerLabel: 12,
@@ -76,7 +76,7 @@
     },
     unifont: {
       key: 'unifont',
-      family: '"GNU Unifont", "Maple Mono CN", Consolas, monospace',
+      family: '"GNU Unifont", Consolas, monospace',
       tunerSpec: 12,
       tunerRuler: 13,
       tunerLabel: 14,
@@ -293,7 +293,7 @@
   // =========================================================================
   const COVER_GRID = 100;
   const COVER_DOT_FILL_RATIO = 0.62;
-  const COVER_FRAME_INTERVAL_MS = 33; // ~30fps calm rhythm
+  const COVER_FRAME_INTERVAL_MS = 50; // ~20fps calm rhythm for low browser CPU
   const TRACK_MORPH_MS = 550;
   const SAMPLE_CACHE_MAX = 24;
 
@@ -803,8 +803,13 @@
       const offX = (pitchX - dotW) * 0.5;
       const offY = (pitchY - dotH) * 0.5;
 
+      let lastCol = '';
       for (let k = 0; k < activeCount; k++) {
-        ctx.fillStyle = colArr[k];
+        const col = colArr[k];
+        if (col !== lastCol) {
+          ctx.fillStyle = col;
+          lastCol = col;
+        }
         ctx.fillRect(pxArr[k] * pitchX + offX, pyArr[k] * pitchY + offY, dotW, dotH);
       }
     }
@@ -841,6 +846,7 @@
       const ptrVy = this._pointer.vy;
       const playFactor = this._playFactor;
 
+      let lastCol = '';
       for (let k = 0; k < activeCount; k++) {
         const gx = pxArr[k];
         const gy = pyArr[k];
@@ -882,7 +888,11 @@
         const drawX = (gx + dx) * pitchX + (pitchX - dw) * 0.5;
         const drawY = (gy + dy) * pitchY + (pitchY - dh) * 0.5;
 
-        ctx.fillStyle = colArr[k];
+        const col = colArr[k];
+        if (col !== lastCol) {
+          ctx.fillStyle = col;
+          lastCol = col;
+        }
         ctx.fillRect(drawX, drawY, dw, dh);
       }
     }

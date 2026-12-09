@@ -20,12 +20,12 @@
   ]);
 
   const GLYPHS = '  .:;-~=+*#%@';
-  const FRAME_INTERVAL_MS = 33; // ~30fps cap for calm all-day CPU
-  const BORDER_POLL_INTERVAL_MS = 240;
+  const FRAME_INTERVAL_MS = 50; // ~20fps calm cadence for low browser CPU overhead
+  const BORDER_POLL_INTERVAL_MS = 1500;
 
   const FONT_PRESETS = {
-    fusion: { family: '"Fusion Pixel 12px", "Maple Mono CN", Consolas, monospace', size: 12 },
-    unifont: { family: '"GNU Unifont", "Maple Mono CN", Consolas, monospace', size: 13 },
+    fusion: { family: '"Fusion Pixel 12px", Consolas, monospace', size: 12 },
+    unifont: { family: '"GNU Unifont", Consolas, monospace', size: 13 },
     maple: { family: '"Maple Mono CN", "JetBrains Mono", Consolas, monospace', size: 11 },
   };
 

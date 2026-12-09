@@ -518,6 +518,7 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false } = {}) {
   try {
     Promise.resolve(
       enrichMod.startBackgroundEnrichment({
+        likedOnly: true,
         callModel: brain.callAgy,
         onProgress(progress) {
           const done = Number(progress?.done) || 0;
@@ -539,17 +540,34 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false } = {}) {
           }
         },
         onComplete() {
+          const latestSongs = state.getSongs();
+          const latestPlaylists = state.getPlaylists();
+          const latestTags = getTrackTagsSafe();
+          const latestUser = state.getUser();
           stations
             .distillLikedStations({
-              songs: state.getSongs(),
-              playlists: state.getPlaylists(),
-              trackTags: getTrackTagsSafe(),
-              user: state.getUser(),
+              songs: latestSongs,
+              playlists: latestPlaylists,
+              trackTags: latestTags,
+              user: latestUser,
               callModel: brain.callAgy,
               stateApi: state,
               emitEvent: radioEngine.emitEvent,
             })
-            .then(() => {
+            .then(async () => {
+              if (!String(state.getTaste() || '').trim()) {
+                const res = await distill.distillDeepTaste({
+                  user: latestUser,
+                  playlists: latestPlaylists,
+                  songs: latestSongs,
+                  trackTags: latestTags,
+                  callAgy: brain.callAgy,
+                  likedOnly: true,
+                });
+                if (res.taste) state.setTaste(res.taste);
+                if (res.routines) state.setRoutines(res.routines);
+                if (res.moodRules) state.setMoodRules(res.moodRules);
+              }
               radioEngine.invalidatePrewarm();
             })
             .catch(() => {});
@@ -755,7 +773,7 @@ app.use(
   })
 );
 app.use(express.static(path.join(__dirname, '..', 'public')));
-app.use('/api/tts', express.static(state.TTS_DIR));
+app.use('/api/tts', express.static(state.TTS_DIR, { maxAge: '7d', immutable: true }));
 
 function parseByteRange(rangeHeader, totalSize) {
   if (!rangeHeader || typeof rangeHeader !== 'string') return null;
@@ -794,9 +812,16 @@ function parseByteRange(rangeHeader, totalSize) {
 function serveLocalAudioWithRange(req, res, filePath) {
   const stat = fs.statSync(filePath);
   const total = stat.size;
+  const etag = `W/"${total}-${Math.floor(stat.mtimeMs)}"`;
   res.setHeader('Content-Type', 'audio/mpeg');
   res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.setHeader('ETag', etag);
   res.setHeader('X-ChrisFM-Cache', 'HIT');
+
+  if (!req.headers.range && req.headers['if-none-match'] === etag) {
+    return res.status(304).end();
+  }
 
   if (req.headers.range) {
     const parsed = parseByteRange(req.headers.range, total);
@@ -810,16 +835,24 @@ function serveLocalAudioWithRange(req, res, filePath) {
     res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
     res.setHeader('Content-Length', String(end - start + 1));
     const stream = fs.createReadStream(filePath, { start, end });
-    stream.on('error', () => res.end());
-    req.on('close', () => stream.destroy());
+    stream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+    res.once('close', () => {
+      if (!res.writableEnded) stream.destroy();
+    });
     return stream.pipe(res);
   }
 
   res.status(200);
   res.setHeader('Content-Length', String(total));
   const stream = fs.createReadStream(filePath);
-  stream.on('error', () => res.end());
-  req.on('close', () => stream.destroy());
+  stream.on('error', () => {
+    if (!res.writableEnded) res.end();
+  });
+  res.once('close', () => {
+    if (!res.writableEnded) stream.destroy();
+  });
   return stream.pipe(res);
 }
 
@@ -842,14 +875,16 @@ app.get('/api/events', (req, res) => {
   const cleanupSse = radioEngine.addSseClient(res);
 
   if (access.isPublicModeEnabled()) {
+    const connToken = `conn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     broadcast.defaultBroadcast.registerListener({
       clientId,
       role: ctx.role,
       nickname: nickname || (ctx.role === 'admin' ? state.getSettings().userCallName || '电台主理人' : '听众'),
       ip: ctx.clientIp,
+      connToken,
     });
     const onDisconnect = () => {
-      broadcast.defaultBroadcast.unregisterListener(clientId);
+      broadcast.defaultBroadcast.unregisterListener(clientId, connToken);
     };
     res.on('close', onDisconnect);
     res.on('error', onDisconnect);
@@ -864,6 +899,7 @@ app.get('/api/events', (req, res) => {
 
 // --- Shared Live Broadcast & Public Audience Hotline ---
 app.get('/api/live', (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   const ctx = req.clientCtx || access.resolveClientContext(req);
   const cooldownMs =
     ctx.role === 'listener' ? access.defaultHotlineLimiter.getRemainingMs(ctx.clientIp) : 0;
@@ -1038,6 +1074,7 @@ app.get('/api/cover', async (req, res) => {
 
 // --- State & Settings ---
 app.get('/api/state', async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   try {
     let user = state.getUser();
     if (!user && state.getCookie()) {
@@ -1790,6 +1827,7 @@ app.post('/api/library/distill', async (req, res) => {
       songs,
       trackTags,
       callAgy: brain.callAgy,
+      likedOnly: true,
     });
     if (result.taste) state.setTaste(result.taste);
     if (result.routines) state.setRoutines(result.routines);
@@ -1867,12 +1905,20 @@ app.get('/api/music/stream/:id', async (req, res) => {
     if (audioCache && typeof audioCache.getCachedFile === 'function') {
       const cachedPath = audioCache.getCachedFile(trackId);
       if (cachedPath && fs.existsSync(cachedPath)) {
-        return serveLocalAudioWithRange(req, res, cachedPath);
+        try {
+          return serveLocalAudioWithRange(req, res, cachedPath);
+        } catch (err) {
+          if (err?.code !== 'ENOENT') throw err;
+          // File was evicted between existsSync and statSync; fall through cleanly to NetEase proxy
+        }
       }
       // Cache miss: warm into local SSD cache in background
       if (typeof audioCache.preloadTrack === 'function') {
         const numericId = Number(trackId);
-        const localSong = state.getSongs().find((s) => String(s.id) === String(trackId));
+        const localSong =
+          typeof state.findSongById === 'function'
+            ? state.findSongById(trackId)
+            : state.getSongs().find((s) => String(s.id) === String(trackId));
         Promise.resolve(
           audioCache.preloadTrack(
             localSong || { id: Number.isFinite(numericId) ? numericId : trackId }
@@ -1882,6 +1928,7 @@ app.get('/api/music/stream/:id', async (req, res) => {
     }
 
     let data = await netease.getSongUrl(trackId);
+    if (res.destroyed || res.writableEnded) return;
     if (!data.url) return res.status(404).send('Track unavailable');
 
     const headers = {
@@ -1890,11 +1937,28 @@ app.get('/api/music/stream/:id', async (req, res) => {
     };
     if (req.headers.range) headers.Range = req.headers.range;
 
-    let upstream = await fetch(data.url, { headers });
-    if (upstream.status === 403 || upstream.status === 404) {
-      data = await netease.getSongUrl(trackId, true);
-      if (!data.url) return res.status(404).send('Track unavailable');
-      upstream = await fetch(data.url, { headers });
+    const controller = new AbortController();
+    const connectTimeout = setTimeout(() => controller.abort(), 20000);
+    const onResClose = () => {
+      clearTimeout(connectTimeout);
+      if (!res.writableEnded) controller.abort();
+    };
+    res.once('close', onResClose);
+
+    let upstream;
+    try {
+      upstream = await fetch(data.url, { headers, signal: controller.signal });
+      if (upstream.status === 403 || upstream.status === 404) {
+        try {
+          await upstream.body?.cancel?.();
+        } catch {}
+        data = await netease.getSongUrl(trackId, true);
+        if (res.destroyed || res.writableEnded) return;
+        if (!data.url) return res.status(404).send('Track unavailable');
+        upstream = await fetch(data.url, { headers, signal: controller.signal });
+      }
+    } finally {
+      clearTimeout(connectTimeout);
     }
 
     if (!upstream.ok && upstream.status !== 206) {
@@ -1904,6 +1968,7 @@ app.get('/api/music/stream/:id', async (req, res) => {
     res.status(upstream.status);
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
     res.setHeader('X-ChrisFM-Cache', 'MISS');
     const len = upstream.headers.get('content-length');
     if (len) res.setHeader('Content-Length', len);
@@ -1912,13 +1977,21 @@ app.get('/api/music/stream/:id', async (req, res) => {
 
     if (upstream.body) {
       const nodeStream = Readable.fromWeb(upstream.body);
-      nodeStream.on('error', () => res.end());
-      req.on('close', () => nodeStream.destroy());
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      res.once('close', () => {
+        if (!res.writableEnded) nodeStream.destroy();
+      });
       nodeStream.pipe(res);
     } else {
       res.end();
     }
   } catch (err) {
+    if (err?.name === 'AbortError') {
+      if (!res.headersSent) res.status(504).send('Upstream audio timeout');
+      return;
+    }
     if (!res.headersSent) res.status(500).send(err.message);
   }
 });
@@ -2136,6 +2209,8 @@ app.post('/api/radio/start', async (req, res) => {
     }
 
     if (access.isPublicModeEnabled() && tracks.length) {
+      const bcParts = Array.isArray(parts) && parts.length ? parts.map((p) => p.text).filter(Boolean) : [djMsg.say].filter(Boolean);
+      const bcUrls = Array.isArray(parts) && parts.length ? parts.map((p) => p.ttsUrl || '') : [djMsg.ttsUrl || ''];
       broadcast.defaultBroadcast.syncFromAdminAction({
         tracks,
         broadcast: djMsg && djMsg.say ? {
@@ -2143,8 +2218,9 @@ app.post('/api/radio/start', async (req, res) => {
           host: hosts.toPublicHost(host),
           segmentTitle: djMsg.segmentTitle || '',
           text: djMsg.say,
-          parts: djMsg.parts || [djMsg.say],
-          audioUrls: djMsg.audioUrls || [],
+          parts: bcParts,
+          audioUrls: bcUrls,
+          skipAppendMessage: true,
           durationSec: Math.max(5, Math.ceil(String(djMsg.say).length / 4.2)),
         } : null,
         replaceCurrent: true,
@@ -2462,6 +2538,8 @@ app.post('/api/radio/tune-station', async (req, res) => {
     });
 
     if (access.isPublicModeEnabled() && tracks.length) {
+      const bcParts = Array.isArray(parts) && parts.length ? parts.map((p) => p.text).filter(Boolean) : [djMsg.say].filter(Boolean);
+      const bcUrls = Array.isArray(parts) && parts.length ? parts.map((p) => p.ttsUrl || '') : [djMsg.ttsUrl || ''];
       broadcast.defaultBroadcast.syncFromAdminAction({
         tracks,
         broadcast: djMsg && djMsg.say ? {
@@ -2469,11 +2547,12 @@ app.post('/api/radio/tune-station', async (req, res) => {
           host: hosts.toPublicHost(host),
           segmentTitle: djMsg.segmentTitle || '',
           text: djMsg.say,
-          parts: djMsg.parts || [djMsg.say],
-          audioUrls: djMsg.audioUrls || [],
+          parts: bcParts,
+          audioUrls: bcUrls,
+          skipAppendMessage: true,
           durationSec: Math.max(5, Math.ceil(String(djMsg.say).length / 4.2)),
         } : null,
-        replaceCurrent: mode === 'immediate',
+        replaceCurrent: mode === 'now' || mode === 'immediate',
         preserveHotlines: true,
       });
     }

@@ -370,6 +370,39 @@ async function run() {
     assert.strictEqual(res.profile.totalSongs, 2);
   });
 
+  await test('distillDeepTaste with likedOnly: true strictly scopes profile & prompt to liked playlist', async () => {
+    const playlists = [
+      { id: 1, name: 'Chris喜欢的音乐', trackCount: 2, isLiked: true, isUserCreated: true, creatorUid: 1 },
+      { id: 2, name: 'drive', trackCount: 1, isLiked: false, isUserCreated: true, creatorUid: 1 },
+      { id: 3, name: '健身房燃脂', trackCount: 1, isLiked: false, isUserCreated: false, creatorUid: 99 },
+    ];
+    const songs = [
+      { id: 10, name: '我爱你', artist: '王菲', fromPlaylist: 'Chris喜欢的音乐', fromPlaylists: ['Chris喜欢的音乐'], pop: 90 },
+      { id: 11, name: 'Candlelight', artist: '落日飞车', fromPlaylist: 'Chris喜欢的音乐', fromPlaylists: ['Chris喜欢的音乐'], pop: 85 },
+      { id: 12, name: 'After Hours', artist: 'The Weeknd', fromPlaylist: 'drive', fromPlaylists: ['drive'], pop: 95 },
+      { id: 13, name: 'Pump It', artist: 'Gym DJ', fromPlaylist: '健身房燃脂', fromPlaylists: ['健身房燃脂'], pop: 88 },
+    ];
+    let seenPrompt = '';
+    const res = await distill.distillDeepTaste({
+      user: { uid: 1, nickname: 'Chris' },
+      playlists,
+      songs,
+      likedOnly: true,
+      callAgy: async (prompt) => {
+        seenPrompt = prompt;
+        return JSON.stringify({
+          taste: '# 音乐品味档案\n## 核心标签\n千禧华语，浪漫独立\n## 审美底色与听歌人格\n仅红心蒸馏测试。',
+          routines: '# 作息节律\n## 清晨唤醒\n轻盈。',
+          moodRules: '# 情绪规则\n- 放松：红心曲目。',
+        });
+      },
+    });
+    assert.strictEqual(res.likedOnlyApplied, true);
+    assert.strictEqual(res.profile.totalSongs, 2, 'likedOnly must exclude non-liked songs from profile');
+    assert.strictEqual(seenPrompt.includes('Gym DJ'), false, 'Non-liked collected artist must not appear in prompt');
+    assert.strictEqual(seenPrompt.includes('After Hours'), false, 'Non-liked scene playlist track must not appear in prompt');
+  });
+
   console.log(`\nDone: ${passed} passed, ${failed} failed.`);
   if (failed > 0) process.exit(1);
 }

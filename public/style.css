@@ -88,7 +88,7 @@
 
   --halo: 0 24px 80px rgba(0, 0, 0, 0.78);
   --grain-opacity: 0;
-  --mono: "Fusion Pixel 12px", "Maple Mono CN", Consolas, monospace;
+  --mono: "Fusion Pixel 12px", Consolas, "PingFang SC", "Microsoft YaHei", monospace;
   --sans: var(--mono);
 }
 
@@ -108,12 +108,12 @@ html[data-accent="titanium"] {
 }
 
 html[data-font="fusion"] {
-  --mono: "Fusion Pixel 12px", "Maple Mono CN", Consolas, monospace;
+  --mono: "Fusion Pixel 12px", Consolas, "PingFang SC", "Microsoft YaHei", monospace;
   --sans: var(--mono);
 }
 
 html[data-font="unifont"] {
-  --mono: "GNU Unifont", "Maple Mono CN", Consolas, monospace;
+  --mono: "GNU Unifont", Consolas, "PingFang SC", "Microsoft YaHei", monospace;
   --sans: var(--mono);
 }
 

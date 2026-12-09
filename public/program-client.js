@@ -539,6 +539,7 @@
     es.addEventListener('slot-handover', (ev) => {
       try {
         if (app.isSleepStopped?.()) return;
+        if (app.state?.access?.publicMode) return;
         const data = JSON.parse(ev.data);
         if (!data) return;
         if (data.host) app.setActiveHost?.(data.host);

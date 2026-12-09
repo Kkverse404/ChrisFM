@@ -9,14 +9,14 @@
     fusion: {
       key: 'fusion',
       label: 'Fusion Pixel 12px',
-      family: '"Fusion Pixel 12px", "Maple Mono CN", Consolas, monospace',
+      family: '"Fusion Pixel 12px", Consolas, monospace',
       fallbackCharW: 6.4,
       fallbackLineH: 15,
     },
     unifont: {
       key: 'unifont',
       label: 'GNU Unifont',
-      family: '"GNU Unifont", "Maple Mono CN", Consolas, monospace',
+      family: '"GNU Unifont", Consolas, monospace',
       fallbackCharW: 7.4,
       fallbackLineH: 16,
     },

@@ -1046,6 +1046,19 @@ async function runEgmGuards() {
     assert.ok(/['"]live-state['"]/.test(appJs) && /['"]live-broadcast['"]/.test(appJs), 'public/app.js must subscribe to live-state and live-broadcast SSE events');
   });
 
+  // PERF-LIVE-01: Live playback stability, stall recovery, smooth drift sync & on-demand Maple font loading
+  await test('PERF-LIVE-01: Zero loadTrackLyrics call, stall recovery & smooth playbackRate sync, preload=auto & no Maple fallback under fusion/unifont', () => {
+    assert.strictEqual(/\bloadTrackLyrics\s*\(/.test(appJs), false, 'Undefined loadTrackLyrics() call must never exist in public/app.js');
+    assert.ok(/musicAudio\.addEventListener\(['"]waiting['"]/.test(appJs), 'musicAudio must handle waiting stall recovery');
+    assert.ok(/musicAudio\.addEventListener\(['"]stalled['"]/.test(appJs), 'musicAudio must handle stalled recovery');
+    assert.ok(/musicAudio\.playbackRate\s*=/.test(appJs), 'applyLiveSnapshot must use smooth playbackRate drift catch-up');
+    assert.ok(/<audio\b[^>]*id="musicAudio"[^>]*preload="auto"/i.test(indexHtml), '#musicAudio must declare preload="auto"');
+    const fusionBlock = styleCss.match(/html\[data-font="fusion"\]\s*\{[^}]+\}/)?.[0] || '';
+    const unifontBlock = styleCss.match(/html\[data-font="unifont"\]\s*\{[^}]+\}/)?.[0] || '';
+    assert.strictEqual(fusionBlock.includes('Maple Mono CN'), false, 'html[data-font="fusion"] must not trigger 11MB Maple Mono CN fallback download');
+    assert.strictEqual(unifontBlock.includes('Maple Mono CN'), false, 'html[data-font="unifont"] must not trigger 11MB Maple Mono CN fallback download');
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }

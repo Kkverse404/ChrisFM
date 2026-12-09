@@ -109,12 +109,48 @@ const DEFAULT_MOOD_RULES = `# 情绪规则
 - 下雨 / 阴天 / 怀旧 → 倾向带有空间混响、钢琴、木吉他与年代记忆感的经典曲目。
 `;
 
+const jsonCache = new Map();
+let songsIndexRef = null;
+let songsByIdMap = null;
+
 function readJson(file, fallback) {
   if (!fs.existsSync(file)) return fallback;
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
     return fallback;
+  }
+}
+
+function readJsonCached(file, fallback) {
+  const target = path.resolve(file);
+  let stat;
+  try {
+    stat = fs.statSync(target);
+  } catch {
+    jsonCache.delete(target);
+    return fallback;
+  }
+  const hit = jsonCache.get(target);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
+    return hit.value;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
+    jsonCache.set(target, { mtimeMs: stat.mtimeMs, size: stat.size, value: parsed });
+    return parsed;
+  } catch {
+    jsonCache.delete(target);
+    return fallback;
+  }
+}
+
+function invalidateJsonCache(file) {
+  const target = path.resolve(file);
+  jsonCache.delete(target);
+  if (target === path.resolve(FILES.songs)) {
+    songsIndexRef = null;
+    songsByIdMap = null;
   }
 }
 
@@ -146,6 +182,7 @@ function writeJsonAtomic(filePath, data) {
       }
     }
     if (lastErr) throw lastErr;
+    invalidateJsonCache(target);
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -360,10 +397,32 @@ module.exports = {
   getUser: () => readJson(FILES.user, null),
   setUser: (u) => writeJson(FILES.user, u),
 
-  getPlaylists: () => readJson(FILES.playlists, []),
+  getPlaylists: () => {
+    const list = readJsonCached(FILES.playlists, []);
+    return Array.isArray(list) ? list.slice() : [];
+  },
   setPlaylists: (p) => writeJson(FILES.playlists, p),
 
-  getSongs: () => readJson(FILES.songs, []),
+  getSongs: () => {
+    const list = readJsonCached(FILES.songs, []);
+    return Array.isArray(list) ? list.slice() : [];
+  },
+  findSongById: (id) => {
+    if (id === undefined || id === null) return null;
+    const raw = readJsonCached(FILES.songs, []);
+    if (!Array.isArray(raw) || raw.length === 0) return null;
+    if (songsIndexRef !== raw || !songsByIdMap) {
+      const map = new Map();
+      for (const s of raw) {
+        if (s && s.id !== undefined && s.id !== null) {
+          map.set(String(s.id), s);
+        }
+      }
+      songsIndexRef = raw;
+      songsByIdMap = map;
+    }
+    return songsByIdMap.get(String(id)) || null;
+  },
   setSongs: (s) => writeJson(FILES.songs, s),
 
   getTaste: () => readText(FILES.taste, ''),
@@ -423,15 +482,15 @@ module.exports = {
   setArtistBios: (data) => writeJson(FILES.artistBios, data),
 
   getTrackTags: () => {
-    const raw = readJson(FILES.trackTags, null);
+    const raw = readJsonCached(FILES.trackTags, null);
     if (raw && typeof raw === 'object' && raw.tracks && typeof raw.tracks === 'object') {
-      return { ...raw, version: Number(raw.version) || 1, tracks: raw.tracks };
+      return { ...raw, version: Number(raw.version) || 1, tracks: { ...raw.tracks } };
     }
     return { version: 1, tracks: {} };
   },
   saveTrackTags: (data) => writeJsonAtomic(FILES.trackTags, data),
 
-  getStations: () => readJson(FILES.stations, null),
+  getStations: () => readJsonCached(FILES.stations, null),
   saveStations: (data) => writeJsonAtomic(FILES.stations, data),
 
   getEnrichProgress: () => {

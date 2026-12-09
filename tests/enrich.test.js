@@ -411,7 +411,7 @@ async function run() {
     assert.strictEqual(res.results['2035'].taggedBy, 'fallback');
   });
 
-  await test('startBackgroundEnrichment: Tier 1 uses 0 LLM calls, prioritizes isLiked, enforces concurrency 1, dedups artistId, and samples lyrics only when wiki+bio blank', async () => {
+  await test('startBackgroundEnrichment: liked-only default excludes non-liked tracks (preserving existing tags), clear Tier 1 skips artist_desc, and lyrics sample only when wiki+bio blank', async () => {
     const enrich = require(path.join(ROOT, 'server', 'enrich.js'));
 
     await withIsolatedState(async (st) => {
@@ -419,9 +419,17 @@ async function run() {
         { id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true },
         { id: 2, name: '收藏歌单', isLiked: false, isUserCreated: false },
       ];
-      // Put non-liked first in songs array to verify isLiked prioritization reorders them
+      // Pre-populate a non-liked track tag to verify liked-only never deletes existing data
+      st.saveTrackTags({
+        version: 1,
+        tracks: {
+          '501': { genres: ['电子'], energy: 0.7, clusterHint: 'electronic_groove', taggedBy: 'wiki', updatedAt: 1 },
+        },
+      });
+      // Put non-liked first in songs array to verify liked-only excludes it
       const songs = [
         { id: 501, name: 'Collected Track', artist: 'Artist A', artistIds: [10], pop: 80, fromPlaylists: ['收藏歌单'] },
+        { id: 502, name: 'Unenriched Collected Track', artist: 'Artist Z', artistIds: [88], pop: 80, fromPlaylists: ['收藏歌单'] },
         { id: 101, name: 'Liked Clear 1', artist: 'Artist A', artistIds: [10], pop: 90, fromPlaylists: ['我喜欢的音乐'] },
         { id: 102, name: 'Liked Clear 2', artist: 'Artist A', artistIds: [10], pop: 85, fromPlaylists: ['我喜欢的音乐'] },
         { id: 103, name: 'Liked Clear 3', artist: 'Artist B', artistIds: [20], pop: 88, fromPlaylists: ['我喜欢的音乐'] },
@@ -468,6 +476,7 @@ async function run() {
       const summary = await enrich.startBackgroundEnrichment({
         stateApi: st,
         neteaseApi: mockNetease,
+        concurrency: 1,
         delayRangeMs: [0, 0],
         sleepFn: async () => {},
         emitEvent: (type, payload) => sseEvents.push({ type, payload }),
@@ -477,20 +486,23 @@ async function run() {
       });
 
       assert.strictEqual(summary.status, 'done');
-      assert.strictEqual(summary.tier1Count, 4);
+      assert.strictEqual(summary.total, 3, 'Liked-only default must scope total strictly to the 3 liked tracks');
+      assert.strictEqual(summary.tier1Count, 3);
       assert.strictEqual(summary.tier2Count, 0);
       assert.strictEqual(summary.llmCalls, 0);
-      assert.strictEqual(maxInFlight, 1, 'Concurrency must be strictly 1');
-      assert.deepStrictEqual(wikiOrder, [101, 102, 103, 501], 'Liked tracks must run strictly before non-liked tracks');
-      assert.deepStrictEqual(artistDescCalls, ['10', '20'], 'artistId 10 must be fetched only ONCE across 3 songs');
-      assert.deepStrictEqual(lyricCalls, [], 'Lyrics must NOT be fetched when wiki/bio are present');
+      assert.strictEqual(maxInFlight, 1, 'Explicit concurrency: 1 must be respected');
+      assert.deepStrictEqual(wikiOrder, [101, 102, 103], 'Non-liked tracks 501/502 must NOT be queued');
+      assert.deepStrictEqual(artistDescCalls, [], 'Clear Tier-1 tracks must skip artist_desc completely');
+      assert.deepStrictEqual(lyricCalls, [], 'Lyrics must NOT be fetched when wiki is clear');
+      assert.ok(st.getTrackTags().tracks['501'], 'Existing non-liked track tag must be preserved, never deleted');
       assert.ok(sseEvents.some((e) => e.type === 'enrichment-progress' && e.payload.status === 'done'));
 
-      // Now verify lyric snippet IS called ONLY when BOTH wiki genres and artistBrief are blank
+      // Now verify ambiguous tracks DO fetch artist_desc (deduped by artistId) and sample lyrics ONLY when wiki+bio blank
       const songs2 = [
         ...songs,
         { id: 104, name: 'Blank Wiki With Bio', artist: 'Artist A', artistIds: [10], pop: 20, fromPlaylists: ['我喜欢的音乐'] },
         { id: 105, name: 'Blank Wiki And Blank Bio', artist: 'Ghost Artist', artistIds: [99], pop: 10, fromPlaylists: ['我喜欢的音乐'] },
+        { id: 106, name: 'Blank Wiki Same Artist A', artist: 'Artist A', artistIds: [10], pop: 20, fromPlaylists: ['我喜欢的音乐'] },
       ];
       st.setSongs(songs2);
 
@@ -501,13 +513,14 @@ async function run() {
           getSongWikiSummary: async () => ({ genres: [], bpm: null, tags: [], language: '', similarSongs: [] }),
           getArtistDesc: async (aid) => {
             artistDescCalls.push(String(aid));
-            return { briefDesc: '' };
+            return String(aid) === '10' ? { briefDesc: 'Artist 10 indie bio' } : { briefDesc: '' };
           },
           getLyricSnippet: async (id) => {
             lyricCalls.push(Number(id));
             return '深夜独自走在雨后的街角';
           },
         },
+        concurrency: 1,
         delayRangeMs: [0, 0],
         sleepFn: async () => {},
         emitEvent: () => {},
@@ -517,17 +530,18 @@ async function run() {
             tracks: {
               '104': { genres: ['独立民谣'], sceneTags: ['安静'], language: 'zh', energy: 0.31, clusterHint: 'folk_acoustic' },
               '105': { genres: ['后摇'], sceneTags: ['深夜'], language: 'zh', energy: 0.66, clusterHint: 'indie_rock' },
+              '106': { genres: ['独立民谣'], sceneTags: ['安静'], language: 'zh', energy: 0.35, clusterHint: 'folk_acoustic' },
             },
           });
         },
       });
 
-      assert.strictEqual(summary2.tier2Count, 2);
+      assert.strictEqual(summary2.tier2Count, 3);
       assert.strictEqual(summary2.llmCalls, 1);
-      assert.deepStrictEqual(llmBatchSeen, ['104', '105']);
-      // artistId 10 was already persisted from Run 1, so only artistId 99 is fetched!
-      assert.deepStrictEqual(artistDescCalls, ['10', '20', '99']);
-      // Lyric snippet fetched ONLY for 105 (blank wiki + blank bio), NOT 104 (blank wiki + cached bio from artist 10)
+      assert.deepStrictEqual(llmBatchSeen, ['104', '105', '106']);
+      // artistId 10 fetched ONCE across 104 & 106; artistId 99 fetched once for 105
+      assert.deepStrictEqual(artistDescCalls, ['10', '99']);
+      // Lyric snippet fetched ONLY for 105 (blank wiki + blank bio), NOT 104/106 (artist 10 has bio)
       assert.deepStrictEqual(lyricCalls, [105]);
       const saved = st.getTrackTags().tracks;
       assert.strictEqual(saved['105'].lyricHint, '深夜独自走在雨后的街角');
@@ -536,7 +550,72 @@ async function run() {
     });
   });
 
-  await test('startBackgroundEnrichment: gentle 220-350ms jitter, exponential backoff capped at 8s, checkpoint every 15, resume & incremental-only', async () => {
+  await test('startBackgroundEnrichment: artist_desc 405 circuit breaker prevents retry storms, skips permanently failed tracks, and never reports stale running status', async () => {
+    const enrich = require(path.join(ROOT, 'server', 'enrich.js'));
+
+    await withIsolatedState(async (st) => {
+      const playlists = [{ id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true }];
+      const songs = [
+        { id: 7001, name: 'Ambig A1', artist: 'Band X', artistIds: [801], pop: 20, fromPlaylists: ['我喜欢的音乐'] },
+        { id: 7002, name: 'Ambig A2', artist: 'Band X', artistIds: [801], pop: 20, fromPlaylists: ['我喜欢的音乐'] },
+        { id: 7003, name: 'Ambig B1', artist: 'Band Y', artistIds: [802], pop: 20, fromPlaylists: ['我喜欢的音乐'] },
+        { id: 7004, name: 'Ambig C1', artist: 'Band Z', artistIds: [803], pop: 20, fromPlaylists: ['我喜欢的音乐'] },
+      ];
+      st.setPlaylists(playlists);
+      st.setSongs(songs);
+
+      let fakeNow = 1_700_000_000_000;
+      let artistDescCalls = 0;
+      const sleepReasons = [];
+
+      const summary = await enrich.startBackgroundEnrichment({
+        stateApi: st,
+        concurrency: 1,
+        delayRangeMs: [0, 0],
+        nowFn: () => fakeNow,
+        sleepFn: async (_ms, reason) => {
+          sleepReasons.push(reason);
+        },
+        emitEvent: () => {},
+        neteaseApi: {
+          getSongWikiSummary: async () => ({ genres: [], bpm: null, tags: [], language: '', similarSongs: [] }),
+          getArtistDesc: async () => {
+            artistDescCalls++;
+            const err = new Error('操作频繁，请稍候再试');
+            err.status = 405;
+            err.isRateLimit = true;
+            throw err;
+          },
+          getLyricSnippet: async () => '',
+        },
+        callModel: async (_p, meta) => {
+          const out = {};
+          for (const it of meta.items) {
+            out[it.idStr] = { genres: ['独立摇滚'], sceneTags: ['深夜'], language: 'zh', energy: 0.6, clusterHint: 'indie_rock' };
+          }
+          return JSON.stringify({ tracks: out });
+        },
+      });
+
+      assert.strictEqual(summary.status, 'done');
+      assert.strictEqual(summary.done, 4);
+      // First 405 immediately trips 60s cooldown with 0 retries -> ONLY 1 artist_desc call total (not 4x4=16!)
+      assert.strictEqual(artistDescCalls, 1, `Circuit breaker must stop 405 retry storm (got ${artistDescCalls} calls)`);
+      assert.strictEqual(sleepReasons.includes('backoff'), false, 'Optional artist_desc 405 must NOT burn exponential backoff sleeps');
+
+      // Stale status: 'running' on disk when no activeJob is running must report running: false, status: 'idle'
+      st.saveEnrichProgress({ version: 1, status: 'running', total: 10, done: 2, failedIds: {}, updatedAt: fakeNow });
+      st.setSongs([
+        ...songs,
+        { id: 7099, name: 'Still Pending', artist: 'Band W', artistIds: [804], pop: 80, fromPlaylists: ['我喜欢的音乐'] },
+      ]);
+      const staleSnap = enrich.getEnrichStatus(st);
+      assert.strictEqual(staleSnap.running, false);
+      assert.strictEqual(staleSnap.status, 'idle');
+    });
+  });
+
+  await test('startBackgroundEnrichment: jitter, exponential backoff capped at 8s, checkpoint every 15, resume & incremental-only', async () => {
     const enrich = require(path.join(ROOT, 'server', 'enrich.js'));
 
     await withIsolatedState(async (st, tmpDir) => {
@@ -572,6 +651,8 @@ async function run() {
 
       const run1 = await enrich.startBackgroundEnrichment({
         stateApi: trackedState,
+        concurrency: 1,
+        delayRangeMs: [220, 350],
         neteaseApi: {
           getSongWikiSummary: async (id) => {
             if (Number(id) === 3000 && failAttemptsLeft > 0) {
@@ -621,11 +702,12 @@ async function run() {
       const tmpLeftovers = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.tmp'));
       assert.deepStrictEqual(tmpLeftovers, []);
 
-      // Part B: Resume from checkpoint -> skips first 15 tracks AND skips already-cached artistIds!
+      // Part B: Resume from checkpoint -> skips first 15 tracks
       const wikiFetchedRun2 = [];
       const artistFetchedRun2 = [];
       const run2 = await enrich.startBackgroundEnrichment({
         stateApi: st,
+        concurrency: 3,
         neteaseApi: {
           getSongWikiSummary: async (id) => {
             wikiFetchedRun2.push(Number(id));
@@ -648,9 +730,9 @@ async function run() {
       for (const id of wikiFetchedRun1) {
         assert.strictEqual(wikiFetchedRun2.includes(id), false, `Track ${id} must not be re-fetched after checkpoint`);
       }
-      // All 8 artistIds (500..507) were already cached in Run 1's checkpoint!
-      assert.strictEqual(artistFetchedRun1.length, 8);
-      assert.deepStrictEqual(artistFetchedRun2, [], 'Resume must reuse persisted artistId briefs with 0 extra fetches');
+      // Clear Tier-1 tracks skipped artist_desc completely in both runs!
+      assert.deepStrictEqual(artistFetchedRun1, []);
+      assert.deepStrictEqual(artistFetchedRun2, []);
 
       // Part C: Incremental-only run when no new songs -> 0 calls; when 3 new songs added -> ONLY 3 calls
       let run3WikiCalls = 0;
@@ -683,6 +765,7 @@ async function run() {
       const incArtistIds = [];
       const run4 = await enrich.startBackgroundEnrichment({
         stateApi: st,
+        concurrency: 1,
         neteaseApi: {
           getSongWikiSummary: async (id) => {
             incWikiIds.push(Number(id));
@@ -703,7 +786,7 @@ async function run() {
       assert.strictEqual(run4.total, 35);
       assert.strictEqual(run4.done, 35);
       assert.deepStrictEqual(incWikiIds, [4001, 4002, 4003], 'Incremental run must ONLY fetch newly added songs');
-      assert.deepStrictEqual(incArtistIds, ['901'], 'Cached artistId 500 skipped and new artistId 901 fetched once');
+      assert.deepStrictEqual(incArtistIds, [], 'Clear Tier-1 incremental tracks skip artist_desc');
 
       const statusSnap = enrich.getEnrichStatus(st);
       assert.strictEqual(statusSnap.status, 'done');

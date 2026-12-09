@@ -269,35 +269,43 @@ function splitSpeechParts(text, { maxParts = 5 } = {}) {
   return merged.filter(Boolean);
 }
 
-async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, additions, resourceId }) {
-  const res = await fetch(VOLCENGINE_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Api-Key': apiKey,
-      'X-Api-Resource-Id': resourceId,
-    },
-    body: JSON.stringify({
-      user: { uid: 'chrisfm-dj' },
-      req_params: {
-        text: cleanText,
-        speaker,
-        audio_params: {
-          format: 'mp3',
-          sample_rate: 24000,
-          speech_rate: speechRate,
-        },
-        additions: JSON.stringify(additions),
+async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, additions, resourceId, timeoutMs = 15000 }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(3000, Number(timeoutMs) || 15000));
+  let raw = '';
+  try {
+    const res = await fetch(VOLCENGINE_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Api-Key': apiKey,
+        'X-Api-Resource-Id': resourceId,
       },
-    }),
-  });
+      body: JSON.stringify({
+        user: { uid: 'chrisfm-dj' },
+        req_params: {
+          text: cleanText,
+          speaker,
+          audio_params: {
+            format: 'mp3',
+            sample_rate: 24000,
+            speech_rate: speechRate,
+          },
+          additions: JSON.stringify(additions),
+        },
+      }),
+      signal: controller.signal,
+    });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`豆包语音合成失败: HTTP ${res.status}${errText ? ` (${errText.slice(0, 160)})` : ''}`);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`豆包语音合成失败: HTTP ${res.status}${errText ? ` (${errText.slice(0, 160)})` : ''}`);
+    }
+
+    raw = await res.text();
+  } finally {
+    clearTimeout(timer);
   }
-
-  const raw = await res.text();
   const jsonFrames = extractJsonObjects(raw);
   const chunks = [];
   let lastError = null;
@@ -487,10 +495,18 @@ async function synthesizeParts(partsOrText, hostId = 'luyunzhou', opts = {}) {
       const idx = cursor++;
       const text = partTexts[idx];
       let synth = null;
-      try {
-        synth = await synthesize(text, host.id, opts);
-      } catch {
-        synth = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          synth = await synthesize(text, host.id, opts);
+          break;
+        } catch (err) {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 400));
+          } else {
+            console.warn(`[ChrisFM TTS] 分段合成失败 (${host.id}): ${err?.message || err}`);
+            synth = null;
+          }
+        }
       }
       results[idx] = {
         text,
