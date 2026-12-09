@@ -91,6 +91,9 @@ function createFeatureRouter({ planService = null } = {}) {
         tracks: result.tracks || [],
         dj: result.dj || null,
         host: result.host || null,
+        readyBridges: result.readyBridges || [],
+        returnTracks: result.returnTracks || [],
+        cachedFeature: Boolean(result.cachedFeature),
         messages,
       });
     } catch (err) {

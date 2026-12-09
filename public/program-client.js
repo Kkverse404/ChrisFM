@@ -161,6 +161,37 @@
     syncSpecialButtonUI();
   }
 
+  function ingestReadyBridges(payload) {
+    if (!payload) return;
+    if (typeof app.ingestBridgesPayload === 'function') {
+      app.ingestBridgesPayload(payload);
+      return;
+    }
+    const bridgeCache = app.state?.bridges;
+    if (!bridgeCache || typeof bridgeCache !== 'object') return;
+    if (Array.isArray(payload)) {
+      for (const b of payload) {
+        const k = b?.key || (b?.prevId && b?.nextId ? `${b.prevId}->${b.nextId}` : '');
+        if (k) bridgeCache[k] = b;
+      }
+    } else if (typeof payload === 'object') {
+      for (const [k, v] of Object.entries(payload)) {
+        if (v && (v.parts || v.say || v.segmentType)) {
+          bridgeCache[k] = v;
+        }
+      }
+    }
+  }
+
+  function appendReturnTracks(tracks) {
+    if (!Array.isArray(tracks) || !tracks.length) return;
+    if (typeof app.appendUpcomingUnique === 'function') {
+      app.appendUpcomingUnique(tracks);
+    } else if (typeof app.appendQueueTracks === 'function') {
+      app.appendQueueTracks(tracks);
+    }
+  }
+
   function applyFeatureStartResponse(data, { replaceCurrent = true } = {}) {
     if (!data || data.aborted) return;
     app.clearSleepStop?.({ syncServer: true });
@@ -170,12 +201,16 @@
     }
     if (data.host) app.setActiveHost?.(data.host);
     if (data.messages) app.applyServerMessages?.(data.messages);
-    if (data.readyBridges) app.ingestBridgesPayload?.(data.readyBridges);
+    if (data.readyBridges) ingestReadyBridges(data.readyBridges);
 
     const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+    const returnTracks = Array.isArray(data.returnTracks) ? data.returnTracks : [];
     const dj = data.dj || null;
     if (tracks.length) {
       const swap = app.replaceUpcoming(tracks);
+      if (returnTracks.length) {
+        appendReturnTracks(returnTracks);
+      }
       if (replaceCurrent) {
         app.transitionToTrack(swap.cut, {
           narration: dj,
@@ -183,8 +218,13 @@
           voiceFirst: true,
         });
       }
-    } else if (dj) {
-      app.playDjFromObj?.(dj);
+    } else {
+      if (returnTracks.length) {
+        appendReturnTracks(returnTracks);
+      }
+      if (dj) {
+        app.playDjFromObj?.(dj);
+      }
     }
 
     if (data.feature?.title) {
@@ -192,7 +232,7 @@
       const chapterInfo =
         data.feature.kind === 'theme_set'
           ? ''
-          : ` 1/${data.feature.totalChapters || 1}`;
+          : ` 1/${data.feature.totalChapters || data.feature.chapters?.length || 1}`;
       app.flashStrip?.(`${prefix} · ${data.feature.title}${chapterInfo}`, {
         duration: 6000,
         actionLabel: '回到日常',
@@ -630,9 +670,10 @@
         if (!data || !data.featureId) return;
         if (!clientState.activeFeature || clientState.activeFeature.id !== data.featureId) return;
         if (data.feature) setActiveFeature(data.feature);
-        if (data.outroBridge) app.ingestBridgesPayload?.([data.outroBridge]);
+        const outroBridge = data.outroBridge || data.bridge;
+        if (outroBridge) ingestReadyBridges([outroBridge]);
         if (Array.isArray(data.returnTracks) && data.returnTracks.length) {
-          app.appendUpcomingUnique?.(data.returnTracks);
+          appendReturnTracks(data.returnTracks);
         }
       } catch {}
     });
@@ -679,6 +720,7 @@
     showSeriesOptions,
     hideSeriesOptions,
     setActiveFeature,
+    applyFeatureStartResponse,
     getActiveFeature: () => clientState.activeFeature,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

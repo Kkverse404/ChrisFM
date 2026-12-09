@@ -1,7 +1,10 @@
 const assert = require('assert');
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const path = require('path');
+const vm = require('vm');
+const express = require('express');
 
 const ROOT = path.join(__dirname, '..');
 
@@ -13,7 +16,7 @@ async function run() {
     console.log(`  [PASS] ${name}`);
   }
 
-  console.log('Running feature, artist-bio & theme_set test suite (F1-F10)...');
+  console.log('Running feature, artist-bio, theme_set & persistent cache test suite (F1-F16)...');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-feat-'));
   const prevDataEnv = process.env.CHRISFM_DATA_DIR;
@@ -21,12 +24,20 @@ async function run() {
 
   const modsToReset = [
     'server/state.js',
+    'server/tts.js',
+    'server/voice-assets.js',
+    'server/audio-cache.js',
     'server/radio-engine.js',
     'server/feature-service.js',
+    'server/routes/feature.js',
     'server/artist-bio.js',
     'server/router.js',
     'server/brain.js',
   ].map((rel) => require.resolve(path.join(ROOT, rel)));
+
+  let voiceAssets = null;
+  let audioCache = null;
+  let origPreloadTracks = null;
 
   try {
     process.env.CHRISFM_DATA_DIR = tmpDir;
@@ -34,11 +45,19 @@ async function run() {
     for (const id of modsToReset) delete require.cache[id];
 
     const state = require(path.join(ROOT, 'server', 'state.js'));
+    const tts = require(path.join(ROOT, 'server', 'tts.js'));
+    voiceAssets = require(path.join(ROOT, 'server', 'voice-assets.js'));
+    audioCache = require(path.join(ROOT, 'server', 'audio-cache.js'));
+    origPreloadTracks = audioCache.preloadTracks;
+    audioCache.preloadTracks = () => {};
     const radioEngine = require(path.join(ROOT, 'server', 'radio-engine.js'));
     const featureService = require(path.join(ROOT, 'server', 'feature-service.js'));
+    const { createFeatureRouter } = require(path.join(ROOT, 'server', 'routes', 'feature.js'));
     const artistBio = require(path.join(ROOT, 'server', 'artist-bio.js'));
     const router = require(path.join(ROOT, 'server', 'router.js'));
     const brain = require(path.join(ROOT, 'server', 'brain.js'));
+    const memory = require(path.join(ROOT, 'server', 'memory.js'));
+    const hosts = require(path.join(ROOT, 'server', 'hosts.js'));
 
     // F1: buildAlbumChapters preserves original order & puts strictly 1 track in Chapter 1; startFeature filters unplayable
     await test('F1: buildAlbumChapters keeps track order, puts strictly 1 track in Chapter 1 & album startFeature filters unplayable', async () => {
@@ -581,9 +600,10 @@ async function run() {
       const cleanList = artistBio.listPreloadedArtists({ stateApi: state, now: nowTs });
       assert.deepStrictEqual(cleanList.map((e) => e.name), ['Clean Band']);
 
-      // 4. feature-service injects live studio clock AND uses English prompt branch for English hosts
+      // 4. feature-service evergreen:true strips Live Studio Clock for persistent album features,
+      //    while evergreen:false preserves Live Studio Clock + dynamic nextDailyTrack on English branch
       state.updateSettings({ djLanguage: 'en', pinnedHost: 'tim', ttsEnabled: false });
-      let capturedEnPrompt = '';
+      let capturedEvergreenEnPrompt = '';
       const enRes = await featureService.startFeature(
         { kind: 'album', id: 77701, query: 'Morning Glass' },
         {
@@ -597,7 +617,7 @@ async function run() {
             }),
           },
           callModel: async (prompt) => {
-            capturedEnPrompt = prompt;
+            capturedEvergreenEnPrompt = prompt;
             return JSON.stringify({
               segmentTitle: 'Morning Glass Opening',
               parts: ['Recorded in 2018, Clean Band opened Morning Glass with Daylight.'],
@@ -607,9 +627,88 @@ async function run() {
         }
       );
       assert.ok(enRes && enRes.feature);
-      assert.ok(capturedEnPrompt.includes('Live Studio Clock'), 'English feature prompt must inject live studio clock');
-      assert.ok(capturedEnPrompt.includes('Output strictly valid JSON only'), 'English host must use English feature prompt branch');
+      assert.strictEqual(
+        capturedEvergreenEnPrompt.includes('Live Studio Clock'),
+        false,
+        'Evergreen persistent album feature prompt must omit Live Studio Clock'
+      );
+      assert.ok(
+        capturedEvergreenEnPrompt.includes('Timeless Replay Rule'),
+        'Evergreen English feature prompt must inject Timeless Replay Rule forbidding live time/weather words'
+      );
+      assert.ok(
+        capturedEvergreenEnPrompt.includes('Output strictly valid JSON only'),
+        'English host must use English feature prompt branch'
+      );
       await featureService.exitFeature();
+
+      // Verify evergreen:false live branch retains Live Studio Clock & dynamic nextDailyTrack
+      const enHost = hosts.getHost('tim');
+      const liveSession = {
+        id: 'feat_live_clock_check',
+        kind: 'album',
+        title: 'Morning Glass',
+        host: enHost,
+        settings: { djLanguage: 'en', ttsEnabled: false },
+        albumDetail: {
+          album: { id: 77701, name: 'Morning Glass', artist: 'Clean Band', publishTime: Date.UTC(2018, 4, 1) },
+        },
+        facts: { years: [2018], titles: ['Morning Glass', 'Daylight'] },
+        storyBeats: [],
+        chapters: [
+          {
+            index: 0,
+            title: 'Opening · Daylight',
+            tracks: [{ id: 77711, name: 'Daylight', artist: 'Clean Band', album: 'Morning Glass' }],
+          },
+        ],
+      };
+      let capturedLiveEnPrompt = '';
+      await featureService.generateChapterNarration({
+        session: liveSession,
+        chapterIndex: 0,
+        isOpening: true,
+        evergreen: false,
+        callModel: async (prompt) => {
+          capturedLiveEnPrompt = prompt;
+          return JSON.stringify({
+            segmentTitle: 'Live Opening',
+            parts: ['Recorded in 2018, Clean Band opened Morning Glass with Daylight.'],
+            say: 'Recorded in 2018, Clean Band opened Morning Glass with Daylight.',
+          });
+        },
+      });
+      assert.ok(
+        capturedLiveEnPrompt.includes('Live Studio Clock'),
+        'evergreen:false English feature prompt must still inject Live Studio Clock'
+      );
+      assert.ok(
+        capturedLiveEnPrompt.includes('Output strictly valid JSON only'),
+        'evergreen:false English host must use English feature prompt branch'
+      );
+
+      let capturedEvergreenClosingPrompt = '';
+      await featureService.generateChapterNarration({
+        session: liveSession,
+        chapterIndex: 0,
+        isClosing: true,
+        nextDailyTrack: { id: 77799, name: 'Next Dynamic Song' },
+        evergreen: true,
+        callModel: async (prompt) => {
+          capturedEvergreenClosingPrompt = prompt;
+          return JSON.stringify({
+            segmentTitle: 'Timeless Outro',
+            parts: ['That wraps up Clean Band on Morning Glass as we ease back into the daily flow.'],
+            say: 'That wraps up Clean Band on Morning Glass as we ease back into the daily flow.',
+          });
+        },
+      });
+      assert.strictEqual(
+        capturedEvergreenClosingPrompt.includes('Next Dynamic Song'),
+        false,
+        'evergreen:true closing prompt must NOT reference dynamic nextDailyTrack'
+      );
+
       state.updateSettings({ djLanguage: 'zh', pinnedHost: '', ttsEnabled: false });
     });
 
@@ -798,7 +897,828 @@ async function run() {
         `en.wikipedia.org URLs must not include variant=zh-cn, got: ${JSON.stringify(enUrls)}`
       );
     });
+
+    // Helper: create deterministic fake MP3 buffer (>500B) in targetDir for offline TTS asset tests
+    function createFakeMp3Synthesizer(counterRef = { count: 0 }, failPredicate = null) {
+      return async (partsOrText, hostId, opts = {}) => {
+        const list = Array.isArray(partsOrText) ? partsOrText : [String(partsOrText || '')];
+        const targetDir = opts.targetDir || state.TTS_DIR;
+        const urlPrefix = String(opts.urlPrefix || '/api/tts').replace(/\/+$/, '');
+        const prefix = opts.fileNamePrefix || `tts_${Date.now()}`;
+        fs.mkdirSync(targetDir, { recursive: true });
+        return list.map((text, idx) => {
+          counterRef.count += 1;
+          if (typeof failPredicate === 'function' && failPredicate({ text, idx, prefix, count: counterRef.count })) {
+            return {
+              text,
+              ttsUrl: '',
+              file: '',
+              bytes: 0,
+              voice: hostId,
+              hostId,
+              hostName: hostId,
+            };
+          }
+          const hash8 = Buffer.from(`${prefix}_${idx}_${text}`).toString('hex').slice(0, 8).padEnd(8, '0');
+          const fileName = `${prefix}_p${idx}_${hash8}.mp3`;
+          const abs = path.join(targetDir, fileName);
+          const buf = Buffer.alloc(1024, 0x49);
+          fs.writeFileSync(abs, buf);
+          return {
+            text,
+            ttsUrl: `${urlPrefix}/${fileName}`,
+            file: fileName,
+            bytes: buf.length,
+            voice: hostId,
+            hostId,
+            hostName: hostId,
+          };
+        });
+      };
+    }
+
+    function listFeatureAssetMp3s() {
+      const dir = voiceAssets.getBucketDir('features');
+      if (!fs.existsSync(dir)) return [];
+      return fs.readdirSync(dir).filter((f) => f.endsWith('.mp3'));
+    }
+
+    async function waitUntil(pred, timeoutMs = 1200) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (pred()) return true;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return pred();
+    }
+
+    // F13: Album & Artist persistent caching, dynamic feature_open stinger prepend, 0-LLM cache hit,
+    //      HTTP POST /api/feature/start passthrough, feature-final dual payload & program-client direct consumption
+    await test('F13: album/artist features archive evergreen chapters, hit cache with 0 chapter LLM/TTS, prepend feature_open stinger & deliver readyBridges/returnTracks over HTTP', async () => {
+      voiceAssets.clearAssets('all');
+      state.updateSettings({ djLanguage: 'zh', pinnedHost: 'luyunzhou', ttsEnabled: true });
+
+      const dailySongs = [
+        { id: 51001, name: 'Daily Breeze', artist: 'Velvet Quartet', album: 'Daily Tape' },
+        { id: 51002, name: 'Quiet Lamp', artist: 'Velvet Quartet', album: 'Daily Tape' },
+        { id: 51003, name: 'Stone Harbor', artist: 'Velvet Quartet', album: 'Daily Tape' },
+      ];
+      state.setSongs(dailySongs);
+
+      const albumDetail = {
+        album: {
+          id: 9101,
+          name: 'Glass Harbor',
+          artist: 'Amber Trio',
+          publishTime: Date.UTC(2021, 3, 1),
+          company: 'Harbor Records',
+          description: '2021年 Amber Trio 在木屋录音室完成的概念专辑。',
+        },
+        songs: [
+          { id: 61001, name: 'Opening Tide', artist: 'Amber Trio', album: 'Glass Harbor', albumId: 9101 },
+          { id: 61002, name: 'Brass Lantern', artist: 'Amber Trio', album: 'Glass Harbor', albumId: 9101 },
+          { id: 61003, name: 'Paper Pier', artist: 'Amber Trio', album: 'Glass Harbor', albumId: 9101 },
+        ],
+      };
+
+      const origSynthParts = tts.synthesizeParts;
+      const origHasApiKey = tts.hasApiKey;
+      const origGetStinger = radioEngine.getOrCreateStinger;
+      const origEmitEvent = radioEngine.emitEvent;
+
+      const ttsCounter = { count: 0 };
+      const stingerCalls = [];
+      const emittedEvents = [];
+      let stingerSeq = 0;
+
+      tts.hasApiKey = () => true;
+      tts.synthesizeParts = createFakeMp3Synthesizer(ttsCounter);
+      radioEngine.getOrCreateStinger = async (opts) => {
+        stingerCalls.push(opts);
+        stingerSeq += 1;
+        return {
+          text: stingerSeq === 1 ? '晚风刚好，先进入这一期专辑精听。' : '雨后初晴，重新打开这张唱片。',
+          ttsUrl: `/api/tts/assets/stingers/stinger_${stingerSeq}.mp3`,
+          file: `stingers/stinger_${stingerSeq}.mp3`,
+          bytes: 900,
+          voice: '陆云舟',
+          hostId: opts.host?.id || 'luyunzhou',
+          hostName: opts.host?.name || '陆云舟',
+          cached: false,
+        };
+      };
+      radioEngine.emitEvent = (type, payload) => {
+        emittedEvents.push({ type, payload });
+        return origEmitEvent(type, payload);
+      };
+
+      try {
+        let modelCalls = 0;
+        const callModel = async () => {
+          modelCalls += 1;
+          if (modelCalls === 1) {
+            return JSON.stringify({
+              segmentTitle: 'Glass Harbor 序章',
+              parts: ['2021年 Amber Trio 在木屋录音室录下了《Glass Harbor》的序曲《Opening Tide》。'],
+              say: '2021年 Amber Trio 在木屋录音室录下了《Glass Harbor》的序曲《Opening Tide》。',
+            });
+          }
+          if (modelCalls === 2) {
+            return JSON.stringify({
+              segmentTitle: '木屋律动',
+              parts: ['顺着木屋里的鼓组质感，接着听《Brass Lantern》与《Paper Pier》。'],
+              say: '顺着木屋里的鼓组质感，接着听《Brass Lantern》与《Paper Pier》。',
+            });
+          }
+          return JSON.stringify({
+            segmentTitle: '专辑余韵',
+            parts: ['《Glass Harbor》的故事告一段落，顺着余韵慢慢回到日常频段。'],
+            say: '《Glass Harbor》的故事告一段落，顺着余韵慢慢回到日常频段。',
+          });
+        };
+
+        const run1 = await featureService.startFeature(
+          { kind: 'album', id: 9101, query: 'Glass Harbor' },
+          {
+            stateApi: state,
+            netease: { getAlbum: async () => albumDetail },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel,
+          }
+        );
+
+        assert.strictEqual(run1.cachedFeature, false, 'First run must be cache miss');
+        assert.strictEqual(stingerCalls.length, 1);
+        assert.strictEqual(stingerCalls[0].contextKind, 'feature_open');
+        assert.strictEqual(stingerCalls[0].priority, 'interactive');
+        assert.strictEqual(run1.dj.parts[0].text, '晚风刚好，先进入这一期专辑精听。', 'Opening playback must prepend dynamic feature_open stinger');
+
+        const hostObj = hosts.getHost('luyunzhou');
+        const voiceSig = voiceAssets.buildVoiceSig(hostObj, state.getSettings());
+        const savedOk = await waitUntil(
+          () => Boolean(voiceAssets.getFeatureAsset('album:9101', voiceSig, { requireAudio: true })),
+          1500
+        );
+        assert.strictEqual(savedOk, true, 'Completed album feature must persist to voice_assets');
+        assert.strictEqual(modelCalls, 3, 'First run should call LLM for ch0 + ch1 + closing');
+
+        // Verify stored Chapter 0 NEVER contains the dynamic feature_open stinger
+        const stored = voiceAssets.getFeatureAsset('album:9101', voiceSig, { requireAudio: true });
+        assert.strictEqual(stored.chapters.length, 2);
+        assert.ok(stored.closing && stored.closing.parts.length >= 1);
+        assert.strictEqual(
+          stored.chapters[0].parts.some((p) => p.text.includes('晚风刚好')),
+          false,
+          'Archived Chapter 0 must NEVER include the dynamic feature_open stinger'
+        );
+
+        // Verify feature-final SSE carries both bridge and outroBridge
+        const finalEvt = emittedEvents.find((e) => e.type === 'feature-final');
+        assert.ok(finalEvt && finalEvt.payload.bridge && finalEvt.payload.outroBridge, 'feature-final must include both bridge and outroBridge');
+        assert.strictEqual(finalEvt.payload.bridge.key, finalEvt.payload.outroBridge.key);
+
+        // Second run: MUST hit cache with 0 chapter LLM & 0 chapter TTS calls!
+        const ttsBeforeRun2 = ttsCounter.count;
+        let run2ModelCalls = 0;
+        const run2 = await featureService.startFeature(
+          { kind: 'album', id: 9101, query: 'Glass Harbor' },
+          {
+            stateApi: state,
+            netease: { getAlbum: async () => albumDetail },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async () => {
+              run2ModelCalls += 1;
+              throw new Error('Cache hit must NEVER call chapter LLM');
+            },
+          }
+        );
+
+        assert.strictEqual(run2.cachedFeature, true, 'Second run must hit persistent feature cache');
+        assert.strictEqual(run2ModelCalls, 0, 'Cache hit must invoke 0 chapter LLM calls');
+        assert.strictEqual(ttsCounter.count, ttsBeforeRun2, 'Cache hit must invoke 0 chapter TTS calls');
+        assert.strictEqual(stingerCalls.length, 2, 'Cache hit must fetch fresh dynamic feature_open stinger');
+        assert.strictEqual(run2.dj.parts[0].text, '雨后初晴，重新打开这张唱片。');
+        assert.ok(run2.dj.parts.length >= 2 && run2.dj.parts[1].text.includes('Opening Tide'));
+
+        // Verify readyBridges & returnTracks are returned synchronously & stored in radioEngine
+        assert.ok(Array.isArray(run2.returnTracks) && run2.returnTracks.length >= 1, 'Cache hit must return returnTracks');
+        assert.ok(Array.isArray(run2.readyBridges) && run2.readyBridges.length >= 3, 'Cache hit must return intra-chapter, chapter 1 & closing readyBridges');
+        assert.ok(run2.readyBridges.some((b) => b.key === '61002->61003' && b.segmentType === 'silence'));
+        assert.ok(run2.readyBridges.some((b) => b.key === '61001->61002' && b.say.includes('Brass Lantern')));
+        const closingKey = `61003->${run2.returnTracks[0].id}`;
+        assert.ok(run2.readyBridges.some((b) => b.key === closingKey && b.segueStyle === 'cross'));
+        assert.ok(radioEngine.getBridge(61001, 61002), 'Chapter 1 bridge must be stored in radioEngine');
+        assert.ok(radioEngine.getBridge(61003, run2.returnTracks[0].id), 'Closing bridge must be stored in radioEngine');
+
+        const afterPlay = voiceAssets.getFeatureAsset('album:9101', voiceSig, { requireAudio: true });
+        assert.ok(afterPlay.playCount >= 1, 'Cache hit must increment feature playCount via markFeaturePlayed');
+
+        // Verify artist feature also caches & hits with 0 chapter LLM calls
+        let artistModelCalls = 0;
+        const artistNetease = {
+          getArtistDesc: async () => ({ briefDesc: 'Echo Ensemble 是一支器乐三人组。', introduction: [] }),
+          getArtistAlbums: async () => [
+            { id: 9211, name: 'First Light', publishTime: Date.UTC(2019, 0, 1) },
+            { id: 9212, name: 'Second Arc', publishTime: Date.UTC(2022, 0, 1) },
+          ],
+          getArtistTopSongs: async () => [
+            { id: 62001, name: 'Arc One', artist: 'Echo Ensemble', album: 'First Light', albumId: 9211, pop: 90 },
+            { id: 62002, name: 'Arc Two', artist: 'Echo Ensemble', album: 'Second Arc', albumId: 9212, pop: 95 },
+          ],
+          getAlbum: async () => ({ songs: [] }),
+        };
+        const artistRun1 = await featureService.startFeature(
+          { kind: 'artist', id: 9201, query: 'Echo Ensemble' },
+          {
+            stateApi: state,
+            netease: artistNetease,
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async () => {
+              artistModelCalls += 1;
+              if (artistModelCalls === 1) {
+                return JSON.stringify({
+                  segmentTitle: 'Echo 起点',
+                  parts: ['2019年 Echo Ensemble 用《First Light》里的《Arc One》写下开篇。'],
+                  say: '2019年 Echo Ensemble 用《First Light》里的《Arc One》写下开篇。',
+                });
+              }
+              if (artistModelCalls === 2) {
+                return JSON.stringify({
+                  segmentTitle: '进阶篇章',
+                  parts: ['到了2022年《Second Arc》，《Arc Two》把编曲线条拉得更开阔。'],
+                  say: '到了2022年《Second Arc》，《Arc Two》把编曲线条拉得更开阔。',
+                });
+              }
+              return JSON.stringify({
+                segmentTitle: '人物志收尾',
+                parts: ['Echo Ensemble 的声音旅程先停在这里，回到日常音乐流。'],
+                say: 'Echo Ensemble 的声音旅程先停在这里，回到日常音乐流。',
+              });
+            },
+          }
+        );
+        assert.strictEqual(artistRun1.cachedFeature, false);
+        const artistSaved = await waitUntil(
+          () => Boolean(voiceAssets.getFeatureAsset('artist:9201', voiceSig, { requireAudio: true })),
+          1500
+        );
+        assert.strictEqual(artistSaved, true, 'Artist feature must persist to voice_assets');
+
+        let artistRun2Calls = 0;
+        const artistRun2 = await featureService.startFeature(
+          { kind: 'artist', id: 9201, query: 'Echo Ensemble' },
+          {
+            stateApi: state,
+            netease: artistNetease,
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async () => {
+              artistRun2Calls += 1;
+              throw new Error('Artist cache hit must invoke 0 chapter LLM calls');
+            },
+          }
+        );
+        assert.strictEqual(artistRun2.cachedFeature, true);
+        assert.strictEqual(artistRun2Calls, 0);
+        assert.ok(artistRun2.readyBridges.length >= 2);
+        assert.ok(artistRun2.returnTracks.length >= 1);
+
+        // Verify HTTP POST /api/feature/start directly exposes readyBridges, returnTracks & cachedFeature
+        const origStartFeature = featureService.startFeature;
+        featureService.startFeature = async () => run2;
+        const app = express();
+        app.use(express.json());
+        app.use(createFeatureRouter());
+        const server = await new Promise((resolve) => {
+          const s = app.listen(0, '127.0.0.1', () => resolve(s));
+        });
+        try {
+          const { port } = server.address();
+          const httpRes = await new Promise((resolve, reject) => {
+            const payload = JSON.stringify({ kind: 'album', id: 9101, query: 'Glass Harbor' });
+            const req = http.request(
+              {
+                hostname: '127.0.0.1',
+                port,
+                path: '/api/feature/start',
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Content-Length': Buffer.byteLength(payload),
+                  Connection: 'close',
+                },
+              },
+              (res) => {
+                let raw = '';
+                res.on('data', (c) => (raw += c));
+                res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(raw) }));
+              }
+            );
+            req.on('error', reject);
+            req.write(payload);
+            req.end();
+          });
+          assert.strictEqual(httpRes.status, 200);
+          assert.strictEqual(httpRes.body.cachedFeature, true);
+          assert.ok(Array.isArray(httpRes.body.readyBridges) && httpRes.body.readyBridges.length === run2.readyBridges.length);
+          assert.ok(Array.isArray(httpRes.body.returnTracks) && httpRes.body.returnTracks.length === run2.returnTracks.length);
+
+          // Verify public/program-client.js consumes readyBridges + returnTracks cleanly with 0 SSE
+          const clientSrc = fs.readFileSync(path.join(ROOT, 'public', 'program-client.js'), 'utf8');
+          const bridgeCache = {};
+          const appendedQueue = [];
+          const replacedTracks = [];
+          const sseHandlers = {};
+          const mockEventSource = {
+            addEventListener(type, fn) {
+              sseHandlers[type] = fn;
+            },
+          };
+          const mockChrisApp = {
+            state: { bridges: bridgeCache, schedule: null, plan: null, access: {} },
+            clearSleepStop: () => {},
+            setActiveHost: () => {},
+            applyServerMessages: () => {},
+            ingestBridgesPayload: (payload) => {
+              if (Array.isArray(payload)) {
+                for (const b of payload) if (b?.key) bridgeCache[b.key] = b;
+              } else if (payload && typeof payload === 'object') {
+                Object.assign(bridgeCache, payload);
+              }
+            },
+            replaceUpcoming: (tracks) => {
+              replacedTracks.push(...tracks);
+              return { cut: 0, previous: [] };
+            },
+            appendUpcomingUnique: (tracks) => {
+              appendedQueue.push(...tracks);
+              return tracks;
+            },
+            transitionToTrack: () => {},
+            flashStrip: () => {},
+            registerProgramClient: () => {},
+            getEventSource: () => mockEventSource,
+          };
+          const sandbox = {
+            window: null,
+            document: { getElementById: () => null, body: { classList: { contains: () => false } } },
+            ChrisApp: mockChrisApp,
+            console,
+            JSON,
+            Date,
+            Array,
+            Object,
+            String,
+            Number,
+            Boolean,
+            Math,
+          };
+          sandbox.window = sandbox;
+          vm.runInNewContext(clientSrc, sandbox);
+          sandbox.ChrisProgramClient.applyFeatureStartResponse(httpRes.body, { replaceCurrent: true });
+          assert.strictEqual(sandbox.ChrisProgramClient.getActiveFeature().id, httpRes.body.feature.id);
+          assert.ok(bridgeCache['61001->61002'], 'program-client must ingest readyBridges into bridgeCache');
+          assert.ok(bridgeCache[closingKey], 'program-client must ingest closing bridge into bridgeCache');
+          assert.strictEqual(replacedTracks.length, 3);
+          assert.strictEqual(appendedQueue.length, httpRes.body.returnTracks.length, 'program-client must append returnTracks without SSE');
+
+          // Also verify feature-final SSE handler accepts legacy `bridge` field as well as `outroBridge`
+          sseHandlers['feature-final']({
+            data: JSON.stringify({
+              featureId: httpRes.body.feature.id,
+              bridge: { key: '61003->99999', prevId: 61003, nextId: 99999, say: 'Fallback outro' },
+              returnTracks: [{ id: 99999, name: 'SSE Daily Track' }],
+            }),
+          });
+          assert.ok(bridgeCache['61003->99999'], 'feature-final listener must accept both outroBridge and bridge');
+        } finally {
+          featureService.startFeature = origStartFeature;
+          await new Promise((resolve) => server.close(resolve));
+        }
+
+        featureService.endActive('cleanup');
+      } finally {
+        tts.synthesizeParts = origSynthParts;
+        tts.hasApiKey = origHasApiKey;
+        radioEngine.getOrCreateStinger = origGetStinger;
+        radioEngine.emitEvent = origEmitEvent;
+      }
+    });
+
+    // F14: pinnedHost === '' auto-rotation cache affinity reuses cached host on second launch (and theme_set never caches)
+    await test('F14: pinnedHost="" auto-rotation cache affinity reuses cached host & theme_set skips permanent cache', async () => {
+      voiceAssets.clearAssets('all');
+      state.updateSettings({ djLanguage: 'zh', pinnedHost: '', ttsEnabled: false });
+      state.setSongs([
+        { id: 52001, name: 'Daily Song A', artist: 'Velvet Quartet' },
+        { id: 52002, name: 'Daily Song B', artist: 'Velvet Quartet' },
+      ]);
+
+      const copperAlbum = {
+        album: {
+          id: 9301,
+          name: 'Copper Wave',
+          artist: 'Amber Trio',
+          publishTime: Date.UTC(2020, 6, 1),
+          company: 'Indie',
+        },
+        songs: [
+          { id: 63001, name: 'Wave One', artist: 'Amber Trio', album: 'Copper Wave', albumId: 9301 },
+          { id: 63002, name: 'Wave Two', artist: 'Amber Trio', album: 'Copper Wave', albumId: 9301 },
+          { id: 63003, name: 'Wave Three', artist: 'Amber Trio', album: 'Copper Wave', albumId: 9301 },
+        ],
+      };
+
+      let callsRun1 = 0;
+      const run1 = await featureService.startFeature(
+        { kind: 'album', id: 9301, query: 'Copper Wave' },
+        {
+          stateApi: state,
+          netease: { getAlbum: async () => copperAlbum },
+          isPlayableFn: async () => true,
+          runBackground: true,
+          callModel: async () => {
+            callsRun1 += 1;
+            if (callsRun1 === 1) {
+              return JSON.stringify({
+                segmentTitle: '起潮',
+                parts: ['2020年 Amber Trio 的《Copper Wave》由《Wave One》开场。'],
+                say: '2020年 Amber Trio 的《Copper Wave》由《Wave One》开场。',
+              });
+            }
+            if (callsRun1 === 2) {
+              return JSON.stringify({
+                segmentTitle: '中段推进',
+                parts: ['接着是《Wave Two》和《Wave Three》的律动呼应。'],
+                say: '接着是《Wave Two》和《Wave Three》的律动呼应。',
+              });
+            }
+            return JSON.stringify({
+              segmentTitle: '潮落收尾',
+              parts: ['《Copper Wave》播完，慢慢把频道带回日常。'],
+              say: '《Copper Wave》播完，慢慢把频道带回日常。',
+            });
+          },
+        }
+      );
+
+      assert.strictEqual(run1.cachedFeature, false);
+      const firstHostId = run1.host.id;
+      const saved = await waitUntil(() => voiceAssets.getAssetStats().featureCount === 1, 1500);
+      assert.strictEqual(saved, true, 'First album run must persist');
+
+      // Second launch with pinnedHost === '': MUST reuse firstHostId via findCachedFeatureHost affinity!
+      let callsRun2 = 0;
+      const run2 = await featureService.startFeature(
+        { kind: 'album', id: 9301, query: 'Copper Wave' },
+        {
+          stateApi: state,
+          netease: { getAlbum: async () => copperAlbum },
+          isPlayableFn: async () => true,
+          runBackground: true,
+          callModel: async () => {
+            callsRun2 += 1;
+            throw new Error('Affinity cache hit must invoke 0 chapter LLM calls');
+          },
+        }
+      );
+
+      assert.strictEqual(run2.cachedFeature, true, 'Second run with pinnedHost="" must hit cache via host affinity');
+      assert.strictEqual(run2.host.id, firstHostId, 'Cache affinity must reuse the cached host instead of rotating away');
+      assert.strictEqual(callsRun2, 0);
+
+      // theme_set remains dynamic and never increments featureCount
+      await featureService.startFeature(
+        { kind: 'theme_set', query: '器乐慢拍专场' },
+        {
+          stateApi: state,
+          netease: { searchSongs: async () => [] },
+          isPlayableFn: async () => true,
+          runBackground: false,
+          callModel: async () =>
+            JSON.stringify({
+              title: '器乐慢拍专场',
+              arc: '暖场 -> 漫游 -> 收尾',
+              say: '铺开一组轻松的器乐慢拍。',
+              tracks: [{ id: 52001, name: 'Daily Song A', artist: 'Velvet Quartet' }],
+            }),
+        }
+      );
+      assert.strictEqual(voiceAssets.getAssetStats().featureCount, 1, 'theme_set must NOT persist into voice_assets');
+      featureService.endActive('cleanup');
+    });
+
+    // F15: Blocklisting a track mutates factFingerprint, invalidating cache and triggering regeneration
+    await test('F15: blocklisting a track mutates factFingerprint, invalidates feature cache & triggers regeneration', async () => {
+      state.updateSettings({ djLanguage: 'zh', pinnedHost: '', ttsEnabled: false });
+      const copperAlbum = {
+        album: {
+          id: 9301,
+          name: 'Copper Wave',
+          artist: 'Amber Trio',
+          publishTime: Date.UTC(2020, 6, 1),
+          company: 'Indie',
+        },
+        songs: [
+          { id: 63001, name: 'Wave One', artist: 'Amber Trio', album: 'Copper Wave', albumId: 9301 },
+          { id: 63002, name: 'Wave Two', artist: 'Amber Trio', album: 'Copper Wave', albumId: 9301 },
+          { id: 63003, name: 'Wave Three', artist: 'Amber Trio', album: 'Copper Wave', albumId: 9301 },
+        ],
+      };
+
+      // Block track 63002 -> chapter composition changes from [63001],[63002,63003] to [63001],[63003]
+      memory.addBlockedTrack({ id: 63002, name: 'Wave Two', artist: 'Amber Trio' }, state);
+      try {
+        let regenCalls = 0;
+        const regen = await featureService.startFeature(
+          { kind: 'album', id: 9301, query: 'Copper Wave' },
+          {
+            stateApi: state,
+            netease: { getAlbum: async () => copperAlbum },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async () => {
+              regenCalls += 1;
+              if (regenCalls === 1) {
+                return JSON.stringify({
+                  segmentTitle: '重录序章',
+                  parts: ['2020年《Copper Wave》的开篇从《Wave One》缓缓展开。'],
+                  say: '2020年《Copper Wave》的开篇从《Wave One》缓缓展开。',
+                });
+              }
+              if (regenCalls === 2) {
+                return JSON.stringify({
+                  segmentTitle: '新版二章',
+                  parts: ['顺着吉他音色直接听《Wave Three》。'],
+                  say: '顺着吉他音色直接听《Wave Three》。',
+                });
+              }
+              return JSON.stringify({
+                segmentTitle: '新版收尾',
+                parts: ['这段精听暂告一段落，回到日常歌单。'],
+                say: '这段精听暂告一段落，回到日常歌单。',
+              });
+            },
+          }
+        );
+
+        assert.strictEqual(regen.cachedFeature, false, 'Changed factFingerprint after blocklist must invalidate cache');
+        assert.deepStrictEqual(regen.tracks.map((t) => t.id), [63001, 63003], 'Blocked track must be excluded');
+        const doneRegen = await waitUntil(() => regenCalls === 3, 1500);
+        assert.strictEqual(doneRegen, true, 'Regeneration must run all chapters and closing');
+        featureService.endActive('cleanup');
+      } finally {
+        memory.removeBlockedTrack(63002, state);
+      }
+    });
+
+    // F16: Evergreen rewrite guard, Chapter 2 failure rollback, isPublicModeIdle() interruption & partial TTS cleanup
+    await test('F16: rejects persistence and cleans up all leftover MP3s on Chapter 2 failure, isPublicModeIdle() interruption, evergreen violation or partial TTS failure', async () => {
+      voiceAssets.clearAssets('all');
+      state.updateSettings({ djLanguage: 'zh', pinnedHost: 'luyunzhou', ttsEnabled: true });
+      state.setSongs([
+        { id: 54001, name: 'Return Song 1', artist: 'Velvet Quartet' },
+        { id: 54002, name: 'Return Song 2', artist: 'Velvet Quartet' },
+      ]);
+
+      const origSynthParts = tts.synthesizeParts;
+      const origHasApiKey = tts.hasApiKey;
+      const origIsPublicIdle = radioEngine.isPublicModeIdle;
+      const hostObj = hosts.getHost('luyunzhou');
+      const voiceSig = voiceAssets.buildVoiceSig(hostObj, state.getSettings());
+
+      try {
+        tts.hasApiKey = () => true;
+
+        // 16A: Evergreen 1-shot rewrite succeeds once, and persistent violation marks evergreenValid=false without writing asset MP3s
+        tts.synthesizeParts = createFakeMp3Synthesizer({ count: 0 });
+        const maskedSession = {
+          id: 'feat_ev_guard',
+          kind: 'album',
+          title: '《晴天》精听',
+          host: hostObj,
+          settings: state.getSettings(),
+          albumDetail: { album: { id: 9401, name: '晴天', artist: 'Sunday Trio', publishTime: Date.UTC(2020, 0, 1) } },
+          facts: { years: [2020], titles: ['晴天', '晚安'] },
+          storyBeats: [],
+          chapters: [
+            {
+              index: 0,
+              title: '序章 · 晚安',
+              tracks: [{ id: 64001, name: '晚安', artist: 'Sunday Trio', album: '晴天' }],
+            },
+          ],
+        };
+        const maskedPass = await featureService.generateChapterNarration({
+          session: maskedSession,
+          chapterIndex: 0,
+          isOpening: true,
+          evergreen: true,
+          assetFilePrefix: voiceAssets.buildFeatureFilePrefix(voiceSig, 'album:9401', 0),
+          assetBucketDir: voiceAssets.getBucketDir('features'),
+          assetUrlPrefix: voiceAssets.getBucketUrlPrefix('features'),
+          callModel: async () =>
+            JSON.stringify({
+              segmentTitle: '晴天序章',
+              parts: ['2020年 Sunday Trio 推出的《晴天》里，《晚安》的木吉他非常克制。'],
+              say: '2020年 Sunday Trio 推出的《晴天》里，《晚安》的木吉他非常克制。',
+            }),
+        });
+        assert.strictEqual(maskedPass.evergreenValid, true, 'Masked album/track/artist names (晴天/晚安/Sunday Trio) must not false-positive');
+        assert.strictEqual(maskedPass.audioComplete, true);
+        voiceAssets.cleanupTempAssetFiles(maskedPass.createdFiles, 'features');
+
+        let persistBadCalls = 0;
+        const persistBad = await featureService.generateChapterNarration({
+          session: maskedSession,
+          chapterIndex: 0,
+          isOpening: true,
+          evergreen: true,
+          assetFilePrefix: voiceAssets.buildFeatureFilePrefix(voiceSig, 'album:9401', 0),
+          assetBucketDir: voiceAssets.getBucketDir('features'),
+          assetUrlPrefix: voiceAssets.getBucketUrlPrefix('features'),
+          callModel: async () => {
+            persistBadCalls += 1;
+            if (persistBadCalls === 1) {
+              return JSON.stringify({
+                segmentTitle: '违规初稿',
+                parts: ['今晚窗外还在下雨，我们先听这首器乐曲。'],
+                say: '今晚窗外还在下雨，我们先听这首器乐曲。',
+              });
+            }
+            return '今天窗外依然在下雨，我们继续听这首器乐曲。';
+          },
+        });
+        assert.strictEqual(persistBadCalls, 2, 'Evergreen violation must call at most 1 targeted rewrite');
+        assert.strictEqual(persistBad.evergreenValid, false, 'Still-violating rewrite must set evergreenValid=false');
+        assert.deepStrictEqual(persistBad.createdFiles, [], 'evergreenValid=false must NOT write MP3s into voice_assets/features');
+        assert.deepStrictEqual(listFeatureAssetMp3s(), [], 'voice_assets/features must stay empty after evergreen rejection');
+
+        // 16B: Partial TTS failure inside a chapter immediately cleans up sibling MP3s
+        tts.synthesizeParts = createFakeMp3Synthesizer({ count: 0 }, ({ idx }) => idx === 1);
+        const partialTtsRes = await featureService.generateChapterNarration({
+          session: maskedSession,
+          chapterIndex: 0,
+          isOpening: true,
+          evergreen: true,
+          assetFilePrefix: voiceAssets.buildFeatureFilePrefix(voiceSig, 'album:9401', 0),
+          assetBucketDir: voiceAssets.getBucketDir('features'),
+          assetUrlPrefix: voiceAssets.getBucketUrlPrefix('features'),
+          callModel: async () =>
+            JSON.stringify({
+              segmentTitle: '两句测试',
+              parts: ['第一句介绍木吉他音色层次。', '第二句介绍鼓组进入方式。'],
+              say: '第一句介绍木吉他音色层次。第二句介绍鼓组进入方式。',
+            }),
+        });
+        assert.strictEqual(partialTtsRes.audioComplete, false, 'Missing ttsUrl on part 1 must set audioComplete=false');
+        assert.deepStrictEqual(partialTtsRes.createdFiles, []);
+        assert.deepStrictEqual(listFeatureAssetMp3s(), [], 'Partial TTS failure must immediately remove sibling MP3s');
+
+        // 16C: Chapter 2 throws -> reject persistence & clean up Chapter 0 + Chapter 1 MP3s
+        tts.synthesizeParts = createFakeMp3Synthesizer({ count: 0 });
+        const threeChapterAlbum = {
+          album: {
+            id: 9402,
+            name: 'Timber Echo',
+            artist: 'Amber Trio',
+            publishTime: Date.UTC(2022, 2, 1),
+          },
+          songs: [
+            { id: 64101, name: 'Part A', artist: 'Amber Trio', album: 'Timber Echo', albumId: 9402 },
+            { id: 64102, name: 'Part B', artist: 'Amber Trio', album: 'Timber Echo', albumId: 9402 },
+            { id: 64103, name: 'Part C', artist: 'Amber Trio', album: 'Timber Echo', albumId: 9402 },
+            { id: 64104, name: 'Part D', artist: 'Amber Trio', album: 'Timber Echo', albumId: 9402 },
+          ],
+        };
+        let failCh2Calls = 0;
+        await featureService.startFeature(
+          { kind: 'album', id: 9402, query: 'Timber Echo' },
+          {
+            stateApi: state,
+            netease: { getAlbum: async () => threeChapterAlbum },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async () => {
+              failCh2Calls += 1;
+              if (failCh2Calls === 1) {
+                return JSON.stringify({
+                  segmentTitle: '开篇',
+                  parts: ['2022年《Timber Echo》由《Part A》切入。'],
+                  say: '2022年《Timber Echo》由《Part A》切入。',
+                });
+              }
+              if (failCh2Calls === 2) {
+                return JSON.stringify({
+                  segmentTitle: '二章',
+                  parts: ['接着听《Part B》和《Part C》。'],
+                  say: '接着听《Part B》和《Part C》。',
+                });
+              }
+              if (failCh2Calls === 3) {
+                throw new Error('Simulated Chapter 2 LLM failure');
+              }
+              return JSON.stringify({
+                segmentTitle: '收尾',
+                parts: ['收束旅程回到日常。'],
+                say: '收束旅程回到日常。',
+              });
+            },
+          }
+        );
+
+        const ch2Settled = await waitUntil(() => failCh2Calls >= 4, 1500);
+        assert.strictEqual(ch2Settled, true);
+        await new Promise((r) => setTimeout(r, 40));
+        assert.strictEqual(
+          voiceAssets.getFeatureAsset('album:9402', voiceSig, { requireAudio: true }),
+          null,
+          'Chapter 2 failure must prevent saving incomplete feature to voice_assets'
+        );
+        assert.deepStrictEqual(
+          listFeatureAssetMp3s(),
+          [],
+          'Chapter 2 failure must clean up ALL leftover MP3s (ch0 + ch1) in voice_assets/features'
+        );
+        featureService.endActive('cleanup');
+
+        // 16D: isPublicModeIdle() triggers right after Ch 1 LLM before Ch 1 TTS -> aborts TTS, refuses save & cleans up Ch 0 MP3
+        let idleNow = false;
+        radioEngine.isPublicModeIdle = () => idleNow;
+        const idleTtsCounter = { count: 0 };
+        tts.synthesizeParts = createFakeMp3Synthesizer(idleTtsCounter);
+        let idleModelCalls = 0;
+
+        await featureService.startFeature(
+          { kind: 'album', id: 9403, query: 'Quiet Pier' },
+          {
+            stateApi: state,
+            netease: {
+              getAlbum: async () => ({
+                album: { id: 9403, name: 'Quiet Pier', artist: 'Echo Ensemble', publishTime: Date.UTC(2023, 0, 1) },
+                songs: [
+                  { id: 64201, name: 'Pier One', artist: 'Echo Ensemble', album: 'Quiet Pier', albumId: 9403 },
+                  { id: 64202, name: 'Pier Two', artist: 'Echo Ensemble', album: 'Quiet Pier', albumId: 9403 },
+                  { id: 64203, name: 'Pier Three', artist: 'Echo Ensemble', album: 'Quiet Pier', albumId: 9403 },
+                  { id: 64204, name: 'Pier Four', artist: 'Echo Ensemble', album: 'Quiet Pier', albumId: 9403 },
+                ],
+              }),
+            },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async () => {
+              idleModelCalls += 1;
+              if (idleModelCalls === 1) {
+                return JSON.stringify({
+                  segmentTitle: '序章',
+                  parts: ['2023年 Echo Ensemble 的《Quiet Pier》从《Pier One》起笔。'],
+                  say: '2023年 Echo Ensemble 的《Quiet Pier》从《Pier One》起笔。',
+                });
+              }
+              // Flip public mode idle RIGHT during Chapter 1 LLM (before Chapter 1 TTS!)
+              idleNow = true;
+              return JSON.stringify({
+                segmentTitle: '二章',
+                parts: ['接着听《Pier Two》和《Pier Three》。'],
+                say: '接着听《Pier Two》和《Pier Three》。',
+              });
+            },
+          }
+        );
+
+        const idleDone = await waitUntil(() => idleModelCalls >= 2, 1500);
+        assert.strictEqual(idleDone, true);
+        await new Promise((r) => setTimeout(r, 60));
+        assert.strictEqual(idleModelCalls, 2, 'isPublicModeIdle() must stop further background chapter LLM calls');
+        assert.strictEqual(idleTtsCounter.count, 1, 'isPublicModeIdle() after Ch 1 LLM must block Ch 1 TTS call');
+        assert.strictEqual(
+          voiceAssets.getFeatureAsset('album:9403', voiceSig, { requireAudio: true }),
+          null,
+          'isPublicModeIdle() interruption must reject saving to voice_assets'
+        );
+        assert.deepStrictEqual(
+          listFeatureAssetMp3s(),
+          [],
+          'isPublicModeIdle() interruption must clean up Chapter 0 leftover MP3s'
+        );
+        featureService.endActive('cleanup');
+      } finally {
+        tts.synthesizeParts = origSynthParts;
+        tts.hasApiKey = origHasApiKey;
+        radioEngine.isPublicModeIdle = origIsPublicIdle;
+        state.updateSettings({ djLanguage: 'zh', pinnedHost: '', ttsEnabled: false });
+      }
+    });
   } finally {
+    if (audioCache && origPreloadTracks) {
+      audioCache.preloadTracks = origPreloadTracks;
+    }
+    if (voiceAssets && typeof voiceAssets.resetForTests === 'function') {
+      voiceAssets.resetForTests();
+    }
     for (const id of modsToReset) delete require.cache[id];
     if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;
     else process.env.CHRISFM_DATA_DIR = prevDataEnv;
