@@ -551,8 +551,12 @@ class LiveBroadcastController {
     if (!entry) return false;
     if (requireMatch) {
       const tokenOk = Boolean(connToken && entry.connToken && String(connToken) === String(entry.connToken));
-      const ipOk = Boolean(ip && entry.ip && String(ip) === String(entry.ip));
-      if (!tokenOk && !ipOk) return false;
+      if (entry.connToken) {
+        if (!tokenOk) return false;
+      } else {
+        const ipOk = Boolean(ip && entry.ip && String(ip) === String(entry.ip));
+        if (!ipOk) return false;
+      }
     }
     entry.nickname = nickname || entry.nickname;
     entry.lastSeen = this._now();
@@ -1461,11 +1465,13 @@ class LiveBroadcastController {
           this.trackStartedAtMs = this._now();
           this._ensureTickLoop();
         }
+        if (picked.hotlineId) {
+          this._updateHotlineStatus(picked.hotlineId, 'aired');
+        }
         if (picked.pendingIntro || picked.pendingOutro) {
           const seg = picked.pendingIntro?.fullFallback || picked.pendingIntro || { ...picked.pendingOutro, kind: 'intro' };
           picked.pendingIntro = null;
           picked.pendingOutro = null;
-          if (picked.hotlineId) this._updateHotlineStatus(picked.hotlineId, 'aired');
           this._emitBroadcastSegment(seg, picked.id);
         } else {
           this.activeBroadcast = null;
@@ -1504,7 +1510,16 @@ class LiveBroadcastController {
     if (!normalized.length) return this.getSnapshot();
 
     this._controlEpoch += 1;
-    const preservedHotlines = preserveHotlines ? this.queue.filter(isProtectedQueueItem) : [];
+    const preservedHotlines = [];
+    const droppedHotlineIds = new Set();
+    for (const item of this.queue) {
+      if (!item) continue;
+      if (preserveHotlines && isProtectedQueueItem(item)) {
+        preservedHotlines.push(item);
+      } else if (item.hotlineId) {
+        droppedHotlineIds.add(item.hotlineId);
+      }
+    }
     const seen = new Set(preservedHotlines.map((t) => String(t.id)));
 
     if (replaceCurrent) {
@@ -1523,6 +1538,15 @@ class LiveBroadcastController {
 
     const tail = normalized.filter((t) => !seen.has(String(t.id)));
     this.queue = [...preservedHotlines, ...tail];
+
+    if (droppedHotlineIds.size > 0) {
+      const remainingHotlineIds = new Set(this.queue.map((t) => t?.hotlineId).filter(Boolean));
+      for (const hid of droppedHotlineIds) {
+        if (!remainingHotlineIds.has(hid)) {
+          this._updateHotlineStatus(hid, 'aired');
+        }
+      }
+    }
 
     if (this.listeners.size > 0 && this.status !== 'paused_admin') {
       const wasPlaying = this.status === 'playing';

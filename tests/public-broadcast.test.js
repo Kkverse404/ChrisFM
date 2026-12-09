@@ -37,18 +37,18 @@ async function runTests() {
         access.resolveClientContext({ socket: { remoteAddress: '100.109.167.22' }, headers: {} }).role,
         'admin'
       );
-      // Via trusted lax proxy (100.102.77.82) from lax exit IP -> admin
+      // Via trusted lax proxy (100.102.77.82) from allowlisted lax exit IP -> admin
       assert.strictEqual(
         access.resolveClientContext({
           socket: { remoteAddress: '100.102.77.82' },
-          headers: { 'x-chrisfm-client-ip': '179.255.126.9', 'x-chrisfm-admin-gate': '1' },
+          headers: { 'x-forwarded-for': '179.255.126.9' },
         }).role,
         'admin'
       );
       // Via trusted lax proxy from public internet IP -> listener
       const pubCtx = access.resolveClientContext({
         socket: { remoteAddress: '100.102.77.82' },
-        headers: { 'x-chrisfm-client-ip': '203.0.113.45', 'x-chrisfm-admin-gate': '0' },
+        headers: { 'x-forwarded-for': '203.0.113.45' },
       });
       assert.strictEqual(pubCtx.role, 'listener');
       assert.strictEqual(pubCtx.canControl, false);
@@ -377,13 +377,11 @@ async function runTests() {
 
       const publicHeaders = {
         'Content-Type': 'application/json',
-        'X-ChrisFM-Client-IP': '203.0.113.77',
-        'X-ChrisFM-Admin-Gate': '0',
+        'X-Forwarded-For': '203.0.113.77',
       };
       const laxAdminHeaders = {
         'Content-Type': 'application/json',
-        'X-ChrisFM-Client-IP': '179.255.126.9',
-        'X-ChrisFM-Admin-Gate': '1',
+        'X-Forwarded-For': '179.255.126.9',
       };
 
       // Public listener GET /api/state -> 200 with listener role & sanitized fields
@@ -1229,6 +1227,106 @@ async function runTests() {
     await ctrl.tick();
     assert.strictEqual(sleepStopped, true);
     assert.strictEqual(ctrl.status, 'paused_admin', 'Sleep timer stop must halt broadcast cleanly');
+    ctrl.destroy();
+  });
+
+  // B17: updateListenerNickname enforces connToken when set; jump & syncFromAdminAction(preserveHotlines=false) release hotline quota
+  await test('B17: updateListenerNickname requires connToken when set; jump without bridge & syncFromAdminAction drop mark hotlines aired', async () => {
+    const fakeNow = 1_700_000_000_000;
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      autoStationDj: false,
+      maxPendingHotlines: 1,
+      state: {
+        getSettings: () => ({ ttsEnabled: false }),
+        getSongs: () => [],
+        getPlaylists: () => [],
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      radioEngine: {
+        emitEvent: () => {},
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => null,
+      },
+    });
+
+    // 1) Token-bound listener cannot be renamed by another caller sharing the same NAT/IP
+    ctrl.registerListener({
+      clientId: 'nat_user_a',
+      role: 'listener',
+      nickname: 'Alice',
+      ip: '203.0.113.99',
+      connToken: 'tok_secret_a',
+    });
+    assert.strictEqual(
+      ctrl.updateListenerNickname('nat_user_a', 'Hijacked', { ip: '203.0.113.99', connToken: '', requireMatch: true }),
+      false,
+      'Same-IP caller without connToken must not overwrite token-bound listener nickname'
+    );
+    assert.strictEqual(
+      ctrl.updateListenerNickname('nat_user_a', 'Hijacked', { ip: '203.0.113.99', connToken: 'wrong', requireMatch: true }),
+      false,
+      'Wrong connToken must be rejected'
+    );
+    assert.strictEqual(ctrl.getListenerMeta('nat_user_a').nickname, 'Alice');
+    assert.strictEqual(
+      ctrl.updateListenerNickname('nat_user_a', 'AliceNew', { ip: '198.51.100.1', connToken: 'tok_secret_a', requireMatch: true }),
+      true,
+      'Valid connToken must allow nickname update'
+    );
+    assert.strictEqual(ctrl.getListenerMeta('nat_user_a').nickname, 'AliceNew');
+
+    // Legacy listener without connToken still falls back to IP match
+    ctrl.registerListener({ clientId: 'legacy_u', role: 'listener', nickname: 'Bob', ip: '203.0.113.88' });
+    assert.strictEqual(
+      ctrl.updateListenerNickname('legacy_u', 'BadBob', { ip: '203.0.113.89', requireMatch: true }),
+      false
+    );
+    assert.strictEqual(
+      ctrl.updateListenerNickname('legacy_u', 'BobNew', { ip: '203.0.113.88', requireMatch: true }),
+      true
+    );
+
+    // 2) adminControl('jump') onto a hotline track with no pendingIntro/pendingOutro still marks hotline aired
+    ctrl.currentTrack = { id: '1', name: 'Now', artist: 'A', durationSec: 180, origin: 'station' };
+    ctrl.hotlineEntries.unshift({
+      id: 'hl_jump_1',
+      username: '听众甲',
+      message: '点一首歌',
+      status: 'queued',
+      createdAt: fakeNow,
+      updatedAt: fakeNow,
+    });
+    ctrl.queue = [
+      { id: '201', name: 'Hotline No Bridge', artist: 'Req', durationSec: 180, origin: 'hotline', hotlineId: 'hl_jump_1' },
+    ];
+    await ctrl.adminControl('jump', { index: 0 });
+    assert.strictEqual(ctrl.hotlineEntries.find((h) => h.id === 'hl_jump_1').status, 'aired');
+
+    // 3) syncFromAdminAction({ preserveHotlines: false }) marks dropped queued hotline aired so quota is freed
+    ctrl.hotlineEntries.unshift({
+      id: 'hl_drop_1',
+      username: '听众乙',
+      message: '再点一首',
+      status: 'queued',
+      createdAt: fakeNow,
+      updatedAt: fakeNow,
+    });
+    ctrl.queue = [
+      { id: '202', name: 'Dropped Hotline', artist: 'Req2', durationSec: 180, origin: 'hotline', hotlineId: 'hl_drop_1' },
+    ];
+    ctrl.syncFromAdminAction({
+      tracks: [{ id: '301', name: 'Admin Fresh Track', artist: 'Admin', durationSec: 200 }],
+      replaceCurrent: true,
+      preserveHotlines: false,
+    });
+    assert.strictEqual(ctrl.hotlineEntries.find((h) => h.id === 'hl_drop_1').status, 'aired');
+    assert.strictEqual(
+      ctrl.hotlineEntries.filter((h) => h.status !== 'aired').length,
+      0,
+      'Dropped hotline must not keep occupying maxPendingHotlines quota'
+    );
     ctrl.destroy();
   });
 
