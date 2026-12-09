@@ -34,8 +34,14 @@ const PROMPT_INJECTION_PATTERNS = [
 ];
 
 const SINGLETON_TOPIC_RULES = [
-  { key: 'bedtime', re: /(?:几点睡|睡觉时间|准备睡|入睡|熬夜到|\bbedtime\b|\bsleep\s+at\b)/i },
-  { key: 'wakeup', re: /(?:几点起|起床时间|醒来|\bwake\s*up\b)/i },
+  {
+    key: 'bedtime',
+    re: /(?:几点睡|睡觉时间|准备睡|入睡|熬夜到|(?:[0-9一二两三四五六七八九十]{1,2}\s*点(?:半)?|零点|凌晨\s*[0-9一二两三四五六七八九十]{1,2}\s*点)(?:左右|前后)?(?:才)?(?:睡|睡觉|入睡)|\bbedtime\b|\bsleep\s+at\b)/i,
+  },
+  {
+    key: 'wakeup',
+    re: /(?:几点起|起床时间|醒来|(?:[0-9一二两三四五六七八九十]{1,2}\s*点(?:半)?)(?:左右|前后)?(?:才)?(?:起|起床|醒)|\bwake\s*up\b)/i,
+  },
   { key: 'host_lang', re: /(?:(?:中文|汉语|华语|英文|英语|欧美|双语)\s*(?:主播|DJ|播报)|(?:chinese|english)\s+(?:host|dj))/i },
   { key: 'host_talk', re: /(?:少说话|多说话|别说话|不要说话|安静模式|安静陪伴|少聊|多聊|话少|话多|正常播报|少开口|less\s+talk|silent\s+mode)/i },
   { key: 'host_gender', re: /(?:女声主播|男声主播|女主播|男主播|female\s+host|male\s+host)/i },
@@ -52,7 +58,7 @@ const NEGATIVE_POLARITY_RE =
 const POSITIVE_POLARITY_RE =
   /(?:喜欢|偏好|爱听|偏爱|习惯听|想听|最爱|只听|更爱|改听|换成|prefer|like|love|enjoy|favor)/i;
 
-const REPLACE_CUE_RE = /(?:改听|改为|换成|不再|现在更喜欢|现在偏好|改成|instead\s+of|switch\s+to)/i;
+const REPLACE_CUE_RE = /(?:改听|改为|换成|现在更喜欢|现在偏好|改成|instead\s+of|switch\s+to)/i;
 
 const POLARITY_STRIP_RE =
   /(?:不喜欢|讨厌|反感|厌烦|不爱听|不要放|别放|别推|少放|不要听|不想听|拒绝|避开|不再|改听|改为|换成|改成|现在更喜欢|现在偏好|更喜欢|喜欢|偏好|爱听|偏爱|习惯听|习惯|想听|最爱|只听|更爱|听|放|播|的|了|都|也|很|比较|非常|一般|平时|通常|prefer|dislike|hate|avoid|don'?t\s+like|like|love|enjoy|favor|music|songs?)/gi;
@@ -152,13 +158,14 @@ function isConflictingMemory(existing, incoming) {
   // 1. Exact duplicate across any category
   if (compactOld === compactNew) return true;
 
-  // Conflict overwrite applies within same category
-  if (existing.category !== incoming.category) return false;
-
-  // 2. Singleton exclusive slot (bedtime, host_lang, host_talk, discovery_pref, etc.)
+  // 2. Singleton exclusive slot (bedtime, wakeup, host_lang, host_talk, discovery_pref, etc.)
+  // applies even across categories (e.g. schedule vs habit)
   const topicOld = extractSingletonTopic(existing.text);
   const topicNew = extractSingletonTopic(incoming.text);
   if (topicOld && topicOld === topicNew) return true;
+
+  // Remaining fuzzy conflict overwrites apply within same category
+  if (existing.category !== incoming.category) return false;
 
   // 3. Polarity flip or replacement on the same subject core
   const coreOld = extractCoreSubject(existing.text);
@@ -388,11 +395,21 @@ function formatMemoryForPrompt(stateApi, maxChars = DEFAULT_PROMPT_MAX_CHARS, co
 // =========================================================================
 
 function normalizeArtistName(name) {
-  return String(name || '')
+  let clean = String(name || '')
     .replace(/[\u0000-\u001F\u007F]+/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
+    .trim();
+  if (clean && /[^\x00-\x7f]/.test(clean)) {
+    try {
+      const artistBio = require('./artist-bio');
+      if (artistBio && typeof artistBio.toSimplifiedZh === 'function') {
+        clean = artistBio.toSimplifiedZh(clean);
+      }
+    } catch {
+      // keep raw
+    }
+  }
+  return clean.toLowerCase();
 }
 
 function splitTrackArtists(artistStr) {
@@ -533,7 +550,15 @@ function isTrackBlocked(track, blocklist = null) {
   }
 
   if (Array.isArray(bl.artists) && bl.artists.length) {
-    const bannedSet = new Set(bl.artists.map(normalizeArtistName).filter(Boolean));
+    const bannedSet = new Set();
+    for (const ar of bl.artists) {
+      const norm = normalizeArtistName(ar);
+      if (norm) bannedSet.add(norm);
+      // If a multi-artist collab string (e.g. "Artist A / Artist B") was saved, also match its primary/split tokens
+      if (/[\/、;]|feat\.?|ft\.?/i.test(String(ar || ''))) {
+        for (const tok of splitTrackArtists(ar)) bannedSet.add(tok);
+      }
+    }
     if (bannedSet.size) {
       const candidateArtists = new Set(splitTrackArtists(track.artist));
       if (Array.isArray(track.artists)) {

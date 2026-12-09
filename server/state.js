@@ -49,6 +49,7 @@ const FILES = {
   enrichProgress: path.join(DATA_DIR, 'enrich-progress.json'),
   memory: path.join(DATA_DIR, 'memory.json'),
   blocklist: path.join(DATA_DIR, 'blocklist.json'),
+  favorites: path.join(DATA_DIR, 'favorites.json'),
   voiceAssetsIndex: VOICE_ASSETS_INDEX_FILE,
 };
 
@@ -635,6 +636,16 @@ module.exports = {
     return { version: 1, trackIds: [], artists: [] };
   },
   saveBlocklist: (data) => writeJsonAtomic(FILES.blocklist, data),
+
+  getFavorites: () => {
+    const raw = readJson(FILES.favorites, []);
+    return Array.isArray(raw) ? raw.slice(0, 200) : [];
+  },
+  saveFavorites: (list) => {
+    const clean = Array.isArray(list) ? list.filter((t) => t && t.id != null).slice(0, 200) : [];
+    writeJsonAtomic(FILES.favorites, clean);
+    return clean;
+  },
 
   getSettings: () => {
     const raw = readJson(FILES.settings, {});

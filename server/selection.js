@@ -283,7 +283,14 @@ async function resolveSelection({
       }
       try {
         const found = await searchSongsFn(`${qName} ${qArtist}`.trim(), 5);
-        const matching = (found || []).filter((c) => audioCache.isReasonableSearchMatch(c, qName));
+        const matching = (found || []).filter(
+          (c) =>
+            c &&
+            c.id &&
+            audioCache.isReasonableSearchMatch(c, qName) &&
+            !stations.isNonMusicSong(c) &&
+            !memory.isTrackBlocked(c, effectiveBlocklist)
+        );
         if (qArtist) {
           matching.sort(
             (a, b) =>
@@ -291,13 +298,22 @@ async function resolveSelection({
               Number(audioCache.artistsOverlap(a.artist, qArtist))
           );
         }
-        const best = matching[0];
+        // Probe top matching hits so a VIP/trial #1 result seamlessly falls through to playable #2/#3/#4
+        let best = null;
+        for (const cand of matching.slice(0, 4)) {
+          if (usedIds.has(String(cand.id))) continue;
+          if (await isPlayableFn(cand)) {
+            best = cand;
+            break;
+          }
+        }
         if (best && best.id) {
           const inLib = localIdSet.has(String(best.id));
           return {
             track: best,
             isDiscovery: !inLib,
             discoverySource: inLib ? '' : 'search',
+            alreadyVerifiedPlayable: true,
           };
         }
       } catch {
@@ -307,9 +323,19 @@ async function resolveSelection({
     return null;
   };
 
-  // Process model-requested items in order
-  const itemsToProcess = Array.isArray(rawTracks) ? rawTracks.slice(0, desiredCount) : [];
+  // Never allow currently queued/playing tracks to be re-picked even via substitute fallbackTier
+  const queuedBlockedIds = ctx?.queueIdSet instanceof Set ? ctx.queueIdSet : new Set();
+  const buildSubstituteBlockedSet = () => {
+    if (!queuedBlockedIds.size) return new Set(usedIds);
+    const merged = new Set(usedIds);
+    for (const qid of queuedBlockedIds) merged.add(qid);
+    return merged;
+  };
+
+  // Process model-requested items in order (do not pre-truncate before playability/dedup filtering)
+  const itemsToProcess = Array.isArray(rawTracks) ? rawTracks : [];
   for (const item of itemsToProcess) {
+    if (resolved.length >= desiredCount) break;
     const refCode = item?.ref ? String(item.ref).trim().toUpperCase() : '';
     const requestedDiscovery =
       mode !== 'library_only' && (refCode.startsWith('N') || Boolean(item?.isDiscovery) || isFresh);
@@ -324,21 +350,22 @@ async function resolveSelection({
     if (cand && cand.id !== undefined && cand.id !== null) {
       const idStr = String(cand.id);
       const banned = memory.isTrackBlocked(cand, effectiveBlocklist);
+      const nonMusic = stations.isNonMusicSong(cand);
       const rejectByMode = mode === 'library_only' && isDisc && !explicit;
       const rejectByFresh = violatesFresh(cand, isDisc);
-      const dupId = usedIds.has(idStr);
+      const dupId = usedIds.has(idStr) || queuedBlockedIds.has(idStr);
       const dupArtist = !allowDuplicateArtists && artistsCollide(usedArtists, cand);
       const cooled = isCoolingViolation(cand, explicit);
 
-      if (!banned && !rejectByMode && !rejectByFresh && !dupId && !dupArtist && !cooled) {
-        if (await isPlayableFn(cand)) {
+      if (!banned && !nonMusic && !rejectByMode && !rejectByFresh && !dupId && !dupArtist && !cooled) {
+        if (hit?.alreadyVerifiedPlayable || (await isPlayableFn(cand))) {
           chosen = cand;
         }
       }
     }
 
     if (!chosen) {
-      const blocked = new Set(usedIds);
+      const blocked = buildSubstituteBlockedSet();
       const artistGuard = allowDuplicateArtists ? null : usedArtists;
 
       if (isFresh) {
@@ -433,7 +460,7 @@ async function resolveSelection({
         })
       );
     } else {
-      const sub = await pickLibSubstitute({ blocked: usedIds, artistGuard });
+      const sub = await pickLibSubstitute({ blocked: buildSubstituteBlockedSet(), artistGuard });
       if (!sub) break;
       usedIds.add(String(sub.id));
       if (!allowDuplicateArtists) addArtistsToSet(usedArtists, sub);

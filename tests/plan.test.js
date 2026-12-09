@@ -39,8 +39,8 @@ async function run() {
     assert.strictEqual(totalMinutes, 24 * 60, `Expected 1440 minutes, got ${totalMinutes}`);
   });
 
-  // P2: slotAt boundary accuracy & brain.getTimeContext evening title === '傍晚夜驾'
-  await test('P2: slotAt handles 05:59/06:00/21:59/22:00 boundaries & evening slot is 傍晚夜驾', () => {
+  // P2: slotAt boundary accuracy & brain.getTimeContext evening title === '傍晚时分'
+  await test('P2: slotAt handles 05:59/06:00/21:59/22:00 boundaries & evening slot is 傍晚时分', () => {
     const at = (h, m) => new Date(2026, 11, 8, h, m, 0);
     assert.strictEqual(schedule.slotAt(at(5, 59)).id, 'night');
     assert.strictEqual(schedule.slotAt(at(6, 0)).id, 'morning');
@@ -53,7 +53,7 @@ async function run() {
     const brain = require(path.join(ROOT, 'server', 'brain.js'));
     const eveningCtx = brain.getTimeContext(at(19, 30));
     assert.strictEqual(eveningCtx.slotId, 'evening');
-    assert.strictEqual(eveningCtx.slot, '傍晚夜驾');
+    assert.strictEqual(eveningCtx.slot, '傍晚时分');
   });
 
   // P3, P4, P5, P6 in isolated temp data dir

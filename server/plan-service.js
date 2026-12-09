@@ -5,6 +5,8 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
+const fs = require('fs');
+const path = require('path');
 const state = require('./state');
 const hosts = require('./hosts');
 const schedule = require('./schedule');
@@ -44,11 +46,16 @@ function isPlaceholderText(text) {
   return false;
 }
 
-function isPlanValidForToday(plan, dateStr = localDateStr()) {
+function isPlanValidForToday(plan, dateStr = localDateStr(), { djLanguage = null } = {}) {
   if (!plan || typeof plan !== 'object') return false;
   if (Number(plan.version) !== PLAN_VERSION) return false;
   if (plan.date !== dateStr) return false;
   if (!Array.isArray(plan.slots) || plan.slots.length !== schedule.SLOT_DEFS.length) return false;
+  // Reject incomplete skeletons with pending/failed slots so restarts or aborted runs always recover
+  if (!plan.slots.every((s) => s && s.status === 'ready')) return false;
+  if (djLanguage && plan.djLanguage) {
+    if (hosts.normalizeLanguage(plan.djLanguage) !== hosts.normalizeLanguage(djLanguage)) return false;
+  }
   return true;
 }
 
@@ -305,6 +312,7 @@ async function generateDayInternal({ dayTone = '', date = new Date() } = {}, dep
   const plan = {
     version: PLAN_VERSION,
     date: todayStr,
+    djLanguage: hosts.normalizeLanguage(settings.djLanguage || 'zh'),
     dayTone: tone,
     generatedAt: Date.now(),
     weatherBrief: weather?.radioBrief || '',
@@ -408,15 +416,15 @@ async function generateDay({ dayTone = '', date = new Date() } = {}, deps = {}) 
 }
 
 async function ensureToday({ date = new Date(), dayTone = '' } = {}, deps = {}) {
-  const stateApi = deps.stateApi || state;
-  const todayStr = localDateStr(date);
-  const existing = stateApi.getPlan();
-  if (isPlanValidForToday(existing, todayStr)) {
-    return existing;
-  }
-
   if (ensureInFlight) {
     return ensureInFlight;
+  }
+  const stateApi = deps.stateApi || state;
+  const todayStr = localDateStr(date);
+  const settings = stateApi.getSettings();
+  const existing = stateApi.getPlan();
+  if (isPlanValidForToday(existing, todayStr, { djLanguage: settings.djLanguage })) {
+    return existing;
   }
 
   return generateDay({ dayTone, date }, deps);
@@ -428,8 +436,9 @@ async function rerollSlot(slotId, deps = {}) {
   if (!def) throw new Error(`未知节目时段: ${slotId}`);
 
   const todayStr = localDateStr(deps.date || new Date());
+  const settings = stateApi.getSettings();
   let plan = stateApi.getPlan();
-  if (!isPlanValidForToday(plan, todayStr)) {
+  if (!isPlanValidForToday(plan, todayStr, { djLanguage: settings.djLanguage })) {
     plan = await generateDay({}, deps);
   }
 
@@ -442,7 +451,6 @@ async function rerollSlot(slotId, deps = {}) {
     }
   }
 
-  const settings = stateApi.getSettings();
   const songs = stateApi.getSongs();
   const plays = stateApi.getPlays();
   const playStats = stateApi.getPlayStats();
@@ -485,12 +493,21 @@ async function rerollSlot(slotId, deps = {}) {
     deps,
   });
 
-  plan.slots[slotIdx] = rebuilt;
-  plan.generatedAt = Date.now();
-  stateApi.setPlan(plan);
-  radioEngine.emitEvent('plan-updated', { plan, updatedSlotId: def.id });
+  // Re-read fresh persisted plan before committing so concurrent slot rerolls never clobber sibling slots
+  const freshPlan = stateApi.getPlan();
+  const targetPlan =
+    freshPlan &&
+    Array.isArray(freshPlan.slots) &&
+    freshPlan.date === plan.date &&
+    freshPlan.slots[slotIdx]?.id === def.id
+      ? freshPlan
+      : plan;
+  targetPlan.slots[slotIdx] = rebuilt;
+  targetPlan.generatedAt = Date.now();
+  stateApi.setPlan(targetPlan);
+  radioEngine.emitEvent('plan-updated', { plan: targetPlan, updatedSlotId: def.id });
 
-  return { plan, slot: rebuilt };
+  return { plan: targetPlan, slot: rebuilt };
 }
 
 async function listenSlot(slotId, { queueIds = [] } = {}, deps = {}) {
@@ -555,28 +572,64 @@ async function listenSlot(slotId, { queueIds = [] } = {}, deps = {}) {
   sel.tracks = memory.filterBlockedTracks(sel.tracks || [], blocklist);
 
   const host = hosts.getHost(slot.hostId);
-  let openingParts = Array.isArray(slot.openingParts) && slot.openingParts.length ? slot.openingParts : null;
-  if (!openingParts && slot.openingSay) {
-    openingParts = await tts.synthesizeParts(slot.openingSay, host.id, {
-      ttsEnabled: settings.ttsEnabled,
-      customSpeaker: settings.customSpeaker,
-    });
-    slot.openingParts = openingParts;
-    plan.slots[slotIdx] = slot;
-    stateApi.setPlan(plan);
+  const isQuiet = typeof radioEngine.isQuietActive === 'function' && radioEngine.isQuietActive(settings);
+  let openingParts = null;
+  let openingSay = '';
+  if (!isQuiet) {
+    openingSay = slot.openingSay || '';
+    const cachedParts = Array.isArray(slot.openingParts) && slot.openingParts.length ? slot.openingParts : null;
+    const expectedSpeaker = String(settings.customSpeaker || '').trim();
+    const cachedSpeaker = String(slot.openingPartsSpeaker || '').trim();
+    const ttsOn = settings.ttsEnabled !== false && tts.hasApiKey();
+    const cachedHasHealthyAudio = Boolean(
+      cachedParts &&
+        cachedSpeaker === expectedSpeaker &&
+        (!ttsOn ||
+          cachedParts.every((p) => {
+            const url = String(p?.ttsUrl || '').trim();
+            if (!url) return false;
+            const file = path.basename(url.split(/[?#]/)[0]);
+            const abs = path.join(state.TTS_DIR, file);
+            try {
+              return fs.existsSync(abs) && fs.statSync(abs).size > (Number(tts.MIN_TTS_AUDIO_BYTES) || 500);
+            } catch {
+              return false;
+            }
+          }))
+    );
+    if (cachedParts && cachedHasHealthyAudio) {
+      openingParts = cachedParts;
+    } else if (openingSay) {
+      const synth = await tts.synthesizeParts(openingSay, host.id, {
+        ttsEnabled: settings.ttsEnabled,
+        customSpeaker: settings.customSpeaker,
+      });
+      openingParts = synth;
+      const allHealthy = Boolean(
+        Array.isArray(synth) &&
+          synth.length > 0 &&
+          (!ttsOn || synth.every((p) => Boolean(p?.ttsUrl) && Number(p?.bytes) > (Number(tts.MIN_TTS_AUDIO_BYTES) || 500)))
+      );
+      if (allHealthy && ttsOn) {
+        slot.openingParts = synth;
+        slot.openingPartsSpeaker = expectedSpeaker;
+        plan.slots[slotIdx] = slot;
+        stateApi.setPlan(plan);
+      }
+    }
   }
 
   const dj = {
     role: 'dj',
     kind: 'plan_slot',
-    segmentTitle: slot.title || def.title,
-    segmentType: 'cold_open',
-    segueStyle: 'intro',
+    segmentTitle: isQuiet ? '' : slot.title || def.title,
+    segmentType: isQuiet ? 'silence' : 'cold_open',
+    segueStyle: isQuiet ? 'tail' : 'intro',
     hostId: host.id,
     hostName: host.name,
     persona: host.id,
-    text: slot.openingSay || '',
-    say: slot.openingSay || '',
+    text: openingSay,
+    say: openingSay,
     parts: openingParts || [],
     action: 'play',
     tracks: sel.tracks,
@@ -619,6 +672,7 @@ async function handoverTick(
     now = Date.now(),
     sseClientsCount = radioEngine.getClientCount(),
     featureActive = false,
+    playlistActive = false,
     lastManualTuneAt = 0,
     nowPlaying = radioEngine.getNowPlaying(),
   } = {},
@@ -643,10 +697,23 @@ async function handoverTick(
     return { action: 'sleep_stopped', slotId: currentSlotDef.id };
   }
 
-  // Strict I7 priority: Feature > Manual tune within 20min > Slot handover
+  const stateApi = deps.stateApi || state;
+  const settings = typeof stateApi.getSettings === 'function' ? stateApi.getSettings() : state.getSettings();
+  if (typeof radioEngine.isQuietActive === 'function' && radioEngine.isQuietActive(settings, now)) {
+    return { action: 'skipped_quiet', slotId: currentSlotDef.id };
+  }
+
+  // Strict I7 priority: Feature / Playlist / Non-Now Station > Manual tune within 20min > Slot handover
   if (featureActive) {
     pendingHandoverSlotId = currentSlotDef.id;
     return { action: 'deferred', slotId: currentSlotDef.id };
+  }
+  if (playlistActive) {
+    return { action: 'skipped_playlist', slotId: currentSlotDef.id };
+  }
+  const activeStationId = String(settings?.activeStationId || 'now').trim() || 'now';
+  if (activeStationId !== 'now') {
+    return { action: 'skipped_station', slotId: currentSlotDef.id, activeStationId };
   }
 
   if (lastManualTuneAt && now - Number(lastManualTuneAt) < MANUAL_COURTESY_MS) {

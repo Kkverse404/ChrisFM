@@ -317,6 +317,14 @@ function isNonMusicSong(song) {
 
 function isBlocklistedTrack(track, blocklist) {
   if (!track || !blocklist) return false;
+  try {
+    const memory = require('./memory');
+    if (memory && typeof memory.isTrackBlocked === 'function') {
+      return memory.isTrackBlocked(track, blocklist);
+    }
+  } catch {
+    // fallback below
+  }
   if (Array.isArray(blocklist.trackIds) && blocklist.trackIds.length) {
     const idStr = String(track.id);
     if (blocklist.trackIds.some((bid) => String(bid) === idStr)) return true;

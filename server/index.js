@@ -143,8 +143,14 @@ function recordSpokenOutcome(djMsg, weather = null) {
 function getPlaylistSessionSnapshot() {
   if (!activePlaylistSession || !activePlaylistSession.active) return null;
   const bl = memory.getBlocklist();
+  const skippedIds = activePlaylistSession.skippedIds || new Set();
   const remainingTracks = activePlaylistSession.tracks.filter(
-    (t) => t && t.id != null && !activePlaylistSession.playedIds.has(String(t.id)) && !memory.isTrackBlocked(t, bl)
+    (t) =>
+      t &&
+      t.id != null &&
+      !activePlaylistSession.playedIds.has(String(t.id)) &&
+      !skippedIds.has(String(t.id)) &&
+      !memory.isTrackBlocked(t, bl)
   ).length;
   return {
     active: true,
@@ -155,6 +161,14 @@ function getPlaylistSessionSnapshot() {
     remainingTracks,
     startedAt: activePlaylistSession.startedAt,
   };
+}
+
+function clearAllPendingSpeech({ purgeBroadcast = true } = {}) {
+  radioEngine.invalidatePrewarm();
+  radioEngine.clearBridges();
+  if (purgeBroadcast && typeof broadcast.defaultBroadcast.purgeStationBridges === 'function') {
+    broadcast.defaultBroadcast.purgeStationBridges();
+  }
 }
 
 function clearPlaylistSession(reason = 'cleared') {
@@ -193,12 +207,19 @@ async function pullNextPlaylistBatch({ count = 4, excludeIds = [] } = {}) {
   }
   const bl = memory.getBlocklist();
   const excludeSet = new Set((excludeIds || []).map(String));
+  if (!activePlaylistSession.skippedIds) activePlaylistSession.skippedIds = new Set();
   const candidatesList = [];
 
   for (const t of activePlaylistSession.tracks) {
     if (!t || t.id === undefined || t.id === null) continue;
     const idStr = String(t.id);
-    if (activePlaylistSession.playedIds.has(idStr) || excludeSet.has(idStr)) continue;
+    if (
+      activePlaylistSession.playedIds.has(idStr) ||
+      activePlaylistSession.skippedIds.has(idStr) ||
+      excludeSet.has(idStr)
+    ) {
+      continue;
+    }
     if (memory.isTrackBlocked(t, bl)) continue;
     candidatesList.push(t);
   }
@@ -221,7 +242,10 @@ async function pullNextPlaylistBatch({ count = 4, excludeIds = [] } = {}) {
     } catch {
       ok = false;
     }
-    if (!ok) continue;
+    if (!ok) {
+      activePlaylistSession.skippedIds.add(String(cand.id));
+      continue;
+    }
     activePlaylistSession.playedIds.add(String(cand.id));
     picked.push(selection.normalizeOutputTrack(cand, { isDiscovery: false }));
   }
@@ -295,6 +319,7 @@ async function startPlaylistTakeover({ query = '', playlistId = null, count = 6 
     tracks: unblocked,
     cursor: 0,
     playedIds: new Set(),
+    skippedIds: new Set(),
     startedAt: Date.now(),
   };
 
@@ -448,7 +473,7 @@ function resolveBanTrackId(act, { nowPlaying = null } = {}) {
     flat.find((t) => cleanTrackTitleForFuzzy(t.name) === cleanTarget);
   if (strippedHit) return String(strippedHit.id).trim();
 
-  // Pass 3: fuzzy containment (require >= 2 cleaned chars to avoid false single-char collisions)
+  // Pass 3: fuzzy containment (require >= 3 cleaned chars & >= 0.5 length ratio unless artist explicitly matches)
   if (cleanTarget.length >= 2) {
     let best = null;
     let bestScore = Infinity;
@@ -456,7 +481,10 @@ function resolveBanTrackId(act, { nowPlaying = null } = {}) {
       const cleanCand = cleanTrackTitleForFuzzy(t.name);
       if (cleanCand.length < 2) continue;
       if (cleanCand.includes(cleanTarget) || cleanTarget.includes(cleanCand)) {
-        const delta = Math.abs(cleanCand.length - cleanTarget.length) - (artistMatches(t) ? 10 : 0);
+        const hasExplicitArtist = Boolean(targetArtist && artistMatches(t));
+        const ratio = Math.min(cleanCand.length, cleanTarget.length) / Math.max(cleanCand.length, cleanTarget.length);
+        if (!hasExplicitArtist && (cleanTarget.length < 3 || ratio < 0.5)) continue;
+        const delta = Math.abs(cleanCand.length - cleanTarget.length) - (hasExplicitArtist ? 10 : 0);
         if (delta < bestScore) {
           bestScore = delta;
           best = t;
@@ -659,6 +687,7 @@ async function executeChatActions(
         const execEntry = { ...act, frequency: targetFreq, quietUntilTs };
         executedActions.push(execEntry);
         actionResults.push({ ...execEntry, status: 'executed' });
+        clearAllPendingSpeech();
         clientActions.push({
           type: 'set_talk_frequency',
           frequency: targetFreq,
@@ -672,6 +701,7 @@ async function executeChatActions(
         radioEngine.setQuietWindow(0);
         settings = state.updateSettings({ talkFrequency: act.frequency });
         settingsChanged = true;
+        clearAllPendingSpeech();
         const execEntry = { ...act };
         executedActions.push(execEntry);
         actionResults.push({ ...execEntry, status: 'executed' });
@@ -697,7 +727,7 @@ async function executeChatActions(
           persona: nextHostId,
         });
         radioEngine.setLastHostId(nextHostId);
-        radioEngine.invalidatePrewarm();
+        clearAllPendingSpeech();
         switchedHost = hosts.getHost(nextHostId);
         settingsChanged = true;
       }
@@ -783,6 +813,18 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle 
         likedOnly: true,
         callModel: brain.callAgy,
         onProgress(progress) {
+          const processed = Number(progress?.processedThisRun) || 0;
+          if (processed <= 0 || progress?.status === 'done') return;
+          const currentSaved = typeof state.getStations === 'function' ? state.getStations() : null;
+          if (
+            !forceProvisional &&
+            currentSaved &&
+            !currentSaved.isProvisional &&
+            Array.isArray(currentSaved.stations) &&
+            currentSaved.stations.length === 7
+          ) {
+            return;
+          }
           const done = Number(progress?.done) || 0;
           const shouldRefreshProvisional =
             (done >= 120 && lastMilestoneDone === 0) || done - lastMilestoneDone >= 240;
@@ -880,6 +922,7 @@ async function prepareSelectionContext({
   station = null,
   stationsData = null,
   queueIds = [],
+  queueTracks = [],
   settings = null,
   weather = null,
 } = {}) {
@@ -899,6 +942,7 @@ async function prepareSelectionContext({
     plays,
     stats,
     queueIds,
+    queueTracks,
     librarySize: songs.length,
   });
 
@@ -1879,7 +1923,7 @@ app.get('/api/state', async (req, res) => {
     const enrichStatus = getEnrichStatusSafe();
     if (
       state.getSongs().length > 0 &&
-      !planService.isPlanValidForToday(currentPlan) &&
+      !planService.isPlanValidForToday(currentPlan, undefined, { djLanguage: settings.djLanguage }) &&
       !radioEngine.isPublicModeIdle() &&
       process.env.CHRISFM_DISABLE_BACKGROUND !== '1' &&
       process.env.NODE_ENV !== 'test'
@@ -1926,6 +1970,16 @@ app.get('/api/state', async (req, res) => {
       blocklist: memory.getBlocklist(),
       activePlaylistSession: getPlaylistSessionSnapshot(),
       sleepTimer: radioEngine.getShortTermContext(weather, settings).sleepTimerState,
+      shortTerm: (() => {
+        const st = radioEngine.getShortTermContext(weather, settings);
+        return {
+          effectiveTalkFrequency: st.effectiveTalkFrequency,
+          quietActive: st.quietActive,
+          quietUntilTs: st.quietUntilTs,
+          timedTalkFrequency: st.timedTalkFrequency,
+          timedTalkUntilTs: st.timedTalkUntilTs,
+        };
+      })(),
       plan: currentPlan,
       messages: state.getMessages(),
       playlists: state.getPlaylists().slice(0, 12),
@@ -2040,6 +2094,16 @@ app.delete('/api/blocklist/artist/:name', (req, res) => {
 });
 
 // --- Modular Voice Assets Admin Management (Default-Denied for Public Listeners) ---
+app.get('/api/favorites', (_req, res) => {
+  res.json({ favorites: state.getFavorites() });
+});
+
+app.post('/api/favorites', access.requireAdmin, (req, res) => {
+  const list = Array.isArray(req.body?.favorites) ? req.body.favorites : [];
+  const saved = state.saveFavorites(list);
+  res.json({ ok: true, favorites: saved });
+});
+
 app.get('/api/voice-assets/stats', access.requireAdmin, (_req, res) => {
   try {
     res.json({ ok: true, ...voiceAssets.getAssetStats() });
@@ -2065,7 +2129,7 @@ app.delete('/api/voice-assets', access.requireAdmin, (req, res) => {
     }
     voiceAssets.clearAssets(scope);
     if (scope === 'all' || scope === 'tracks' || scope === 'stingers') {
-      radioEngine.invalidatePrewarm();
+      clearAllPendingSpeech();
     }
     return res.json({
       ok: true,
@@ -2169,9 +2233,64 @@ app.post('/api/playlist/play-by-name', async (req, res) => {
   }
 });
 
-app.post('/api/playlist/exit', (_req, res) => {
-  const cleared = clearPlaylistSession('exited');
-  res.json({ ok: true, ...cleared, playlistSession: null });
+app.post('/api/playlist/exit', async (req, res) => {
+  try {
+    const cleared = clearPlaylistSession('exited');
+    const queueIds = Array.isArray(req.body?.queueIds) ? req.body.queueIds : [];
+    const settings = state.getSettings();
+    const weather = radioEngine.getCachedWeather(settings);
+    let tracks = [];
+    let readyBridges = {};
+    try {
+      const ctx = await prepareSelectionContext({
+        activeStationId: settings.activeStationId || 'now',
+        queueIds,
+        settings,
+        weather,
+      });
+      const deterministicRaw = [
+        ...(ctx.candidateSet.library || []),
+        ...(ctx.candidateSet.discovery || []),
+      ]
+        .map((c) => c.track)
+        .filter(Boolean)
+        .slice(0, 8);
+      if (deterministicRaw.length) {
+        const sel = await resolveTracksUnified({
+          rawTracks: deterministicRaw,
+          candidateSet: ctx.candidateSet,
+          songs: ctx.songs,
+          plays: ctx.plays,
+          activeStationId: ctx.stationId,
+          station: ctx.station,
+          rotationCtx: ctx.rotationCtx,
+          discoveryMode: ctx.stationId === 'fresh' ? 'explore' : settings.discoveryMode || 'balanced',
+          discoveryPool: ctx.discoveryPool,
+          blocklist: ctx.blocklist,
+          targetCount: 4,
+        });
+        tracks = sel.tracks || [];
+        if (tracks.length) {
+          triggerPreloadSafe(tracks.slice(0, 3));
+          const nowPlaying = req.body?.nowPlaying || radioEngine.getNowPlaying();
+          const bridgeSeq = nowPlaying?.id ? [nowPlaying, ...tracks] : tracks;
+          const prep = radioEngine.prepareBridgesForQueue({
+            tracks: bridgeSeq,
+            startIndex: 0,
+            settings,
+            weather,
+            station: ctx.station,
+          });
+          readyBridges = prep.ready || {};
+        }
+      }
+    } catch {
+      tracks = [];
+    }
+    res.json({ ok: true, ...cleared, playlistSession: null, tracks, readyBridges });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // --- 1D 7-Station Dial & Library Enrichment Status ---
@@ -2324,7 +2443,26 @@ app.post('/api/settings', (req, res) => {
     }
   }
 
+  if (
+    patch.city !== undefined &&
+    String(patch.city || '').trim() !== String(prev.city || '').trim() &&
+    patch.lat === undefined &&
+    patch.lon === undefined
+  ) {
+    patch.lat = null;
+    patch.lon = null;
+  }
+
   const next = state.updateSettings(patch);
+  if (patch.talkFrequency !== undefined) {
+    if (typeof radioEngine.setTimedTalkMode === 'function') {
+      radioEngine.setTimedTalkMode(null, 0);
+    }
+    radioEngine.setQuietWindow(0);
+  }
+  if (prev.djLanguage !== next.djLanguage && state.getSongs().length > 0 && process.env.CHRISFM_DISABLE_BACKGROUND !== '1' && process.env.NODE_ENV !== 'test') {
+    planService.ensureToday().catch(() => {});
+  }
   if (
     prev.djLanguage !== next.djLanguage ||
     prev.pinnedHost !== next.pinnedHost ||
@@ -2332,9 +2470,11 @@ app.post('/api/settings', (req, res) => {
     prev.radioName !== next.radioName ||
     prev.activeStationId !== next.activeStationId ||
     prev.customSpeaker !== next.customSpeaker ||
-    prev.ttsEnabled !== next.ttsEnabled
+    prev.ttsEnabled !== next.ttsEnabled ||
+    prev.talkFrequency !== next.talkFrequency ||
+    patch.talkFrequency !== undefined
   ) {
-    radioEngine.invalidatePrewarm();
+    clearAllPendingSpeech();
   }
   if (prev.city !== next.city || prev.radioName !== next.radioName) {
     try {
@@ -2503,24 +2643,29 @@ app.post('/api/onboarding/complete', async (req, res) => {
         weather =
           radioEngine.getCachedWeather(curSettings) ||
           (await radioEngine.fetchWeatherSafe(curSettings, { timeoutMs: 3500 }));
-      } else if (weatherMod && typeof weatherMod.geocodeCity === 'function') {
-        try {
-          const loc = await weatherMod.geocodeCity(cityInput);
-          if (loc) {
-            patch.city = loc.city || cityInput;
-            patch.lat = loc.lat;
-            patch.lon = loc.lon;
-            weather = await weatherMod
-              .getWeather({
-                city: patch.city,
-                lat: loc.lat,
-                lon: loc.lon,
-                forceRefresh: true,
-              })
-              .catch(() => null);
+      } else {
+        // Clear stale coordinates whenever city changes before geocoding
+        patch.lat = null;
+        patch.lon = null;
+        if (weatherMod && typeof weatherMod.geocodeCity === 'function') {
+          try {
+            const loc = await weatherMod.geocodeCity(cityInput);
+            if (loc) {
+              patch.city = loc.city || cityInput;
+              patch.lat = loc.lat;
+              patch.lon = loc.lon;
+              weather = await weatherMod
+                .getWeather({
+                  city: patch.city,
+                  lat: loc.lat,
+                  lon: loc.lon,
+                  forceRefresh: true,
+                })
+                .catch(() => null);
+            }
+          } catch {
+            // Allow onboarding to succeed even if weather geocode fails offline
           }
-        } catch {
-          // Allow onboarding to succeed even if weather geocode fails offline
         }
       }
     }
@@ -2680,10 +2825,21 @@ app.get('/api/music/search', async (req, res) => {
 app.get('/api/music/url/:id', async (req, res) => {
   try {
     const data = await netease.getSongUrl(req.params.id);
-    if (!data.url) {
-      return res
-        .status(404)
-        .json({ error: '该曲目暂无法获取播放链接（可能需要网易云黑胶会员或版权受限）' });
+    const localSong =
+      typeof state.findSongById === 'function'
+        ? state.findSongById(req.params.id)
+        : state.getSongs().find((s) => String(s.id) === String(req.params.id));
+    if (!data.url || netease.isTrialOrUnavailable(data, localSong)) {
+      const audioCache = radioEngine.getAudioCacheModule();
+      if (audioCache && typeof audioCache.markUnplayable === 'function') {
+        audioCache.markUnplayable(req.params.id, data.url ? 'vip_trial' : 'no_url');
+      }
+      return res.status(404).json({
+        error: data.url
+          ? '该曲目仅为 VIP 30 秒试听片段，已自动跳过'
+          : '该曲目暂无法获取播放链接（可能需要网易云黑胶会员或版权受限）',
+        isTrial: Boolean(data.url),
+      });
     }
     res.json({ ...data, streamUrl: `/api/music/stream/${req.params.id}` });
   } catch (err) {
@@ -2752,7 +2908,13 @@ app.get('/api/music/stream/:id', async (req, res) => {
 
     let data = await netease.getSongUrl(trackId);
     if (res.destroyed || res.writableEnded) return;
-    if (!data.url) return res.status(404).send('Track unavailable');
+    const localSongForStream =
+      typeof state.findSongById === 'function'
+        ? state.findSongById(trackId)
+        : state.getSongs().find((s) => String(s.id) === String(trackId));
+    if (!data.url || netease.isTrialOrUnavailable(data, localSongForStream)) {
+      return res.status(404).send('Track unavailable or trial only');
+    }
 
     const headers = {
       'User-Agent':
@@ -2871,11 +3033,14 @@ app.post('/api/radio/start', async (req, res) => {
     const settings = state.getSettings();
     const time = brain.getTimeContext();
 
-    const prewarmedEntry = radioEngine.consumePrewarmed({
-      djLanguage: settings.djLanguage,
-      pinnedHost: settings.pinnedHost,
-      slotId: time.slotId,
-    });
+    const isQuiet = radioEngine.isQuietActive(settings);
+    const prewarmedEntry = isQuiet
+      ? null
+      : radioEngine.consumePrewarmed({
+          djLanguage: settings.djLanguage,
+          pinnedHost: settings.pinnedHost,
+          slotId: time.slotId,
+        });
 
     let host;
     let weather;
@@ -2938,22 +3103,25 @@ app.post('/api/radio/start', async (req, res) => {
         tracks = sel.tracks;
         discoveryMeta = sel.discovery;
         const firstTrack = tracks[0];
-        const greeting =
-          host.language === 'en'
-            ? `Welcome to ${settings.radioName || 'ChrisFM'}, I'm ${host.name}. Starting tonight right from your favorites with ${firstTrack?.name || 'a familiar track'}.`
+        const greeting = isQuiet
+          ? ''
+          : host.language === 'en'
+            ? `Welcome to ${settings.radioName || 'ChrisFM'}, I'm ${host.name}. Starting right from your favorites with ${firstTrack?.name || 'a familiar track'}.`
             : `这里是 ${settings.radioName || 'ChrisFM'}，我是${host.name}。刚接通你的红心曲库，先从熟悉的${firstTrack?.name ? `《${firstTrack.name}》` : '旋律'}开播。`;
         ai = {
-          segmentTitle: host.language === 'en' ? 'First Signal' : '初见频率',
-          segmentType: 'cold_open',
-          parts: [greeting],
+          segmentTitle: isQuiet ? '' : host.language === 'en' ? 'First Signal' : '初见频率',
+          segmentType: isQuiet ? 'silence' : 'cold_open',
+          parts: greeting ? [greeting] : [],
           say: greeting,
           reply: greeting,
           tracks,
         };
-        parts = await tts.synthesizeParts(ai.parts, host.id, {
-          ttsEnabled: settings.ttsEnabled,
-          customSpeaker: settings.customSpeaker,
-        });
+        parts = greeting
+          ? await tts.synthesizeParts(ai.parts, host.id, {
+              ttsEnabled: settings.ttsEnabled,
+              customSpeaker: settings.customSpeaker,
+            })
+          : [];
         triggerEnrichmentAndDistillation({ allowIdle: true });
         radioEngine.schedulePrewarm(8000);
       } else {
@@ -3152,9 +3320,14 @@ app.post('/api/radio/bridge-aired', (req, res) => {
 
     const settings = state.getSettings();
     const host = hosts.getHost(body.hostId || settings.persona);
-    radioEngine.setLastHostId(host.id);
-    if (settings.persona !== host.id) {
-      state.updateSettings({ persona: host.id });
+    const activeLang = hosts.normalizeLanguage(settings.djLanguage);
+    const pinnedId = hosts.mapLegacyPersona(settings.pinnedHost);
+    const hostAllowed = host.language === activeLang && (!pinnedId || host.id === pinnedId);
+    if (hostAllowed) {
+      radioEngine.setLastHostId(host.id);
+      if (settings.persona !== host.id) {
+        state.updateSettings({ persona: host.id });
+      }
     }
 
     const segmentType = body.segmentType || 'bridge';
@@ -3289,14 +3462,13 @@ app.post('/api/radio/tune-station', async (req, res) => {
     });
     const tracks = sel.tracks;
 
-    const parts = await tts.synthesizeParts(
-      ai.parts && ai.parts.length ? ai.parts : ai.say,
-      host.id,
-      {
-        ttsEnabled: settings.ttsEnabled,
-        customSpeaker: settings.customSpeaker,
-      }
-    );
+    const parts =
+      ai.segmentType === 'silence' || !String(ai.say || '').trim()
+        ? []
+        : await tts.synthesizeParts(ai.parts && ai.parts.length ? ai.parts : ai.say, host.id, {
+            ttsEnabled: settings.ttsEnabled,
+            customSpeaker: settings.customSpeaker,
+          });
 
     // Sequence guard: discard stale async completion without overwriting newer station state
     if (mySeq !== tuneStationSeq) {
@@ -3474,11 +3646,15 @@ app.post('/api/radio/refill', async (req, res) => {
       }
     }
 
-    // Priority 2: Active on-demand playlist takeover lock (strictly stay inside playlist, no auto-drift)
+    // Priority 2: Active on-demand playlist takeover lock (auto-exit seamlessly when exhausted)
     if (activePlaylistSession && activePlaylistSession.active) {
+      const playlistName = activePlaylistSession.playlistName;
       const batch = await pullNextPlaylistBatch({ count: 4, excludeIds: allQueueIds });
-      let readyBridges = {};
+      if (batch.exhausted) {
+        clearPlaylistSession('exhausted');
+      }
       if (batch.tracks.length) {
+        let readyBridges = {};
         triggerPreloadSafe(batch.tracks.slice(0, 3));
         const bridgeSeq = currentQueue.length
           ? [currentQueue[currentQueue.length - 1], ...batch.tracks]
@@ -3490,15 +3666,16 @@ app.post('/api/radio/refill', async (req, res) => {
           weather,
         });
         readyBridges = prep.ready || {};
+        return res.json({
+          tracks: batch.tracks,
+          vibeNote: `歌单延续：《${playlistName}》`,
+          playlistSession: batch.exhausted ? null : batch.session,
+          exhausted: batch.exhausted,
+          host: hosts.toPublicHost(host),
+          readyBridges,
+        });
       }
-      return res.json({
-        tracks: batch.tracks,
-        vibeNote: `歌单延续：《${activePlaylistSession.playlistName}》`,
-        playlistSession: batch.session,
-        exhausted: batch.exhausted,
-        host: hosts.toPublicHost(host),
-        readyBridges,
-      });
+      // Playlist yielded 0 playable tracks -> already cleared above, fall through to normal station refill!
     }
 
     // Priority 4 (I7): 1D linear auto-drift roaming across s1..s5
@@ -3534,6 +3711,7 @@ app.post('/api/radio/refill', async (req, res) => {
     } = await prepareSelectionContext({
       activeStationId: settings.activeStationId || 'now',
       queueIds: allQueueIds,
+      queueTracks: currentQueue,
       settings,
       weather,
     });
@@ -3592,6 +3770,7 @@ app.post('/api/radio/refill', async (req, res) => {
       stationDrifted,
       host: hosts.toPublicHost(host),
       readyBridges,
+      playlistSession: getPlaylistSessionSnapshot(),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -3627,68 +3806,102 @@ app.post('/api/dj/transition', async (req, res) => {
 
     // Serve pre-synthesized bridge instantaneously if available and no extra tracks needed
     if (!needMoreTracks && prevTrack?.id && nextTrack?.id) {
+      const isQuietNow = radioEngine.isQuietActive(settings);
+      if (isQuietNow) {
+        const quietHost = radioEngine.getActiveHost(settings);
+        radioEngine.recordPacingOutcome({
+          spoke: false,
+          segmentType: 'silence',
+          textLength: 0,
+        });
+        return res.json({
+          transition: {
+            segmentType: 'silence',
+            segmentTitle: '',
+            hostId: quietHost.id,
+            hostName: quietHost.name,
+            persona: quietHost.id,
+            parts: [],
+            say: '',
+            ttsUrl: '',
+            voice: '',
+          },
+          nextTracks: [],
+          host: hosts.toPublicHost(quietHost),
+          messages: state.getMessages(),
+        });
+      }
       const cachedBridge = radioEngine.getBridge(prevTrack.id, nextTrack.id);
       if (cachedBridge) {
         const host = hosts.getHost(cachedBridge.hostId);
-        const cachedIsSilent = cachedBridge.segmentType === 'silence' || !cachedBridge.say;
-        if (cachedIsSilent) {
-          // Never chain two consecutive silences from a stale cached bridge
-          if (currentPacing.consecutiveSilentTracks < 1) {
-            radioEngine.recordPacingOutcome({
-              spoke: false,
-              segmentType: 'silence',
-              textLength: 0,
-            });
-            return res.json({
-              transition: {
+        const activeLang = hosts.normalizeLanguage(settings.djLanguage);
+        const pinnedId = hosts.mapLegacyPersona(settings.pinnedHost);
+        const cachedHostValid =
+          cachedBridge.kind === 'feature_chapter' ||
+          (host.language === activeLang && (!pinnedId || host.id === pinnedId));
+        if (!cachedHostValid) {
+          radioEngine.deleteBridge(cachedBridge.key || `${prevTrack.id}->${nextTrack.id}`);
+        } else {
+          const cachedIsSilent = cachedBridge.segmentType === 'silence' || !cachedBridge.say;
+          if (cachedIsSilent) {
+            // Preserve intra-chapter silent feature bridges unconditionally; otherwise avoid chaining two daily silences
+            if (cachedBridge.kind === 'feature_chapter' || currentPacing.consecutiveSilentTracks < 1) {
+              radioEngine.recordPacingOutcome({
+                spoke: false,
                 segmentType: 'silence',
-                segmentTitle: '',
-                hostId: host.id,
-                hostName: host.name,
-                persona: host.id,
-                parts: [],
-                say: '',
-                ttsUrl: '',
-                voice: '',
-              },
+                textLength: 0,
+              });
+              return res.json({
+                transition: {
+                  segmentType: 'silence',
+                  segmentTitle: '',
+                  hostId: host.id,
+                  hostName: host.name,
+                  persona: host.id,
+                  parts: [],
+                  say: '',
+                  ttsUrl: '',
+                  voice: '',
+                },
+                nextTracks: [],
+                host: hosts.toPublicHost(host),
+                messages: state.getMessages(),
+              });
+            }
+          } else {
+            radioEngine.setLastHostId(host.id);
+            if (settings.persona !== host.id) {
+              state.updateSettings({ persona: host.id });
+            }
+            const djMsg = {
+              role: 'dj',
+              kind: 'transition',
+              segmentType: cachedBridge.segmentType,
+              segmentTitle: cachedBridge.segmentTitle,
+              hostId: host.id,
+              hostName: host.name,
+              persona: host.id,
+              text: cachedBridge.say,
+              say: cachedBridge.say,
+              parts: cachedBridge.parts || [],
+              tracks: [],
+              ttsUrl: cachedBridge.ttsUrl || cachedBridge.parts?.[0]?.ttsUrl || '',
+              voice: cachedBridge.voice || host.label,
+            };
+            const messages = state.appendMessage(djMsg);
+            radioEngine.recordPacingOutcome({
+              spoke: true,
+              segmentType: djMsg.segmentType,
+              textLength: String(djMsg.say || '').length,
+            });
+            recordSpokenOutcome(djMsg, radioEngine.getCachedWeather(settings));
+            return res.json({
+              transition: djMsg,
               nextTracks: [],
               host: hosts.toPublicHost(host),
-              messages: state.getMessages(),
+              messages,
             });
           }
-        } else {
-          radioEngine.setLastHostId(host.id);
-          if (settings.persona !== host.id) {
-            state.updateSettings({ persona: host.id });
-          }
-          const djMsg = {
-            role: 'dj',
-            kind: 'transition',
-            segmentType: cachedBridge.segmentType,
-            segmentTitle: cachedBridge.segmentTitle,
-            hostId: host.id,
-            hostName: host.name,
-            persona: host.id,
-            text: cachedBridge.say,
-            say: cachedBridge.say,
-            parts: cachedBridge.parts || [],
-            tracks: [],
-            ttsUrl: cachedBridge.ttsUrl || cachedBridge.parts?.[0]?.ttsUrl || '',
-            voice: cachedBridge.voice || host.label,
-          };
-          const messages = state.appendMessage(djMsg);
-          radioEngine.recordPacingOutcome({
-            spoke: true,
-            segmentType: djMsg.segmentType,
-            textLength: String(djMsg.say || '').length,
-          });
-          recordSpokenOutcome(djMsg, radioEngine.getCachedWeather(settings));
-          return res.json({
-            transition: djMsg,
-            nextTracks: [],
-            host: hosts.toPublicHost(host),
-            messages,
-          });
         }
       }
 
@@ -3830,7 +4043,40 @@ app.post('/api/dj/transition', async (req, res) => {
     if (needMoreTracks) {
       if (playlistLocked) {
         const batch = await pullNextPlaylistBatch({ count: 3, excludeIds: queueIds });
+        if (batch.exhausted) {
+          clearPlaylistSession('exhausted');
+        }
         nextTracks = batch.tracks;
+        if (!nextTracks.length) {
+          const fallbackCtx = await prepareSelectionContext({
+            activeStationId: settings.activeStationId || 'now',
+            queueIds,
+            settings,
+            weather,
+          });
+          const fallbackRaw = [
+            ...(fallbackCtx.candidateSet.library || []),
+            ...(fallbackCtx.candidateSet.discovery || []),
+          ]
+            .map((c) => c.track)
+            .filter(Boolean)
+            .slice(0, 6);
+          nextTracks = (
+            await resolveTracksUnified({
+              rawTracks: fallbackRaw,
+              candidateSet: fallbackCtx.candidateSet,
+              songs: fallbackCtx.songs,
+              plays: fallbackCtx.plays,
+              activeStationId: fallbackCtx.stationId,
+              station: fallbackCtx.station,
+              rotationCtx: fallbackCtx.rotationCtx,
+              discoveryMode: settings.discoveryMode || 'balanced',
+              discoveryPool: fallbackCtx.discoveryPool,
+              blocklist: fallbackCtx.blocklist,
+              targetCount: 3,
+            })
+          ).tracks;
+        }
       } else {
         nextTracks = (
           await resolveTracksUnified({
@@ -3884,14 +4130,13 @@ app.post('/api/dj/transition', async (req, res) => {
       });
     }
 
-    const parts = await tts.synthesizeParts(
-      ai.parts && ai.parts.length ? ai.parts : ai.say,
-      host.id,
-      {
-        ttsEnabled: settings.ttsEnabled,
-        customSpeaker: settings.customSpeaker,
-      }
-    );
+    const parts =
+      ai.segmentType === 'silence' || !String(ai.say || '').trim()
+        ? []
+        : await tts.synthesizeParts(ai.parts && ai.parts.length ? ai.parts : ai.say, host.id, {
+            ttsEnabled: settings.ttsEnabled,
+            customSpeaker: settings.customSpeaker,
+          });
 
     if (settings.persona !== host.id) {
       state.updateSettings({ persona: host.id });
@@ -3974,9 +4219,16 @@ app.post('/api/chat', async (req, res) => {
     if (nowPlaying && nowPlaying.name) {
       radioEngine.setNowPlaying(nowPlaying);
     }
+    radioEngine.recordUserScene(message);
 
     const playlists = state.getPlaylists();
-    const routed = router.route(message, { playlists, currentTrack: nowPlaying });
+    const effStations = getEffectiveStations();
+    const routed = router.route(message, {
+      playlists,
+      currentTrack: nowPlaying,
+      songs: state.getSongs(),
+      stations: effStations.stations || [],
+    });
     if (router.isTransportCommand(routed)) {
       return res.json({
         control: routed,
@@ -3986,6 +4238,121 @@ app.post('/api/chat', async (req, res) => {
 
     const queueIds = Array.isArray(req.body?.queueIds) ? req.body.queueIds : [];
     const deterministicActions = Array.isArray(routed.actions) ? routed.actions : [];
+
+    // Zero-latency chat station switch ("切回此刻", "换到微醺", "切到 108.0")
+    if (routed.action === 'station_tune' && stations.isValidStationId(routed.stationId)) {
+      const featureEnded = featureService.endActive('preempted');
+      clearPlaylistSession('station_tune');
+      radioEngine.recordManualTune();
+      autoDrift.defaultTracker.notifyManualTune();
+      clearAllPendingSpeech();
+      const targetStationId = routed.stationId;
+      const settings = state.updateSettings({ activeStationId: targetStationId });
+      const time = brain.getTimeContext();
+      const host = radioEngine.selectNextHost(settings, time.slotId);
+      const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
+      const {
+        songs,
+        plays,
+        rotationCtx,
+        discoveryPool,
+        candidateSet,
+        stationId,
+        station,
+        blocklist,
+      } = await prepareSelectionContext({
+        activeStationId: targetStationId,
+        queueIds,
+        settings,
+        weather,
+      });
+      const ai = await brain.retuneByMood({
+        host,
+        weather,
+        station,
+        taste: state.getTaste(),
+        routines: state.getRoutines(),
+        moodRules: state.getMoodRules(),
+        songs,
+        settings,
+        recentPlays: plays,
+        recentMessages: state.getMessages(),
+        nowPlaying,
+        candidateText: candidateSet.text,
+        discoveryPool,
+        shortTermContext: radioEngine.getShortTermContext(weather, settings),
+      });
+      const sel = await resolveTracksUnified({
+        rawTracks: ai.tracks || [],
+        candidateSet,
+        songs,
+        plays,
+        activeStationId: stationId,
+        station,
+        rotationCtx,
+        discoveryMode: settings.discoveryMode || 'balanced',
+        discoveryPool,
+        blocklist,
+        targetCount: 4,
+      });
+      const tracks = sel.tracks;
+      const parts =
+        ai.segmentType === 'silence' || !String(ai.say || '').trim()
+          ? []
+          : await tts.synthesizeParts(ai.parts && ai.parts.length ? ai.parts : ai.say, host.id, {
+              ttsEnabled: settings.ttsEnabled,
+              customSpeaker: settings.customSpeaker,
+            });
+      const djMsg = {
+        role: 'dj',
+        kind: 'retune',
+        segmentType: ai.segmentType || (parts.length ? 'quick_touch' : 'silence'),
+        segmentTitle: ai.segmentTitle || `${station.freq} ${station.name}`,
+        hostId: host.id,
+        hostName: host.name,
+        persona: host.id,
+        text: ai.say || '',
+        say: ai.say || '',
+        parts,
+        action: tracks.length ? 'play' : 'chat',
+        tracks,
+        ttsUrl: parts[0]?.ttsUrl || '',
+        voice: parts[0]?.voice || host.label,
+      };
+      state.appendMessage({ role: 'user', text: message });
+      const messages = state.appendMessage(djMsg);
+      recordSpokenOutcome(djMsg, weather);
+      let readyBridges = {};
+      if (tracks.length) {
+        triggerPreloadSafe(tracks.slice(0, 3));
+        const prep = radioEngine.prepareBridgesForQueue({
+          tracks,
+          startIndex: 0,
+          settings,
+          weather,
+          station,
+        });
+        readyBridges = prep.ready || {};
+      }
+      if (access.isPublicModeEnabled() && tracks.length) {
+        broadcast.defaultBroadcast.syncFromAdminAction({
+          tracks,
+          broadcast: buildBroadcastFromDj(djMsg, host, parts),
+          replaceCurrent: true,
+          preserveHotlines: true,
+        });
+      }
+      return res.json({
+        dj: djMsg,
+        tracks,
+        host: hosts.toPublicHost(host),
+        activeStationId: stationId,
+        station,
+        readyBridges,
+        ...(featureEnded?.ended ? { featureEnded } : {}),
+        messages,
+      });
+    }
 
     // Zero-latency exit from active feature / theme_set (also clears any active playlist takeover)
     if (routed.action === 'feature_exit') {
@@ -4033,21 +4400,24 @@ app.post('/api/chat', async (req, res) => {
     }
 
     // Explicit artist / album feature or themed long set
+    let preExecutedCompanion = null;
     if (routed.action === 'feature') {
       clearPlaylistSession('feature_preempted');
       state.appendMessage({ role: 'user', text: message });
+      // Execute companion actions (especially ban_track / ban_artist / sleep_timer) BEFORE building feature
+      // so newly banned tracks/artists are immediately excluded from the feature set.
+      const companionActions = actions.validateActions(
+        deterministicActions.filter((a) => a.type !== 'play_playlist'),
+        { playlists, currentTrack: nowPlaying, userMessage: message, hosts: hosts.HOSTS }
+      );
+      preExecutedCompanion = companionActions.length
+        ? await executeChatActions(companionActions, { nowPlaying, settings: state.getSettings() })
+        : null;
       const featRes = await featureService.startFeature(
         { kind: routed.kind, query: routed.query, nowPlaying },
         { planService }
       );
       if (!featRes.notFound && !featRes.aborted && featRes.dj) {
-        const companionActions = actions.validateActions(
-          deterministicActions.filter((a) => a.type !== 'play_playlist'),
-          { playlists, currentTrack: nowPlaying, userMessage: message, hosts: hosts.HOSTS }
-        );
-        const execCompanion = companionActions.length
-          ? await executeChatActions(companionActions, { nowPlaying, settings: state.getSettings() })
-          : null;
         const messages = state.appendMessage(featRes.dj);
         radioEngine.recordPacingOutcome({
           spoke: Boolean(featRes.dj.say),
@@ -4068,14 +4438,16 @@ app.post('/api/chat', async (req, res) => {
           dj: featRes.dj,
           tracks: featRes.tracks,
           host: featRes.host,
+          readyBridges: featRes.readyBridges || [],
+          returnTracks: featRes.returnTracks || [],
           messages,
-          ...(execCompanion
+          ...(preExecutedCompanion
             ? {
-                actions: execCompanion.executedActions,
-                clientActions: execCompanion.clientActions,
-                ...(execCompanion.sleepTimer ? { sleepTimer: execCompanion.sleepTimer } : {}),
-                ...(execCompanion.blocklist ? { blocklist: execCompanion.blocklist } : {}),
-                ...(execCompanion.settingsChanged ? { settings: execCompanion.settings } : {}),
+                actions: preExecutedCompanion.executedActions,
+                clientActions: preExecutedCompanion.clientActions,
+                ...(preExecutedCompanion.sleepTimer ? { sleepTimer: preExecutedCompanion.sleepTimer } : {}),
+                ...(preExecutedCompanion.blocklist ? { blocklist: preExecutedCompanion.blocklist } : {}),
+                ...(preExecutedCompanion.settingsChanged ? { settings: preExecutedCompanion.settings } : {}),
               }
             : {}),
         });
@@ -4083,12 +4455,14 @@ app.post('/api/chat', async (req, res) => {
       // If artist/album wasn't found, fall through to DJ chat so host explains gracefully
     }
 
-    const validatedDetActions = actions.validateActions(deterministicActions, {
-      playlists,
-      currentTrack: nowPlaying,
-      userMessage: message,
-      hosts: hosts.HOSTS,
-    });
+    const validatedDetActions = preExecutedCompanion
+      ? []
+      : actions.validateActions(deterministicActions, {
+          playlists,
+          currentTrack: nowPlaying,
+          userMessage: message,
+          hosts: hosts.HOSTS,
+        });
 
     let settings = state.getSettings();
     const langAct = validatedDetActions.find((a) => a.type === 'switch_host_lang');
@@ -4102,7 +4476,7 @@ app.post('/api/chat', async (req, res) => {
         persona: nextHostId,
       });
       radioEngine.setLastHostId(nextHostId);
-      radioEngine.invalidatePrewarm();
+      clearAllPendingSpeech();
     }
 
     const time = brain.getTimeContext();
@@ -4120,27 +4494,29 @@ app.post('/api/chat', async (req, res) => {
     const isPureControlOnly = validatedDetActions.length > 0 && !meaningfulRemaining;
 
     // Execute deterministic actions FIRST so brain.chatWithDJ receives accurate execution outcomes
-    const detExec = validatedDetActions.length
-      ? await executeChatActions(validatedDetActions, {
-          nowPlaying,
-          settings,
-          langAlreadyApplied: Boolean(langAct),
-        })
-      : {
-          executedActions: [],
-          skippedActions: [],
-          actionResults: [],
-          clientActions: [],
-          settings,
-          settingsChanged: false,
-          switchedHost: null,
-          blocklist: null,
-          sleepTimer: null,
-          memoryCount: null,
-          playlistSession: null,
-          playlistTracks: null,
-          featureEnded: { ended: false },
-        };
+    const detExec = preExecutedCompanion
+      ? preExecutedCompanion
+      : validatedDetActions.length
+        ? await executeChatActions(validatedDetActions, {
+            nowPlaying,
+            settings,
+            langAlreadyApplied: Boolean(langAct),
+          })
+        : {
+            executedActions: [],
+            skippedActions: [],
+            actionResults: [],
+            clientActions: [],
+            settings,
+            settingsChanged: false,
+            switchedHost: null,
+            blocklist: null,
+            sleepTimer: null,
+            memoryCount: null,
+            playlistSession: null,
+            playlistTracks: null,
+            featureEnded: { ended: false },
+          };
 
     if (detExec.settingsChanged || langAct) {
       settings = detExec.settings;
@@ -4594,6 +4970,7 @@ function collectProtectedVoiceAssetFiles() {
 }
 
 voiceAssets.setProtectedFilesProvider(collectProtectedVoiceAssetFiles);
+radioEngine.setPlaylistActiveProvider(() => Boolean(activePlaylistSession && activePlaylistSession.active));
 
 function resetRuntimeLimitsForTests() {
   sseCountsByIp.clear();
@@ -4605,6 +4982,7 @@ function resetRuntimeLimitsForTests() {
 
 function startServer(port = PORT, host = HOST) {
   voiceAssets.setProtectedFilesProvider(collectProtectedVoiceAssetFiles);
+radioEngine.setPlaylistActiveProvider(() => Boolean(activePlaylistSession && activePlaylistSession.active));
   const bindHost = String(host || process.env.CHRISFM_HOST || HOST || '127.0.0.1').trim();
   const server = app.listen(port, bindHost, () => {
     const addr = server.address();

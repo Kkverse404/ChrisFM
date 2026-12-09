@@ -823,6 +823,8 @@ function pickJitterMs(range, randomFn = Math.random) {
  */
 function startBackgroundEnrichment(options = {}) {
   if (activeJob && activeJob.promise) {
+    activeJob.rerunRequested = true;
+    activeJob.rerunOptions = options;
     return activeJob.promise;
   }
 
@@ -860,7 +862,28 @@ function startBackgroundEnrichment(options = {}) {
         trackTags.tracks = {};
       }
       const prevProgress = stateApi.getEnrichProgress();
-      const failedIds = { ...(prevProgress.failedIds || {}) };
+      const rawFailed = prevProgress.failedIds && typeof prevProgress.failedIds === 'object' ? prevProgress.failedIds : {};
+      const FAILED_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+      const nowStart = nowFn();
+      const failedIds = {};
+      if (!force) {
+        for (const [fid, val] of Object.entries(rawFailed)) {
+          if (val && typeof val === 'object') {
+            const age = nowStart - (Number(val.ts) || 0);
+            if (age < FAILED_COOLDOWN_MS) failedIds[fid] = val;
+          } else if (Number(val) > 0) {
+            failedIds[fid] = { count: Number(val), ts: Number(prevProgress.updatedAt) || nowStart };
+          }
+        }
+      }
+      const getFailCount = (idStr) => {
+        const entry = failedIds[idStr];
+        if (!entry) return 0;
+        return typeof entry === 'object' ? Number(entry.count) || 0 : Number(entry) || 0;
+      };
+      const bumpFailCount = (idStr) => {
+        failedIds[idStr] = { count: getFailCount(idStr) + 1, ts: nowFn() };
+      };
       const artistBriefCache = new Map();
 
       // Hydrate persisted artistId -> brief cache from previous checkpoints
@@ -878,7 +901,7 @@ function startBackgroundEnrichment(options = {}) {
         : ordered.filter(
             (t) =>
               !isFinalizedTag(trackTags.tracks[String(t.id)]) &&
-              (Number(failedIds[String(t.id)]) || 0) < MAX_TRACK_FAIL_ATTEMPTS
+              getFailCount(String(t.id)) < MAX_TRACK_FAIL_ATTEMPTS
           );
 
       let tier1Count = 0;
@@ -1031,7 +1054,7 @@ function startBackgroundEnrichment(options = {}) {
         for (const [idStr, tag] of Object.entries(reviewRes.results)) {
           trackTags.tracks[idStr] = tag;
           if (tag && (tag.taggedBy === 'review_failed' || tag.reviewRetryable)) {
-            failedIds[idStr] = (Number(failedIds[idStr]) || 0) + 1;
+            bumpFailCount(idStr);
           } else {
             delete failedIds[idStr];
           }
@@ -1066,6 +1089,7 @@ function startBackgroundEnrichment(options = {}) {
       if (missingArtistIdTracks.length > 0 && typeof neteaseApi.getSongDetail === 'function') {
         const detailChunkSize = 50;
         let songsMutated = false;
+        const backfilledMeta = new Map();
         const byId = new Map(songs.map((s) => [String(s?.id), s]));
         for (let i = 0; i < missingArtistIdTracks.length && !job.stopRequested; i += detailChunkSize) {
           const chunk = missingArtistIdTracks.slice(i, i + detailChunkSize);
@@ -1078,10 +1102,12 @@ function startBackgroundEnrichment(options = {}) {
             for (const d of Array.isArray(detailRes.value) ? detailRes.value : []) {
               if (!d || d.id === undefined || d.id === null) continue;
               if (!Array.isArray(d.artistIds) || d.artistIds.length === 0) continue;
-              const target = byId.get(String(d.id));
+              const idKey = String(d.id);
+              const target = byId.get(idKey);
               if (target) {
                 target.artistIds = d.artistIds.slice();
                 if (!target.albumId && d.albumId) target.albumId = d.albumId;
+                backfilledMeta.set(idKey, { artistIds: d.artistIds.slice(), albumId: d.albumId || null });
                 songsMutated = true;
               }
             }
@@ -1091,7 +1117,20 @@ function startBackgroundEnrichment(options = {}) {
         }
         if (songsMutated && !Array.isArray(options.songs) && typeof stateApi.setSongs === 'function') {
           try {
-            stateApi.setSongs(songs);
+            // Merge onto a fresh stateApi.getSongs() snapshot so concurrent library syncs are never overwritten
+            const freshSongs = typeof stateApi.getSongs === 'function' ? stateApi.getSongs() : songs;
+            if (Array.isArray(freshSongs) && freshSongs.length > 0) {
+              const merged = freshSongs.map((s) => {
+                const patch = s && backfilledMeta.get(String(s.id));
+                if (!patch) return s;
+                return {
+                  ...s,
+                  artistIds: patch.artistIds,
+                  ...(!s.albumId && patch.albumId ? { albumId: patch.albumId } : {}),
+                };
+              });
+              stateApi.setSongs(merged);
+            }
           } catch {
             // non-fatal
           }
@@ -1112,7 +1151,7 @@ function startBackgroundEnrichment(options = {}) {
           if (wikiRes.aborted) return;
           wiki = wikiRes.value || { genres: [], bpm: null, tags: [], language: '', similarSongs: [] };
         } catch {
-          failedIds[idStr] = (failedIds[idStr] || 0) + 1;
+          bumpFailCount(idStr);
           processedThisRun++;
           sinceLastCheckpoint++;
           if (sinceLastCheckpoint >= checkpointEvery) {
@@ -1237,11 +1276,18 @@ function startBackgroundEnrichment(options = {}) {
       const finalStatus = job.stopRequested ? 'stopped' : 'done';
       const finalPhase = job.stopRequested ? 'stopped' : 'done';
       const summary = saveCheckpoint(finalStatus, finalPhase);
+      const shouldRerun = Boolean(job.rerunRequested && !job.stopRequested);
+      const nextOpts = job.rerunOptions || options;
       if (activeJob === job) {
         activeJob = null;
       }
       if (!job.stopRequested && onComplete) {
         onComplete(summary);
+      }
+      if (shouldRerun) {
+        setTimeout(() => {
+          startBackgroundEnrichment(nextOpts).catch(() => {});
+        }, 50);
       }
       return summary;
     } catch (err) {

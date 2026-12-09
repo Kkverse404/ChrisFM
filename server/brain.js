@@ -538,7 +538,8 @@ function defaultSegmentTitle(time, isEn, fallbackKind = 'cold_open') {
     清晨唤醒: '晨光里的第一拍',
     上午专注: '桌面上的安静频段',
     午后松弛: '午后慢拍时光',
-    傍晚夜驾: '落日后的夜驾频率',
+    傍晚时分: '暮色里的晚间频率',
+    傍晚夜驾: '暮色里的晚间频率',
     深夜微醺: '深夜窗前的慢拍',
   };
   return map[time.slot] || `${time.dayOfWeek}夜色频段`;
@@ -958,6 +959,13 @@ function buildShortTermHandoverBlock({ shortTermContext = null, draftContext = n
       })
       .join(' | ');
     lines.push(`本批次前序预备串场草稿（请换全新切入点，避免口癖与主题雷同）：${draftStr}`);
+  }
+
+  const activeScene = String(shortTermContext?.activeUserScene?.text || '').trim();
+  if (activeScene) {
+    lines.push(
+      `听众当下实时场景（近期亲口提及，务必贴合、绝不自相矛盾或擅自假设他在开车/独处）：${activeScene}`
+    );
   }
 
   const skips = Array.isArray(shortTermContext?.recentSkips) ? shortTermContext.recentSkips : [];
@@ -2517,7 +2525,7 @@ async function retuneByMood({
 }) {
   const effectiveMoodQuads = moodQuads || state.getMoodQuads();
   const mood = describeMoodCoord(x, y, effectiveMoodQuads);
-  const { contextSections, hasStation, time, activeHost, isEn } = buildSharedContext({
+  const { contextSections, hasStation, time, activeHost, isEn, quietActive } = buildSharedContext({
     host,
     weather,
     station,
@@ -2547,9 +2555,11 @@ async function retuneByMood({
   const songSample = stripDuplicateStationHeader(rawSongSample, hasStation);
   const targetTitle = station ? `${station.freq || ''} ${station.name || ''}`.trim() : mood.title;
   const targetHint = station ? station.sourceDesc || '专属红心频点' : mood.hint;
-  const lengthRule = isEn
-    ? `Write 1-2 effortless English sentences (20-50 words) smoothly pivoting the frequency toward "${targetTitle}" (${targetHint}) and introducing the first track. Sign naturally as ${activeHost.name} only if it flows.`
-    : `请用 1~2 句贴耳克制的自然中文口语（30~75 字），像顺手拧了一下电台旋钮那样把氛围带向「${targetTitle}」（${targetHint}），并轻声引出第 1 首歌。严禁报坐标数字、严禁 AI 客服腔或 Markdown。`;
+  const lengthRule = quietActive
+    ? '【安静陪伴模式】听众当前处于静音/安静模式，本轮严禁开口说话：segmentType 必须返回 "silence"，parts 返回 []，say 返回 ""，只需精准挑选 3~4 首曲目。'
+    : isEn
+      ? `Write 1-2 effortless English sentences (20-50 words) smoothly pivoting the frequency toward "${targetTitle}" (${targetHint}) and introducing the first track. Sign naturally as ${activeHost.name} only if it flows.`
+      : `请用 1~2 句贴耳克制的自然中文口语（30~75 字），像顺手拧了一下电台旋钮那样把氛围带向「${targetTitle}」（${targetHint}），并轻声引出第 1 首歌。严禁报坐标数字、严禁 AI 客服腔或 Markdown。`;
 
   const taskTail = `## 当前播放状态
 正在播放：${nowPlaying ? `${nowPlaying.name} - ${nowPlaying.artist}` : '待机中'}
@@ -2563,10 +2573,10 @@ ${lengthRule}
 只输出严格合法的 JSON，不要输出任何额外文字：
 {
   "segmentTitle": "2-5词的电台时刻标题",
-  "segmentType": "bridge",
+  "segmentType": "${quietActive ? 'silence' : 'bridge'}",
   "segueStyle": "intro",
-  "parts": ["顺手把氛围拧向这一频点的过渡句", "轻声引出第一首歌"],
-  "say": "完整串场词",
+  "parts": ${quietActive ? '[]' : '["顺手把氛围拧向这一频点的过渡句", "轻声引出第一首歌"]'},
+  "say": "${quietActive ? '' : '完整串场词'}",
   "tracks": [
     { "ref": "L07", "name": "歌名", "artist": "歌手", "reason": "一句话选曲理由" }
   ]
@@ -2598,6 +2608,19 @@ ${lengthRule}
 
   const raw = await callModel(prompt, { effort: 'low', priority: 'interactive' });
   const parsed = extractJson(raw);
+  if (quietActive) {
+    return {
+      segmentTitle: '',
+      segmentType: 'silence',
+      segueStyle: 'tail',
+      parts: [],
+      say: '',
+      tracks: Array.isArray(parsed.tracks) ? parsed.tracks.slice(0, 4) : [],
+      mood,
+      hostId: activeHost.id,
+      hostName: activeHost.name,
+    };
+  }
   const segmentType = normalizeSegmentType(parsed.segmentType, 'bridge');
   const effectiveType = segmentType === 'silence' ? 'quick_touch' : segmentType;
   const rawSay = cleanSpokenText(parsed.say || parsed.reply || '');
@@ -3070,6 +3093,7 @@ async function generateTimeWeatherStinger({
   contextKind = 'opening',
   settings = {},
   existingVariants = [],
+  activeUserScene = '',
   priority = 'background',
   callModel = callAgy,
 } = {}) {
@@ -3115,11 +3139,15 @@ async function generateTimeWeatherStinger({
     hourly: `Context: Top-of-the-hour station ID noting ${timeCtx.timeStr} (${timeCtx.slotEn}) and subtle sky/weather mood without introducing a new song.`,
   };
 
+  const liveSceneClean = cleanSpokenText(activeUserScene || '').slice(0, 80);
+
   const prompt = isEn
     ? `You are ${activeHost.name} on ${radioName} (${activeHost.desc}). Write a crisp, natural 1-sentence time/weather stinger in close-mic English.
 ${kindGuideEn[safeKind]}
 Current Clock: ${timeCtx.dayOfWeekEn} ${timeCtx.timeStr} · ${timeCtx.slotEn}
 Weather Context: ${weatherSummary}${userCallName ? `\nListener Name (optional): ${userCallName}` : ''}${
+        liveSceneClean ? `\nListener Live Scene (MUST honor, never contradict): ${liveSceneClean}` : ''
+      }${
         existingList.length
           ? `\nAlready used variants (MUST use fresh wording & imagery, never repeat):\n${existingList.map((v) => `- ${v}`).join('\n')}`
           : ''
@@ -3129,6 +3157,7 @@ Hard Rules:
 1. Strictly 1 complete sentence, 12-24 English words, ending cleanly with a period (never leave an incomplete half-sentence or trailing colon).
 2. Never mention any specific song, album, or artist name.
 3. No Markdown, emojis, or weather-forecaster number dumping.
+4. NEVER assume the listener is driving, behind the wheel, commuting home, or sitting alone unless explicitly stated in Listener Live Scene above; stick to the clock, sky, weather air, and quiet radio companionship.
 
 Return strict JSON only:
 {
@@ -3139,6 +3168,8 @@ Return strict JSON only:
 ${kindGuideZh[safeKind]}
 当前现场时间：${timeCtx.dayOfWeek} ${timeCtx.timeStr} · ${timeCtx.slot}
 天气信息：${weatherSummary}${userCallName ? `\n听众称呼（可选，不必强求）：${userCallName}` : ''}${
+        liveSceneClean ? `\n听众当下实时场景（务必贴合，绝不自相矛盾）：${liveSceneClean}` : ''
+      }${
         existingList.length
           ? `\n已有引子变体（必须换全新句式与意象，绝不雷同）：\n${existingList.map((v) => `- ${v}`).join('\n')}`
           : ''
@@ -3148,6 +3179,7 @@ ${kindGuideZh[safeKind]}
 1. 严格 1 句话，长度 15~32 个中文字符，必须以完整句号「。」收束，绝不留未尽半句或冒号。
 2. 严禁提及任何具体歌名、专辑名或歌手名。
 3. 严禁 Markdown、Emoji、编号或气象播报员式报数字。
+4. 严禁擅自臆测听众此刻正在开车、夜驾、关车窗、通勤路上、刚下班、独处或在家；除非上方明确提供了听众当下实时场景，否则只写当下天色、时间、空气感或电台陪伴本身。
 
 只输出严格合法的 JSON，不要输出任何额外文字：
 {

@@ -359,7 +359,7 @@
           : '今日节目单生成中或尚未创建';
       }
       content.innerHTML =
-        '<p class="qr-hint">填写上方可选的「今日基调」后点击重排，AI 会按全天 5 个无缝时段（清晨 / 上午专注 / 午后松弛 / 傍晚夜驾 / 深夜微醺）排好今日歌单与晚间特别企划。</p>';
+        '<p class="qr-hint">填写上方可选的「今日基调」后点击重排，AI 会按全天 5 个无缝时段（清晨 / 上午专注 / 午后松弛 / 傍晚时分 / 深夜微醺）排好今日歌单与晚间特别企划。</p>';
       return;
     }
 
@@ -572,6 +572,7 @@
       if (data.messages) app.applyServerMessages?.(data.messages);
       if (data.readyBridges) app.ingestBridgesPayload?.(data.readyBridges);
       if (Array.isArray(data.tracks) && data.tracks.length) {
+        app.clearSleepStop?.({ syncServer: true });
         const swap = app.replaceUpcoming(data.tracks);
         app.transitionToTrack(swap.cut, {
           narration: data.dj || null,
@@ -699,6 +700,7 @@
     bindSseHandlers,
     renderPlan: renderPlanV2,
     setActiveFeature,
+    getActiveFeature: () => clientState.activeFeature,
     applyFeatureStartResponse,
     showSeriesOptions,
     hideSeriesOptions,

@@ -327,8 +327,11 @@ function splitSpeechParts(text, { maxParts = 5 } = {}) {
     });
 
   let safe = raw;
-  safe = protect(safe, /\b(?:a\.m\.|p\.m\.|U\.S\.|U\.K\.|e\.g\.|i\.e\.)/gi);
-  safe = protect(safe, /\b(?:Mr|Mrs|Ms|Dr|St|Jr|Sr|Prof|No|vs)\./g);
+  // Protect quoted titles (e.g. 《What's Going On?》, 《Panic!》) so interior punctuation never shatters titles
+  safe = protect(safe, /[《「『][^》」』]{1,80}[》」』]/g);
+  // Protect multi-dot acronyms / initials (e.g. R.E.M., B.B., N.W.A., U.S., a.m.)
+  safe = protect(safe, /(?<![A-Za-z])(?:[A-Za-z]\.){2,}/g);
+  safe = protect(safe, /\b(?:Mr|Mrs|Ms|Dr|St|Jr|Sr|Prof|No|vs|feat|ft|vol|pt|op|ep|lp)\./gi);
   safe = protect(safe, /\d+\.\d+/g);
   safe = protect(safe, /\.{3,}/g);
 

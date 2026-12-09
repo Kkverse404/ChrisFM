@@ -24,6 +24,7 @@ function buildRotationContext({
   plays = [],
   stats = null,
   queueIds = [],
+  queueTracks = [],
   librarySize = 0,
   now = Date.now(),
 } = {}) {
@@ -35,6 +36,7 @@ function buildRotationContext({
       : MAX_BLOCK_WINDOW;
 
   const blockedIds = new Set();
+  const queueIdSet = new Set();
   const recentWindow = playList.slice(-windowSize);
   for (const p of recentWindow) {
     if (p && p.id !== undefined && p.id !== null && String(p.id).trim() !== '') {
@@ -43,13 +45,28 @@ function buildRotationContext({
   }
   for (const qid of queueIds || []) {
     if (qid !== undefined && qid !== null && String(qid).trim() !== '') {
-      blockedIds.add(String(qid));
+      const s = String(qid);
+      blockedIds.add(s);
+      queueIdSet.add(s);
+    }
+  }
+  for (const qt of Array.isArray(queueTracks) ? queueTracks : []) {
+    if (qt && qt.id !== undefined && qt.id !== null && String(qt.id).trim() !== '') {
+      const s = String(qt.id);
+      blockedIds.add(s);
+      queueIdSet.add(s);
     }
   }
 
   const hardArtists = new Set();
   for (const p of playList.slice(-HARD_ARTIST_WINDOW)) {
     for (const a of splitArtists(p?.artist)) {
+      hardArtists.add(a);
+    }
+  }
+  // Include tail of upcoming queue so refill boundaries never put the same artist back-to-back
+  for (const qt of (Array.isArray(queueTracks) ? queueTracks : []).slice(-HARD_ARTIST_WINDOW)) {
+    for (const a of splitArtists(qt?.artist)) {
       hardArtists.add(a);
     }
   }
@@ -70,6 +87,7 @@ function buildRotationContext({
 
   return {
     blockedIds,
+    queueIdSet,
     hardArtists,
     softArtists,
     stats: statsMap,

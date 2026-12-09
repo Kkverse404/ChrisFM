@@ -87,16 +87,19 @@ function stepDrift({
     return { drifted: false, reason: 'anchor_station', stationId: currentId, stepDelta: 0, driftState: st };
   }
 
-  // Manual courtesy: yield for 20 minutes OR 3 tracks after manual tune
-  if (lastManualTuneAt && now - Number(lastManualTuneAt) < MANUAL_COURTESY_MS) {
-    if (st.manualSongsLeft > 0) st.manualSongsLeft -= 1;
-    return {
-      drifted: false,
-      reason: 'manual_courtesy_time',
-      stationId: currentId,
-      stepDelta: 0,
-      driftState: st,
-    };
+  // Manual courtesy: yield for 20 minutes OR 3 tracks after manual tune (once 20 min elapses, do not stack extra song courtesy)
+  if (lastManualTuneAt) {
+    if (now - Number(lastManualTuneAt) < MANUAL_COURTESY_MS) {
+      if (st.manualSongsLeft > 0) st.manualSongsLeft -= 1;
+      return {
+        drifted: false,
+        reason: 'manual_courtesy_time',
+        stationId: currentId,
+        stepDelta: 0,
+        driftState: st,
+      };
+    }
+    st.manualSongsLeft = 0;
   }
   if (st.manualSongsLeft > 0) {
     st.manualSongsLeft -= 1;
@@ -156,7 +159,7 @@ function createDriftTracker() {
   let driftState = {
     prevStationId: null,
     direction: 0,
-    dwellLeft: 0,
+    dwellLeft: 1,
     manualSongsLeft: 0,
   };
 

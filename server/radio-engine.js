@@ -20,8 +20,10 @@ const access = require('./access');
 const voiceAssets = require('./voice-assets');
 
 const PREWARM_TTL_MS = 25 * 60 * 1000;
-const WEATHER_MEM_TTL_MS = 10 * 60 * 1000;
+const WEATHER_MEM_TTL_MS = 35 * 60 * 1000;
+const WEATHER_REFRESH_INTERVAL_MS = 25 * 60 * 1000;
 const WEATHER_COOLDOWN_MS = 45 * 60 * 1000;
+const USER_SCENE_TTL_MS = 90 * 60 * 1000;
 const MODULAR_BEFORE_LIVE_RATIO = 4;
 const CROSS_ENERGY_TUNE_WINDOW_MS = 5 * 60 * 1000;
 const CROSS_ENERGY_DELTA_THRESHOLD = 0.45;
@@ -50,6 +52,7 @@ let lastWeatherMentionAt = 0;
 let lastWeatherSummary = null;
 let recentTopics = [];
 let recentSkips = [];
+let activeUserScene = null; // { text, updatedAt, expiresAt }
 let quietUntilTs = 0;
 let timedTalkFrequency = null; // 'less' | 'silent' | null
 let timedTalkUntilTs = 0;
@@ -75,6 +78,19 @@ let hourlyTimer = null;
 let prewarmTimer = null;
 let lastHourlyKey = '';
 let hourlyInFlight = false;
+let playlistActiveProvider = null;
+
+function setPlaylistActiveProvider(fn) {
+  playlistActiveProvider = typeof fn === 'function' ? fn : null;
+}
+
+function isPlaylistActive() {
+  try {
+    return Boolean(typeof playlistActiveProvider === 'function' && playlistActiveProvider());
+  } catch {
+    return false;
+  }
+}
 
 const WEATHER_MENTION_RE =
   /(?:下雨|小雨|中雨|大雨|暴雨|阵雨|雷雨|停雨|雨停|毛毛雨|雨点|雨水|降雨|午夜的雨|飘雨|夜雨|细雨|雨声|雨幕|雨丝|骤雨|雷声|下雪|降雪|小雪|大雪|雪花|雾气|大雾|起雾|薄雾|冷雾|晨雾|雾霭|雾霾|阴天|阴沉|阴云|冬阴|多云|薄云|放晴|转晴|晴天|晴夜|气温|温度|微风|晚风|秋风|大风|寒风|湿冷|微凉|微冷|凉意|清凉|潮湿|湿气|寒意|春寒|闷热|暑气|降温|回暖|日落|夕阳|晚霞|窗外的雨|窗外.*雪|窗外.*风|天气|\b(?:rain|raining|rainy|drizzle|downpour|storm|thunder|snow|snowing|frost|fog|foggy|mist|misty|overcast|cloudy|sunny|clear\s+sky|windy|breeze|chilly|humid|damp|sunset|twilight|degrees|weather|rainfall)\b)/i;
@@ -255,6 +271,49 @@ function hydrateWeatherMentionFromMessages(stateApi = state, now = Date.now()) {
     // non-fatal cold-start recovery
   }
   return 0;
+}
+
+const USER_SCENE_DETECT_RE =
+  /(?:喝酒|小酌|大酌|微醺|聚会|聚餐|开趴|蹦迪|夜店|酒吧|朋友|在家|躺着|床上|加班|写代码|干活|工作|学习|看书|复习|健身|跑步|运动|散步|遛弯|做饭|吃饭|洗澡|睡前|失眠|准备睡|开车|夜驾|路上|通勤|坐车|地铁|高铁|出差|酒店|咖啡馆|咖啡店|办公室|下雨|心情不好|很累|好累|疲惫|开心|烦躁|郁闷|发呆|放空|一个人|独处)/;
+const STINGER_CONFLICTING_ACTIVITY_RE =
+  /(?:夜驾|车窗|方向盘|开车|车流|车灯|公路|回家路上|通勤|下班路上|独处|一个人)/;
+
+function recordUserScene(message, now = Date.now()) {
+  const clean = String(message || '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!clean || !USER_SCENE_DETECT_RE.test(clean)) return getActiveUserScene(now);
+  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  activeUserScene = {
+    text: clean.slice(0, 80),
+    updatedAt: nowTs,
+    expiresAt: nowTs + USER_SCENE_TTL_MS,
+  };
+  return { ...activeUserScene };
+}
+
+function getActiveUserScene(now = Date.now()) {
+  if (!activeUserScene) return null;
+  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  if (nowTs >= Number(activeUserScene.expiresAt || 0)) {
+    activeUserScene = null;
+    return null;
+  }
+  return { ...activeUserScene };
+}
+
+function clearUserScene() {
+  activeUserScene = null;
+}
+
+function stingerConflictsWithUserScene(stingerText, userSceneText) {
+  const st = String(stingerText || '');
+  const sc = String(userSceneText || '');
+  if (!st || !sc) return false;
+  // If user themselves mentioned driving/alone, no conflict
+  if (/(?:开车|夜驾|在路上|通勤|回家|一个人|独处)/.test(sc)) return false;
+  return STINGER_CONFLICTING_ACTIVITY_RE.test(st);
 }
 
 function recordTopic(topic) {
@@ -443,6 +502,7 @@ function getShortTermContext(currentWeather = null, settings = null, now = Date.
     suppressWeather: shouldSuppressWeather(currentWeather, nowTs),
     recentTopics: [...recentTopics],
     recentSkips: recentSkips.map((s) => ({ ...s })),
+    activeUserScene: getActiveUserScene(nowTs),
     quietUntilTs: quietUntilTs > nowTs ? quietUntilTs : 0,
     quietActive,
     timedTalkFrequency: activeTimedUntil ? timedTalkFrequency : null,
@@ -458,6 +518,7 @@ function resetShortTermState() {
   lastWeatherSummary = null;
   recentTopics = [];
   recentSkips = [];
+  activeUserScene = null;
   quietUntilTs = 0;
   timedTalkFrequency = null;
   timedTalkUntilTs = 0;
@@ -723,20 +784,34 @@ function resetPacingState() {
 }
 
 // --- Weather & Playable Track Helpers ---
+function normalizeCityKey(city) {
+  return String(city || '')
+    .trim()
+    .replace(/市$/, '')
+    .toLowerCase();
+}
+
 function weatherLocationKey(settings = {}) {
+  const cityKey = normalizeCityKey(settings.city);
   if (settings.lat !== null && settings.lat !== undefined && settings.lon !== null && settings.lon !== undefined) {
-    return `${Number(settings.lat).toFixed(2)},${Number(settings.lon).toFixed(2)}:${settings.city || ''}`;
+    return `${Number(settings.lat).toFixed(2)},${Number(settings.lon).toFixed(2)}:${cityKey}`;
   }
-  return (settings.city || '').trim();
+  return cityKey;
 }
 
 function getCachedWeather(settings = null) {
   const s = settings || state.getSettings();
   const key = weatherLocationKey(s);
   if (!key || !cachedWeather) return null;
-  if (cachedWeatherKey !== key) return null;
   if (Date.now() - cachedWeatherTs > WEATHER_MEM_TTL_MS) return null;
-  return cachedWeather;
+  if (cachedWeatherKey === key) return cachedWeather;
+  // Also match normalized city when settings lacks lat/lon while cachedWeather holds geocoded coords
+  const reqCity = normalizeCityKey(s.city);
+  const cachedCity = normalizeCityKey(cachedWeather.city);
+  if (reqCity && cachedCity && reqCity === cachedCity && (s.lat === null || s.lat === undefined)) {
+    return cachedWeather;
+  }
+  return null;
 }
 
 function setCachedWeather(weather, settings = null) {
@@ -837,9 +912,8 @@ function isPublicPausedAdmin() {
 }
 
 async function prewarmOpeningSet({ force = false } = {}) {
-  if (!force && (!isBackgroundAllowed() || isSleepStopped() || isPublicModeIdle())) return null;
-
   const settings = state.getSettings();
+  if (!force && (!isBackgroundAllowed() || isSleepStopped() || isPublicModeIdle() || isQuietActive(settings))) return null;
   const songs = state.getSongs();
   const taste = state.getTaste();
   if (!force && !songs.length && !taste) return null;
@@ -1391,6 +1465,7 @@ async function getOrCreateStinger({
   time = null,
   settings = null,
   priority = 'background',
+  activeUserScene: explicitUserScene = '',
   callModel = undefined,
 } = {}) {
   const s = settings || state.getSettings();
@@ -1410,6 +1485,7 @@ async function getOrCreateStinger({
     weatherBucket,
   });
 
+  const liveSceneText = String(explicitUserScene || getActiveUserScene()?.text || '').trim();
   const requireAudio = s.ttsEnabled !== false;
   const defaultTitle = brain.defaultSegmentTitle(
     timeCtx,
@@ -1418,7 +1494,8 @@ async function getOrCreateStinger({
   );
 
   const hit = voiceAssets.getStinger(bucketKey, { requireAudio });
-  if (hit) {
+  const hitConflictsScene = Boolean(hit && stingerConflictsWithUserScene(hit.text, liveSceneText));
+  if (hit && !hitConflictsScene) {
     const shouldGenNext = requireAudio && voiceAssets.shouldGenerateNextStinger(hit.bucket);
     if (!shouldGenNext) {
       voiceAssets.markStingerPlayed(bucketKey, hit.file);
@@ -1442,7 +1519,9 @@ async function getOrCreateStinger({
   }
 
   return voiceAssets.runSingleFlight(`stinger:${bucketKey}`, async () => {
-    const reHit = voiceAssets.getStinger(bucketKey, { requireAudio });
+    const reHitRaw = voiceAssets.getStinger(bucketKey, { requireAudio });
+    const reHit =
+      reHitRaw && !stingerConflictsWithUserScene(reHitRaw.text, liveSceneText) ? reHitRaw : null;
     if (reHit && !(requireAudio && voiceAssets.shouldGenerateNextStinger(reHit.bucket))) {
       voiceAssets.markStingerPlayed(bucketKey, reHit.file);
       return {
@@ -1464,7 +1543,7 @@ async function getOrCreateStinger({
     }
 
     const startEpoch = voiceAssets.getEpoch('stingers');
-    const existingVariants = (reHit?.bucket?.variants || []).map((v) => v.text).filter(Boolean);
+    const existingVariants = (reHitRaw?.bucket?.variants || []).map((v) => v.text).filter(Boolean);
 
     let gen = null;
     try {
@@ -1475,6 +1554,7 @@ async function getOrCreateStinger({
         contextKind,
         settings: s,
         existingVariants,
+        activeUserScene: liveSceneText,
         priority,
         ...(typeof callModel === 'function' ? { callModel } : {}),
       });
@@ -1524,29 +1604,52 @@ async function getOrCreateStinger({
       };
     }
 
-    const variantIdx = reHit?.bucket?.variants?.length || 0;
+    const variantIdx = reHitRaw?.bucket?.variants?.length || 0;
     const fileNamePrefix = voiceAssets.buildStingerFilePrefix(voiceSig, bucketKey, variantIdx);
+    const persistToBucket = !liveSceneText || !hitConflictsScene;
     let synth = null;
     try {
-      synth = await tts.synthesize(cleanText, resolvedHost.id, {
-        customSpeaker: s.customSpeaker,
-        targetDir: voiceAssets.getBucketDir('stingers'),
-        urlPrefix: voiceAssets.getBucketUrlPrefix('stingers'),
-        fileNamePrefix,
-        skipDefaultCleanup: true,
-      });
+      synth = await tts.synthesize(
+        cleanText,
+        resolvedHost.id,
+        persistToBucket
+          ? {
+              customSpeaker: s.customSpeaker,
+              targetDir: voiceAssets.getBucketDir('stingers'),
+              urlPrefix: voiceAssets.getBucketUrlPrefix('stingers'),
+              fileNamePrefix,
+              skipDefaultCleanup: true,
+            }
+          : {
+              customSpeaker: s.customSpeaker,
+            }
+      );
     } catch {
       synth = null;
     }
 
     if (isPublicModeIdle() || isSleepStopped()) {
-      if (synth?.file || synth?.url) {
+      if (persistToBucket && (synth?.file || synth?.url)) {
         voiceAssets.cleanupTempAssetFiles([synth.file || synth.url], 'stingers');
       }
       return null;
     }
 
     if (synth && synth.url) {
+      if (!persistToBucket) {
+        return {
+          text: cleanText,
+          ttsUrl: synth.url,
+          file: synth.file || '',
+          bytes: Number(synth.bytes) || 0,
+          voice: synth.voice || voiceLabel,
+          hostId: resolvedHost.id,
+          hostName: resolvedHost.name,
+          segmentTitle,
+          cached: false,
+          bucketKey,
+        };
+      }
       const saved = voiceAssets.saveStinger({
         bucketKey,
         contextKind,
@@ -1575,6 +1678,23 @@ async function getOrCreateStinger({
           bucketKey,
         };
       }
+    }
+
+    // TTS or save failed during next-variant generation -> preserve healthy cached audio if available
+    if (reHit && reHit.ttsUrl) {
+      voiceAssets.markStingerPlayed(bucketKey, reHit.file);
+      return {
+        text: reHit.text,
+        ttsUrl: reHit.ttsUrl,
+        file: reHit.file,
+        bytes: reHit.bytes,
+        voice: voiceLabel,
+        hostId: resolvedHost.id,
+        hostName: resolvedHost.name,
+        segmentTitle: defaultTitle,
+        cached: true,
+        bucketKey,
+      };
     }
 
     return {
@@ -1985,8 +2105,13 @@ async function getOrCreateTrackLiner({
       };
     }
 
-    // Partial/failed TTS: immediately unlink any written parts and never pollute permanent index
+    // Partial/failed TTS: immediately unlink any written parts and never pollute permanent index;
+    // fall back to an existing healthy cached angle if available so audio keeps playing seamlessly.
     voiceAssets.cleanupTempAssetFiles(synthParts, 'tracks');
+    if (hit && !hit.needsAudioHydration && hit.hasAudio) {
+      voiceAssets.markTrackVersionPlayed(hit.key, hit.angle);
+      return formatHit(hit, { stripAudio: false });
+    }
     return {
       key: voiceAssets.makeTrackKey(voiceSig, track.id),
       trackId: String(track.id),
@@ -2030,6 +2155,24 @@ async function composeOpeningBroadcast({
 
   const isEn = resolvedHost.language === 'en';
   const voiceLabel = getVoiceLabelForHost(resolvedHost, s);
+
+  if (isQuietActive(s)) {
+    return {
+      host: resolvedHost,
+      hostId: resolvedHost.id,
+      hostName: resolvedHost.name,
+      parts: [],
+      say: '',
+      reply: '',
+      segmentTitle: '',
+      segmentType: 'silence',
+      segueStyle: 'tail',
+      mentionedWeather: false,
+      assetSource: 'silence',
+      stingerCached: false,
+      linerCached: false,
+    };
+  }
 
   const stingerPromise = getOrCreateStinger({
     contextKind: 'opening',
@@ -2082,6 +2225,32 @@ async function composeOpeningBroadcast({
         hostName: resolvedHost.name,
       });
     }
+  }
+
+  if (track && track.name && (!liner || !Array.isArray(liner.parts) || !liner.parts.length) && parts.length > 0) {
+    const artistSuffix = track.artist ? (isEn ? ` by ${track.artist}` : `，来自${track.artist}`) : '';
+    const introText = isEn
+      ? `First up on the dial is "${track.name}"${artistSuffix}.`
+      : `第一首歌，先听这首《${track.name}》${artistSuffix}。`;
+    let introSynth = null;
+    if (s.ttsEnabled !== false && !isPublicModeIdle() && !isSleepStopped()) {
+      try {
+        introSynth = await tts.synthesize(introText, resolvedHost.id, {
+          customSpeaker: s.customSpeaker,
+        });
+      } catch {
+        introSynth = null;
+      }
+    }
+    parts.push({
+      text: introText,
+      ttsUrl: introSynth?.url || '',
+      file: introSynth?.file || '',
+      bytes: Number(introSynth?.bytes) || 0,
+      voice: introSynth?.voice || voiceLabel,
+      hostId: resolvedHost.id,
+      hostName: resolvedHost.name,
+    });
   }
 
   if (!parts.length) {
@@ -2618,8 +2787,9 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
     const prevTrack = tracks[i];
     const nextTrack = tracks[i + 1];
     if (!prevTrack?.id || !nextTrack?.id) continue;
-    // Feature chapters own their own inter-chapter & intra-chapter bridges
-    if (prevTrack.featureId && prevTrack.featureId === nextTrack.featureId) {
+    // Feature tracks own their own opening, inter-chapter & intra-chapter bridges —
+    // never let daily track-liner generator touch feature Track 0 or pollute permanent voice_assets/tracks.
+    if (prevTrack.featureId || nextTrack.featureId) {
       const fKey = bridgeKey(prevTrack.id, nextTrack.id);
       if (bridgeCache.has(fKey)) ready[fKey] = bridgeCache.get(fKey);
       continue;
@@ -2813,6 +2983,7 @@ function startBackgroundLoops() {
                 now: now.getTime(),
                 sseClientsCount: sseClients.size,
                 featureActive: featureService.isFeatureActive(),
+                playlistActive: isPlaylistActive(),
                 lastManualTuneAt,
                 nowPlaying: currentNowPlaying,
               })
@@ -2821,8 +2992,27 @@ function startBackgroundLoops() {
               handoverAiredThisTick = true;
             }
           }
-          if (state.getSongs().length > 0 && !isPublicModeIdle() && !planService.isPlanValidForToday(state.getPlan())) {
+          const curSettings = state.getSettings();
+          if (
+            state.getSongs().length > 0 &&
+            !isPublicModeIdle() &&
+            !planService.isPlanValidForToday(state.getPlan(), undefined, { djLanguage: curSettings.djLanguage })
+          ) {
             planService.ensureToday().catch(() => {});
+          }
+          // Periodic background weather refresh (every 25m while active) so 35m cache never experiences blackouts
+          if (
+            sseClients.size > 0 &&
+            !isPublicModeIdle() &&
+            !isSleepStopped(now.getTime()) &&
+            curSettings.city &&
+            now.getTime() - cachedWeatherTs >= WEATHER_REFRESH_INTERVAL_MS
+          ) {
+            fetchWeatherSafe(curSettings, { forceRefresh: true, timeoutMs: 5000 })
+              .then((w) => {
+                if (w) emitEvent('weather-update', w);
+              })
+              .catch(() => {});
           }
         } catch {
           // non-fatal
@@ -2912,6 +3102,9 @@ module.exports = {
   hydrateWeatherMentionFromMessages,
   recordTopic,
   recordManualSkip,
+  recordUserScene,
+  getActiveUserScene,
+  clearUserScene,
   setQuietWindow,
   setTimedTalkMode,
   setTimedTalkFrequency: setTimedTalkMode,
@@ -2946,4 +3139,6 @@ module.exports = {
   runHourlyCheck,
   startBackgroundLoops,
   stopBackgroundLoops,
+  setPlaylistActiveProvider,
+  isPlaylistActive,
 };

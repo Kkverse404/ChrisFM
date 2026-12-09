@@ -317,16 +317,30 @@ function buildCandidateSet({
           : [];
 
       const needAfterSimilar = Math.max(0, libLimit - fromBound.length - fromSimilar.length);
+      // Cap off-station `rest` backfill on small personal stations so off-vibe songs never swamp the dial;
+      // keep full libLimit backfill when bound alone already reached boundTarget (~82%).
+      const matchedCount = fromBound.length + fromSimilar.length;
+      const restAllowance =
+        fromBound.length >= boundTarget
+          ? needAfterSimilar
+          : matchedCount >= Math.min(libLimit, 16)
+            ? Math.min(needAfterSimilar, Math.max(2, Math.ceil(matchedCount * 0.25)))
+            : needAfterSimilar;
       const fromRest =
-        needAfterSimilar > 0
-          ? sampleWithArtistCap(rest, needAfterSimilar, ctx, artistCounts, pickedIds, rng)
+        restAllowance > 0
+          ? sampleWithArtistCap(rest, restAllowance, ctx, artistCounts, pickedIds, rng)
           : [];
 
       const stillNeed = Math.max(0, libLimit - fromBound.length - fromSimilar.length - fromRest.length);
       const extraBound =
         stillNeed > 0 ? sampleWithArtistCap(bound, stillNeed, ctx, artistCounts, pickedIds, rng) : [];
 
-      chosenLib = [...fromBound, ...fromSimilar, ...fromRest, ...extraBound];
+      // Shuffle WITHIN tiers so bound & similar tracks always appear ahead of any `rest` backfill
+      chosenLib = [
+        ...rotation.shuffle([...fromBound, ...extraBound], rng),
+        ...rotation.shuffle(fromSimilar, rng),
+        ...rotation.shuffle(fromRest, rng),
+      ];
     } else {
       // 88.5 此刻 ('now'): prioritize full liked pool weighted by time-of-day & weather
       const likedEligible =
@@ -347,15 +361,16 @@ function buildCandidateSet({
                 weightMultiplierFn,
               })
             : [];
-        chosenLib = [...fromLiked, ...fromOther];
+        chosenLib = rotation.shuffle([...fromLiked, ...fromOther], rng);
       } else {
-        chosenLib = sampleWithArtistCap(eligibleLib, libLimit, ctx, artistCounts, pickedIds, rng, {
-          weightMultiplierFn,
-        });
+        chosenLib = rotation.shuffle(
+          sampleWithArtistCap(eligibleLib, libLimit, ctx, artistCounts, pickedIds, rng, {
+            weightMultiplierFn,
+          }),
+          rng
+        );
       }
     }
-
-    chosenLib = rotation.shuffle(chosenLib, rng);
   }
 
   // 2. Build discovery lane (100% strict outside-library & unplayed exclusion on 'fresh')

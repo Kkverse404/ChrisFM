@@ -470,26 +470,26 @@ async function run() {
         assert.strictEqual(rRefill.body.exhausted, true);
         assert.strictEqual(rRefill.body.stationDrifted, undefined, 'must never auto-drift while playlist locked');
 
-        // Subsequent refill / transition when exhausted MUST NOT leak default library tracks
-        const rRefillEmpty = await httpRequest(port, 'POST', '/api/radio/refill', { currentQueue: [] });
-        assert.strictEqual(rRefillEmpty.status, 200);
-        assert.deepStrictEqual(rRefillEmpty.body.tracks, []);
-        assert.strictEqual(rRefillEmpty.body.exhausted, true);
+        // Once all 9 playlist tracks are exhausted, next refill auto-exits playlist takeover and seamlessly hands off to daily tracks
+        const rRefillAfterExhausted = await httpRequest(port, 'POST', '/api/radio/refill', { currentQueue: [] });
+        assert.strictEqual(rRefillAfterExhausted.status, 200);
+        assert.strictEqual(rRefillAfterExhausted.body.playlistSession, null, 'exhausted playlist must auto-exit on subsequent refill');
+        assert.ok(Array.isArray(rRefillAfterExhausted.body.tracks) && rRefillAfterExhausted.body.tracks.length > 0, 'exhausted playlist refill must seamlessly resume daily tracks');
 
-        const rTrans = await httpRequest(port, 'POST', '/api/dj/transition', {
-          prevTrack: rStart.body.tracks[0],
-          nextTrack: null,
-          needMoreTracks: true,
+        // Re-enter playlist and verify explicit exit returns ended + daily replacement tracks
+        const rStart2 = await httpRequest(port, 'POST', '/api/playlist/play-by-name', {
+          query: '睡眠伴侣',
+          count: 5,
         });
-        assert.strictEqual(rTrans.status, 200);
-        assert.deepStrictEqual(rTrans.body.nextTracks, [], 'transition needMoreTracks while playlist locked must not leak default mix');
-        assert.strictEqual(rTrans.body.playlistSession.active, true);
+        assert.strictEqual(rStart2.status, 200);
+        assert.strictEqual(rStart2.body.playlistSession.active, true);
 
         // Exit playlist session
         const rExit = await httpRequest(port, 'POST', '/api/playlist/exit', {});
         assert.strictEqual(rExit.status, 200);
         assert.strictEqual(rExit.body.ended, true);
         assert.strictEqual(rExit.body.playlistSession, null);
+        assert.ok(Array.isArray(rExit.body.tracks) && rExit.body.tracks.length > 0, 'explicit playlist exit must supply daily replacement tracks');
 
         const rStateAfter = await httpRequest(port, 'GET', '/api/state');
         assert.strictEqual(rStateAfter.body.activePlaylistSession, null);

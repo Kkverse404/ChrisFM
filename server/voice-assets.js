@@ -65,10 +65,10 @@ const EVERGREEN_TIME_RE = new RegExp(
   'i'
 );
 
-// 2. 实时窗外气象（仅拦截实况/预报语境，不误杀「前奏雨声采样」「湿冷后朋克」）
+// 2. 实时窗外气象（仅拦截实况/预报语境，不误杀「前奏雨声采样」「湿冷后朋克」「晚霞般」）
 const EVERGREEN_WEATHER_RE = new RegExp(
   [
-    '(?:窗外|外面(?:的)?(?:雨|雪|风|天|云|天色)|下(?:起|着)?(?:小|中|大|暴)?(?:雨|雪)|雨(?:快停|刚停|还在下|要停|停了)|飘雨|阵雨|停雨|转晴|放晴|阴天|多云|晚霞|雾霾|刮风|起风|回温|降温|气温|体感|湿度|空气质量|日落(?:只剩|还有|快))',
+    '(?:窗外|外面(?:的)?(?:雨|雪|风|天|云|天色)|下(?:起|着)?(?:小|中|大|暴)?(?:雨|雪)|雨(?:快停|刚停|还在下|要停|停了)|飘雨|阵雨|停雨|转晴|放晴|阴天|多云|(?<![像如似])晚霞(?!般|色|感|一样|似的)|雾霾|刮风|起风|回温|降温|气温|体感|湿度|空气质量|日落(?:只剩|还有|快))',
     '(?:(?:此刻|现在|今天|今晚|这会儿|窗外|外面)\\s*(?:阴沉|湿冷|冷雾|微凉|闷热|晴朗|下雨|下雪))',
     '\\b(?:rain(?:ing)?\\s+outside|outside\\s+the\\s+window|overcast\\s+sky|sunset\\s+in|temperature|humidity|drizzle\\s+outside|weather\\s+outside)\\b',
   ].join('|'),
@@ -77,7 +77,14 @@ const EVERGREEN_WEATHER_RE = new RegExp(
 
 // 3. 仅单曲介绍卡禁止回溯上一首歌（特辑章节允许内部承接前一章故事）
 const EVERGREEN_PREV_TRACK_RE =
-  /(?:上一首|上一曲|刚才那首|刚才听完|刚播完|刚听完|刚结束的|从刚才|顺着上一首|前面那首|前面那|\b(?:that\s+last\s+track|previous\s+(?:song|track)|coming\s+off\s+that\s+last|just\s+finished|after\s+that\s+one)\b)/i;
+  /(?:上一首|上一曲|刚才那首|刚才听完|刚播完|刚听完|刚结束的|从刚才|顺着上一首|前面那(?:首|曲|歌|一首|一曲)|\b(?:that\s+last\s+track|previous\s+(?:song|track)|coming\s+off\s+that\s+last|just\s+finished|after\s+that\s+one)\b)/i;
+
+// 4. 禁止将实时开车/通勤臆测写入永久复用的常青介绍卡
+const EVERGREEN_SCENE_ASSUMPTION_RE =
+  /(?:夜驾|方向盘|车窗外|关好车窗|把车窗关好|回家路上|通勤路上|下班路上|晚高峰|堵车|\b(?:behind\s+the\s+wheel|evening\s+drive|drive\s+home|on\s+your\s+commute)\b)/i;
+
+// 5. 音乐评论里的惯用语豁免（不构成实时日期）
+const EVERGREEN_IDIOM_EXEMPT_RE = /(?:放在今天|放到今天|直到今天|时至今日|如今放在今天)/g;
 
 // =========================================================================
 // Singleton In-Memory State Machine
@@ -219,6 +226,42 @@ function normalizeLoadedIndex(raw) {
   };
 }
 
+function pruneExpiredStingersInMemory(idx, now = Date.now()) {
+  if (!idx || !idx.stingers || typeof idx.stingers !== 'object') return false;
+  const expiredFiles = [];
+  let mutated = false;
+  for (const bKey of Object.keys(idx.stingers)) {
+    const bucket = idx.stingers[bKey];
+    if (!bucket || !Array.isArray(bucket.variants)) {
+      delete idx.stingers[bKey];
+      mutated = true;
+      continue;
+    }
+    const ttlMs = getStingerTtlMs(bucket.contextKind);
+    const keep = [];
+    for (const v of bucket.variants) {
+      const expired = !v || now - (Number(v.createdAt) || 0) > ttlMs;
+      if (expired) {
+        if (v?.file || v?.ttsUrl) expiredFiles.push(v.file || v.ttsUrl);
+        mutated = true;
+      } else {
+        keep.push(v);
+      }
+    }
+    if (keep.length === 0) {
+      delete idx.stingers[bKey];
+      mutated = true;
+    } else if (keep.length !== bucket.variants.length) {
+      bucket.variants = keep;
+      mutated = true;
+    }
+  }
+  if (expiredFiles.length) {
+    unlinkFilesNotReferenced(expiredFiles, idx);
+  }
+  return mutated;
+}
+
 function ensureLoaded() {
   const currentPath = path.resolve(getVoiceAssetsIndexFile());
   if (indexState && loadedIndexPath === currentPath) {
@@ -232,6 +275,9 @@ function ensureLoaded() {
   const raw = state.readJson(currentPath, null);
   indexState = normalizeLoadedIndex(raw);
   loadedIndexPath = currentPath;
+  if (pruneExpiredStingersInMemory(indexState, Date.now())) {
+    scheduleFlush();
+  }
   return indexState;
 }
 
@@ -593,10 +639,12 @@ function validateEvergreenText(
 
   const terms = collectEntityMaskTerms({ maskedTerms, track, featureTitle, chapterTitles });
   const masked = maskEntityTerms(joined, terms);
+  const timeProbe = masked.replace(EVERGREEN_IDIOM_EXEMPT_RE, '__IDIOM__');
 
   const violations = [];
-  collectRegexViolations(masked, EVERGREEN_TIME_RE, 'time', violations);
+  collectRegexViolations(timeProbe, EVERGREEN_TIME_RE, 'time', violations);
   collectRegexViolations(masked, EVERGREEN_WEATHER_RE, 'weather', violations);
+  collectRegexViolations(masked, EVERGREEN_SCENE_ASSUMPTION_RE, 'scene_assumption', violations);
   if (forbidPrevTrack) {
     collectRegexViolations(masked, EVERGREEN_PREV_TRACK_RE, 'prev_track', violations);
   }
@@ -869,14 +917,20 @@ function pruneBrokenTrackVersions(idx, key) {
 
 function selectBestVersion(versions) {
   if (!Array.isArray(versions) || !versions.length) return null;
+  // Prefer unplayed brand-new variants (playCount === 0) first; once all variants have aired
+  // at least once, rotate strictly by earliest lastUsedAt to prevent back-to-back repeats (v0, v1, v0, v1).
   return versions
     .slice()
-    .sort(
-      (a, b) =>
-        (Number(a.playCount) || 0) - (Number(b.playCount) || 0) ||
+    .sort((a, b) => {
+      const aUnplayed = (Number(a.playCount) || 0) === 0 ? 0 : 1;
+      const bUnplayed = (Number(b.playCount) || 0) === 0 ? 0 : 1;
+      if (aUnplayed !== bUnplayed) return aUnplayed - bUnplayed;
+      return (
         (Number(a.lastUsedAt) || 0) - (Number(b.lastUsedAt) || 0) ||
+        (Number(a.playCount) || 0) - (Number(b.playCount) || 0) ||
         (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0)
-    )[0];
+      );
+    })[0];
 }
 
 function getTrackEntry(trackId, voiceSig) {
@@ -2199,6 +2253,7 @@ function clearAssets(scope = 'all') {
   }
 
   let removedFiles = 0;
+  const protectedSet = collectProtectedRelFiles();
   const assetsRoot = getVoiceAssetsDir();
   for (const bucket of targetBuckets) {
     const dir = path.join(assetsRoot, bucket);
@@ -2211,6 +2266,8 @@ function clearAssets(scope = 'all') {
     }
     for (const name of names) {
       if (!name.endsWith('.mp3') && !name.includes('.tmp')) continue;
+      const rel = `${bucket}/${name}`;
+      if (protectedSet.has(rel)) continue;
       const fullPath = path.join(dir, name);
       try {
         const st = fs.statSync(fullPath);

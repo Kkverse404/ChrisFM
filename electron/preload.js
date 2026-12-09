@@ -28,6 +28,12 @@ contextBridge.exposeInMainWorld('chrisDesktop', {
     ipcRenderer.on('power-resume', listener);
     return () => ipcRenderer.removeListener('power-resume', listener);
   },
+  onPinChanged: (cb) => {
+    if (typeof cb !== 'function') return () => {};
+    const listener = (_e, pinned) => cb(Boolean(pinned));
+    ipcRenderer.on('pin-changed', listener);
+    return () => ipcRenderer.removeListener('pin-changed', listener);
+  },
   onMediaKey: (cb) => {
     if (typeof cb !== 'function') return () => {};
     const listener = (_e, key) => cb(key);

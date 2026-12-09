@@ -75,6 +75,7 @@ let topSnapTimer = null;
 let suppressTopSnapUntil = 0;
 let lastResizeAt = 0;
 let isQuitting = false;
+let rendererCrashTimestamps = [];
 let didCompleteShutdown = false;
 let exitOnClose = false;
 let closeToTrayTipShown = false;
@@ -826,7 +827,12 @@ function sendMediaKey(key) {
 }
 
 function showMainWindow() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!isQuitting && activePort) {
+      createMainWindow(activePort);
+    }
+    return;
+  }
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
   }
@@ -835,7 +841,10 @@ function showMainWindow() {
 }
 
 function toggleWindowVisibility() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    showMainWindow();
+    return;
+  }
   if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
     mainWindow.hide();
   } else {
@@ -1540,6 +1549,9 @@ function setAlwaysOnTop(nextState) {
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.setAlwaysOnTop(pinned, 'floating');
+    if (mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send('pin-changed', pinned);
+    }
   }
   rebuildTrayMenu();
   return pinned;
@@ -1994,6 +2006,27 @@ function createMainWindow(port) {
     suppressProgrammaticEventUntil = 0;
     suppressTopSnapUntil = 0;
     lastResizeAt = 0;
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    console.error('[ChrisFM-Desktop] Renderer process gone:', details?.reason || 'unknown');
+    if (isQuitting) return;
+    const now = Date.now();
+    rendererCrashTimestamps = rendererCrashTimestamps.filter((ts) => now - ts < 60_000);
+    rendererCrashTimestamps.push(now);
+    if (rendererCrashTimestamps.length > 3) {
+      console.error('[ChrisFM-Desktop] Renderer crashed >3 times in 60s; stopping auto-reload.');
+      return;
+    }
+    const delayMs = 400 * rendererCrashTimestamps.length;
+    setTimeout(() => {
+      if (isQuitting) return;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.loadURL(`${localOrigin}/`);
+      } else if (activePort) {
+        createMainWindow(activePort);
+      }
+    }, delayMs);
   });
 
   mainWindow.loadURL(`${localOrigin}/`);

@@ -113,6 +113,7 @@ const SLOT_ALIAS_MAP = {
   午后松弛: 'afternoon',
   'afternoon drift': 'afternoon',
   evening: 'evening',
+  傍晚时分: 'evening',
   傍晚归途: 'evening',
   傍晚夜驾: 'evening',
   'evening unwind': 'evening',

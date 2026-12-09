@@ -21,9 +21,11 @@ const EN_MUSIC_CONTEXT_RE =
   /\b(band|singer|musician|songwriter|album|discography|vocalist|guitarist|rapper|record\s+label|rock|jazz|indie|hip[- ]hop|composer|pianist|producer|debut\s+album|studio\s+album|ep|lp)\b/i;
 
 const NOISY_ARTIST_EXACT_RE =
-  /^(?:未知歌手|未知艺人|unknown|various\s+artists|va|群星|华语群星|网络歌手|纯音乐|bgm|dj)$/i;
+  /^(?:未知歌手|未知艺人|unknown|various\s+artists|va|群星|华语群星|网络歌手|纯音乐|bgm|dj|夜店之王|夜店女王|欧美佬|情歌王)$/i;
 const NOISY_ARTIST_PATTERN_RE =
-  /(?:^dj[\s._\-]|[\s._\-]dj$|^dj[^a-z0-9]|dj版|慢摇|串烧|喊麦|土嗨|热歌|抖音|快手|助眠|白噪音|背景音乐|有声书|英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z]))/i;
+  /(?:^dj[\u4e00-\u9fff]|[\u4e00-\u9fff]dj$|dj(?:舞曲|版|电音|重低音|嗨曲|串烧|慢摇|硬曲|神曲|合集|专场)|夜店(?:之王|女王|dj|舞曲|嗨曲|蹦迪)|夜店$|酒吧(?:蹦迪|开场|舞曲|嗨曲|dj)|车载(?:低音|重低音|dj|嗨曲|音乐|舞曲)|蹦迪(?:专用|神曲|舞曲|嗨曲)|劲爆(?:嗨曲|舞曲|dj|的士高)|的士高|越南鼓|ea7|180步频|马拉松跑频|广场舞|社会摇|慢摇|串烧|喊麦|土嗨|热歌榜?|抖音|快手|助眠|白噪音|背景音乐|有声书|英语磨耳朵|英语演讲|爵士酒廊|睡眠音乐|欧美时尚|欧美情歌王|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z]))/i;
+const SPAM_TRACK_PATTERN_RE =
+  /(?:dj(?:舞曲|版|电音|重低音|嗨曲|串烧|慢摇|硬曲|神曲)|劲爆(?:嗨曲|舞曲|的士高|dj)|车载(?:低音炮?|重低音|dj|嗨曲|舞曲)|酒吧(?:蹦迪|开场气氛|开场|舞曲|嗨曲)|蹦迪专用|开场气氛嗨曲|的士高|越南鼓|ea7硬曲|180步频|马拉松跑频|有氧运动.*步频|广场舞|社会摇|土嗨|喊麦|慢摇串烧|抖音神曲|快手神曲|助眠白噪音)/i;
 const NON_MUSIC_FRANCHISE_RE =
   /(?:电子游戏|電子遊戲|独立游戏|獨立遊戲|游戏系列|遊戲系列|解谜游戏|解謎遊戲|动作游戏|角色扮演游戏|电视剧|電視劇|电影系列|漫畫系列|漫画系列|小说系列|\bvideo\s+game\b|\bgame\s+series\b|\btelevision\s+series\b|\bfilm\s+series\b)/i;
 const PERSON_MUSICIAN_LEAD_RE =
@@ -85,6 +87,13 @@ function isNoisyArtistName(name) {
   if (/^\d+$/.test(clean)) return true;
   if (NOISY_ARTIST_EXACT_RE.test(clean)) return true;
   if (NOISY_ARTIST_PATTERN_RE.test(clean)) return true;
+  return false;
+}
+
+function isSpamTrackTitle(name, album = '', artist = '') {
+  const combined = [name, album].filter(Boolean).join(' ');
+  if (combined && SPAM_TRACK_PATTERN_RE.test(combined)) return true;
+  if (artist && isNoisyArtistName(artist)) return true;
   return false;
 }
 
@@ -503,6 +512,7 @@ module.exports = {
   normArtistKey,
   normCompactEntity,
   isNoisyArtistName,
+  isSpamTrackTitle,
   isEntityMatch,
   isValidCachedBio,
   extractYears,

@@ -151,6 +151,10 @@ async function fetchAllUserPlaylists(uid, cookie) {
 
   for (let offset = 0; offset < 300; offset += limit) {
     const plRes = await callApiWithTimeout(api.user_playlist, { uid, limit, offset, cookie });
+    const code = plRes?.body?.code;
+    if (code !== undefined && code !== 200) {
+      throw new Error(`拉取网易云歌单失败（状态码 ${code}），请检查登录状态后重试`);
+    }
     const batch = plRes.body?.playlist || [];
     for (const p of batch) {
       if (p && p.id && !seenIds.has(p.id)) {
@@ -178,13 +182,21 @@ async function fetchPlaylistTracks(pl, cookie) {
         offset,
         cookie,
       });
+      const code = trRes?.body?.code;
+      if (code !== undefined && code !== 200) {
+        if (offset === 0) {
+          throw new Error(`拉取歌单曲目失败（状态码 ${code}）`);
+        }
+        break;
+      }
       const tracks = trRes.body?.songs || [];
       if (!tracks.length) break;
       collected.push(...tracks);
       if (tracks.length < limit && (!pl.trackCount || offset + limit >= pl.trackCount)) {
         break;
       }
-    } catch {
+    } catch (err) {
+      if (offset === 0 && pl.isLiked) throw err;
       // Preserve already fetched pages and skip inaccessible/failed page
       break;
     }
@@ -234,11 +246,27 @@ async function getPlaylistTracksById(playlistId, { maxTracks = 250 } = {}) {
 
 async function syncUserLibrary() {
   const cookie = getCookie();
+  if (!cookie) throw new Error('请先扫码登录网易云音乐');
+  const existingSongs = state.getSongs();
+  const existingPlaylists = state.getPlaylists();
+
   let user = state.getUser();
-  if (!user && cookie) user = await fetchLoginStatus(cookie);
-  if (!user) throw new Error('请先扫码登录网易云音乐');
+  try {
+    const freshUser = await fetchLoginStatus(cookie);
+    if (freshUser) {
+      user = freshUser;
+    } else if (existingSongs.length > 0 || !user) {
+      throw new Error('网易云登录状态已失效，请重新扫码登录（已保留原有本地曲库）');
+    }
+  } catch (err) {
+    if (/登录状态已失效|重新扫码/.test(String(err?.message || ''))) throw err;
+    if (!user) throw new Error('请先扫码登录网易云音乐');
+  }
 
   const rawPlaylists = await fetchAllUserPlaylists(user.uid, cookie);
+  if (!rawPlaylists.length && existingPlaylists.length > 0) {
+    throw new Error('未能获取到网易云歌单（可能登录已失效或触发风控），已保留本地曲库');
+  }
   let ownLikedFound = false;
 
   const playlists = rawPlaylists.map((p) => {
@@ -262,7 +290,6 @@ async function syncUserLibrary() {
       creatorUid,
     };
   });
-  state.setPlaylists(playlists);
 
   const userCreated = [
     ...playlists.filter((p) => p.isLiked),
@@ -280,10 +307,16 @@ async function syncUserLibrary() {
   // Fetch tracks in gentle batches of 3, then merge in strict targetPlaylists order
   const fetchedByPlaylist = new Array(targetPlaylists.length);
   const concurrency = 3;
+  let likedFetchError = null;
   for (let i = 0; i < targetPlaylists.length; i += concurrency) {
     const chunk = targetPlaylists.slice(i, i + concurrency);
     const results = await Promise.all(
-      chunk.map((pl) => fetchPlaylistTracks(pl, cookie).catch(() => []))
+      chunk.map((pl) =>
+        fetchPlaylistTracks(pl, cookie).catch((err) => {
+          if (pl.isLiked) likedFetchError = err;
+          return [];
+        })
+      )
     );
     for (let j = 0; j < results.length; j++) {
       fetchedByPlaylist[i + j] = results[j];
@@ -310,6 +343,21 @@ async function syncUserLibrary() {
   }
 
   const songs = Array.from(songMap.values());
+  if (likedFetchError && songs.length === 0 && existingSongs.length > 0) {
+    throw new Error('红心歌单拉取失败（可能登录已失效或触发风控），已保留本地曲库');
+  }
+  if (songs.length === 0 && existingSongs.length > 0) {
+    throw new Error('本次同步未获取到有效曲目，已保留原有本地曲库与频道');
+  }
+  const likedPl = targetPlaylists.find((p) => p.isLiked);
+  if (likedPl && likedPl.trackCount >= 30) {
+    const likedFetchedCount = (fetchedByPlaylist[targetPlaylists.indexOf(likedPl)] || []).length;
+    if (likedFetchedCount <= 15 && existingSongs.length >= 30) {
+      throw new Error('红心歌单仅返回极少预览曲目（登录可能已过期），已保留原有本地曲库');
+    }
+  }
+
+  state.setPlaylists(playlists);
   state.setSongs(songs);
   return {
     user,
@@ -348,6 +396,7 @@ async function getSongUrl(id, forceRefresh = false) {
   const bitrates =
     process.env.CHRISFM_PUBLIC_MODE === '1' ? [192000, 128000, 320000] : [320000, 128000];
   // Use api.song_url (stable eapi) instead of song_url_v1 (which errors with missing xeapi key)
+  let trialFallback = null;
   for (const br of bitrates) {
     try {
       const res = await callApiWithTimeout(api.song_url, { id: key, br, cookie });
@@ -360,12 +409,21 @@ async function getSongUrl(id, forceRefresh = false) {
           time: item.time || 0,
           freeTrialInfo: item.freeTrialInfo || null,
         };
+        if (Boolean(data.freeTrialInfo)) {
+          if (!trialFallback) trialFallback = data;
+          continue;
+        }
         setUrlCacheEntry(key, data);
         return data;
       }
     } catch {
       // Try lower bitrate fallback
     }
+  }
+
+  if (trialFallback) {
+    setUrlCacheEntry(key, trialFallback);
+    return trialFallback;
   }
 
   return { id: Number(id), url: '', br: 0, time: 0, freeTrialInfo: null };
@@ -418,6 +476,10 @@ async function getArtistTopSongs(artistId) {
 async function getRecommendSongs() {
   const cookie = getCookie();
   const res = await callApiWithTimeout(api.recommend_songs, { cookie });
+  const code = res?.body?.code;
+  if (code !== undefined && code !== 200) {
+    throw new Error(`获取每日推荐失败（状态码 ${code}）`);
+  }
   const list = res.body?.data?.dailySongs || res.body?.recommend || [];
   return list.map(normalizeSong);
 }
@@ -723,6 +785,9 @@ async function getSongLyric(id) {
     const cookie = getCookie();
     const res = await callApiWithTimeout(api.lyric, { id: cacheKey, cookie });
     const body = res?.body || {};
+    if (body.code !== undefined && body.code !== 200) {
+      return emptyResult;
+    }
     const mainLines = parseLrc(body.lrc?.lyric || '');
     const isInstrumental =
       body.nolyric === true ||

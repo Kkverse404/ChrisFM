@@ -68,7 +68,8 @@
     }
 
     if (effective === 'tail') {
-      if (prevRem < sSec + 1.5) {
+      const minTailRem = Math.min(sSec + 1.5, 23.5);
+      if (prevRem < minTailRem) {
         effective = 'cross';
       }
     }
@@ -84,7 +85,7 @@
     if (effective === 'tail') {
       return {
         style: 'tail',
-        trigger: { track: 'prev', atRemainingSec: Math.min(Math.max(sSec + 1.5, 4), 24) },
+        trigger: { track: 'prev', atRemainingSec: Math.min(Math.max(sSec + 2.0, 4.5), 24) },
         nextStartFade: 1,
       };
     }

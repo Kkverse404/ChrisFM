@@ -15,6 +15,8 @@ const radioEngine = require('./radio-engine');
 const artistBio = require('./artist-bio');
 const rotation = require('./rotation');
 const selection = require('./selection');
+const stations = require('./stations');
+const router = require('./router');
 const memory = require('./memory');
 const voiceAssets = require('./voice-assets');
 
@@ -141,6 +143,7 @@ async function buildArtistChapters({
       .filter((s) => {
         if (!s || !s.id || usedSongIds.has(String(s.id))) return false;
         if (memory.isTrackBlocked(s, bl)) return false;
+        if (stations.isNonMusicSong(s) || artistBio.isSpamTrackTitle(s.name, s.album, s.artist)) return false;
         if (s.albumId && eraAlbumIds.has(String(s.albumId))) return true;
         if (s.album && eraAlbumNames.has(normTitle(s.album))) return true;
         return false;
@@ -164,6 +167,7 @@ async function buildArtistChapters({
           for (const tr of detail?.songs || []) {
             if (!tr || !tr.id || usedSongIds.has(String(tr.id))) continue;
             if (memory.isTrackBlocked(tr, bl)) continue;
+            if (stations.isNonMusicSong(tr) || artistBio.isSpamTrackTitle(tr.name, tr.album, tr.artist)) continue;
             if (await isPlayableFn(tr)) {
               chosen = tr;
               chosenAlbum = al;
@@ -294,6 +298,12 @@ async function sanitizeWithFactGuard(text, facts, rewriteFn = null) {
 // =========================================================================
 function buildPublicSnapshot(session) {
   if (!session) return null;
+  const chapters = Array.isArray(session.chapters) ? session.chapters : [];
+  const totalChapters = Math.max(1, chapters.length);
+  const currentChapter = Math.min(
+    totalChapters - 1,
+    Math.max(0, Number.isFinite(Number(session.currentChapterIndex)) ? Math.floor(Number(session.currentChapterIndex)) : 0)
+  );
   return {
     id: session.id,
     kind: session.kind,
@@ -301,8 +311,10 @@ function buildPublicSnapshot(session) {
     status: session.status,
     hostId: session.host?.id || '',
     hostName: session.host?.name || '',
+    totalChapters,
+    currentChapter,
     themeAnchor: session.themeAnchor ? { ...session.themeAnchor } : null,
-    chapters: (session.chapters || []).map((ch) => ({
+    chapters: chapters.map((ch) => ({
       index: ch.index,
       title: ch.title,
       trackIds: (ch.tracks || []).map((t) => t.id),
@@ -362,6 +374,9 @@ function endActive(reason = 'exited') {
 
 function onTrackPlayed(track) {
   if (!activeSession || activeSession.aborted) return;
+  if (track && track.featureId === activeSession.id && Number.isFinite(Number(track.chapterIndex))) {
+    activeSession.currentChapterIndex = Math.max(0, Math.floor(Number(track.chapterIndex)));
+  }
   if (activeSession.kind === 'theme_set' && activeSession.themeAnchor && track?.id) {
     if (!activeSession.themeAnchor.playedIds.includes(String(track.id))) {
       activeSession.themeAnchor.playedIds.push(String(track.id));
@@ -868,10 +883,16 @@ ${taskText}
 function getReturnToDailyTracks({ songs, planService, stateApi = state, blocklist = null, excludeIds = [] }) {
   const bl = blocklist || memory.getBlocklist(stateApi);
   const excludeSet = new Set((Array.isArray(excludeIds) ? excludeIds : []).map((id) => String(id)));
+  const isCleanDaily = (t) =>
+    Boolean(t && t.id) &&
+    !stations.isNonMusicSong(t) &&
+    !artistBio.isSpamTrackTitle(t.name, t.album, t.artist) &&
+    !(typeof audioCache.isMemoizedUnplayable === 'function' && audioCache.isMemoizedUnplayable(t.id));
   const preferUnseen = (list) => {
-    if (!excludeSet.size) return list;
-    const filtered = list.filter((t) => t && !excludeSet.has(String(t.id)));
-    return filtered.length ? filtered : list;
+    const clean = (Array.isArray(list) ? list : []).filter(isCleanDaily);
+    if (!excludeSet.size) return clean;
+    const filtered = clean.filter((t) => !excludeSet.has(String(t.id)));
+    return filtered.length ? filtered : clean;
   };
   try {
     if (planService && typeof planService.getCurrentSlotTracks === 'function') {
@@ -1138,6 +1159,92 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
 // =========================================================================
 // Theme Set (12–18 Track Three-Arc Session)
 // =========================================================================
+function sampleThemeRelevantLibrary(unblockedSongs = [], query = '', stateApi = state, limit = 60) {
+  const cleanSongs = (unblockedSongs || []).filter(
+    (s) => s && s.id && !stations.isNonMusicSong(s) && !artistBio.isSpamTrackTitle(s.name, s.album, s.artist)
+  );
+  if (cleanSongs.length <= limit) return cleanSongs;
+
+  const trackTags = (typeof stateApi?.getTrackTags === 'function' ? stateApi.getTrackTags()?.tracks : null) || {};
+  const qLower = String(query || '').toLowerCase();
+  const tokens = Array.from(
+    new Set(
+      qLower
+        .split(/[\s,，、。!！?？+\/&·\-_—–]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2)
+    )
+  );
+  const wantHipHop = /hip[\s-]?hop|嘻哈|说唱|rap|trap|夜店|蹦迪|club/i.test(qLower);
+  const wantWestern = /欧美|英文|英语|western|english|american|uk/i.test(qLower);
+  const wantElectronic = /电音|电子|夜店|舞曲|edm|house|techno|disco|funk/i.test(qLower);
+  const wantJazz = /爵士|jazz|微醺|小酌|喝酒|酒吧|r&b|rnb|soul|灵魂/i.test(qLower);
+  const wantRock = /摇滚|rock|朋克|punk|乐队|独立|indie/i.test(qLower);
+
+  const scored = cleanSongs.map((s) => {
+    const tag = trackTags[String(s.id)] || {};
+    const hay = [
+      s.name,
+      s.artist,
+      s.album,
+      s.fromPlaylist,
+      ...(Array.isArray(tag.genres) ? tag.genres : []),
+      ...(Array.isArray(tag.moods) ? tag.moods : []),
+      tag.scene || '',
+      tag.language || '',
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    let score = Math.random() * 1.5;
+    for (const tok of tokens) {
+      if (hay.includes(tok)) score += 3;
+    }
+    if (wantHipHop && /hip[\s-]?hop|rap|trap|说唱|嘻哈|r&b|funk|club/.test(hay)) score += 5;
+    if (wantElectronic && /electronic|edm|house|techno|disco|dance|synth|电音|电子|舞曲/.test(hay)) score += 4;
+    if (wantJazz && /jazz|r&b|soul|funk|lounge|爵士|微醺|灵魂|小酌|大酌/.test(hay)) score += 4;
+    if (wantRock && /rock|indie|punk|alt|摇滚|独立|乐队/.test(hay)) score += 4;
+    if (wantWestern && (/^[a-z0-9\s'".,!?&\-()]+$/i.test(String(s.name || '').trim()) || /en|english|western/.test(hay))) {
+      score += 3;
+    }
+    return { song: s, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const topRelevant = scored.slice(0, Math.min(40, limit)).map((x) => x.song);
+  const topIds = new Set(topRelevant.map((s) => String(s.id)));
+  const restPool = cleanSongs.filter((s) => !topIds.has(String(s.id)));
+  const diverse = [];
+  const need = Math.max(0, limit - topRelevant.length);
+  for (let i = 0; i < need && restPool.length > 0; i++) {
+    const idx = Math.floor(Math.random() * restPool.length);
+    diverse.push(restPool.splice(idx, 1)[0]);
+  }
+  return [...topRelevant, ...diverse];
+}
+
+function isSearchCandidateMatch(candidate, requestedName, requestedArtist) {
+  if (!candidate || !candidate.name) return false;
+  if (stations.isNonMusicSong(candidate)) return false;
+  if (artistBio.isSpamTrackTitle(candidate.name, candidate.album, candidate.artist)) return false;
+  const reqN = normTitle(requestedName);
+  const candN = normTitle(candidate.name);
+  if (reqN && candN && (candN.includes(reqN) || reqN.includes(candN))) return true;
+  const reqA = normTitle(requestedArtist);
+  const candA = normTitle(candidate.artist);
+  if (reqA && candA && (candA.includes(reqA) || reqA.includes(candA))) {
+    // Same artist + at least one overlapping word in title
+    const reqWords = String(requestedName || '')
+      .toLowerCase()
+      .split(/[^a-z0-9\u4e00-\u9fff]+/)
+      .filter((w) => w.length >= 2);
+    if (!reqWords.length || reqWords.some((w) => String(candidate.name || '').toLowerCase().includes(w))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function planThemeSetTracks({
   query,
   titleHint = '',
@@ -1156,22 +1263,22 @@ async function planThemeSetTracks({
 }) {
   const bl = blocklist || memory.getBlocklist(stateApi);
   const unblockedSongs = memory.filterBlockedTracks(songs || [], bl);
+  const weather = radioEngine.getCachedWeather(settings);
 
   const { contextText } = brain.buildSharedContext({
     host,
-    weather: radioEngine.getCachedWeather(settings),
+    weather,
     settings,
     taste: stateApi.getTaste(),
     routines: stateApi.getRoutines(),
     moodRules: stateApi.getMoodRules(),
     recentPlays: stateApi.getPlays(),
+    shortTermContext: radioEngine.getShortTermContext(weather, settings),
     stripAnchors: true,
   });
 
-  const libHints = unblockedSongs
-    .slice(0, 60)
-    .map((s) => `${s.name} - ${s.artist}`)
-    .join('\n');
+  const sampledLib = sampleThemeRelevantLibrary(unblockedSongs, query, stateApi, 60);
+  const libHints = sampledLib.map((s) => `${s.name} - ${s.artist}`).join('\n');
 
   const prompt = `${contextText}
 
@@ -1182,7 +1289,7 @@ ${libHints || '（曲库较少，可直接规划网易云全站可搜到的经�
 听众场景/主题：${query}
 ${titleHint ? `建议标题：${titleHint}` : ''}
 ${arcHint ? `建议弧线：${arcHint}` : ''}
-请按「暖场起势 → 气氛推高 → 绵延/回落」三段情绪弧线规划 **${targetCount} 首**真实存在的曲目（允许优先从曲库挑，曲库稀疏的风格大胆覆盖网易云全站优质歌曲，严禁同一歌手连播）。同时写一段 70~120 字的自然开篇口播（直接带听众进氛围，严禁暴露系统机制腔）。
+请严格贴合听众当下描述的场景与曲风需求，按「暖场起势 → 气氛推高 → 绵延/回落」三段情绪弧线规划 **${targetCount} 首**真实存在的正规录音室/经典曲目（曲库中匹配度高的优先，曲库稀疏的风格大胆选用网易云全站公认的经典欧美/华语优质代表作，严禁同一歌手连播，严禁选择「夜店之王」「车载低音炮」「EA7」「越南鼓」「DJ舞曲合辑」「步频跑歌」等廉价拼盘土嗨）。同时写一段 70~120 字的自然开篇口播，直接顺着听众此刻的场景进氛围（绝不擅自假设听众在开车或独处，严禁暴露系统机制腔）。
 
 只输出严格合法 JSON：
 {
@@ -1211,14 +1318,24 @@ ${arcHint ? `建议弧线：${arcHint}` : ''}
     for (const item of items) {
       if (!item?.name) continue;
       if (memory.isTrackBlocked(item, bl)) continue;
+      if (artistBio.isSpamTrackTitle(item.name, '', item.artist)) continue;
       let match = audioCache.findLocalMatch(item.name, item.artist, unblockedSongs, usedSet);
-      if (match && (memory.isTrackBlocked(match, bl) || !(await isPlayableFn(match)))) match = null;
+      if (
+        match &&
+        (memory.isTrackBlocked(match, bl) ||
+          stations.isNonMusicSong(match) ||
+          artistBio.isSpamTrackTitle(match.name, match.album, match.artist) ||
+          !(await isPlayableFn(match)))
+      ) {
+        match = null;
+      }
       if (!match && typeof searchSongsFn === 'function') {
         try {
-          const found = await searchSongsFn(`${item.name} ${item.artist || ''}`.trim(), 4);
+          const found = await searchSongsFn(`${item.name} ${item.artist || ''}`.trim(), 6);
           for (const c of found || []) {
             if (!c?.id || usedSet.has(String(c.id))) continue;
             if (memory.isTrackBlocked(c, bl)) continue;
+            if (!isSearchCandidateMatch(c, item.name, item.artist)) continue;
             if (await isPlayableFn(c)) {
               match = c;
               break;
@@ -1263,19 +1380,39 @@ ${arcHint ? `建议弧线：${arcHint}` : ''}
 // =========================================================================
 // Main Entry Points
 // =========================================================================
-function pickBestSearchMatch(results = [], query = '') {
+function pickBestSearchMatch(results = [], query = '', { kind = 'artist' } = {}) {
   const qNorm = normTitle(query);
-  if (!results.length) return null;
-  const scored = results.map((item) => {
+  if (!results.length || !qNorm) return null;
+  const qTokens = String(query || '')
+    .toLowerCase()
+    .split(/[^a-z0-9\u4e00-\u9fff]+/)
+    .filter((t) => t.length >= 2);
+
+  const scored = [];
+  for (const item of results) {
+    if (!item || !item.name) continue;
+    if (kind === 'artist' && artistBio.isNoisyArtistName(item.name)) continue;
     const n = normTitle(item.name);
+    if (!n) continue;
     let score = 0;
     if (n === qNorm) score += 100;
-    else if (n.includes(qNorm) || qNorm.includes(n)) score += 60;
-    if (item.artist && qNorm.includes(normTitle(item.artist))) score += 20;
-    return { item, score };
-  });
+    else if (n.length >= 2 && (n.includes(qNorm) || qNorm.includes(n))) {
+      // Avoid short 2-char partial collisions against long multi-word queries
+      const ratio = Math.min(n.length, qNorm.length) / Math.max(n.length, qNorm.length);
+      if (ratio >= 0.45) score += 60;
+    } else if (qTokens.length >= 2) {
+      const nameLower = String(item.name || '').toLowerCase();
+      if (qTokens.every((tok) => nameLower.includes(tok))) score += 45;
+    }
+    if (item.artist && qNorm.includes(normTitle(item.artist)) && normTitle(item.artist).length >= 2) {
+      score += 20;
+    }
+    if (score > 0) {
+      scored.push({ item, score });
+    }
+  }
   scored.sort((a, b) => b.score - a.score);
-  return scored[0].score > 0 ? scored[0].item : results[0];
+  return scored.length > 0 ? scored[0].item : null;
 }
 
 async function pickRandomSpecialTarget({ songs = [], stateApi = state, blocklist = null } = {}) {
@@ -1814,7 +1951,7 @@ async function startFeature(
     let albumId = effectiveId;
     if (!albumId && effectiveQuery) {
       const results = await neteaseApi.searchAlbums(effectiveQuery, 6);
-      const best = pickBestSearchMatch(results, effectiveQuery);
+      const best = pickBestSearchMatch(results, effectiveQuery, { kind: 'album' });
       if (!best) return { notFound: true, message: `未找到专辑「${effectiveQuery}」` };
       albumId = best.id;
     }
@@ -1823,6 +1960,7 @@ async function startFeature(
     for (const tr of albumDetail.songs || []) {
       if (playable.length >= MAX_ALBUM_TRACKS) break;
       if (memory.isTrackBlocked(tr, blocklist)) continue;
+      if (stations.isNonMusicSong(tr) || artistBio.isSpamTrackTitle(tr.name, tr.album, tr.artist)) continue;
       if (await isPlayableFn(tr)) playable.push(tr);
     }
     if (!playable.length) {
@@ -1852,8 +1990,20 @@ async function startFeature(
   let artistObj = effectiveId ? { id: effectiveId, name: effectiveQuery } : null;
   if (!artistObj?.id && effectiveQuery) {
     const found = await neteaseApi.searchArtists(effectiveQuery, 6);
-    const best = pickBestSearchMatch(found, effectiveQuery);
-    if (!best) return { notFound: true, message: `未找到艺人「${effectiveQuery}」` };
+    const best = pickBestSearchMatch(found, effectiveQuery, { kind: 'artist' });
+    if (!best) {
+      if (router.looksLikeThemeQuery(effectiveQuery, query)) {
+        return startFeature(
+          {
+            kind: 'theme_set',
+            query: effectiveQuery,
+            nowPlaying,
+          },
+          deps
+        );
+      }
+      return { notFound: true, message: `未找到艺人「${effectiveQuery}」` };
+    }
     artistObj = best;
   }
   if (!artistObj?.id) {

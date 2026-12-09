@@ -42,9 +42,9 @@ const SLOT_DEFS = [
     end: '22:00',
     startHour: 18,
     endHour: 22,
-    title: '傍晚夜驾',
-    titleEn: 'Evening Drive',
-    defaultVibe: '落日与霓虹车流间的公路律动、City Pop 与情绪推进',
+    title: '傍晚时分',
+    titleEn: 'Evening Unwind',
+    defaultVibe: '日落之后的城市松弛律动、City Pop、独立流行与渐入夜色的情绪过渡',
   },
   {
     id: 'night',

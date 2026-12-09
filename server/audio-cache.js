@@ -733,7 +733,14 @@ async function pickPlayableSubstitute({
   for (const s of library) {
     if (!s || !s.id) continue;
     const idStr = String(s.id);
-    if (effectiveBlocked.has(idStr) || isMemoizedUnplayable(idStr) || isNonMusicSong(s)) continue;
+    if (
+      effectiveBlocked.has(idStr) ||
+      (rotationCtx?.queueIdSet instanceof Set && rotationCtx.queueIdSet.has(idStr)) ||
+      isMemoizedUnplayable(idStr) ||
+      isNonMusicSong(s)
+    ) {
+      continue;
+    }
 
     const artistBlocked = hasArtistCollision(s, blockedArtists);
     const cooled = rotationCtx && (rotation.isBlocked(rotationCtx, s) || rotation.artistFactor(rotationCtx, s) <= 0);

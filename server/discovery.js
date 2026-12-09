@@ -55,6 +55,13 @@ function passesStationVibeGate(track, stationObj, trackTagsMap = null) {
   if (stationEnergy <= 0.45) {
     if (estEnergy !== null && estEnergy - stationEnergy > 0.30) return false;
     if (HIGH_ENERGY_POLLUTANT_RE.test(text)) return false;
+    if (
+      /\b(?:hip[\s-]?hop|rap|trap|edm|dj|club|metal|punk|hardcore|techno|dubstep)\b|说唱|嘻哈|电音|舞曲|重金属|朋克|蹦迪|夜店|车载/i.test(
+        text
+      )
+    ) {
+      return false;
+    }
     if (tag && /^(rock_punk_metal|hiphop_rap|electronic_groove)$/.test(String(tag.clusterHint || ''))) return false;
   }
 
@@ -370,7 +377,7 @@ async function fetchDailyPool({ api, stateApi, now, reasons }) {
   const today = localDateKey(now);
   try {
     const saved = typeof stateApi?.getDiscoveryDaily === 'function' ? stateApi.getDiscoveryDaily() : null;
-    if (saved && saved.date === today && Array.isArray(saved.tracks)) {
+    if (saved && saved.date === today && Array.isArray(saved.tracks) && saved.tracks.length > 0) {
       return saved.tracks.map((t) => ({ ...t, isDiscovery: true, discoverySource: 'daily' }));
     }
   } catch {
@@ -381,7 +388,7 @@ async function fetchDailyPool({ api, stateApi, now, reasons }) {
   try {
     const fresh = (await api.getRecommendSongs()) || [];
     const tagged = fresh.map((t) => ({ ...t, isDiscovery: true, discoverySource: 'daily' }));
-    if (typeof stateApi?.setDiscoveryDaily === 'function') {
+    if (tagged.length > 0 && typeof stateApi?.setDiscoveryDaily === 'function') {
       stateApi.setDiscoveryDaily({ date: today, tracks: tagged, updatedAt: now });
     }
     return tagged;
@@ -440,7 +447,7 @@ function collectAllPlayedIds(rotationCtx, plays = []) {
 
 function filterDiscoveryTracks(
   list,
-  { libraryIds, libraryNameArtists, allPlayedIds = null, blocklist = null, rotationCtx, seenIds, seenKeys }
+  { libraryIds, libraryNameArtists, allPlayedIds = null, blocklist = null, rotationCtx, seenIds, seenKeys, audioCacheApi = null }
 ) {
   const out = [];
   for (const t of list || []) {
@@ -448,6 +455,9 @@ function filterDiscoveryTracks(
     const idStr = String(t.id);
     if (libraryIds.has(idStr) || seenIds.has(idStr)) continue;
     if (allPlayedIds && allPlayedIds.has(idStr)) continue;
+    if (audioCacheApi && typeof audioCacheApi.isMemoizedUnplayable === 'function' && audioCacheApi.isMemoizedUnplayable(idStr)) {
+      continue;
+    }
 
     const naKey = normTitleArtistKey(t);
     if (naKey && (libraryNameArtists.has(naKey) || seenKeys.has(naKey))) continue;
@@ -459,7 +469,7 @@ function filterDiscoveryTracks(
       if (rotation.artistFactor(rotationCtx, t) <= 0) continue;
     }
 
-    if (NON_MUSIC_PLAYLIST_RE.test(`${t.name || ''} ${t.album || ''} ${t.fromPlaylist || ''}`)) {
+    if (stations.isNonMusicSong(t) || NON_MUSIC_PLAYLIST_RE.test(`${t.name || ''} ${t.album || ''} ${t.fromPlaylist || ''}`)) {
       continue;
     }
 
@@ -556,7 +566,16 @@ async function getDiscoveryPool({
   const seenIds = new Set();
   const seenKeys = new Set();
 
-  const filterOpts = { libraryIds, libraryNameArtists, allPlayedIds, blocklist, rotationCtx: ctx, seenIds, seenKeys };
+  const filterOpts = {
+    libraryIds,
+    libraryNameArtists,
+    allPlayedIds,
+    blocklist,
+    rotationCtx: ctx,
+    seenIds,
+    seenKeys,
+    audioCacheApi,
+  };
   const resolvedStationObj =
     station || resolveStationsArray(stationsArg).find((s) => s && s.id === effectiveStationId) || null;
   const personalStation = isPersonalStationId(effectiveStationId, resolvedStationObj);

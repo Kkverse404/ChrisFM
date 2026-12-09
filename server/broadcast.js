@@ -180,33 +180,59 @@ function detectBandOrFeatureRequest(message, localSongs = []) {
   if (!text) return null;
 
   // 1. Reuse router feature detection if explicit
-  const routed = router.route(text);
-  if (routed && (routed.action === 'feature' || routed.type === 'feature') && (routed.kind === 'artist' || routed.featureKind === 'artist') && routed.query) {
-    return { kind: 'band_feature', query: routed.query.trim(), explicitFeature: true };
+  const routed = router.route(text, { songs: localSongs });
+  if (routed && (routed.action === 'feature' || routed.type === 'feature')) {
+    const fKind = routed.kind || routed.featureKind;
+    if (fKind === 'artist' && routed.query) {
+      return { kind: 'band_feature', query: routed.query.trim(), explicitFeature: true };
+    }
+    if (fKind === 'theme_set') {
+      return null;
+    }
   }
 
   // 2. Explicit band/artist feature phrasing: "做一期XX特辑" / "想听XX乐队" / "来点XX的歌" / "听听XX"
   // Supports both Chinese names and multi-word English band names with spaces (e.g. "Pink Floyd 乐队特辑").
   const explicitPatterns = [
-    /(?:做一期|来一期|播一期|放一期|来个|做个)\s*[《「]?([^，。！？,.!?《》「」\r\n]{2,32}?)[》」]?\s*(?:乐队|歌手|艺人)?(?:的)?(?:特辑|专场|合集|精选)/i,
-    /(?:想听|要听|听听|来点|放点|播点|点播|安排(?:一下|点)?)\s*[《「]?([^，。！？,.!?《》「」\r\n]{2,32}?)[》」]?\s*(?:乐队|组合|主唱)(?:的歌|特辑|专场)?/i,
-    /[《「]?([^，。！？,.!?《》「」\r\n]{2,28}?)[》」]?\s*乐队(?:特辑|专场|的歌)?/i,
+    {
+      re: /(?:做一期|来一期|播一期|放一期|来个|做个)\s*[《「]?([^，。！？,.!?《》「」\r\n]{2,32}?)[》」]?\s*(乐队|歌手|艺人)?(?:的)?(?:特辑|专场|合集|精选)/i,
+      hasTagGroup: 2,
+    },
+    {
+      re: /(?:想听|要听|听听|来点|放点|播点|点播|安排(?:一下|点)?)\s*[《「]?([^，。！？,.!?《》「」\r\n]{2,32}?)[》」]?\s*(乐队|组合|主唱)(?:的歌|特辑|专场)?/i,
+      hasTagGroup: 2,
+    },
+    {
+      re: /[《「]?([^，。！？,.!?《》「」\r\n]{2,28}?)[》」]?\s*(乐队)(?:特辑|专场|的歌)?/i,
+      hasTagGroup: 2,
+    },
   ];
-  for (const re of explicitPatterns) {
+  for (const { re, hasTagGroup } of explicitPatterns) {
     const m = text.match(re);
     if (m && m[1]) {
       const q = m[1]
         .replace(/^(?:想听|要听|听听|来点|放点|播点|点播|做一期|来一期|播一期|放一期|安排(?:一下|点)?)\s*/i, '')
         .replace(/(?:的歌|的曲子|的音乐|吧|啊|呀|呢)$/g, '')
         .trim();
+      const explicitArtistTag = Boolean(hasTagGroup && m[hasTagGroup]);
       if (q && q.length >= 2) {
+        if (!explicitArtistTag && router.looksLikeThemeQuery(q, text)) {
+          return null;
+        }
         return { kind: 'band_feature', query: q, explicitFeature: true };
       }
     }
   }
 
   // 3. Match a known artist/band from the user's library when user asks to listen to them
-  if (/(?:想听|要听|点播|来点|放点|放一?首|听听|播点|安排)/.test(text) && Array.isArray(localSongs) && localSongs.length) {
+  // Never hijack explicit single-song requests (《...》 or "点一首/放一首/想听一首") into a multi-song band feature.
+  const looksLikeSingleSongReq = /[《「][^》」]{1,40}[》」]/.test(text) || /(?:一首|这首|那首)/.test(text);
+  if (
+    !looksLikeSingleSongReq &&
+    /(?:想听|要听|点播|来点|放点|听听|播点|安排)/.test(text) &&
+    Array.isArray(localSongs) &&
+    localSongs.length
+  ) {
     const artistCounts = new Map();
     for (const s of localSongs) {
       const parts = memory.splitTrackArtists(s.artist || '');
@@ -216,9 +242,23 @@ function detectBandOrFeatureRequest(message, localSongs = []) {
       }
     }
     const lowerText = text.toLowerCase();
+    const matchesArtistInText = (artist) => {
+      const aLow = artist.toLowerCase();
+      if (/^[a-z0-9\s.'&-]+$/i.test(aLow)) {
+        if (aLow.length < 3) return false;
+        const esc = aLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?<![a-z0-9])${esc}(?![a-z0-9])`, 'i').test(lowerText);
+      }
+      // Require >= 3 chars for CJK raw substring match, or exact 2-char token preceded by request verb
+      if (aLow.length >= 3) return lowerText.includes(aLow);
+      const esc = aLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`(?:想听|要听|点播|来点|放点|听听|播点|安排)\\s*${esc}(?:$|\\s|的|乐队|特辑|专场|合集)`).test(
+        lowerText
+      );
+    };
     // Prefer longest matching artist name to avoid substring collisions
     const matched = [...artistCounts.entries()]
-      .filter(([artist]) => lowerText.includes(artist.toLowerCase()))
+      .filter(([artist]) => matchesArtistInText(artist))
       .sort((a, b) => b[0].length - a[0].length || b[1] - a[1]);
     if (matched.length > 0) {
       const [artistName, count] = matched[0];
@@ -448,6 +488,27 @@ class LiveBroadcastController {
       recentHotlines: this.hotlineEntries.slice(0, 12),
       activeBroadcast,
     };
+  }
+
+  purgeStationBridges() {
+    let cleared = 0;
+    for (const item of this.queue) {
+      if (!item || isProtectedQueueItem(item)) continue;
+      if (item.pendingOutro || item.pendingIntro) {
+        item.pendingOutro = null;
+        item.pendingIntro = null;
+        cleared += 1;
+      }
+    }
+    let clearedActive = false;
+    if (this.activeBroadcast && !this.activeBroadcast.isHotline) {
+      this.activeBroadcast = null;
+      clearedActive = true;
+    }
+    if (cleared > 0 || clearedActive) {
+      this._broadcastState();
+    }
+    return cleared;
   }
 
   _broadcastState() {
@@ -737,6 +798,11 @@ class LiveBroadcastController {
     const picked = (resolved?.tracks || []).map((t) => normalizeLiveTrack(t, { origin: 'station' })).filter(Boolean);
     if (picked.length > 0) return picked;
 
+    // 108.0 新声 MUST NEVER fall back to the user's own library tracks
+    if (activeStationId === 'fresh') {
+      return [];
+    }
+
     // Cold-start high-pop fallback when discovery/station pool is empty
     const cold = stationMod.pickColdStartTracks(songs, {
       playlists,
@@ -869,6 +935,33 @@ class LiveBroadcastController {
     };
     this.activeBroadcast = payload;
     this._emit('live-broadcast', payload);
+    // Record pacing, weather cooldown, recent topic, and lastHostId strictly at AIR TIME
+    // (not at prepare time, so skipped/purged bridges never corrupt station pacing).
+    const re = this.deps.radioEngine;
+    if (re && payload.text) {
+      if (payload.host?.id && typeof re.setLastHostId === 'function') {
+        re.setLastHostId(payload.host.id);
+      }
+      if (typeof re.recordPacingOutcome === 'function' && segment.recordPacingOnAir !== false) {
+        re.recordPacingOutcome({
+          spoke: true,
+          segmentType: segment.segmentType || (payload.isHotline ? 'hotline' : 'bridge'),
+          textLength: payload.text.length,
+        });
+      }
+      if (
+        typeof re.recordWeatherMention === 'function' &&
+        typeof re.detectWeatherMentionInText === 'function' &&
+        re.detectWeatherMentionInText(payload.text)
+      ) {
+        const curWeather = typeof re.getCachedWeather === 'function' ? re.getCachedWeather() : null;
+        re.recordWeatherMention(curWeather || payload.text);
+      }
+      if (typeof re.recordTopic === 'function') {
+        const topic = String(payload.segmentTitle || payload.text.slice(0, 60)).trim();
+        if (topic) re.recordTopic(topic);
+      }
+    }
     if (payload.text && !segment.skipAppendMessage) {
       try {
         const structuredParts = payload.parts.map((text, idx) => ({
@@ -1154,20 +1247,20 @@ class LiveBroadcastController {
         liveNext.pendingIntro = {
           ...basePayload,
           kind: 'intro',
+          segmentType: bridge.segmentType || 'bridge',
           durationSec: Math.max(5, Math.min(35, Math.ceil(String(basePayload.text || '').length / 4.2))),
           fullFallback: null,
         };
       } else {
         const { outro, intro } = splitBroadcastIntoOutroAndIntro(basePayload);
+        if (outro) outro.segmentType = bridge.segmentType || 'bridge';
+        if (intro) {
+          intro.segmentType = bridge.segmentType || 'bridge';
+          // Outro already counts this transition's pacing; avoid double-counting on intro
+          intro.recordPacingOnAir = !outro;
+        }
         liveNext.pendingOutro = outro;
         liveNext.pendingIntro = intro;
-      }
-      if (typeof re.recordPacingOutcome === 'function') {
-        re.recordPacingOutcome({
-          spoke: true,
-          segmentType: bridge.segmentType || 'bridge',
-          textLength: String(bridge.say || parts.join(' ')).length,
-        });
       }
       this._broadcastState();
     } catch (err) {
@@ -1213,12 +1306,21 @@ class LiveBroadcastController {
         this.outroFiredForTrackId = String(nextTrack.id);
         const outroSeg = nextTrack.pendingOutro;
         nextTrack.pendingOutro = null;
-        if (nextTrack.hotlineId) {
-          this._updateHotlineStatus(nextTrack.hotlineId, 'airing');
+        const liveSettings = typeof this.deps.state?.getSettings === 'function' ? this.deps.state.getSettings() : {};
+        const suppressStationSpeech =
+          !nextTrack.hotlineId &&
+          !isProtectedQueueItem(nextTrack) &&
+          (liveSettings.autoDj === false ||
+            (typeof this.deps.radioEngine?.isQuietActive === 'function' &&
+              this.deps.radioEngine.isQuietActive(liveSettings, now)));
+        if (!suppressStationSpeech) {
+          if (nextTrack.hotlineId) {
+            this._updateHotlineStatus(nextTrack.hotlineId, 'airing');
+          }
+          this._emitBroadcastSegment(outroSeg, nextTrack.id);
+          this._broadcastState();
+          return;
         }
-        this._emitBroadcastSegment(outroSeg, nextTrack.id);
-        this._broadcastState();
-        return;
       }
 
       // Phase 2: Current track finished -> switch track and deliver intro broadcast
@@ -1380,7 +1482,18 @@ class LiveBroadcastController {
     }
 
     if (introToAir) {
-      this._emitBroadcastSegment(introToAir, next.id);
+      const liveSettings = typeof this.deps.state?.getSettings === 'function' ? this.deps.state.getSettings() : {};
+      const suppressStationSpeech =
+        !next.hotlineId &&
+        !isProtectedQueueItem(next) &&
+        (liveSettings.autoDj === false ||
+          (typeof this.deps.radioEngine?.isQuietActive === 'function' &&
+            this.deps.radioEngine.isQuietActive(liveSettings)));
+      if (!suppressStationSpeech) {
+        this._emitBroadcastSegment(introToAir, next.id);
+      } else {
+        this.activeBroadcast = null;
+      }
     } else if (reason === 'admin_next' || reason === 'admin_jump' || reason === 'blocked') {
       this.activeBroadcast = null;
     }
@@ -1437,6 +1550,9 @@ class LiveBroadcastController {
     switch (action) {
       case 'play':
       case 'resume': {
+        if (typeof this.deps.radioEngine?.setSleepTimerState === 'function') {
+          this.deps.radioEngine.setSleepTimerState({ active: false, stopped: false });
+        }
         if (!this.currentTrack) {
           await this.ensureInitialPlayback();
         }
@@ -1614,6 +1730,8 @@ class LiveBroadcastController {
           nextTarget.pendingIntro = { ...broadcast, kind: 'intro' };
         }
       }
+    } else if (replaceCurrent) {
+      this.activeBroadcast = null;
     }
 
     this._preloadAhead();
@@ -1762,8 +1880,10 @@ class LiveBroadcastController {
       }
     }
 
-    const explicitSongMatch = clean.match(/^(?:想听一?首|点一?首|放一?首|播一?首|来一?首|点播)\s*([^，。！？,.!?]{2,24})$/i);
-    const looksLikeMoodPhrase = /(?:温柔|安静|舒缓|轻松|轻快|开心|伤感|难过|悲伤|治愈|助眠|深夜|下雨|雨天|适合|好听|一点|点歌|什么歌|随便|氛围|心情|累|放松)/.test(
+    const explicitSongMatch = clean.match(
+      /^(?:我想听|想听|点一?首|放一?首|播一?首|来一?首|点歌|点播)\s*([^，。！？,.!?]{2,36})$/i
+    );
+    const looksLikeMoodPhrase = /(?:温柔|安静|舒缓|轻松|轻快|开心|伤感|难过|悲伤|治愈|助眠|深夜|下雨|雨天|适合|好听|一点|什么歌|随便|氛围|心情|累|放松)/.test(
       needle
     );
     const explicitQuery = quoted
@@ -1772,23 +1892,10 @@ class LiveBroadcastController {
         ? explicitSongMatch[1].trim()
         : '';
 
-    if (matches.length === 0 && explicitQuery.length >= 2 && typeof neMod.searchSongs === 'function') {
-      try {
-        const remote = await neMod.searchSongs(explicitQuery.slice(0, 30), 5);
-        for (const r of Array.isArray(remote) ? remote : []) {
-          if (r && r.id && !memMod.isTrackBlocked(r, blocklist)) {
-            matches.push(r);
-            break;
-          }
-        }
-      } catch {
-        // ignore search failure
-      }
-    }
-
     const audioCache = re.getAudioCacheModule();
     const isPlayableFn =
       audioCache && typeof audioCache.isTrackPlayable === 'function' ? audioCache.isTrackPlayable : async () => true;
+
     const playable = [];
     for (const t of matches) {
       let ok = true;
@@ -1799,6 +1906,27 @@ class LiveBroadcastController {
       }
       if (ok) playable.push(t);
       if (playable.length >= 1) break;
+    }
+
+    if (playable.length === 0 && explicitQuery.length >= 2 && typeof neMod.searchSongs === 'function') {
+      try {
+        const remote = await neMod.searchSongs(explicitQuery.slice(0, 40), 6);
+        for (const r of Array.isArray(remote) ? remote.slice(0, 5) : []) {
+          if (!r || !r.id || memMod.isTrackBlocked(r, blocklist)) continue;
+          let ok = true;
+          try {
+            ok = await isPlayableFn(r);
+          } catch {
+            ok = true;
+          }
+          if (ok) {
+            playable.push(r);
+            break;
+          }
+        }
+      } catch {
+        // ignore search failure
+      }
     }
     return playable;
   }
@@ -1853,11 +1981,17 @@ class LiveBroadcastController {
       const featureLabel = `特辑 · ${bandIntent.query}`;
 
       const firstTrack = bandTracks[0];
-      const trackTitles = bandTracks.map((t) => `《${t.name}》`).join('、');
-      let parts = [
-        `刚才听众「${entry.username}」打进热线想听 ${bandIntent.query}，我们等这首播完就切进一场专属特辑。`,
-        `接下来的 ${bandTracks.length} 首歌连播 ${bandIntent.query} 的 ${trackTitles}，先从这首《${firstTrack.name}》开场。`,
-      ];
+      const isEnHost = activeHost?.language === 'en';
+      const trackTitles = bandTracks.map((t) => (isEnHost ? `"${t.name}"` : `《${t.name}》`)).join(isEnHost ? ', ' : '、');
+      let parts = isEnHost
+        ? [
+            `Just got a call-in from ${entry.username} asking for ${bandIntent.query} — right after this record finishes, we're stepping into a dedicated mini-special.`,
+            `Coming up back to back: ${bandTracks.length} cuts from ${bandIntent.query} including ${trackTitles}, starting with "${firstTrack.name}".`,
+          ]
+        : [
+            `刚才听众「${entry.username}」打进热线想听 ${bandIntent.query}，我们等这首播完就切进一场专属特辑。`,
+            `接下来的 ${bandTracks.length} 首歌连播 ${bandIntent.query} 的 ${trackTitles}，先从这首《${firstTrack.name}》开场。`,
+          ];
 
       // Optional LLM polish with fast timeout fallback (strict prompt boundary + injection guard)
       const hasInjection =
@@ -1870,7 +2004,9 @@ class LiveBroadcastController {
             message: buildDelimitedHotlinePrompt({
               username: entry.username,
               message: entry.message,
-              instruction: `请用 2 句自然电台口播回应这位公网热线听众（第 1 句在上一首尾奏里点名问候，第 2 句在特辑开场顺手抛出一个关于 ${bandIntent.query} 的真实乐队故事或幕后趣闻，为后面连续 ${bandTracks.length} 首特辑埋下故事线并引出《${firstTrack.name}》；严禁编造虚假年份或绯闻）。`,
+              instruction: isEnHost
+                ? `Respond in 2 natural close-mic English radio sentences (sentence 1 greets the caller on the outgoing track's outro; sentence 2 drops a genuine verified fact or studio texture about ${bandIntent.query} leading into "${firstTrack.name}" for this ${bandTracks.length}-track set — never fabricate years or rumors).`
+                : `请用 2 句自然电台口播回应这位公网热线听众（第 1 句在上一首尾奏里点名问候，第 2 句在特辑开场顺手抛出一个关于 ${bandIntent.query} 的真实乐队故事或幕后趣闻，为后面连续 ${bandTracks.length} 首特辑埋下故事线并引出《${firstTrack.name}》；严禁编造虚假年份或绯闻）。`,
             }),
             songs: bandTracks,
             settings,
@@ -1884,7 +2020,12 @@ class LiveBroadcastController {
           } else if (ai && ai.say && ai.say.length >= 10) {
             parts = this.deps.tts.splitSpeechParts(ai.say, { maxParts: 3 });
             if (parts.length < 2) {
-              parts = [`收到听众「${entry.username}」的 ${bandIntent.query} 特辑点播。`, ai.say];
+              parts = [
+                isEnHost
+                  ? `Caller ${entry.username} dialed in for a ${bandIntent.query} feature.`
+                  : `收到听众「${entry.username}」的 ${bandIntent.query} 特辑点播。`,
+                ai.say,
+              ];
             }
           }
         }
@@ -1973,13 +2114,16 @@ class LiveBroadcastController {
       }
     }
 
+    const isEnHost = activeHost?.language === 'en';
     try {
       if (!hasInjection && typeof brainMod.chatWithDJ === 'function' && process.env.CHRISFM_DISABLE_HOTLINE_LLM !== '1') {
         const ai = await brainMod.chatWithDJ({
           message: buildDelimitedHotlinePrompt({
             username: entry.username,
             message: entry.message,
-            instruction: '请用 2 句温润简短的电台口播回应这位公网热线听众（第 1 句在上一首尾奏点名回应，第 2 句顺畅引出接下来的曲目）。',
+            instruction: isEnHost
+              ? 'Reply in 2 warm, natural English radio sentences (sentence 1 greets the caller on the outgoing track outro; sentence 2 smoothly introduces the next record).'
+              : '请用 2 句温润简短的电台口播回应这位公网热线听众（第 1 句在上一首尾奏点名回应，第 2 句顺畅引出接下来的曲目）。',
           }),
           songs: reqTracks.length ? reqTracks : songs.slice(0, 40),
           candidateText: reqTracks.length ? '' : hotlineCandidateSet?.text || '',
@@ -2034,7 +2178,7 @@ class LiveBroadcastController {
     }
 
     const chosenTrack = reqTracks[0] || null;
-    const safeDisplayMsg = hasInjection ? '一段悄悄话' : entry.message.slice(0, 32);
+    const safeDisplayMsg = hasInjection ? (isEnHost ? 'a note' : '一段悄悄话') : entry.message.slice(0, 32);
     if (aiParts.length < 2) {
       if (aiSay) {
         const split = this.deps.tts.splitSpeechParts(aiSay, { maxParts: 3 });
@@ -2042,9 +2186,21 @@ class LiveBroadcastController {
           split.length >= 2
             ? split
             : [
-                `收到听众「${entry.username}」发来的热线留言。`,
+                isEnHost
+                  ? `Just got a hotline message from ${entry.username}.`
+                  : `收到听众「${entry.username}」发来的热线留言。`,
                 aiSay,
               ];
+      } else if (isEnHost) {
+        aiParts = chosenTrack
+          ? [
+              `Caller ${entry.username} just wrote into the studio line: "${safeDisplayMsg}".`,
+              `Thanks for tuning in with us — here is "${chosenTrack.name}" by ${chosenTrack.artist}.`,
+            ]
+          : [
+              `Caller ${entry.username} just wrote into the studio line: "${safeDisplayMsg}".`,
+              `Good to have you on the frequency — letting the music roll on.`,
+            ];
       } else {
         aiParts = chosenTrack
           ? [

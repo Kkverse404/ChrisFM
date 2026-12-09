@@ -39,7 +39,8 @@ function createPlanRouter({ planService, featureService = null, onSlotListen = n
   router.get('/api/plan', async (req, res) => {
     try {
       const existing = state.getPlan();
-      if (planService.isPlanValidForToday(existing)) {
+      const settings = state.getSettings();
+      if (planService.isPlanValidForToday(existing, undefined, { djLanguage: settings.djLanguage })) {
         return res.json({ plan: existing, status: 'ready' });
       }
       const ctx = req.clientCtx || access.resolveClientContext(req);
@@ -92,8 +93,14 @@ function createPlanRouter({ planService, featureService = null, onSlotListen = n
       });
 
       const settings = state.getSettings();
-      if (result.host?.id && settings.persona !== result.host.id) {
-        state.updateSettings({ persona: result.host.id });
+      const activeLang = hosts.normalizeLanguage(settings.djLanguage);
+      const resHostObj = result.host?.id ? hosts.getHost(result.host.id) : null;
+      if (
+        resHostObj &&
+        hosts.normalizeLanguage(resHostObj.language) === activeLang &&
+        settings.persona !== resHostObj.id
+      ) {
+        state.updateSettings({ persona: resHostObj.id });
       }
 
       const messages = state.appendMessage(result.dj);
