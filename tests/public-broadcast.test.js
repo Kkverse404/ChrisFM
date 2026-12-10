@@ -1973,6 +1973,13 @@ async function runTests() {
     const noopAgain = await ctrl.adminControl('resume');
     assert.strictEqual(Math.round(noopAgain.positionSec), 145, 'second resume 30s later must stay at 145s, never jump back to stale 115s');
 
+    // detectBandOrFeatureRequest compound verbs & negation guard
+    const sampleSongs = [{ id: '991', name: 'Track', artist: '鱼条 Fish Stick' }];
+    const hit1 = detectBandOrFeatureRequest('播放鱼条特辑', sampleSongs);
+    assert.ok(hit1 && hit1.query === '鱼条', `detectBandOrFeatureRequest('播放鱼条特辑') must extract 鱼条 (got ${JSON.stringify(hit1)})`);
+    assert.strictEqual(detectBandOrFeatureRequest('不要放鱼条特辑', sampleSongs), null, 'Negated feature hotline must return null');
+    assert.strictEqual(detectBandOrFeatureRequest('我不想听鱼条特辑', sampleSongs), null, 'Non-anchored negated feature hotline must return null');
+
     ctrl.destroy();
   });
 

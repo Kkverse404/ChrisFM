@@ -211,6 +211,9 @@ function findHotlineInsertIndex(queue) {
 function detectBandOrFeatureRequest(message, localSongs = []) {
   const text = String(message || '').trim();
   if (!text) return null;
+  if (router.FEATURE_NEGATION_RE && router.FEATURE_NEGATION_RE.test(text)) {
+    return null;
+  }
 
   // 1. Reuse router feature detection if explicit
   const routed = router.route(text, { songs: localSongs });
@@ -228,7 +231,7 @@ function detectBandOrFeatureRequest(message, localSongs = []) {
   // Supports both Chinese names and multi-word English band names with spaces (e.g. "Pink Floyd 乐队特辑").
   const explicitPatterns = [
     {
-      re: /(?:做一期|来一期|播一期|放一期|来个|做个)\s*[《「]?([^，。！？,.!?《》「」\r\n]{2,32}?)[》」]?\s*(乐队|歌手|艺人)?(?:的)?(?:特辑|专场|合集|精选)/i,
+      re: /(?:播放|点播|开播|来做|来听|来放|来播|做一期|来一期|播一期|放一期|来个|做个|放个|播个|来场|做场|放|播)(?:一?[期个场套份段])?\s*[《「]?([^，。！？,.!?《》「」\r\n]{2,32}?)[》」]?\s*(乐队|歌手|艺人)?(?:的)?(?:特辑|专场|专题|合集|精选)/i,
       hasTagGroup: 2,
     },
     {

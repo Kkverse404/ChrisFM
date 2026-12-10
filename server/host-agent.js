@@ -13,6 +13,7 @@ const rotation = require('./rotation');
 const artistBio = require('./artist-bio');
 const stations = require('./stations');
 const llmTransport = require('./llm-transport');
+const routerMod = require('./router');
 const agentMemory = require('./agent-memory');
 
 const MAX_TOOL_ROUNDS = 2;
@@ -133,6 +134,55 @@ const COMPANY_SCENE_RE =
 const ALONE_SCENE_RE = /(?:一个人|独处|独自|\b(?:alone|solo|by\s+myself)\b)/i;
 const ALONE_ASSUMPTION_RE =
   /(?:独处|一个人|独自(?:一人|度过|待着|在|听|喝|走|回)?|孤单一人|\b(?:sitting\s+alone|all\s+alone|by\s+yourself|on\s+your\s+own|solitude)\b)/i;
+
+const EMPTY_QUEUE_PROMISE_RE =
+  /(?:把.{0,14}(?:专场|特辑|歌单|歌)留给你|等(?:手头)?这首(?:播|放)完.{0,18}(?:就|咱|我|顺着|马上|切|放|播)|(?:已|已经|这就|马上|接下来|下面)(?:给你|为你)?(?:排好|排进|安排好|切到|切入|放上|播上).{0,14}(?:专场|特辑|歌|首)|(?:顺着|接着)(?:他们|他|她)的(?:声音|歌)往下走|\b(?:queued up|lining up|coming right up|spinning (?:their|his|her) (?:special|set|tracks) next)\b)/i;
+
+const CLI_EXPLICIT_MUSIC_PLAY_RE = /(?:放|播|听|来|排|点|切|换|歌|曲|特辑|专场|合集)/;
+const CLI_PURE_INFO_CHAT_RE = /(?:聊聊|讲讲|介绍一下|是谁|什么风格|怎么评价|好听吗|喜欢吗|背景故事|成立|成员)/;
+const CLI_NEGATION_REJECT_RE = /(?:不要|别|不想|少放|少播|停|换掉|腻了|拉黑|屏蔽|讨厌|不听)/;
+
+function isAsciiWordOnly(str) {
+  return /^[a-z0-9\s.'-]+$/i.test(String(str || '').trim());
+}
+
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function messageMentionsArtist(message, artistStr) {
+  const rawMsg = String(message || '').trim();
+  if (!rawMsg) return false;
+  const msgLower = rawMsg.toLowerCase();
+  const msgCompact = normCompact(rawMsg);
+  const parsed = routerMod.extractArtistAliasSegments(artistStr);
+  const candidates = new Set([...parsed.exact, ...parsed.segments]);
+  for (const alias of candidates) {
+    const clean = String(alias || '').trim();
+    if (!clean) continue;
+    if (isAsciiWordOnly(clean)) {
+      if (clean.length < 3) continue;
+      const wordRe = new RegExp(`(?<![a-z0-9])${escapeRegExp(clean)}(?![a-z0-9])`, 'i');
+      if (wordRe.test(msgLower)) return true;
+    } else {
+      const compact = normCompact(clean);
+      if (compact.length >= 2 && msgCompact.includes(compact)) return true;
+    }
+  }
+  return false;
+}
+
+function hasActivePlaylistTakeover(deterministicActions = []) {
+  if (!Array.isArray(deterministicActions)) return false;
+  return deterministicActions.some(
+    (a) =>
+      a &&
+      a.type === 'play_playlist' &&
+      a.status !== 'skipped' &&
+      a.status !== 'failed' &&
+      a.ok !== false
+  );
+}
 
 // --- Lazy optional module loaders (prevents circular requires & allows standalone Wave 1 execution) ---
 function getBrainSafe() {
@@ -1026,9 +1076,7 @@ async function runDirector({
   const toolTrace = [];
 
   const isSpeechOnly = mode === 'speech-only';
-  const hasPlaylistTakeover = Array.isArray(deterministicActions)
-    ? deterministicActions.some((a) => a && a.type === 'play_playlist')
-    : false;
+  const hasPlaylistTakeover = hasActivePlaylistTakeover(deterministicActions);
   const forbidMusicSelection = isSpeechOnly || hasPlaylistTakeover;
 
   const rawMaxRounds = toFiniteOrNull(deps.maxToolRounds);
@@ -1075,6 +1123,65 @@ async function runDirector({
     })
     .join('\n');
 
+  // CLI fallback (no native tool calling): pre-search local library in-process (<2ms) so Director sees real verified IDs
+  let cliPreMatchedText = '';
+  let cliMatchedArtistInMessage = false;
+  if (!forbidMusicSelection && !isDirectGateway && songs.length > 0 && String(message || '').trim()) {
+    const allowLongMixPre = Boolean(deps.allowLongMix) || LONG_MIX_EXPLICIT_RE.test(message);
+    const msgCompact = normCompact(message);
+    const recentPlayIds = new Set((recentPlays || []).slice(-12).map((p) => String(p?.id ?? '')));
+    const artistMatched = [];
+    if (msgCompact.length >= 2 && !CLI_NEGATION_REJECT_RE.test(String(message || ''))) {
+      for (const s of songs) {
+        if (isRoutineDisqualifiedTrack(s, { blocklist, dislikedIds, allowLongMix: allowLongMixPre })) continue;
+        if (messageMentionsArtist(message, s.artist)) {
+          const score = 100 + (s.isLiked ? 8 : 0) - (recentPlayIds.has(String(s.id)) ? 25 : 0);
+          artistMatched.push({ song: s, score });
+        }
+      }
+    }
+    let prePicked = [];
+    if (artistMatched.length > 0) {
+      cliMatchedArtistInMessage = true;
+      artistMatched.sort(
+        (a, b) => b.score - a.score || (toFiniteOrNull(b.song.pop) || 0) - (toFiniteOrNull(a.song.pop) || 0)
+      );
+      prePicked = artistMatched.slice(0, 12).map((x) => x.song);
+      for (const s of prePicked) {
+        verifiedLibraryPool.set(String(s.id), s);
+      }
+    } else {
+      const cleanedQuery = String(message || '')
+        .replace(/(?:给我|帮我|请|我想听|我要听|来一?[期个场套份点]|做一?[期个场]|放一?[期个场点首]?|播一?[期个场点首]?|几首|特辑|专场|专题|歌单|的歌|的曲子|的音乐)/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleanedQuery.length >= 2) {
+        const preRes = await executeReadOnlyTool(
+          'search_my_library',
+          { query: cleanedQuery, limit: 10 },
+          {
+            deps,
+            songs,
+            recentPlays,
+            trackTagsMap,
+            blocklist,
+            dislikedIds,
+            verifiedLibraryPool,
+            verifiedNeteasePool,
+          }
+        );
+        if (preRes?.ok && preRes.count > 0) {
+          prePicked = Array.from(verifiedLibraryPool.values()).slice(0, 10);
+        }
+      }
+    }
+    if (prePicked.length > 0) {
+      cliPreMatchedText = `## Pre-Matched Local Library Candidates (Verified Real IDs — pick directly from these)\n${prePicked
+        .map((s) => `[id:${s.id}] ${s.name} - ${s.artist}${s.album ? ` (${s.album})` : ''}`)
+        .join('\n')}`;
+    }
+  }
+
   const userContextLines = [
     `## Current Time & Station\n${time.dateStr || ''} ${time.dayOfWeek || ''} ${time.timeStr || ''} · ${time.slot || ''}${
       station ? ` | Station: ${station.freq || ''} ${station.name || ''}` : ''
@@ -1083,6 +1190,7 @@ async function runDirector({
     weather?.radioBrief ? `## Weather\n${weather.radioBrief}` : '',
     episodesText || '',
     notebookText || '',
+    cliPreMatchedText || '',
     recentDialog ? `## Recent Conversation\n${recentDialog}` : '',
     `## Listener Message\n${String(message || '').trim()}`,
     `## Output Contract\nWhen ready (after 0..2 tool rounds), output strict JSON only:\n{"action":"${forbidMusicSelection ? 'chat' : 'play|chat'}","intentSummary":"...","angle":"...","segmentType":"cold_open|bridge|quick_touch","segueStyle":"intro|cross|tail","trackIds":["<verified_id>"],"tracks":[{"id":"<verified_id>","name":"...","artist":"...","reason":"..."}],"seriesOptions":[],"actions":[]}`,
@@ -1234,9 +1342,16 @@ async function runDirector({
 
   // Lock verified playable tracks strictly against verified pools / real library (ZERO hallucinations!)
   const planObj = parsedPlan && typeof parsedPlan === 'object' ? parsedPlan : {};
+  const shouldPromoteCliArtistPlay =
+    !forbidMusicSelection &&
+    cliMatchedArtistInMessage &&
+    verifiedLibraryPool.size > 0 &&
+    CLI_EXPLICIT_MUSIC_PLAY_RE.test(String(message || '')) &&
+    !CLI_PURE_INFO_CHAT_RE.test(String(message || '')) &&
+    !CLI_NEGATION_REJECT_RE.test(String(message || ''));
   const desiredAction = forbidMusicSelection
     ? 'chat'
-    : String(planObj.action || '').trim().toLowerCase() === 'chat'
+    : String(planObj.action || '').trim().toLowerCase() === 'chat' && !shouldPromoteCliArtistPlay
       ? 'chat'
       : 'play';
 
@@ -1281,10 +1396,8 @@ async function runDirector({
     const seenKeys = new Set();
     const seenPrimaryArtists = new Set();
     const allowSingleArtistRepeat = Boolean(
-      message && [...songs, ...verifiedNeteasePool.values()].some((s) => {
-        const ar = rotation.splitArtists(s.artist)[0] || '';
-        return ar.length >= 2 && normCompact(message).includes(normCompact(ar));
-      })
+      message &&
+        [...songs, ...verifiedNeteasePool.values()].some((s) => messageMentionsArtist(message, s.artist))
     );
 
     const playabilityFn = resolvePlayableFn(deps);
@@ -1556,11 +1669,14 @@ async function runHostWriter({
     coreProfile ? { text: coreProfile, cacheable: true } : null,
   ].filter(Boolean);
 
+  const playlistTakeoverActive = hasActivePlaylistTakeover(deterministicActions);
   const lockedTrackText = lockedTracks.length
     ? lockedTracks
         .map((t, i) => `${i + 1}. ${t.name} - ${t.artist}${t.album ? ` (${t.album})` : ''}${t.reason ? ` — ${t.reason}` : ''}`)
         .join('\n')
-    : '（本轮不换歌，专注回应听众）';
+    : playlistTakeoverActive
+      ? '（本轮已由系统确定性切入听众点播的歌单，无需额外选歌，可自然简短确认切入歌单）'
+      : '（本轮实际排入队列曲目为 0 首：严禁向听众承诺「已排好专场/歌单」「等这首播完就放」或「马上切到某歌手」。若听众刚才点歌或点特辑，请如实坦诚告知暂未成功排入，请换个关键词或再试一次。）';
 
   const cardText = cards.length
     ? cards.map((c) => `- ${formatMusicologyCardCompact(c, 320)}`).join('\n')
@@ -1960,6 +2076,20 @@ function evaluateDraftCritic(draft = {}, context = {}) {
     }
   }
 
+  // 5. Empty-queue false-promise guard: never claim tracks/specials are queued when 0 tracks were locked
+  const lockedTrackCount = toFiniteOrNull(context.lockedTrackCount);
+  if (lockedTrackCount === 0 && context.hasPlayAction !== true) {
+    const mPromise = EMPTY_QUEUE_PROMISE_RE.exec(say);
+    if (mPromise) {
+      violations.push({
+        code: 'empty_queue_false_promise',
+        severity: 'rewrite',
+        match: mPromise[0],
+        message: `本轮实际排入队列曲目为 0 首，严禁口头承诺已排好专场或马上播放（检测到「${mPromise[0]}」），请如实告知听众暂未排入。`,
+      });
+    }
+  }
+
   return {
     ok: violations.length === 0,
     violations,
@@ -2095,7 +2225,7 @@ function deterministicDowngradeDraft(
     if (v.code === 'intro_overflow') {
       out.segueStyle = 'cross';
     }
-    if (v.code === 'opening_repeat' || v.code === 'ngram_repeat') {
+    if (v.code === 'opening_repeat' || v.code === 'ngram_repeat' || v.code === 'empty_queue_false_promise') {
       forceResetSay = true;
     }
     if (v.code === 'forbidden_cliche') {
@@ -2140,8 +2270,15 @@ function deterministicDowngradeDraft(
     say = '';
   }
   if (!say) {
-    const lead = lockedTracks[0] || nowPlaying;
-    say = pickVariedDowngradeFallback({ lead, isEn, recentAired, memApi: activeMem });
+    const hasEmptyPromiseViolation = violations.some((v) => v.code === 'empty_queue_false_promise');
+    if (hasEmptyPromiseViolation && lockedTracks.length === 0) {
+      say = isEn
+        ? "I couldn't queue matching tracks for that just yet — try another artist name or keyword and I'll line them up."
+        : '这回暂时没能把对应曲目排进队列，换个艺人全名或关键词再告诉我一声，我马上帮你安排。';
+    } else {
+      const lead = lockedTracks[0] || nowPlaying;
+      say = pickVariedDowngradeFallback({ lead, isEn, recentAired, memApi: activeMem });
+    }
   }
 
   const brain = getBrainSafe();
@@ -2387,6 +2524,7 @@ async function resolveLeadIntroMeta({ deps = {}, leadTrack = null } = {}) {
     currentQueue: deps.currentQueue,
   });
 
+  const playlistTakeoverActive = hasActivePlaylistTakeover(deterministicActions);
   const criticContext = {
     airedLines: nbAfterDirector.airedLines,
     activeScene: nbAfterDirector.activeScene,
@@ -2396,6 +2534,9 @@ async function resolveLeadIntroMeta({ deps = {}, leadTrack = null } = {}) {
     facts: turnFacts,
     factGuardFn: deps.factGuardFn,
     agentMemory: memApi,
+    lockedTrackCount: directorResult.lockedTracks.length,
+    hasPlayAction:
+      (directorResult.action === 'play' && directorResult.lockedTracks.length > 0) || playlistTakeoverActive,
   };
 
   let critic = evaluateDraftCritic(draft, criticContext);

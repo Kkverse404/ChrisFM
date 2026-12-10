@@ -68,7 +68,13 @@ const LONG_MIX_INTENT_RE =
   /(?:长混音|dj\s*set|live\s*set|full\s*set|串烧合集|不间断混音)/i;
 
 const ARTIST_FEATURE_RE =
-  /(?:来|做|开|听)一?期\s*(.+?)\s*(?:的)?(艺人|歌手|乐队)?(?:特辑|专题|(人物志))/;
+  /(?:播放|点播|开播|来做|来听|来放|来播|安排|听听|来|做|开|听|放|播|排|整|点)(?:一?[期个场套份段])?\s*(?!一?[期个场套份段])([^，。！？,.!?\r\n]+?)\s*(?:的)?(艺人|歌手|乐队)?(特辑|专题|专场|(人物志))/;
+
+const ARTIST_FEATURE_BARE_RE =
+  /^[《「]?([^，。！？,.!?\r\n]{2,28}?)[》」]?\s*(?:的)?(艺人|歌手|乐队)?(特辑|专题|专场|(人物志))$/;
+
+const FEATURE_NEGATION_RE =
+  /(?:^|[，,。！？!?\s])(?:我|咱|今天|今晚|现在|暂时|先|最近|能不能|可以)?(?:不要|别|不想|停止|关闭|取消|不用|暂停|少放|少播)/;
 
 const SERIES_SUGGEST_RE =
   /(不知道听什么|不知道放什么|推荐几个系列|推荐几个专场|帮我挑个专场|今晚听什么氛围好|给几个专场|给几个系列|有什么系列推荐|帮我选个系列)/;
@@ -96,11 +102,63 @@ const THEME_TOKEN_STRIP_RE = new RegExp(
   'gi'
 );
 
+function extractArtistAliasSegments(artistStr) {
+  const exact = new Set();
+  const segments = new Set();
+  const raw = String(artistStr || '').trim();
+  if (!raw) return { exact, segments };
+  exact.add(raw.toLowerCase());
+  for (const part of raw.split(/\s*[\/、,&]\s*/)) {
+    const p = part.trim().toLowerCase();
+    if (!p) continue;
+    exact.add(p);
+    const noParen = p.replace(/\s*[\(（\[【][^\)）\]】]*[\)）\]】]/g, '').trim();
+    if (noParen.length >= 2) segments.add(noParen);
+    const inParen = p.match(/[\(（]([^\)）]{2,})[\)）]/);
+    if (inParen && inParen[1]) segments.add(inParen[1].trim());
+    const cjkHead = p.match(/^([\u3400-\u9fff]{2,12})\s+([a-z0-9][a-z0-9\s.'-]{1,24})$/i);
+    if (cjkHead) {
+      segments.add(cjkHead[1]);
+      segments.add(cjkHead[2].trim());
+    }
+    const latinHead = p.match(/^([a-z0-9][a-z0-9\s.'-]{1,24}?)\s+([\u3400-\u9fff]{2,12})$/i);
+    if (latinHead) {
+      segments.add(latinHead[1].trim());
+      segments.add(latinHead[2]);
+    }
+  }
+  return { exact, segments };
+}
+
+function buildKnownArtistIndex(songs = []) {
+  const exact = new Set();
+  const segments = new Set();
+  for (const s of Array.isArray(songs) ? songs : []) {
+    const parsed = extractArtistAliasSegments(s?.artist);
+    for (const v of parsed.exact) exact.add(v);
+    for (const v of parsed.segments) segments.add(v);
+  }
+  return { exact, segments };
+}
+
+function matchesKnownArtist(query, knownIndexOrSongs) {
+  const q = cleanExtractedQuery(query).toLowerCase();
+  if (!q || q.length < 2) return false;
+  if (!knownIndexOrSongs) return false;
+  if (knownIndexOrSongs instanceof Set) {
+    return knownIndexOrSongs.has(q);
+  }
+  if (Array.isArray(knownIndexOrSongs)) {
+    const idx = buildKnownArtistIndex(knownIndexOrSongs);
+    return idx.exact.has(q) || idx.segments.has(q);
+  }
+  return Boolean(knownIndexOrSongs.exact?.has(q) || knownIndexOrSongs.segments?.has(q));
+}
+
 function looksLikeThemeQuery(query, fullMessage = '', { knownArtists = null } = {}) {
   const q = cleanExtractedQuery(query);
   if (!q) return false;
-  const qLower = q.toLowerCase();
-  if (knownArtists && knownArtists.size > 0 && knownArtists.has(qLower)) {
+  if (matchesKnownArtist(q, knownArtists)) {
     return false;
   }
   const full = String(fullMessage || q);
@@ -622,35 +680,39 @@ function route(message, context = null) {
       if (query) return attachActions({ action: 'feature', kind: 'album', query, message: msg });
     }
 
-    const artistMatch = ARTIST_FEATURE_RE.exec(evalText);
-    if (artistMatch && artistMatch[1]) {
-      const query = cleanExtractedQuery(artistMatch[1]);
-      const explicitArtistTag = Boolean(artistMatch[2] || artistMatch[3]);
-      if (query) {
-        const knownArtists =
-          context && Array.isArray(context.songs)
-            ? new Set(
-                context.songs
-                  .map((s) => String(s?.artist || '').trim().toLowerCase())
-                  .filter(Boolean)
-              )
-            : null;
-        if (!explicitArtistTag && looksLikeThemeQuery(query, evalText, { knownArtists })) {
-          return attachActions({ action: 'feature', kind: 'theme_set', query: evalText, message: msg });
-        }
-        return attachActions({ action: 'feature', kind: 'artist', query, message: msg });
-      }
-    }
-
     if (SERIES_SUGGEST_RE.test(evalText)) {
       return attachActions({ action: 'dj', message: msg, mode: 'music', suggestSeries: true });
+    }
+
+    if (!FEATURE_NEGATION_RE.test(evalText)) {
+      const artistMatch = ARTIST_FEATURE_RE.exec(evalText) || ARTIST_FEATURE_BARE_RE.exec(evalText);
+      if (artistMatch && artistMatch[1]) {
+        const cleanedRaw = String(artistMatch[1])
+          .replace(/^(?:给我|帮我|麻烦|请|我想|我要|能不能|可以|今天|今晚|现在|再|先)\s*/, '')
+          .trim();
+        const query = cleanExtractedQuery(cleanedRaw);
+        const explicitArtistTag = Boolean(artistMatch[2] || artistMatch[4]);
+        const suffixKind = String(artistMatch[3] || '');
+        if (query && !/^(?:一?[期个场套份段]|这个|那个|一个)$/.test(query)) {
+          const knownArtists =
+            context && Array.isArray(context.songs) ? buildKnownArtistIndex(context.songs) : null;
+          const isKnownArtist = matchesKnownArtist(query, knownArtists);
+          if (suffixKind === '专场' && !explicitArtistTag && !isKnownArtist) {
+            return attachActions({ action: 'feature', kind: 'theme_set', query: evalText, message: msg });
+          }
+          if (!explicitArtistTag && !isKnownArtist && looksLikeThemeQuery(query, evalText, { knownArtists })) {
+            return attachActions({ action: 'feature', kind: 'theme_set', query: evalText, message: msg });
+          }
+          return attachActions({ action: 'feature', kind: 'artist', query, message: msg });
+        }
+      }
     }
 
     if (SPEECH_ONLY_PATTERNS.test(evalText)) {
       return attachActions({ action: 'dj', message: msg, mode: 'speech-only' });
     }
 
-    if (THEME_SET_RE.test(evalText)) {
+    if (!FEATURE_NEGATION_RE.test(evalText) && THEME_SET_RE.test(evalText)) {
       return attachActions({ action: 'feature', kind: 'theme_set', query: evalText, message: msg });
     }
   }
@@ -673,4 +735,8 @@ module.exports = {
   isTransportCommand,
   isFeatureCommand,
   looksLikeThemeQuery,
+  extractArtistAliasSegments,
+  buildKnownArtistIndex,
+  matchesKnownArtist,
+  FEATURE_NEGATION_RE,
 };

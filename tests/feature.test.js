@@ -283,6 +283,44 @@ async function run() {
       assert.strictEqual(rNormal.mode, 'music');
       assert.notStrictEqual(rNormal.action, 'feature');
       assert.ok(!rNormal.suggestSeries, '"来点深夜爵士" must stay normal music chat');
+
+      // Natural colloquial classifiers (个/场/套/放/播/裸特辑) + compound verbs + bilingual alias artist matching
+      const sampleSongs = [
+        { id: 901, name: 'Cut 1', artist: '鱼条 Fish Stick' },
+        { id: 902, name: 'Cut 2', artist: '橘子海 (Orange Ocean)' },
+        { id: 903, name: 'Cut 3', artist: 'SoulFa 灵魂沙发' },
+        { id: 904, name: 'Cut 4', artist: 'Fish Stick 鱼条' },
+      ];
+      for (const [phrase, expectedQuery] of [
+        ['来个鱼条特辑', '鱼条'],
+        ['放鱼条特辑', '鱼条'],
+        ['播个鱼条特辑', '鱼条'],
+        ['播放鱼条特辑', '鱼条'],
+        ['播放鱼条专场', '鱼条'],
+        ['来做一期周杰伦特辑', '周杰伦'],
+        ['来听一期周杰伦特辑', '周杰伦'],
+        ['播放一期周杰伦特辑', '周杰伦'],
+        ['鱼条特辑', '鱼条'],
+        ['来场鱼条专场', '鱼条'],
+        ['橘子海专场', '橘子海'],
+        ['放一个灵魂沙发专场', '灵魂沙发'],
+        ['来个 Fish Stick 专场', 'Fish Stick'],
+      ]) {
+        const rr = router.route(phrase, { songs: sampleSongs });
+        assert.strictEqual(rr.action, 'feature', `"${phrase}" must route to feature`);
+        assert.strictEqual(rr.kind, 'artist', `"${phrase}" must route to artist feature (got ${rr.kind})`);
+        assert.strictEqual(rr.query, expectedQuery, `"${phrase}" must extract query "${expectedQuery}" (got "${rr.query}")`);
+      }
+      for (const negPhrase of ['不要放特辑', '不要放鱼条特辑', '我不想听鱼条特辑', '今天不要放鱼条专场']) {
+        assert.strictEqual(router.route(negPhrase, { songs: sampleSongs }).action, 'dj', `Negated "${negPhrase}" must NOT start feature`);
+      }
+      assert.strictEqual(router.route('帮我挑个专场', { songs: sampleSongs }).suggestSeries, true, '"帮我挑个专场" must stay suggestSeries');
+      assert.strictEqual(router.route('器乐慢拍专场', { songs: sampleSongs }).kind, 'theme_set', 'Mood/genre 专场 must stay theme_set');
+      assert.strictEqual(
+        router.route('我现在和朋友一起喝酒 给我来一期夜店hiphop加欧美的特辑', { songs: sampleSongs }).kind,
+        'theme_set',
+        'Multi-genre drinking特辑 must stay theme_set'
+      );
     });
 
     // F8: artist-bio preload limit <=2/day, specialArtist priority, homonym filter, 30d cache, 5s timeout degradation

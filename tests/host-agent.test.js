@@ -1898,6 +1898,253 @@ async function run() {
       assert.ok(est >= 2.5, `brain.estimateSpeechDurationSec with null bounds must not clamp to 0 (got ${est})`);
     });
 
+    // =========================================================================
+    // T20: CLI fallback local library pre-injection + bilingual artist backfill
+    //      & empty-queue false-promise Critic guard
+    // =========================================================================
+    await test('T20: CLI fallback pre-injects bilingual artist library hits & Critic blocks false promises when 0 tracks are queued', async () => {
+      clearLlmEnv();
+      const cliSongs = [
+        { id: '9701', name: '解離母體', artist: '鱼条 Fish Stick', album: '雲和沙', isLiked: true, pop: 90, duration: 210000 },
+        { id: '9702', name: '患失', artist: '鱼条 Fish Stick', album: '忘形', isLiked: true, pop: 88, duration: 225000 },
+        { id: '9703', name: '欲壑', artist: '鱼条 Fish Stick', album: '雲和沙', isLiked: false, pop: 80, duration: 200000 },
+        { id: '9704', name: 'Rain Song', artist: 'One', album: 'ShortLatin', isLiked: false, pop: 75, duration: 195000 },
+        { id: '9705', name: 'Short Two', artist: 'AI', album: 'TwoChar', isLiked: false, pop: 72, duration: 190000 },
+      ];
+      let capturedDirectorPrompt = '';
+      const cliMockTransport = {
+        isDirectGatewayConfigured: () => false,
+        complete: async ({ messages, tools }) => {
+          const textBlob = messages.map((m) => String(m.content || '')).join('\n');
+          if (textBlob.includes('## Listener Message') && textBlob.includes('## Output Contract')) {
+            capturedDirectorPrompt = textBlob;
+            // Simulate a CLI model that fails to invoke tools and mistakenly outputs chat with empty trackIds
+            return { text: '{"action":"chat","trackIds":[],"tracks":[]}', toolCalls: [] };
+          }
+          return {
+            text: JSON.stringify({
+              segmentTitle: '鱼条三连',
+              segmentType: 'cold_open',
+              segueStyle: 'intro',
+              parts: ['先放鱼条的《解離母體》，听听那股带刺的吉他张力。'],
+              say: '先放鱼条的《解離母體》，听听那股带刺的吉他张力。',
+              reply: '先放鱼条的《解離母體》，听听那股带刺的吉他张力。',
+              actions: [],
+            }),
+            toolCalls: [],
+          };
+        },
+      };
+
+      const playTurn = await hostAgent.runHostTurn({
+        message: '放几首鱼条的歌',
+        mode: 'music',
+        host: { id: 'hean', name: '何安', language: 'zh' },
+        deps: {
+          transport: cliMockTransport,
+          songs: cliSongs,
+          recentPlays: [],
+          trackTags: {},
+          isPlayableFn: async () => true,
+          allowMusicologyNetwork: false,
+        },
+      });
+      assert.ok(
+        capturedDirectorPrompt.includes('Pre-Matched Local Library Candidates') && capturedDirectorPrompt.includes('9701'),
+        'CLI fallback must pre-inject real local library candidates into Director prompt'
+      );
+      assert.strictEqual(playTurn.action, 'play', 'Explicit artist play request on CLI fallback must promote to play using verified local library');
+      assert.ok(playTurn.tracks.length >= 2, `Bilingual alias allowSingleArtistRepeat must lock >=2 Fish Stick tracks (got ${playTurn.tracks.length})`);
+      assert.ok(playTurn.tracks.every((t) => t.artist === '鱼条 Fish Stick'), 'Locked tracks must come from matched artist');
+
+      // Pure info chat about the artist must NOT be forced into play
+      const infoTurn = await hostAgent.runHostTurn({
+        message: '聊聊鱼条是什么风格',
+        mode: 'music',
+        host: { id: 'hean', name: '何安', language: 'zh' },
+        deps: {
+          transport: {
+            isDirectGatewayConfigured: () => false,
+            complete: async ({ messages }) => {
+              const txt = messages.map((m) => String(m.content || '')).join('\n');
+              if (txt.includes('## Output Contract')) {
+                return { text: '{"action":"chat","trackIds":[],"tracks":[]}', toolCalls: [] };
+              }
+              return {
+                text: JSON.stringify({
+                  segmentTitle: '鱼条印象',
+                  segmentType: 'bridge',
+                  segueStyle: 'cross',
+                  parts: ['鱼条的吉他线条冷冽锋利，很有独立摇滚的颗粒感。'],
+                  say: '鱼条的吉他线条冷冽锋利，很有独立摇滚的颗粒感。',
+                  reply: '鱼条的吉他线条冷冽锋利，很有独立摇滚的颗粒感。',
+                  actions: [],
+                }),
+                toolCalls: [],
+              };
+            },
+          },
+          songs: cliSongs,
+          recentPlays: [],
+          trackTags: {},
+          isPlayableFn: async () => true,
+          allowMusicologyNetwork: false,
+        },
+      });
+      assert.strictEqual(infoTurn.action, 'chat', 'Pure info question about artist must stay chat');
+      assert.strictEqual(infoTurn.tracks.length, 0);
+
+      // Critic catches false promise when lockedTrackCount === 0, and deterministic downgrade replaces with honest fallback
+      const badPromiseDraft = {
+        say: '收到，今晚把鱼条的专场留给你。等手头这首播完，咱们就顺着他们的声音往下走。',
+        parts: ['收到，今晚把鱼条的专场留给你。', '等手头这首播完，咱们就顺着他们的声音往下走。'],
+        segueStyle: 'cross',
+      };
+      const criticRes = hostAgent.evaluateDraftCritic(badPromiseDraft, {
+        airedLines: [],
+        lockedTrackCount: 0,
+        hasPlayAction: false,
+        isEn: false,
+      });
+      assert.strictEqual(criticRes.ok, false, 'Critic must reject empty-queue false promise');
+      assert.ok(
+        criticRes.violations.some((v) => v.code === 'empty_queue_false_promise'),
+        'Critic must report empty_queue_false_promise violation'
+      );
+
+      const downgraded = hostAgent.deterministicDowngradeDraft(badPromiseDraft, criticRes, {
+        lockedTracks: [],
+        isEn: false,
+        airedLines: [],
+      });
+      assert.ok(
+        /暂时没能|排进队列/.test(downgraded.say) && !/留给你|往下走/.test(downgraded.say),
+        `Downgraded fallback must honestly report empty queue (got: ${downgraded.say})`
+      );
+
+      // Blocker #2 guard: play_playlist deterministic takeover must EXEMPT normal playlist announcements from empty_queue_false_promise
+      let playlistWriterPrompt = '';
+      const playlistTurn = await hostAgent.runHostTurn({
+        message: '播放我的深夜歌单',
+        mode: 'music',
+        host: { id: 'hean', name: '何安', language: 'zh' },
+        deterministicActions: [{ type: 'play_playlist', playlistName: '深夜歌单', status: 'executed', ok: true }],
+        deps: {
+          transport: {
+            isDirectGatewayConfigured: () => false,
+            complete: async ({ messages }) => {
+              const txt = messages.map((m) => String(m.content || '')).join('\n');
+              if (txt.includes('## Output Contract')) {
+                return { text: '{"action":"chat","trackIds":[],"tracks":[]}', toolCalls: [] };
+              }
+              playlistWriterPrompt = txt;
+              return {
+                text: JSON.stringify({
+                  segmentTitle: '切入深夜歌单',
+                  segmentType: 'bridge',
+                  segueStyle: 'cross',
+                  parts: ['这就给你切到深夜歌单，顺着里面的氛围听下去。'],
+                  say: '这就给你切到深夜歌单，顺着里面的氛围听下去。',
+                  reply: '这就给你切到深夜歌单，顺着里面的氛围听下去。',
+                  actions: [],
+                }),
+                toolCalls: [],
+              };
+            },
+          },
+          songs: cliSongs,
+          playlists: [{ id: 'pl_1', name: '深夜歌单' }],
+          recentPlays: [],
+          trackTags: {},
+          isPlayableFn: async () => true,
+          allowMusicologyNetwork: false,
+        },
+      });
+      assert.ok(
+        !playlistWriterPrompt.includes('实际排入队列曲目为 0 首'),
+        'play_playlist takeover must not inject 0-track prohibition into Writer prompt'
+      );
+      assert.ok(
+        playlistTurn.say.includes('切到深夜歌单') && !playlistTurn.say.includes('暂时没能'),
+        `play_playlist takeover must not be falsely flagged by empty_queue_false_promise (got: ${playlistTurn.say})`
+      );
+
+      // Suggestion #1 guard: negated artist message must NOT promote to play, and short Latin artists ("One"/"AI") must NOT false-match inside "alone"/"rain"
+      const negTurn = await hostAgent.runHostTurn({
+        message: '不要放鱼条的歌，听腻了',
+        mode: 'music',
+        host: { id: 'hean', name: '何安', language: 'zh' },
+        deps: {
+          transport: {
+            isDirectGatewayConfigured: () => false,
+            complete: async ({ messages }) => {
+              const txt = messages.map((m) => String(m.content || '')).join('\n');
+              if (txt.includes('## Output Contract')) {
+                return { text: '{"action":"chat","trackIds":[],"tracks":[]}', toolCalls: [] };
+              }
+              return {
+                text: JSON.stringify({
+                  segmentTitle: '记下偏好',
+                  segmentType: 'bridge',
+                  segueStyle: 'cross',
+                  parts: ['好，这会儿先避开鱼条，换点别的口味陪你。'],
+                  say: '好，这会儿先避开鱼条，换点别的口味陪你。',
+                  reply: '好，这会儿先避开鱼条，换点别的口味陪你。',
+                  actions: [],
+                }),
+                toolCalls: [],
+              };
+            },
+          },
+          songs: cliSongs,
+          recentPlays: [],
+          trackTags: {},
+          isPlayableFn: async () => true,
+          allowMusicologyNetwork: false,
+        },
+      });
+      assert.strictEqual(negTurn.action, 'chat', 'Negated artist phrase must never force play of rejected artist');
+      assert.strictEqual(negTurn.tracks.length, 0);
+
+      let latinPrompt = '';
+      const latinTurn = await hostAgent.runHostTurn({
+        message: 'walking alone in the rain',
+        mode: 'music',
+        host: { id: 'tim', name: 'Tim', language: 'en' },
+        deps: {
+          transport: {
+            isDirectGatewayConfigured: () => false,
+            complete: async ({ messages }) => {
+              const txt = messages.map((m) => String(m.content || '')).join('\n');
+              if (txt.includes('## Output Contract')) {
+                latinPrompt = txt;
+                return { text: '{"action":"chat","trackIds":[],"tracks":[]}', toolCalls: [] };
+              }
+              return {
+                text: JSON.stringify({
+                  segmentTitle: 'Rain Walk',
+                  segmentType: 'bridge',
+                  segueStyle: 'cross',
+                  parts: ['Take it easy out there in the rain tonight.'],
+                  say: 'Take it easy out there in the rain tonight.',
+                  reply: 'Take it easy out there in the rain tonight.',
+                  actions: [],
+                }),
+                toolCalls: [],
+              };
+            },
+          },
+          songs: cliSongs,
+          recentPlays: [],
+          trackTags: {},
+          isPlayableFn: async () => true,
+          allowMusicologyNetwork: false,
+        },
+      });
+      assert.ok(!latinPrompt.includes('[id:9705]'), '2-char Latin artist "AI" must not match inside "rain"');
+      assert.strictEqual(latinTurn.action, 'chat', 'Word "alone" must not trigger artist "One" auto-promotion');
+    });
+
     console.log(`\nAll ${passed} Host Agent Runtime tests PASSED.`);
   } finally {
     for (const [k, v] of Object.entries(prevEnv)) {
