@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖播放记录 plays、累计播放统计 stats、当前队列 queueIds 与曲库规模 librarySize
+ * [INPUT]: 依赖播放记录 plays、累计播放统计 stats、当前队列 queueIds、曲库规模 librarySize，以及可选红心顺序 likedIndexMap/likedIds 与账号亲和映射 accountAffinityMap
  * [OUTPUT]: 提供 splitArtists / buildRotationContext / isBlocked / artistFactor / weightOf / weightedSample / shuffle
  * [POS]: 后端防重与曲库盘活唯一纯函数核心，为 candidates、selection、discovery 与 audio-cache 提供冷却判定与久未播加权抽样
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -12,6 +12,8 @@ const HARD_ARTIST_WINDOW = 2;
 const SOFT_ARTIST_WINDOW = 10;
 const SOFT_ARTIST_FACTOR = 0.25;
 const UNPLAYED_WEIGHT = 1.6;
+const MAX_LIKED_RECENCY_BOOST = 0.25;
+const MAX_AFFINITY_BOOST = 0.35;
 
 function splitArtists(str) {
   return String(str || '')
@@ -20,12 +22,135 @@ function splitArtists(str) {
     .filter(Boolean);
 }
 
+function readMapOrObj(container, key) {
+  if (!container || key === undefined || key === null || key === '') return undefined;
+  if (container instanceof Map) return container.get(key);
+  if (typeof container === 'object' && Object.prototype.hasOwnProperty.call(container, key)) {
+    return container[key];
+  }
+  return undefined;
+}
+
+function normalizeLikedIndexMap(likedIndexMap, likedIds) {
+  if (likedIndexMap instanceof Map) {
+    return { map: likedIndexMap, total: likedIndexMap.size };
+  }
+  if (likedIndexMap && typeof likedIndexMap === 'object') {
+    const map = new Map();
+    for (const [k, v] of Object.entries(likedIndexMap)) {
+      const idx = Number(v);
+      if (Number.isFinite(idx) && idx >= 0) map.set(String(k), idx);
+    }
+    return { map, total: map.size };
+  }
+  if (Array.isArray(likedIds) && likedIds.length > 0) {
+    const map = new Map();
+    for (let i = 0; i < likedIds.length; i++) {
+      const raw = likedIds[i];
+      const id = raw && typeof raw === 'object' ? raw.id : raw;
+      if (id !== undefined && id !== null && String(id).trim() !== '') {
+        const key = String(id);
+        if (!map.has(key)) map.set(key, i);
+      }
+    }
+    return { map, total: map.size };
+  }
+  return { map: null, total: 0 };
+}
+
+function computeLikedRecencyMultiplier(track, ctx) {
+  const idStr = track?.id !== undefined && track?.id !== null ? String(track.id) : '';
+  let idx = undefined;
+  let total = Number(ctx?.likedTotal) || 0;
+
+  if (idStr && ctx?.likedIndexMap) {
+    const mapped = readMapOrObj(ctx.likedIndexMap, idStr);
+    if (Number.isFinite(Number(mapped)) && Number(mapped) >= 0) {
+      idx = Number(mapped);
+      if (!total) {
+        total = ctx.likedIndexMap instanceof Map ? ctx.likedIndexMap.size : Object.keys(ctx.likedIndexMap).length;
+      }
+    }
+  }
+  if (idx === undefined && track && Number.isFinite(Number(track.likedIndex)) && Number(track.likedIndex) >= 0) {
+    idx = Number(track.likedIndex);
+    if (!total) {
+      total = Number(track.likedTotal) || Math.max(idx + 1, 100);
+    }
+  }
+  if (idx === undefined) return 1.0;
+
+  const denom = Math.max(1, total - 1);
+  const freshness = total <= 1 ? 1 : Math.max(0, Math.min(1, 1 - idx / denom));
+  return 1 + MAX_LIKED_RECENCY_BOOST * freshness;
+}
+
+function scoreToAffinityMultiplier(rawScore) {
+  const val = Number(rawScore);
+  if (!Number.isFinite(val) || val === 0) return 1.0;
+  if (val < 0) {
+    return Math.max(0.65, Math.min(1.0, 1 + val * 0.25));
+  }
+  return 1 + MAX_AFFINITY_BOOST * (1 - Math.exp(-val));
+}
+
+function computeAccountAffinityMultiplier(track, ctx) {
+  const aff = ctx?.accountAffinityMap;
+  if (!aff || typeof aff !== 'object') return 1.0;
+
+  const idStr = track?.id !== undefined && track?.id !== null ? String(track.id) : '';
+  const isMultiplierPair = Boolean(
+    (aff.byTrackId && typeof aff.byTrackId === 'object') ||
+      (aff.byArtist && typeof aff.byArtist === 'object')
+  );
+  const trackStore = isMultiplierPair
+    ? aff.byTrackId
+    : aff.tracks && typeof aff.tracks === 'object'
+      ? aff.tracks
+      : aff;
+  const artistStore = isMultiplierPair
+    ? aff.byArtist
+    : aff.artists && typeof aff.artists === 'object'
+      ? aff.artists
+      : aff;
+
+  let bestScore = null;
+  if (idStr && trackStore) {
+    const hit = readMapOrObj(trackStore, idStr);
+    if (hit !== undefined && Number.isFinite(Number(hit))) {
+      bestScore = Number(hit);
+    }
+  }
+
+  if (artistStore) {
+    for (const ar of splitArtists(track?.artist)) {
+      const direct = readMapOrObj(artistStore, ar);
+      const prefixed = readMapOrObj(artistStore, `artist:${ar}`);
+      const cand = direct !== undefined ? Number(direct) : prefixed !== undefined ? Number(prefixed) : NaN;
+      if (Number.isFinite(cand) && (bestScore === null || cand > bestScore)) {
+        bestScore = cand;
+      }
+    }
+  }
+
+  if (bestScore === null) return 1.0;
+  // Direct bounded multiplier format emitted by account-signals.buildTrackAffinityMap ({ byTrackId, byArtist } in 1.0..1.35)
+  if (isMultiplierPair) {
+    if (bestScore <= 0) return 1.0;
+    return Math.max(0.65, Math.min(1.40, bestScore));
+  }
+  return scoreToAffinityMultiplier(bestScore);
+}
+
 function buildRotationContext({
   plays = [],
   stats = null,
   queueIds = [],
   queueTracks = [],
   librarySize = 0,
+  likedIndexMap = null,
+  likedIds = null,
+  accountAffinityMap = null,
   now = Date.now(),
 } = {}) {
   const playList = Array.isArray(plays) ? plays : [];
@@ -85,12 +210,17 @@ function buildRotationContext({
         : stats
       : {};
 
+  const { map: normalizedLikedMap, total: likedTotal } = normalizeLikedIndexMap(likedIndexMap, likedIds);
+
   return {
     blockedIds,
     queueIdSet,
     hardArtists,
     softArtists,
     stats: statsMap,
+    likedIndexMap: normalizedLikedMap,
+    likedTotal,
+    accountAffinityMap: accountAffinityMap && typeof accountAffinityMap === 'object' ? accountAffinityMap : null,
     now: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
     windowSize,
   };
@@ -135,7 +265,9 @@ function weightOf(track, ctx) {
     baseWeight = recency / freqPenalty;
   }
 
-  return baseWeight * factor;
+  const likedRecencyMult = computeLikedRecencyMultiplier(track, ctx);
+  const affinityMult = computeAccountAffinityMultiplier(track, ctx);
+  return baseWeight * factor * likedRecencyMult * affinityMult;
 }
 
 function weightedSample(items, k, weightFn, rng = Math.random) {

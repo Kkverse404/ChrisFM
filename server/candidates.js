@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 server/rotation.js 冷却与加权抽样、server/stations.js 七站模型、曲库 songs/playlists、trackTags 与新歌池 discoveryPool
- * [OUTPUT]: 提供 DEFAULT_LIBRARY_LIMIT / STATION_MATCH_RATIO / FRESH_DISCOVERY_LIMIT / MAX_PER_ARTIST / normTitleArtistKey / filterStationMatchedSongs / computeTimeWeatherMultiplier / buildCandidateSet
- * [POS]: 1D 七站选曲候选名单唯一构造器（88.5 此刻时段天气加权 / s1..s5 82% 频点绑定 / 108.0 新声 100% 歌单外零重复）
+ * [INPUT]: 依赖 server/rotation.js 冷却与加权抽样、server/stations.js 七站模型、server/artist-bio.js 垃圾曲目过滤、曲库 songs/playlists、trackTags 与新歌池 discoveryPool
+ * [OUTPUT]: 提供 DEFAULT_LIBRARY_LIMIT / STATION_MATCH_RATIO / FRESH_DISCOVERY_LIMIT / MAX_PER_ARTIST / MAX_ROUTINE_DURATION_MS / TRASH_DJ_PLAYLIST_RE / isNonMusicSong / isExceedingRoutineDuration / normTitleArtistKey / formatLibraryLine / resolveTargetEnergyForNow / filterStationMatchedSongs / computeTimeWeatherMultiplier / buildCandidateSet
+ * [POS]: 1D 七站选曲候选名单唯一构造器（88.5 此刻时段天气加权 / s1..s5 82% 频点绑定且隔离收藏土嗨 / 108.0 新声 100% 歌单外零重复 / 常规 12 分钟时长护栏）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -9,15 +9,19 @@ const rotation = require('./rotation');
 const netease = require('./netease');
 const stations = require('./stations');
 const memory = require('./memory');
+const artistBio = require('./artist-bio');
 
 const DEFAULT_LIBRARY_LIMIT = 70;
 const STATION_MATCH_RATIO = 0.82;
 const FRESH_DISCOVERY_LIMIT = 36;
 const MAX_PER_ARTIST = 2;
 const MAX_CANDIDATE_TEXT_CHARS = 14000;
+const MAX_ROUTINE_DURATION_MS = stations.MAX_ROUTINE_DURATION_MS || 12 * 60 * 1000;
+const UNKNOWN_ARTIST_MAX_DURATION_MS = stations.UNKNOWN_ARTIST_MAX_DURATION_MS || 8 * 60 * 1000;
 
 const NON_MUSIC_PLAYLIST_RE =
   /英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z])|听力|有声书|白噪音|助眠雨声/i;
+const TRASH_DJ_PLAYLIST_RE = stations.TRASH_DJ_PLAYLIST_RE || /热门DJ|快手抖音|抖音车载|车载DJ|土嗨|社会摇/i;
 
 function getSongPlaylists(song) {
   const list = [];
@@ -27,10 +31,25 @@ function getSongPlaylists(song) {
 }
 
 function isNonMusicSong(song) {
+  if (!song) return false;
   const pls = getSongPlaylists(song);
-  if (pls.length > 0 && pls.every((p) => NON_MUSIC_PLAYLIST_RE.test(p))) return true;
-  if (song?.name && NON_MUSIC_PLAYLIST_RE.test(String(song.name))) return true;
+  if (pls.length > 0 && pls.every((p) => NON_MUSIC_PLAYLIST_RE.test(p) || TRASH_DJ_PLAYLIST_RE.test(p))) return true;
+  const name = String(song.name || '');
+  if (name && (NON_MUSIC_PLAYLIST_RE.test(name) || TRASH_DJ_PLAYLIST_RE.test(name))) return true;
+  if (typeof artistBio.isSpamTrackTitle === 'function' && artistBio.isSpamTrackTitle(name, song.album || '')) {
+    return true;
+  }
   if (typeof stations.isNonMusicSong === 'function') return stations.isNonMusicSong(song);
+  return false;
+}
+
+function isExceedingRoutineDuration(song) {
+  if (!song) return false;
+  if (typeof stations.isCloudLongMix === 'function') return stations.isCloudLongMix(song);
+  const dur = Number(song.durationMs) || 0;
+  if (dur > MAX_ROUTINE_DURATION_MS) return true;
+  const unknownArtist = /^(未知歌手|unknown|various\s+artists|群星)$/i.test(String(song.artist || '').trim());
+  if (dur > UNKNOWN_ARTIST_MAX_DURATION_MS && (!song.artist || unknownArtist)) return true;
   return false;
 }
 
@@ -53,18 +72,18 @@ function unwrapTrackTagsMap(trackTags) {
 
 function resolveTargetEnergyForNow({ timeContext = null, weather = null } = {}) {
   const hour = Number.isFinite(Number(timeContext?.hour)) ? Number(timeContext.hour) : new Date().getHours();
-  let target = 0.50;
-  if (hour >= 22 || hour < 6) target = 0.28;
-  else if (hour < 10) target = 0.46;
-  else if (hour < 13) target = 0.36;
-  else if (hour < 18) target = 0.56;
-  else target = 0.64;
+  let target = 0.54;
+  if (hour >= 22 || hour < 6) target = 0.30;
+  else if (hour < 10) target = 0.48;
+  else if (hour < 13) target = 0.40;
+  else if (hour < 18) target = 0.62;
+  else target = 0.68;
 
   const fx = String(weather?.fxKind || weather?.skycon || weather?.skyconLabel || '').toLowerCase();
   if (/rain|storm|fog|snow|sleet|雨|雾|雪/.test(fx)) {
-    target = Math.max(0.18, target - 0.10);
+    target = Math.max(0.20, target - 0.08);
   } else if (/clear_day|晴/.test(fx)) {
-    target = Math.min(0.82, target + 0.06);
+    target = Math.min(0.84, target + 0.06);
   }
   return target;
 }
@@ -74,10 +93,12 @@ function computeTimeWeatherMultiplier(song, { trackTagsMap = {}, timeContext = n
   if (!tag || !Number.isFinite(Number(tag.energy))) return 1.0;
   const target = resolveTargetEnergyForNow({ timeContext, weather });
   const diff = Math.abs(Number(tag.energy) - target);
-  return Math.max(0.55, Math.min(1.45, 1.42 - diff * 1.1));
+  // Broader Gaussian slope (sigma=0.34, floor=0.72) so high-energy hip-hop/electronic isn't crushed in afternoon/evening
+  const sigma = 0.34;
+  return Math.max(0.72, Math.min(1.42, 0.72 + 0.68 * Math.exp(-(diff * diff) / (2 * sigma * sigma))));
 }
 
-function filterStationMatchedSongs(songs, station, trackTags = null) {
+function filterStationMatchedSongs(songs, station, trackTags = null, options = {}) {
   const list = Array.isArray(songs) ? songs : [];
   if (!station || station.id === 'now' || station.id === 'fresh') {
     return { bound: [], similar: [], rest: list.slice() };
@@ -94,6 +115,16 @@ function filterStationMatchedSongs(songs, station, trackTags = null) {
   const stationEnergy = Number.isFinite(Number(station.energy)) ? Number(station.energy) : null;
   const tagsMap = unwrapTrackTagsMap(trackTags);
 
+  // When playlists metadata is provided, strictly restrict similar & rest to user's curated pool
+  // (liked + user-created non-cloud tracks) so subscribed trash playlists never leak into personal stations.
+  let curatedIdSet = null;
+  if (options?.curatedIdSet instanceof Set) {
+    curatedIdSet = options.curatedIdSet;
+  } else if (Array.isArray(options?.playlists) && options.playlists.length > 0 && typeof stations.getUserCuratedPool === 'function') {
+    const curatedPool = stations.getUserCuratedPool(list, options.playlists, options.user || null);
+    curatedIdSet = new Set(curatedPool.map((s) => String(s.id)));
+  }
+
   const bound = [];
   const similar = [];
   const rest = [];
@@ -102,6 +133,10 @@ function filterStationMatchedSongs(songs, station, trackTags = null) {
     const idStr = String(s.id);
     if (boundIdSet.has(idStr)) {
       bound.push(s);
+      continue;
+    }
+
+    if (curatedIdSet !== null && !curatedIdSet.has(idStr)) {
       continue;
     }
 
@@ -197,13 +232,41 @@ function padRef(prefix, idx) {
   return `${prefix}${String(idx).padStart(2, '0')}`;
 }
 
+function extractTrackYear(track) {
+  const ts = Number(track?.publishTime);
+  if (!Number.isFinite(ts) || ts === 0 || ts < -2208988800000) return null;
+  const year = new Date(ts).getUTCFullYear();
+  const maxYear = new Date().getUTCFullYear() + 1;
+  if (year < 1900 || year > maxYear) return null;
+  return year;
+}
+
 function formatLibraryLine(ref, track, ctx, trackTagsMap = {}) {
   const tag = trackTagsMap[String(track.id)] || trackTagsMap[track.id] || null;
   const genreLabel = Array.isArray(tag?.genres) && tag.genres.length ? tag.genres.slice(0, 2).join('/') : '';
   const pl = genreLabel || (Array.isArray(track.fromPlaylists) && track.fromPlaylists[0]) || track.fromPlaylist || '红心曲库';
+
+  const parts = [`${ref}`, `${track.name} - ${track.artist}`, pl];
+
+  const acousticBits = [];
+  const bpm = Number(tag?.bpm);
+  if (Number.isFinite(bpm) && bpm > 0) acousticBits.push(`${Math.round(bpm)}BPM`);
+  const energy = tag && tag.energy !== undefined && tag.energy !== null ? Number(tag.energy) : NaN;
+  if (Number.isFinite(energy) && energy >= 0 && energy <= 1) acousticBits.push(`E${energy.toFixed(2)}`);
+  if (acousticBits.length) parts.push(acousticBits.join(' '));
+
+  const scenes = Array.isArray(tag?.sceneTags)
+    ? tag.sceneTags.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 2)
+    : [];
+  if (scenes.length) parts.push(scenes.join('/'));
+
+  const yr = extractTrackYear(track);
+  if (yr !== null) parts.push(String(yr));
+
   const rec = ctx?.stats?.[String(track.id)];
-  const unplayedTag = !rec || !Number(rec.c) ? ' | 未播' : '';
-  return `${ref} | ${track.name} - ${track.artist} | ${pl}${unplayedTag}`;
+  if (!rec || !Number(rec.c)) parts.push('未播');
+
+  return parts.join(' | ');
 }
 
 function formatDiscoveryLine(ref, track) {
@@ -250,10 +313,30 @@ function buildCandidateSet({
   discoveryMode = 'balanced',
   blocklist = null,
   limits = {},
+  allowLongMix = false,
+  accountAffinityMap = null,
   rng = Math.random,
 } = {}) {
   const songList = Array.isArray(songs) ? songs : [];
-  const ctx = rotationCtx || rotation.buildRotationContext({ plays, stats: {}, librarySize: songList.length });
+  const baseCtx = rotationCtx || rotation.buildRotationContext({ plays, stats: {}, librarySize: songList.length });
+  // Attach gentle liked-recency & optional accountAffinityMap without mutating caller's rotationCtx
+  let ctx = baseCtx;
+  const needLikedIndex = !baseCtx.likedIndexMap;
+  const needAffinity = !baseCtx.accountAffinityMap && accountAffinityMap && typeof accountAffinityMap === 'object';
+  if (needLikedIndex || needAffinity) {
+    const likedList =
+      needLikedIndex && ((Array.isArray(playlists) && playlists.length > 0) || songList.some((s) => s?.isLiked === true))
+        ? stations.getLikedSongs(songList, playlists)
+        : [];
+    const likedIndexMap =
+      likedList.length > 0 ? new Map(likedList.map((s, idx) => [String(s.id), idx])) : baseCtx.likedIndexMap || null;
+    ctx = {
+      ...baseCtx,
+      likedIndexMap,
+      likedTotal: likedIndexMap ? likedIndexMap.size : baseCtx.likedTotal || 0,
+      accountAffinityMap: needAffinity ? accountAffinityMap : baseCtx.accountAffinityMap || null,
+    };
+  }
   const trackTagsMap = unwrapTrackTagsMap(trackTags);
   const effectiveBlocklist =
     blocklist && typeof blocklist === 'object' ? blocklist : memory.getBlocklist();
@@ -284,6 +367,7 @@ function buildCandidateSet({
     const eligibleLib = songList.filter((s) => {
       if (!s || s.id === undefined || s.id === null || !s.name) return false;
       if (isNonMusicSong(s)) return false;
+      if (!allowLongMix && isExceedingRoutineDuration(s)) return false;
       if (memory.isTrackBlocked(s, effectiveBlocklist)) return false;
       if (rotation.isBlocked(ctx, s)) return false;
       if (rotation.artistFactor(ctx, s) <= 0) return false;
@@ -291,8 +375,10 @@ function buildCandidateSet({
     });
 
     if (effectiveStationId !== 'now' && effectiveStation && effectiveStation.kind === 'personal') {
-      // Personal distilled station (s1..s5): 82% station-bound tracks, then similar, then rest
-      const { bound, similar, rest } = filterStationMatchedSongs(eligibleLib, effectiveStation, trackTagsMap);
+      // Personal distilled station (s1..s5): 82% station-bound tracks, then curated similar, then curated rest
+      const { bound, similar, rest } = filterStationMatchedSongs(eligibleLib, effectiveStation, trackTagsMap, {
+        playlists,
+      });
       const boundTarget =
         libLimit <= 4
           ? Math.min(bound.length, libLimit)
@@ -354,14 +440,22 @@ function buildCandidateSet({
         const fromLiked = sampleWithArtistCap(likedEligible, libLimit, ctx, artistCounts, pickedIds, rng, {
           weightMultiplierFn,
         });
-        const needMore = Math.max(0, libLimit - fromLiked.length);
+        const needAfterLiked = Math.max(0, libLimit - fromLiked.length);
+        let fromCurated = [];
+        if (needAfterLiked > 0 && Array.isArray(playlists) && playlists.length > 0 && typeof stations.getUserCuratedPool === 'function') {
+          const curatedEligible = stations.getUserCuratedPool(eligibleLib, playlists);
+          fromCurated = sampleWithArtistCap(curatedEligible, needAfterLiked, ctx, artistCounts, pickedIds, rng, {
+            weightMultiplierFn,
+          });
+        }
+        const needMore = Math.max(0, libLimit - fromLiked.length - fromCurated.length);
         const fromOther =
           needMore > 0
             ? sampleWithArtistCap(eligibleLib, needMore, ctx, artistCounts, pickedIds, rng, {
                 weightMultiplierFn,
               })
             : [];
-        chosenLib = rotation.shuffle([...fromLiked, ...fromOther], rng);
+        chosenLib = rotation.shuffle([...fromLiked, ...fromCurated, ...fromOther], rng);
       } else {
         chosenLib = rotation.shuffle(
           sampleWithArtistCap(eligibleLib, libLimit, ctx, artistCounts, pickedIds, rng, {
@@ -389,6 +483,7 @@ function buildCandidateSet({
       if (naKey && allLibraryNameArtists.has(naKey)) return false;
       if (isFresh && allPlayedIds.has(idStr)) return false;
       if (isNonMusicSong(s)) return false;
+      if (!allowLongMix && isExceedingRoutineDuration(s)) return false;
       if (memory.isTrackBlocked(s, effectiveBlocklist)) return false;
       if (rotation.isBlocked(ctx, s)) return false;
       if (rotation.artistFactor(ctx, s) <= 0) return false;
@@ -455,7 +550,14 @@ module.exports = {
   STATION_MATCH_RATIO,
   FRESH_DISCOVERY_LIMIT,
   MAX_PER_ARTIST,
+  MAX_ROUTINE_DURATION_MS,
+  UNKNOWN_ARTIST_MAX_DURATION_MS,
+  TRASH_DJ_PLAYLIST_RE,
+  isNonMusicSong,
+  isExceedingRoutineDuration,
   normTitleArtistKey,
+  formatLibraryLine,
+  resolveTargetEnergyForNow,
   filterStationMatchedSongs,
   computeTimeWeatherMultiplier,
   buildCandidateSet,

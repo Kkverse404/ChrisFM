@@ -38,35 +38,43 @@ const CLUSTER_HINT_SET = new Set(CLUSTER_HINTS);
 const COMPOUND_GENRE_RULES = [
   {
     cluster: 'hiphop_rap',
-    re: /流行说唱|地下说唱|爵士说唱|说唱摇滚|说唱金属|jazz\s*rap|pop\s*rap|rap\s*rock|rap\s*metal/i,
+    re: /中文说唱|旋律说唱|说唱伴奏|爵士嘻哈|日本爵士嘻哈|低保真嘻哈|弛放嘻哈|陷阱说唱|硬核说唱|模糊说唱|钻头说唱|国风嘻哈|日本说唱|情绪说唱|快嘴说唱|意识说唱|孟菲斯说唱|南方说唱|流行说唱|地下说唱|爵士说唱|说唱摇滚|说唱金属|jazz\s*hip-?hop|jazz\s*rap|lo-?fi\s*hip-?hop|melodic\s*rap|pop\s*rap|rap\s*rock|rap\s*metal|afro\s*trap|phonk/i,
   },
   {
     cluster: 'folk_acoustic',
-    re: /城市民谣|独立民谣|校园民谣|原声吉他|indie\s*folk|acoustic\s*folk/i,
+    re: /城市民谣|独立民谣|校园民谣|华语民谣|另类民谣|民谣流行|原声吉他|原声流行|原声翻唱|indie\s*folk|acoustic\s*folk|alt(?:ernative)?\s*folk/i,
   },
   {
     cluster: 'indie_rock',
-    re: /独立摇滚|另类摇滚|英伦摇滚|迷幻摇滚|数学摇滚|艺术摇滚|民谣摇滚|复古摇滚|流行摇滚|独立流行|日系摇滚|古典摇滚|indie\s*rock|alt(?:ernative)?\s*rock|folk\s*rock|classic\s*rock|post-?rock|math\s*rock|psychedelic\s*rock|indie\s*pop|art\s*rock/i,
+    re: /独立摇滚|另类摇滚|英伦摇滚|迷幻摇滚|数学摇滚|艺术摇滚|民谣摇滚|复古摇滚|流行摇滚|独立流行|另类流行|日系摇滚|古典摇滚|华语摇滚|华语现场|器乐摇滚|软摇滚|新迷幻|迷幻流行|雷鬼摇滚|电子摇滚|中西部情绪摇滚|midwest\s*emo|indie\s*rock|alt(?:ernative)?\s*rock|folk\s*rock|classic\s*rock|post-?rock|math\s*rock|psychedelic\s*rock|neo-?psychedelia|soft\s*rock|indie\s*pop|alt(?:ernative)?\s*pop|art\s*rock|instrumental\s*rock|reggae\s*rock/i,
   },
   {
     cluster: 'rnb_chill',
-    re: /节奏布鲁斯|卧室流行|梦幻流行|自赏流行|当代\s*r&b|另类\s*r&b|dream\s*pop|bedroom\s*pop|contemporary\s*r&b|alt\s*r&b/i,
+    re: /节奏布鲁斯|卧室流行|梦幻流行|自赏流行|当代\s*r&b|另类\s*r&b|缓拍电子|驰放电子|神游舞曲|dream\s*pop|bedroom\s*pop|contemporary\s*r&b|alt\s*r&b|downtempo/i,
+  },
+  {
+    cluster: 'jazz_soul',
+    re: /融合爵士|冷爵士|酸爵士|灵魂爵士|新灵魂乐|灵魂乐|smooth\s*jazz|acid\s*jazz|soul\s*jazz|neo-?soul/i,
   },
   {
     cluster: 'city_pop_retro',
-    re: /city\s*pop|城市流行|合成器流行|舞曲流行|日语流行|韩语流行|synth-?pop|dance-?pop|nu-?disco/i,
+    re: /city\s*pop|城市流行|日本流行|日语流行|都会流行|都市流行|复古流行|复古律动|未来放克|合成器流行|舞曲流行|流行舞曲|流行混音|韩语流行|动漫主题曲|synth-?pop|dance-?pop|nu-?disco|future\s*funk|afrobeats/i,
   },
   {
     cluster: 'ambient_classical',
-    re: /氛围电子|现代古典|新古典|轻音乐|ambient\s*electronic|modern\s*classical|neo-?classical/i,
+    re: /纯演奏音乐|氛围电子|氛围器乐|氛围音乐|黑暗氛围|现代古典|新古典|当代古典|二十世纪古典|浪漫主义时期|古典主义时期|巴洛克时期|钢琴独奏|室内乐|实验器乐|轻音乐|极简主义|ambient\s*electronic|dark\s*ambient|modern\s*classical|neo-?classical|chamber\s*music|solo\s*piano/i,
   },
   {
     cluster: 'electronic_groove',
-    re: /迷幻电子|科技舞曲|鼓打贝斯|deep\s*house|tech\s*house|drum\s*&\s*bass/i,
+    re: /迷幻电子|科技舞曲|鼓打贝斯|电子舞曲|电子流行|浩室舞曲|独立电子|未来贝斯|弹鼓舞曲|中文舞曲|慢摇\s*dj|车载\s*dj|deep\s*house|tech\s*house|drum\s*&\s*bass|future\s*bass|uk\s*garage|electro-?pop/i,
   },
   {
     cluster: 'rock_punk_metal',
     re: /硬摇滚|车库摇滚|垃圾摇滚|工业摇滚|噪音摇滚|哥特摇滚|重金属|金属核|后朋克|hard\s*rock|garage\s*rock|noise\s*rock|heavy\s*metal|post-?punk|nu-?metal|emo\s*rock/i,
+  },
+  {
+    cluster: 'mandopop_ballad',
+    re: /华语流行|粤语流行|国语流行|台湾流行|港台流行|国风流行|抒情流行/i,
   },
 ];
 
@@ -82,15 +90,15 @@ const SPECIFIC_GENRE_RULES = [
   },
   {
     cluster: 'jazz_soul',
-    re: /爵士|蓝调|布鲁斯|灵魂|巴萨诺瓦|低保真|冷爵士|融合爵士|酸爵士|\bjazz\b|\bblues\b|\bsoul\b|neo-?soul|bossa\s*nova|lo-?fi|lofi|lounge|chillhop/i,
+    re: /爵士|蓝调|布鲁斯|灵魂|巴萨诺瓦|低保真|\bjazz\b|\bblues\b|\bsoul\b|bossa\s*nova|lo-?fi|lofi|lounge|chillhop/i,
   },
   {
     cluster: 'rnb_chill',
-    re: /r&b|rnb|slow\s*jam|quiet\s*storm|trip-?pop/i,
+    re: /r&b|rnb|缓拍|弛放|slow\s*jam|quiet\s*storm|trip-?pop|chillout/i,
   },
   {
     cluster: 'city_pop_retro',
-    re: /复古|迪斯科|放克|港风|涩谷系|动漫|二次元|\bfunk\b|\bdisco\b|boogie|j-?pop|k-?pop|anime|acg|shibuya/i,
+    re: /欧美流行|拉丁流行|复古|迪斯科|放克|港风|涩谷系|动漫|二次元|雷鬼顿|雷鬼|\breggae\b|reggaeton|western\s*pop|euro-?pop|\bfunk\b|\bdisco\b|boogie|j-?pop|k-?pop|anime|acg|shibuya/i,
   },
   {
     cluster: 'indie_rock',
@@ -98,11 +106,11 @@ const SPECIFIC_GENRE_RULES = [
   },
   {
     cluster: 'electronic_groove',
-    re: /电音|浩室|合成波|驰放|碎拍|舞曲|\bedm\b|\bhouse\b|\btechno\b|\btrance\b|synthwave|retrowave|vaporwave|trip-?hop|\bdnb\b|dubstep|\bidm\b|electro|electronica|breakbeat|club/i,
+    re: /电音|浩室|合成波|蒸汽波|驰放|碎拍|舞曲|\bedm\b|\bhouse\b|\btechno\b|\btrance\b|synthwave|retrowave|vaporwave|trip-?hop|\bdnb\b|dubstep|\bidm\b|electro|electronica|breakbeat|club/i,
   },
   {
     cluster: 'hiphop_rap',
-    re: /陷阱|雷鬼|嘻哈说唱|\btrap\b|\bdrill\b|boom\s*bap|cloud\s*rap|\bgrime\b|reggae|hip-?hop|\brap\b/i,
+    re: /陷阱|嘻哈说唱|\btrap\b|\bdrill\b|boom\s*bap|cloud\s*rap|\bgrime\b|hip-?hop|\brap\b/i,
   },
   {
     cluster: 'rock_punk_metal',
@@ -110,7 +118,7 @@ const SPECIFIC_GENRE_RULES = [
   },
   {
     cluster: 'mandopop_ballad',
-    re: /华语流行|粤语流行|国语流行|欧美流行|台湾流行|港台流行|抒情|情歌|怀旧|经典老歌|mandopop|cantopop|ballad|adult\s*contemporary|easy\s*listening|soft\s*pop/i,
+    re: /国风|抒情|情歌|怀旧|经典老歌|mandopop|cantopop|ballad|adult\s*contemporary|easy\s*listening|soft\s*pop/i,
   },
 ];
 
@@ -118,19 +126,25 @@ const BROAD_GENRE_RULES = [
   {
     key: 'pop',
     cluster: 'mandopop_ballad',
-    children: new Set(['mandopop_ballad', 'city_pop_retro', 'rnb_chill', 'indie_rock']),
-    re: /^(流行|pop|影视原声|原声|soundtrack|ost)$/i,
+    children: new Set(['mandopop_ballad', 'city_pop_retro', 'rnb_chill', 'indie_rock', 'folk_acoustic']),
+    re: /^(流行|pop)$/i,
+  },
+  {
+    key: 'soundtrack',
+    cluster: 'ambient_classical',
+    children: new Set(CLUSTER_HINTS),
+    re: /^(原声带|电影原声|电影配乐|游戏原声|电视剧原声|动漫原声|影视原声|综艺原声|影视配乐|原声|soundtrack|ost|film\s*score)$/i,
   },
   {
     key: 'rock',
-    cluster: 'rock_punk_metal',
-    children: new Set(['indie_rock', 'rock_punk_metal']),
+    cluster: 'indie_rock',
+    children: new Set(['indie_rock', 'rock_punk_metal', 'folk_acoustic']),
     re: /^(摇滚|rock)$/i,
   },
   {
     key: 'electronic',
     cluster: 'electronic_groove',
-    children: new Set(['electronic_groove', 'ambient_classical', 'city_pop_retro', 'jazz_soul']),
+    children: new Set(['electronic_groove', 'ambient_classical', 'city_pop_retro', 'jazz_soul', 'rnb_chill']),
     re: /^(电子|electronic)$/i,
   },
   {
@@ -149,11 +163,17 @@ const BROAD_GENRE_RULES = [
     key: 'indie',
     cluster: 'indie_rock',
     children: new Set(['indie_rock', 'folk_acoustic', 'rnb_chill', 'electronic_groove']),
-    re: /^(另类\/独立|另类|独立|alternative|indie)$/i,
+    re: /^(另类\/独立|另类独立|另类|独立|alternative|indie)$/i,
   },
 ];
 
-const VAGUE_GENRE_RE = /^(流行|pop|另类\/独立|另类|独立|alternative|indie|其他|综合|未知|世界音乐|影视原声|原声|soundtrack|ost)$/i;
+const VAGUE_GENRE_RE =
+  /^(流行|pop|摇滚|rock|另类\/独立|另类独立|另类|独立|alternative|indie|其他|综合|未知|世界音乐|影视原声|原声|soundtrack|ost)$/i;
+const BARE_ROCK_GENRE_RE = /^(摇滚|rock)$/i;
+const MELLOW_HIPHOP_GENRE_RE =
+  /爵士嘻哈|日本爵士嘻哈|爵士说唱|低保真嘻哈|弛放嘻哈|说唱伴奏|jazz\s*hip-?hop|jazz\s*rap|lo-?fi\s*hip-?hop/i;
+const MELODIC_HIPHOP_GENRE_RE = /旋律说唱|流行说唱|melodic\s*rap|pop\s*rap/i;
+const SOFT_INDIE_GENRE_RE = /软摇滚|独立流行|另类流行|新迷幻|迷幻流行|soft\s*rock|indie\s*pop|alt(?:ernative)?\s*pop|neo-?psychedelia/i;
 
 const HIGH_ENERGY_TAG_RE = /运动|健身|跑步|狂欢|夜店|派对|燃|热血|宣泄|激昂|兴奋|劲爆|摇滚|炸|燥|活力|动感|节奏|蹦迪|现场|live|workout|party|hype|upbeat/i;
 const LOW_ENERGY_TAG_RE = /助眠|睡眠|睡前|安静|平静|放松|舒缓|治愈|冥想|专注|学习|自习|午休|发呆|孤独|思念|伤感|忧郁|深夜|午夜|清晨|雨天|温柔|慵懒|微醺|sleep|calm|quiet|relax|chill|sad|lonely|study/i;
@@ -261,8 +281,18 @@ function extractSimiArtists(wiki, track = null, limit = 6) {
   return out;
 }
 
-function computeEnergy(clusterHint, bpm, sceneTags = []) {
-  const base = CLUSTER_META[clusterHint]?.energy ?? 0.52;
+function computeEnergy(clusterHint, bpm, sceneTags = [], genres = []) {
+  let base = CLUSTER_META[clusterHint]?.energy ?? 0.52;
+  const genreText = Array.isArray(genres) ? genres.join(' ') : '';
+  if (clusterHint === 'hiphop_rap' && genreText) {
+    if (MELLOW_HIPHOP_GENRE_RE.test(genreText)) {
+      base = 0.56;
+    } else if (MELODIC_HIPHOP_GENRE_RE.test(genreText)) {
+      base = 0.66;
+    }
+  } else if (clusterHint === 'indie_rock' && genreText && SOFT_INDIE_GENRE_RE.test(genreText)) {
+    base = 0.58;
+  }
   let energy = base;
 
   const numBpm = Number(bpm);
@@ -304,7 +334,9 @@ function inferFallbackCluster(track, wiki, artistBrief = '', sceneTags = []) {
 }
 
 function matchWikiGenres(genres = []) {
-  const specificMatches = [];
+  const compoundMatches = [];
+  const compoundSet = new Set();
+  const specificOnlyMatches = [];
   const specificSet = new Set();
   const broadMatches = [];
   const unmapped = [];
@@ -313,12 +345,27 @@ function matchWikiGenres(genres = []) {
     const g = String(raw || '').trim();
     if (!g) continue;
 
+    let matchedCompound = false;
+    for (const rule of COMPOUND_GENRE_RULES) {
+      if (rule.re.test(g)) {
+        if (!compoundSet.has(rule.cluster)) {
+          compoundSet.add(rule.cluster);
+          compoundMatches.push(rule.cluster);
+        }
+        specificSet.add(rule.cluster);
+        matchedCompound = true;
+        break;
+      }
+    }
+    if (matchedCompound) continue;
+
     let matchedSpecific = false;
-    for (const rule of SPECIFIC_GENRE_RULES) {
+    for (let i = COMPOUND_GENRE_RULES.length; i < SPECIFIC_GENRE_RULES.length; i++) {
+      const rule = SPECIFIC_GENRE_RULES[i];
       if (rule.re.test(g)) {
         if (!specificSet.has(rule.cluster)) {
           specificSet.add(rule.cluster);
-          specificMatches.push(rule.cluster);
+          specificOnlyMatches.push(rule.cluster);
         }
         matchedSpecific = true;
         break;
@@ -338,6 +385,9 @@ function matchWikiGenres(genres = []) {
       unmapped.push(g);
     }
   }
+
+  // Compound subgenres take precedence over single-word specific rules (e.g., Midwest Emo > 朋克)
+  const specificMatches = [...compoundMatches, ...specificOnlyMatches];
 
   // Broad parent genres are superseded if any of their specific child clusters matched
   const activeClusters = [...specificMatches];
@@ -383,7 +433,7 @@ function classifyTrackRule(track, wiki = null, artistBrief = '', options = {}) {
   const lyricHint = String(options.lyricHint || '').trim().slice(0, MAX_LYRIC_HINT_CHARS);
 
   const buildResult = (clear, reason, clusterHint) => {
-    const energy = computeEnergy(clusterHint, bpm, sceneTags);
+    const energy = computeEnergy(clusterHint, bpm, sceneTags, genres);
     return {
       clear,
       needsReview: !clear,
@@ -439,6 +489,9 @@ function classifyTrackRule(track, wiki = null, artistBrief = '', options = {}) {
 
   if (allVague && (isNichePop || isLooseLiked || genres.some((g) => /另类|独立|indie|alternative/i.test(g)))) {
     return buildResult(false, 'niche_indie_loose', fallbackCluster);
+  }
+  if (allVague && genres.some((g) => BARE_ROCK_GENRE_RE.test(g))) {
+    return buildResult(false, 'vague_rock', fallbackCluster);
   }
   if (pop !== null && pop < 35 && specificMatches.length === 0) {
     return buildResult(false, 'niche_indie_loose', fallbackCluster);
@@ -635,7 +688,7 @@ async function reviewAmbiguousBatch(items = [], deps = {}) {
         const rawEnergy = Number(ai.energy);
         const energy = Number.isFinite(rawEnergy)
           ? roundEnergy(rawEnergy)
-          : computeEnergy(aiCluster, fb.bpm, aiTags.length ? aiTags : fb.sceneTags);
+          : computeEnergy(aiCluster, fb.bpm, aiTags.length ? aiTags : fb.sceneTags, aiGenres.length ? aiGenres : fb.genres);
 
         results[entry.idStr] = {
           genres: aiGenres.length ? aiGenres : fb.genres,
@@ -1355,6 +1408,9 @@ function getEnrichStatus(stateApi = state) {
 module.exports = {
   CLUSTER_HINTS,
   CLUSTER_META,
+  COMPOUND_GENRE_RULES,
+  SPECIFIC_GENRE_RULES,
+  VAGUE_GENRE_RE,
   LLM_BATCH_SIZE,
   CHECKPOINT_INTERVAL,
   DEFAULT_CONCURRENCY,

@@ -209,8 +209,10 @@ function splitArtists(artistStr) {
 }
 
 function getSongYear(song) {
-  const ts = Number(song?.publishTime);
-  if (!Number.isFinite(ts) || ts <= 0) return null;
+  const raw = song?.publishTime;
+  if (raw === null || raw === undefined || raw === '') return null;
+  const ts = Number(raw);
+  if (!Number.isFinite(ts) || ts === 0 || ts === -1 || ts < -2208988800000) return null;
   const year = new Date(ts).getUTCFullYear();
   const maxYear = new Date().getUTCFullYear() + 1;
   if (year < 1900 || year > maxYear) return null;
@@ -266,7 +268,21 @@ function classifyPlaylists(playlists, user) {
   });
 }
 
-function classifyLanguage(song) {
+function mapTagLanguageToBucket(rawLang) {
+  const s = String(rawLang || '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'zh' || s === 'yue' || /国语|华语|中文|粤语|chinese|mandarin|cantonese/.test(s)) return 'chinese';
+  if (s === 'en' || /英语|英文|欧美|english|western/.test(s)) return 'western';
+  if (s === 'ja' || s === 'jp' || /日语|日文|日本|japanese/.test(s)) return 'japanese';
+  if (s === 'ko' || s === 'kr' || /韩语|韩文|韩国|korean/.test(s)) return 'korean';
+  if (s === 'inst' || s === 'instrumental' || /纯音乐|纯器乐|器乐|轻音乐/.test(s)) return 'instrumental';
+  return null;
+}
+
+function classifyLanguage(song, tag = null) {
+  const fromTag = mapTagLanguageToBucket(tag?.language);
+  if (fromTag) return fromTag;
+
   const name = String(song?.name || '');
   const artist = String(song?.artist || '');
   const album = String(song?.album || '');
@@ -687,7 +703,10 @@ function buildLibraryProfile(playlists = [], songs = [], options = {}) {
     )
     .slice(0, 25);
 
-  // 3. Script / language distribution estimate
+  // Unwrap track-tags early so language stats prefer real trackTags[id].language over title regex fallback
+  const trackTagsMap = unwrapTrackTags(options?.trackTags);
+
+  // 3. Language distribution (prefers real trackTags[id].language, falls back to script/title heuristic)
   const langCounts = {
     chinese: 0,
     western: 0,
@@ -696,8 +715,11 @@ function buildLibraryProfile(playlists = [], songs = [], options = {}) {
     instrumental: 0,
     other: 0,
   };
+  let taggedLanguageCount = 0;
   for (const s of uniqueSongs) {
-    const lang = classifyLanguage(s);
+    const tag = trackTagsMap ? trackTagsMap[String(s.id)] || trackTagsMap[s.id] || null : null;
+    if (tag && mapTagLanguageToBucket(tag.language)) taggedLanguageCount++;
+    const lang = classifyLanguage(s, tag);
     langCounts[lang]++;
   }
   const totalSongs = uniqueSongs.length;
@@ -707,7 +729,7 @@ function buildLibraryProfile(playlists = [], songs = [], options = {}) {
     japanese: { label: '日语', count: langCounts.japanese, pct: roundPct(langCounts.japanese, totalSongs) },
     korean: { label: '韩语', count: langCounts.korean, pct: roundPct(langCounts.korean, totalSongs) },
     instrumental: {
-      label: '纯音乐估算',
+      label: taggedLanguageCount > 0 ? '纯器乐' : '纯音乐估算',
       count: langCounts.instrumental,
       pct: roundPct(langCounts.instrumental, totalSongs),
     },
@@ -773,7 +795,6 @@ function buildLibraryProfile(playlists = [], songs = [], options = {}) {
   };
 
   // 5b. Real genre & BPM statistics from track-tags.json when available
-  const trackTagsMap = unwrapTrackTags(options?.trackTags);
   const genreCounts = new Map();
   let taggedCount = 0;
   if (trackTagsMap) {
@@ -832,7 +853,24 @@ function buildLibraryProfile(playlists = [], songs = [], options = {}) {
   };
 }
 
-function buildDistillPrompt({ user, profile }) {
+function formatAccountSignalsText(accountSignals) {
+  if (!accountSignals) return '';
+  let raw = '';
+  if (typeof accountSignals === 'string') {
+    raw = accountSignals;
+  } else if (typeof accountSignals === 'object') {
+    raw = String(accountSignals.summary || accountSignals.promptSummary || accountSignals.text || '');
+  }
+  return raw.trim().slice(0, 1800);
+}
+
+function buildDistillPrompt({
+  user,
+  profile,
+  likedOnlyApplied = false,
+  ownScenePlaylistsMeta = [],
+  accountSignals = '',
+}) {
   const nick = user?.nickname || '听众';
   const sig = (user?.signature || '').replace(/\s+/g, ' ').trim() || '无';
 
@@ -860,16 +898,25 @@ function buildDistillPrompt({ user, profile }) {
         .join(' / ')
     : '当前快照暂无 publishTime 年代字段';
 
-  const sceneLines = profile.scenePlaylists.length
-    ? profile.scenePlaylists
-        .map((pl) => {
-          const tracksText = pl.representativeTracks.length
-            ? pl.representativeTracks.join('；')
-            : '（暂未拉取到明细，仅参考歌单命名与曲目数）';
-          return `- 「${pl.name}」（共${pl.trackCount}首，已同步${pl.syncedTrackCount}首）：${tracksText}`;
-        })
-        .join('\n')
-    : '（暂无自建场景歌单）';
+  const extraSceneMeta = Array.isArray(ownScenePlaylistsMeta) ? ownScenePlaylistsMeta.filter((p) => p && p.name) : [];
+  let sceneLines;
+  if (profile.scenePlaylists.length) {
+    sceneLines = profile.scenePlaylists
+      .map((pl) => {
+        const tracksText = pl.representativeTracks.length
+          ? pl.representativeTracks.join('；')
+          : '（暂未拉取到明细，仅参考歌单命名与曲目数）';
+        return `- 「${pl.name}」（共${pl.trackCount}首，已同步${pl.syncedTrackCount}首）：${tracksText}`;
+      })
+      .join('\n');
+  } else if (likedOnlyApplied && extraSceneMeta.length > 0) {
+    const namesSummary = extraSceneMeta.map((p) => `「${p.name}」(${p.trackCount || 0}首)`).join('、');
+    sceneLines = `（本次曲目统计仅抽样红心歌单，未展开其他歌单单曲明细；听众另自建 ${extraSceneMeta.length} 个场景歌单：${namesSummary}——请如实参照这些歌单命名语境，严禁断言「暂无自建场景歌单」或「没有自建歌单」。）`;
+  } else if (likedOnlyApplied) {
+    sceneLines = '（本次仅对红心歌单范围进行抽样，未纳入其他自建或收藏歌单；请聚焦红心品味，切勿据此断言听众「暂无自建场景歌单」或「没有收藏歌单」。）';
+  } else {
+    sceneLines = '（当前账号以红心歌单为主，未建独立分场景歌单）';
+  }
 
   const collectedMusicLines = profile.collectedPlaylists
     .filter((p) => !p.isNonMusic)
@@ -903,6 +950,15 @@ function buildDistillPrompt({ user, profile }) {
           .join(' / ')}`
       : '';
 
+  const accountSignalsText = formatAccountSignalsText(accountSignals);
+  const accountSignalsSection = accountSignalsText
+    ? `\n\n【网易云实时行为与近期偏好信号（历史底盘 × 近期增量 × 官方偏好 × 真实作息）】\n${accountSignalsText}`
+    : '';
+
+  const scopeNote = likedOnlyApplied
+    ? '（注意：本次仅对红心歌单子集抽样统计，未统计非红心收藏歌单，切勿把未采样内容误写成「没有自建/收藏歌单」）'
+    : '';
+
   const headerSection = `你是一位极具审美洞察力与唱片知识储备的资深私人电台策展人（参考高端独立电台与 Claudio-FM 的用户画像架构）。
 请基于下面这位听众的完整网易云曲库统计与分层抽样，为他的私人 AI 电台蒸馏出三份高度个性化、有血有肉的 Markdown 档案，并以严格合法 JSON 返回。
 
@@ -914,9 +970,9 @@ function buildDistillPrompt({ user, profile }) {
 【听众基本档案】
 - 昵称：${nick}
 - 签名：${sig}
-- 歌单总览：共 ${profile.totalPlaylists} 个歌单（自建 ${profile.userCreatedCount} 个，收藏 ${profile.collectedCount} 个）；去重曲库 ${profile.totalSongs} 首（自建歌单覆盖 ${profile.userCreatedSongCount} 首，仅收藏歌单 ${profile.collectedOnlySongCount} 首）
+- 歌单总览：共 ${profile.totalPlaylists} 个歌单（自建 ${profile.userCreatedCount} 个，收藏 ${profile.collectedCount} 个）；去重曲库 ${profile.totalSongs} 首（自建歌单覆盖 ${profile.userCreatedSongCount} 首，仅收藏歌单 ${profile.collectedOnlySongCount} 首）${scopeNote}
 - 红心歌单：${profile.likedPlaylist ? `${profile.likedPlaylist.name}（总计 ${profile.likedPlaylist.trackCount} 首，已同步 ${profile.likedPlaylist.syncedTrackCount} 首）` : '未识别'}
-- 语种与器乐估算：${langLine}
+- 语种与器乐分布：${langLine}
 - 主流度 / 深挖度分布：${popLine}
 - 发行年代分布：${eraLine}${genreLine}
 
@@ -930,8 +986,8 @@ ${topOwnArtistsLine}
 ${topArtistsLine}
 
 【收藏歌单参考（次级权重，用于观察延展兴趣）】
-音乐类收藏：${collectedMusicLines || '无'}
-${collectedNonMusicLines ? `非音乐/学习类收藏（勿当音乐品味）：${collectedNonMusicLines}` : ''}`;
+音乐类收藏：${collectedMusicLines || (likedOnlyApplied ? '（本次仅采样红心歌单，未展开收藏歌单）' : '无')}
+${collectedNonMusicLines ? `非音乐/学习类收藏（勿当音乐品味）：${collectedNonMusicLines}` : ''}${accountSignalsSection}`;
 
   const footerSection = `
 【输出要求】
@@ -1841,15 +1897,50 @@ function filterLikedOnlyLibrary(playlists = [], songs = [], user = null) {
   };
 }
 
-async function distillDeepTaste({ user, playlists = [], songs = [], trackTags = null, callAgy, likedOnly = false }) {
+function extractOwnScenePlaylistsMeta(playlists = [], user = null) {
+  const classified = classifyPlaylists(playlists, user);
+  return classified
+    .filter(
+      (p) =>
+        p &&
+        p.isUserCreated &&
+        !p.isLiked &&
+        p.name &&
+        !NON_MUSIC_PLAYLIST_RE.test(p.name) &&
+        !EXTRA_NON_MUSIC_RE.test(p.name) &&
+        !LOW_SIGNAL_NOISE_RE.test(p.name)
+    )
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      trackCount: Number(p.trackCount) || 0,
+    }));
+}
+
+async function distillDeepTaste({
+  user,
+  playlists = [],
+  songs = [],
+  trackTags = null,
+  callAgy,
+  likedOnly = false,
+  accountSignals = '',
+}) {
   if (typeof callAgy !== 'function') {
     throw new Error('distillDeepTaste requires a callAgy function');
   }
 
   const scoped = likedOnly ? filterLikedOnlyLibrary(playlists, songs, user) : { playlists, songs, likedOnlyApplied: false };
+  const ownScenePlaylistsMeta = scoped.likedOnlyApplied ? extractOwnScenePlaylistsMeta(playlists, user) : [];
   const profile = buildLibraryProfile(scoped.playlists, scoped.songs, { user, trackTags });
   const moodQuads = deriveMoodQuadsFromLibrary({ playlists: scoped.playlists, songs: scoped.songs, user });
-  const prompt = buildDistillPrompt({ user, profile });
+  const prompt = buildDistillPrompt({
+    user,
+    profile,
+    likedOnlyApplied: scoped.likedOnlyApplied,
+    ownScenePlaylistsMeta,
+    accountSignals,
+  });
   const raw = await callAgy(prompt, { effort: 'low', timeoutMs: 180000 });
   const { taste, routines, moodRules } = parseDistillResponse(raw, profile, user);
 
@@ -1865,9 +1956,11 @@ async function distillDeepTaste({ user, playlists = [], songs = [], trackTags = 
 
 module.exports = {
   DEFAULT_MOOD_QUADS,
+  getSongYear,
   normalizeMoodQuads,
   deriveMoodQuadsFromLibrary,
   buildLibraryProfile,
+  buildDistillPrompt,
   filterLikedOnlyLibrary,
   distillDeepTaste,
 };

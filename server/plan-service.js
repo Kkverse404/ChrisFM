@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 server/schedule.js、server/state.js、server/hosts.js、server/brain.js、server/rotation.js、server/candidates.js、server/discovery.js、server/selection.js、server/tts.js、server/netease.js、server/artist-bio.js、server/radio-engine.js
- * [OUTPUT]: 提供 PLAN_VERSION / isPlaceholderText / isPlanValidForToday / ensureToday / generateDay / rerollSlot / listenSlot / handoverTick / getCurrentSlotTracks / getPendingHandoverSlotId
+ * [OUTPUT]: 提供 PLAN_VERSION / isPlaceholderText / isPlanValidForToday / extractRoutineExcerpt / ensureToday / generateDay / rerollSlot / listenSlot / handoverTick / getCurrentSlotTracks / getPendingHandoverSlotId
  * [POS]: 24 小时 5 档今日节目表（version 2）唯一服务层，掌管单飞生成、单档重排、延迟合成开场语音与整点时段交接
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -59,10 +59,147 @@ function isPlanValidForToday(plan, dateStr = localDateStr(), { djLanguage = null
   return true;
 }
 
+const SLOT_ROUTINE_ALIASES = {
+  morning: ['清晨', '晨间', '早晨', '早上', '早间', '唤醒', 'morning', 'wakeup'],
+  focus: ['专注', '深度专注', '深度工作', '上午', '工作', '心流', 'focus', 'deep work'],
+  afternoon: ['午后', '下午', '午间', 'afternoon', 'drift'],
+  evening: ['傍晚', '晚间', '日落', '黄昏', 'evening', 'unwind'],
+  night: ['深夜', '凌晨', '午夜', '晚安', '夜间', '夜深', '睡前', 'night', 'late night', 'midnight'],
+};
+
+const TIME_RANGE_RE = /(\d{1,2})\s*[:：]\s*(\d{2})\s*[-–—~至到]+\s*(\d{1,2})\s*[:：]\s*(\d{2})/g;
+
+function toMinuteIntervals(startMin, endMin) {
+  const s = ((startMin % 1440) + 1440) % 1440;
+  const e = ((endMin % 1440) + 1440) % 1440;
+  if (s === e) return [[0, 1440]];
+  if (s < e) return [[s, e]];
+  return [
+    [s, 1440],
+    [0, e],
+  ];
+}
+
+function intervalOverlapMinutes(aIntervals, bIntervals) {
+  let overlap = 0;
+  for (const [a1, a2] of aIntervals) {
+    for (const [b1, b2] of bIntervals) {
+      const lo = Math.max(a1, b1);
+      const hi = Math.min(a2, b2);
+      if (hi > lo) overlap += hi - lo;
+    }
+  }
+  return overlap;
+}
+
+function splitRoutineBlocks(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const hasSectionHeadings = lines.some((l) => /^#{2,4}\s+/.test(l.trim()));
+  const blocks = [];
+
+  if (hasSectionHeadings) {
+    let current = null;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^#{2,4}\s+/.test(trimmed)) {
+        if (current) blocks.push(current);
+        current = { header: trimmed, lines: [line] };
+      } else if (current) {
+        if (trimmed || current.lines.length > 0) current.lines.push(line);
+      }
+    }
+    if (current) blocks.push(current);
+    return blocks
+      .map((b) => ({
+        header: b.header,
+        text: b.lines.join('\n').trim(),
+      }))
+      .filter((b) => b.text);
+  }
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^#\s+/.test(trimmed)) continue;
+    if (/^[-*•]\s+/.test(trimmed) || blocks.length === 0) {
+      const header = trimmed.split(/[：:]/, 1)[0] || trimmed;
+      blocks.push({ header, text: line });
+    } else if (/^\s+/.test(line) && blocks.length > 0) {
+      blocks[blocks.length - 1].text += `\n${line}`;
+    } else {
+      const header = trimmed.split(/[：:]/, 1)[0] || trimmed;
+      blocks.push({ header, text: line });
+    }
+  }
+  return blocks;
+}
+
 function extractRoutineExcerpt(routines, slotDef) {
-  const lines = String(routines || '').split(/\r?\n/);
-  const matched = lines.filter((l) => l.includes(slotDef.title) || l.includes(slotDef.start));
-  return matched.length ? matched.join('\n') : String(routines || '').slice(0, 600);
+  const raw = String(routines || '').trim();
+  if (!raw || !slotDef) return raw.slice(0, 1200);
+
+  const slotId = String(slotDef.id || '').trim().toLowerCase();
+  const aliases = Array.from(
+    new Set(
+      [
+        slotId,
+        slotDef.title,
+        slotDef.titleEn,
+        ...(SLOT_ROUTINE_ALIASES[slotId] || []),
+      ]
+        .map((s) => String(s || '').trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+
+  const slotStartMin = schedule.parseMinutes(slotDef.start);
+  const slotEndMin = schedule.parseMinutes(slotDef.end);
+  const slotIntervals =
+    slotDef.start && slotDef.end ? toMinuteIntervals(slotStartMin, slotEndMin) : [];
+
+  const blocks = splitRoutineBlocks(raw);
+  const matched = [];
+
+  for (const block of blocks) {
+    const headerLower = String(block.header || '').toLowerCase();
+    const textLower = String(block.text || '').toLowerCase();
+
+    const aliasHit = aliases.some((kw) => headerLower.includes(kw));
+    const exactStartHit = Boolean(slotDef.start && headerLower.includes(String(slotDef.start).toLowerCase()));
+
+    let hasTimeRange = false;
+    let rangeOverlapHit = false;
+    if (slotIntervals.length > 0) {
+      TIME_RANGE_RE.lastIndex = 0;
+      let m;
+      while ((m = TIME_RANGE_RE.exec(block.text)) !== null) {
+        hasTimeRange = true;
+        const sH = Number(m[1]);
+        const sM = Number(m[2]);
+        const eH = Number(m[3]);
+        const eM = Number(m[4]);
+        if (sH > 24 || eH > 24 || sM >= 60 || eM >= 60) continue;
+        const bIntervals = toMinuteIntervals(sH * 60 + sM, eH * 60 + eM);
+        const blockDur = bIntervals.reduce((acc, [a, b]) => acc + (b - a), 0);
+        const overlap = intervalOverlapMinutes(slotIntervals, bIntervals);
+        if (overlap >= 45 || (blockDur > 0 && overlap / blockDur >= 0.4)) {
+          rangeOverlapHit = true;
+          break;
+        }
+      }
+      TIME_RANGE_RE.lastIndex = 0;
+    }
+
+    const fallbackBodyAlias = !aliasHit && !rangeOverlapHit && !hasTimeRange
+      ? aliases.some((kw) => kw.length >= 2 && textLower.includes(kw))
+      : false;
+
+    if (aliasHit || exactStartHit || rangeOverlapHit || fallbackBodyAlias) {
+      matched.push(block.text);
+    }
+  }
+
+  return matched.length ? matched.join('\n') : raw.slice(0, 1200);
 }
 
 async function verifySpecialProposal(rawSpecial, neteaseApi = netease, { isEn = false } = {}) {
@@ -222,6 +359,7 @@ async function buildSingleSlot({
     rawTracks: raw.tracks || [],
     candidateSet,
     songs: unblockedSongs,
+    trackTags: resolvedTrackTags,
     rotationCtx,
     discoveryMode: settings.discoveryMode || 'balanced',
     discoveryPool: unblockedDiscovery,
@@ -768,6 +906,7 @@ module.exports = {
   PLAN_VERSION,
   isPlaceholderText,
   isPlanValidForToday,
+  extractRoutineExcerpt,
   ensureToday,
   generateDay,
   rerollSlot,

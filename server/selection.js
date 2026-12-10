@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 server/rotation.js 冷却、server/audio-cache.js 可播性与替补、server/netease.js 检索、server/stations.js 站点模型与候选集 candidateSet
+ * [INPUT]: 依赖 server/rotation.js 冷却、server/audio-cache.js 可播性与替补、server/netease.js 检索、server/stations.js 站点模型、server/candidates.js 过滤护栏、server/sequencer.js 确定性排歌器与候选集 candidateSet
  * [OUTPUT]: 提供 computeDiscoveryQuota / isExplicitlyRequested / normalizeOutputTrack / resolveSelection
- * [POS]: 全站出歌接口唯一收口入口，统一完成 ref 解析、冷却/永久拉黑硬拦截、108.0 新声 100% 排除红心/曲库/已播、单批同歌手去重与分池替补
+ * [POS]: 全站出歌接口唯一收口入口，统一完成 ref 解析、冷却/永久拉黑/时长/土嗨硬拦截、108.0 新声 100% 排除红心/曲库/已播、单批同歌手去重、分池替补与节拍/能量平顺排歌
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -12,6 +12,9 @@ const audioCache = require('./audio-cache');
 const stations = require('./stations');
 const candidates = require('./candidates');
 const memory = require('./memory');
+const sequencer = require('./sequencer');
+
+const EXPLICIT_LONG_MIX_RE = /长混音|dj\s*set|串烧|mix\s*tape/i;
 
 function computeDiscoveryQuota(targetCount, discoveryMode = 'balanced', activeStationId = 'now') {
   const count = Math.max(0, Math.floor(Number(targetCount) || 0));
@@ -126,6 +129,11 @@ async function resolveSelection({
   explicitText = '',
   bypassCooldown = false,
   allowDuplicateArtists = false,
+  allowLongMix = false,
+  trackTags = null,
+  preserveFirst = true,
+  anchorTrack = null,
+  sequence = true,
   isPlayableFn = audioCache.isTrackPlayable,
   searchSongsFn = netease.searchSongs,
   rng = Math.random,
@@ -135,10 +143,16 @@ async function resolveSelection({
   const effectiveStationId = String(activeStationId || station?.id || candidateSet?.stationId || 'now').trim().toLowerCase();
   const isFresh = effectiveStationId === 'fresh';
   const mode = isFresh ? 'fresh' : String(discoveryMode || 'balanced').trim().toLowerCase();
+  const userAskedLongMix = Boolean(allowLongMix) || EXPLICIT_LONG_MIX_RE.test(String(explicitText || ''));
 
   const effectiveBlocklist =
     blocklist && typeof blocklist === 'object' ? blocklist : memory.getBlocklist();
-  const localSongs = memory.filterBlockedTracks(allLocalSongs, effectiveBlocklist);
+  const localSongs = memory.filterBlockedTracks(allLocalSongs, effectiveBlocklist).filter((s) => {
+    if (!s || s.id === undefined || s.id === null) return false;
+    if (candidates.isNonMusicSong(s)) return false;
+    if (!userAskedLongMix && candidates.isExceedingRoutineDuration(s)) return false;
+    return true;
+  });
   const localIdSet = new Set(allLocalSongs.map((s) => String(s?.id)).filter(Boolean));
   const localNameArtistSet = new Set(
     allLocalSongs.map((s) => candidates.normTitleArtistKey(s)).filter(Boolean)
@@ -156,6 +170,8 @@ async function resolveSelection({
   const rawDiscPool = Array.isArray(discoveryPool) ? discoveryPool : [];
   const discPool = memory.filterBlockedTracks(rawDiscPool, effectiveBlocklist).filter((t) => {
     if (!t || t.id === undefined || t.id === null) return false;
+    if (candidates.isNonMusicSong(t)) return false;
+    if (!userAskedLongMix && candidates.isExceedingRoutineDuration(t)) return false;
     if (isFresh) {
       const idStr = String(t.id);
       if (localIdSet.has(idStr) || allPlayedIds.has(idStr)) return false;
@@ -288,7 +304,8 @@ async function resolveSelection({
             c &&
             c.id &&
             audioCache.isReasonableSearchMatch(c, qName) &&
-            !stations.isNonMusicSong(c) &&
+            !candidates.isNonMusicSong(c) &&
+            (userAskedLongMix || isExplicitlyRequested(c, explicitText) || !candidates.isExceedingRoutineDuration(c)) &&
             !memory.isTrackBlocked(c, effectiveBlocklist)
         );
         if (qArtist) {
@@ -350,14 +367,15 @@ async function resolveSelection({
     if (cand && cand.id !== undefined && cand.id !== null) {
       const idStr = String(cand.id);
       const banned = memory.isTrackBlocked(cand, effectiveBlocklist);
-      const nonMusic = stations.isNonMusicSong(cand);
+      const nonMusic = candidates.isNonMusicSong(cand);
+      const exceedsDuration = !userAskedLongMix && !explicit && candidates.isExceedingRoutineDuration(cand);
       const rejectByMode = mode === 'library_only' && isDisc && !explicit;
       const rejectByFresh = violatesFresh(cand, isDisc);
       const dupId = usedIds.has(idStr) || queuedBlockedIds.has(idStr);
       const dupArtist = !allowDuplicateArtists && artistsCollide(usedArtists, cand);
       const cooled = isCoolingViolation(cand, explicit);
 
-      if (!banned && !nonMusic && !rejectByMode && !rejectByFresh && !dupId && !dupArtist && !cooled) {
+      if (!banned && !nonMusic && !exceedsDuration && !rejectByMode && !rejectByFresh && !dupId && !dupArtist && !cooled) {
         if (hit?.alreadyVerifiedPlayable || (await isPlayableFn(cand))) {
           chosen = cand;
         }
@@ -521,14 +539,29 @@ async function resolveSelection({
     shortfall = true;
   }
 
-  if (preload && resolved.length) {
-    audioCache.preloadTracks(resolved.slice(0, 3), 2);
+  const effectiveTrackTags =
+    trackTags !== null && trackTags !== undefined
+      ? trackTags
+      : typeof state.getTrackTags === 'function'
+        ? state.getTrackTags()
+        : {};
+  const finalTracks =
+    sequence !== false && resolved.length >= 2
+      ? sequencer.sequenceDailySet(resolved, {
+          anchorTrack,
+          trackTagsMap: effectiveTrackTags,
+          keepFirst: preserveFirst !== false,
+        })
+      : resolved;
+
+  if (preload && finalTracks.length) {
+    audioCache.preloadTracks(finalTracks.slice(0, 3), 2);
   }
 
   const discoveryMeta = { required, delivered, shortfall: Boolean(shortfall) };
 
   return {
-    tracks: resolved,
+    tracks: finalTracks,
     discovery: discoveryMeta,
   };
 }

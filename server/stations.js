@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 server/state.js 持久化、server/radio-engine.js SSE 广播、server/rotation.js 艺人分词、曲库 songs/playlists 与单曲档案 track-tags.json
- * [OUTPUT]: 提供 DEFAULT_STATIONS / PERSONAL_STATION_IDS / PERSONAL_FREQS / ALL_STATION_IDS / isValidStationId / isValidStationName / getLikedSongs / getDistillationPool / pickColdStartTracks / distillLikedStations / normalizeStationsData / getEffectiveStations / findStationById / describeStationForPrompt
+ * [OUTPUT]: 提供 DEFAULT_STATIONS / PERSONAL_STATION_IDS / PERSONAL_FREQS / ALL_STATION_IDS / MAX_ROUTINE_DURATION_MS / TRASH_DJ_PLAYLIST_RE / isValidStationId / isValidStationName / isNonMusicSong / isCloudLongMix / normTitleArtistKey / getLikedSongs / getUserCuratedPool / getDistillationPool / pickColdStartTracks / distillLikedStations / normalizeStationsData / getEffectiveStations / findStationById / describeStationForPrompt
  * [POS]: 1D 七站红心频点蒸馏与冷启动选曲唯一引擎（88.5 此刻 + 5 个纯红心 2 字低到高能量站 + 108.0 新声）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -11,13 +11,21 @@ const rotation = require('./rotation');
 const NON_MUSIC_PLAYLIST_RE =
   /英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z])|听力|有声书|白噪音|助眠雨声/i;
 const EXTRA_NON_MUSIC_RE = /播客|有声小说|相声|评书|脱口秀|英语学习|四六级|考研|新闻/i;
+const TRASH_DJ_PLAYLIST_RE = /热门DJ|快手抖音|抖音车载|车载DJ|土嗨|社会摇/i;
+const SPAM_ARTIST_RE =
+  /(?:^dj[\u4e00-\u9fff]|[\u4e00-\u9fff]dj$|dj(?:舞曲|版|电音|重低音|嗨曲|串烧|慢摇|硬曲|神曲|合集|专场)|夜店(?:之王|女王|dj|舞曲|嗨曲|蹦迪)|夜店$|酒吧(?:蹦迪|开场|舞曲|嗨曲|dj)|车载(?:低音|重低音|dj|嗨曲|音乐|舞曲)|蹦迪(?:专用|神曲|舞曲|嗨曲)|劲爆(?:嗨曲|舞曲|dj|的士高)|的士高|越南鼓|ea7|180步频|马拉松跑频|广场舞|社会摇|慢摇|串烧|喊麦|土嗨|欧美佬|情歌王)/i;
 const LIKED_PLAYLIST_NAME_RE =
   /喜欢的音乐$|^(我喜欢的音乐|红心歌单|红心|liked\s*songs?|my\s*favorites?|favorites?)$/i;
 const UNKNOWN_ARTIST_RE = /^(未知歌手|unknown|various\s+artists|群星)$/i;
 
+const MAX_ROUTINE_DURATION_MS = 12 * 60 * 1000;
+const UNKNOWN_ARTIST_MAX_DURATION_MS = 8 * 60 * 1000;
 const MIN_LIKED_ONLY_COUNT = 30;
 const MIN_CLUSTER_TRACKS_LARGE = 15;
 const LARGE_LIBRARY_THRESHOLD = 75;
+const LARGE_POOL_BALANCE_THRESHOLD = 300;
+const MIN_CLUSTER_TRACKS_XL = 48;
+const MIN_CLUSTER_RATIO_XL = 0.08;
 
 const PERSONAL_STATION_IDS = ['s1', 's2', 's3', 's4', 's5'];
 const PERSONAL_FREQS = ['91.6', '94.8', '98.2', '101.6', '105.0'];
@@ -194,13 +202,13 @@ const STYLE_AXES = [
     key: 'pop_retro_groove',
     style: 'retro_groove',
     energyPrior: 0.54,
-    re: /城市流行|复古|迪斯科|放克|合成器流行|流行|日系|韩流|港风|粤语|华语流行|都市|律动|兜风|夜驾|轻快|\b(city\s*pop|citypop|retro|disco|funk|synthpop|synthwave|retrowave|vaporwave|pop|j-?pop|k-?pop|c-?pop|mandopop|cantopop|groove|boogie|nu[- ]?disco|drive|cruise|upbeat)\b/i,
+    re: /城市流行|都会流行|都市流行|复古流行|复古|迪斯科|放克|合成器流行|日本流行|流行|日系|韩流|港风|粤语|华语流行|都市|律动|兜风|夜驾|轻快|\b(city\s*pop|citypop|retro|disco|funk|synthpop|synthwave|retrowave|vaporwave|pop|j-?pop|k-?pop|c-?pop|mandopop|cantopop|groove|boogie|nu[- ]?disco|drive|cruise|upbeat)\b/i,
   },
   {
     key: 'hiphop_rap_urban',
     style: 'hiphop_rhythm',
     energyPrior: 0.66,
-    re: /说唱|嘻哈|爵士说唱|陷阱|雷鬼|街头|节奏|地下说唱|\b(hip[- ]?hop|hiphop|rap|trap|drill|boom\s*bap|jazz\s*rap|cloud\s*rap|grime|urban|cypher|freestyle|mc)\b/i,
+    re: /说唱|嘻哈|中文说唱|旋律说唱|爵士嘻哈|爵士说唱|低保真嘻哈|弛放嘻哈|陷阱|街头|节奏|地下说唱|\b(hip[- ]?hop|hiphop|rap|trap|drill|boom\s*bap|jazz\s*rap|cloud\s*rap|grime|urban|cypher|freestyle|mc)\b/i,
   },
   {
     key: 'electronic_dance',
@@ -212,13 +220,13 @@ const STYLE_AXES = [
     key: 'indie_alt_band',
     style: 'indie_live',
     energyPrior: 0.74,
-    re: /独立|独立摇滚|另类|另类摇滚|英伦摇滚|车库|数摇|乐队|现场|华语独立|台湾独立|流行摇滚|动漫摇滚|\b(indie|indie\s*rock|indie\s*pop|alternative|alt[- ]?rock|britpop|garage|math\s*rock|band|live|pop\s*rock|j-?rock|anime|post[- ]?rock)\b/i,
+    re: /独立|独立摇滚|另类|另类摇滚|另类流行|独立流行|软摇滚|新迷幻|英伦摇滚|车库|数摇|乐队|现场|华语独立|台湾独立|流行摇滚|动漫摇滚|\b(indie|indie\s*rock|indie\s*pop|alternative|alt[- ]?rock|alt[- ]?pop|soft\s*rock|midwest\s*emo|britpop|garage|math\s*rock|band|live|pop\s*rock|j-?rock|anime|post[- ]?rock)\b/i,
   },
   {
     key: 'heavy_punk_raw',
     style: 'raw_rock',
     energyPrior: 0.90,
-    re: /摇滚|朋克|后朋|重金属|金属|硬核|垃圾摇滚|情绪摇滚|噪音|失真|硬摇滚|工业|呐喊|宣泄|躁动|狂躁|\b(rock|punk|post[- ]?punk|metal|heavy\s*metal|hardcore|grunge|emo|screamo|noise|distortion|hard\s*rock|industrial|thrash|progressive\s*metal|rage|raw)\b/i,
+    re: /硬摇滚|车库摇滚|垃圾摇滚|情绪摇滚|重型摇滚|工业摇滚|噪音摇滚|哥特摇滚|朋克|后朋|重金属|金属|硬核|噪音|失真|工业|呐喊|宣泄|躁动|狂躁|\b(hard\s*rock|garage\s*rock|noise\s*rock|punk|post[- ]?punk|metal|heavy\s*metal|metalcore|nu[- ]?metal|hardcore|grunge|emo\s*rock|screamo|noise|distortion|industrial|thrash|progressive\s*metal|rage|raw)\b/i,
   },
 ];
 
@@ -303,16 +311,51 @@ function getSongPlaylists(song) {
   return list;
 }
 
+function getArtistBioSafe() {
+  try {
+    return require('./artist-bio');
+  } catch {
+    return null;
+  }
+}
+
 function isNonMusicPlaylistName(name) {
   const s = String(name || '');
-  return NON_MUSIC_PLAYLIST_RE.test(s) || EXTRA_NON_MUSIC_RE.test(s);
+  return NON_MUSIC_PLAYLIST_RE.test(s) || EXTRA_NON_MUSIC_RE.test(s) || TRASH_DJ_PLAYLIST_RE.test(s);
 }
 
 function isNonMusicSong(song) {
+  if (!song) return false;
   const pls = getSongPlaylists(song);
   if (pls.length > 0 && pls.every((p) => isNonMusicPlaylistName(p))) return true;
-  if (song?.name && NON_MUSIC_PLAYLIST_RE.test(String(song.name))) return true;
+  const name = String(song.name || '');
+  if (name && (NON_MUSIC_PLAYLIST_RE.test(name) || TRASH_DJ_PLAYLIST_RE.test(name))) return true;
+  const bioMod = getArtistBioSafe();
+  if (bioMod && typeof bioMod.isSpamTrackTitle === 'function') {
+    if (bioMod.isSpamTrackTitle(name, song.album || '')) return true;
+  }
+  const artist = String(song.artist || '').trim();
+  if (artist && SPAM_ARTIST_RE.test(artist)) return true;
   return false;
+}
+
+function isCloudLongMix(song) {
+  if (!song) return false;
+  const dur = Number(song.durationMs) || 0;
+  if (dur > MAX_ROUTINE_DURATION_MS) return true;
+  if (dur > UNKNOWN_ARTIST_MAX_DURATION_MS && !splitPrimaryArtist(song.artist)) return true;
+  return false;
+}
+
+function normTitleArtistKey(track) {
+  const name = String(track?.name || '')
+    .toLowerCase()
+    .replace(/[\(\[（【][^)\]）】]*[\)\]）】]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const artist = rotation.splitArtists(track?.artist).sort().join('|');
+  if (!name) return '';
+  return `${name}::${artist}`;
 }
 
 function isBlocklistedTrack(track, blocklist) {
@@ -414,25 +457,16 @@ function getLikedSongs(songs = [], playlists = [], user = null) {
 }
 
 /**
- * Returns the distillation source pool:
- * - Strictly isLiked songs when liked >= 30
- * - Merges user-created non-study music playlists ONLY if liked < 30
+ * Returns user's curated music pool:
+ * liked tracks + real tracks from user-created (`isUserCreated === true`) music playlists,
+ * strictly excluding cloud-drive long mixes (>12 min, or 未知歌手 >8 min) and spam/non-music tracks,
+ * deduplicated by ID and normTitleArtistKey (liked version always wins).
  */
-function getDistillationPool(songs = [], playlists = [], user = null) {
+function getUserCuratedPool(songs = [], playlists = [], user = null) {
   const unique = dedupeSongsById(songs);
   const { likedName, ownerUid } = resolveOwnLikedPlaylistName(playlists, user);
   const likedSongs = getLikedSongs(unique, playlists, user);
 
-  if (likedSongs.length >= MIN_LIKED_ONLY_COUNT) {
-    return {
-      pool: likedSongs,
-      likedCount: likedSongs.length,
-      fallbackUsed: false,
-      sourceKind: 'liked_only',
-    };
-  }
-
-  // Fallback for < 30 liked songs: merge user-created non-study music playlists
   const ownMusicPlaylistNames = new Set();
   for (const pl of Array.isArray(playlists) ? playlists : []) {
     if (!pl?.name) continue;
@@ -449,34 +483,79 @@ function getDistillationPool(songs = [], playlists = [], user = null) {
     }
   }
 
-  const merged = [...likedSongs];
-  const seenIds = new Set(merged.map((s) => String(s.id)));
+  const out = [];
+  const seenIds = new Set();
+  const seenKeys = new Set();
+
+  const tryPush = (s) => {
+    if (!s || s.id === undefined || s.id === null) return false;
+    const idStr = String(s.id);
+    if (seenIds.has(idStr)) return false;
+    if (isNonMusicSong(s) || isCloudLongMix(s)) return false;
+    const naKey = normTitleArtistKey(s);
+    if (naKey && seenKeys.has(naKey)) return false;
+    seenIds.add(idStr);
+    if (naKey) seenKeys.add(naKey);
+    out.push(s);
+    return true;
+  };
+
+  for (const s of likedSongs) {
+    tryPush(s);
+  }
 
   if (ownMusicPlaylistNames.size > 0) {
     for (const s of unique) {
-      if (seenIds.has(String(s.id)) || isNonMusicSong(s)) continue;
       const pls = getSongPlaylists(s);
       if (pls.some((p) => ownMusicPlaylistNames.has(p))) {
-        seenIds.add(String(s.id));
-        merged.push(s);
+        tryPush(s);
       }
     }
   }
 
-  if (merged.length > likedSongs.length) {
+  return out;
+}
+
+/**
+ * Returns the distillation source pool:
+ * - Uses getUserCuratedPool (liked tracks + user-created non-cloud music playlists)
+ * - Seamlessly reports 'liked_only' when no extra own non-liked playlist tracks exist
+ * - Falls back to filtered library only if curated pool < 5 tracks
+ */
+function getDistillationPool(songs = [], playlists = [], user = null) {
+  const unique = dedupeSongsById(songs);
+  const likedSongs = getLikedSongs(unique, playlists, user).filter((s) => !isCloudLongMix(s));
+  const curatedPool = getUserCuratedPool(unique, playlists, user);
+
+  if (curatedPool.length > likedSongs.length) {
     return {
-      pool: merged,
+      pool: curatedPool,
       likedCount: likedSongs.length,
-      fallbackUsed: true,
+      fallbackUsed: likedSongs.length < MIN_LIKED_ONLY_COUNT,
       sourceKind: 'liked_plus_own_playlists',
     };
   }
 
+  if (curatedPool.length >= 5) {
+    return {
+      pool: curatedPool,
+      likedCount: likedSongs.length,
+      fallbackUsed: false,
+      sourceKind: 'liked_only',
+    };
+  }
+
   // Last resort if user has neither >=5 liked songs nor user-created playlists
+  const merged = [...curatedPool];
+  const seenIds = new Set(merged.map((s) => String(s.id)));
+  const seenKeys = new Set(merged.map((s) => normTitleArtistKey(s)).filter(Boolean));
   if (merged.length < 5 && unique.length > merged.length) {
     for (const s of unique) {
-      if (seenIds.has(String(s.id)) || isNonMusicSong(s)) continue;
+      if (seenIds.has(String(s.id)) || isNonMusicSong(s) || isCloudLongMix(s)) continue;
+      const naKey = normTitleArtistKey(s);
+      if (naKey && seenKeys.has(naKey)) continue;
       seenIds.add(String(s.id));
+      if (naKey) seenKeys.add(naKey);
       merged.push(s);
     }
     return {
@@ -805,6 +884,40 @@ function buildQuintileSeeds(items, k) {
   return seeds;
 }
 
+function buildQuintileMeanSeeds(items, k) {
+  const sorted = items
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => a.item.energy - b.item.energy || a.idx - b.idx);
+  const dim = items[0].vec.length;
+  const seeds = [];
+  for (let i = 0; i < k; i++) {
+    const start = Math.floor((i / k) * sorted.length);
+    const end = Math.max(start + 1, Math.floor(((i + 1) / k) * sorted.length));
+    const slice = sorted.slice(start, end).map((e) => e.item.vec);
+    seeds.push(averageVec(slice, dim));
+  }
+  return seeds;
+}
+
+function buildEnergyBandSeeds(items, k) {
+  const bands = [
+    [0, 0.30],
+    [0.30, 0.48],
+    [0.48, 0.64],
+    [0.64, 0.78],
+    [0.78, 1.01],
+  ];
+  const dim = items[0].vec.length;
+  const fallback = buildQuintileMeanSeeds(items, k);
+  const seeds = [];
+  for (let i = 0; i < k; i++) {
+    const [lo, hi] = bands[i] || [i / k, (i + 1) / k];
+    const inBand = items.filter((it) => it.energy >= lo && it.energy < hi).map((it) => it.vec);
+    seeds.push(inBand.length >= 3 ? averageVec(inBand, dim) : fallback[i]);
+  }
+  return seeds;
+}
+
 function runKMeansWithFloor(items, initialCentroids, minSize) {
   const k = initialCentroids.length;
   const dim = items[0].vec.length;
@@ -951,10 +1064,18 @@ function runKMeansWithFloor(items, initialCentroids, minSize) {
   }
   const meanEnergySpread = energySpreadSum / k;
 
+  // Penalize severely lopsided mega-clusters (e.g., 361-track bin + 32-track outlier island) on larger libraries
+  const maxShare = items.length ? Math.max(...buckets.map((b) => b.length)) / items.length : 0;
+  const minShare = items.length ? Math.min(...buckets.map((b) => b.length)) / items.length : 0;
+  const balancePenalty =
+    items.length >= 100
+      ? Math.max(0, maxShare - 0.30) * 3.8 + Math.max(0, 0.11 - minShare) * 2.2
+      : 0;
+
   return {
     buckets,
     centroids,
-    score: meanInter - 0.45 * meanIntra - 0.85 * meanEnergySpread,
+    score: meanInter - 0.45 * meanIntra - 0.85 * meanEnergySpread - balancePenalty,
   };
 }
 
@@ -975,14 +1096,18 @@ function clusterItemsIntoFive(items) {
   }
 
   const minSize =
-    items.length >= LARGE_LIBRARY_THRESHOLD
-      ? MIN_CLUSTER_TRACKS_LARGE
-      : Math.max(3, Math.floor(items.length / 8));
+    items.length >= LARGE_POOL_BALANCE_THRESHOLD
+      ? Math.max(MIN_CLUSTER_TRACKS_XL, Math.floor(items.length * MIN_CLUSTER_RATIO_XL))
+      : items.length >= LARGE_LIBRARY_THRESHOLD
+        ? MIN_CLUSTER_TRACKS_LARGE
+        : Math.max(3, Math.floor(items.length / 8));
 
   const candidateSeedSets = [
+    buildQuintileMeanSeeds(items, k),
+    buildEnergyBandSeeds(items, k),
+    buildQuintileSeeds(items, k),
     buildFarthestFirstSeeds(items, k, minEnergyIdx),
     buildFarthestFirstSeeds(items, k, maxEnergyIdx),
-    buildQuintileSeeds(items, k),
   ];
 
   let best = null;
@@ -1475,6 +1600,9 @@ function describeStationForPrompt(station, { timeContext = null, weather = null 
 
 module.exports = {
   NON_MUSIC_PLAYLIST_RE,
+  TRASH_DJ_PLAYLIST_RE,
+  MAX_ROUTINE_DURATION_MS,
+  UNKNOWN_ARTIST_MAX_DURATION_MS,
   MIN_LIKED_ONLY_COUNT,
   MIN_CLUSTER_TRACKS_LARGE,
   PERSONAL_STATION_IDS,
@@ -1484,8 +1612,11 @@ module.exports = {
   isValidStationId,
   isValidStationName,
   isNonMusicSong,
+  isCloudLongMix,
   isBlocklistedTrack,
+  normTitleArtistKey,
   getLikedSongs,
+  getUserCuratedPool,
   getDistillationPool,
   pickColdStartTracks,
   distillLikedStations,

@@ -63,7 +63,7 @@ function buildFiveClusterLikedLibrary() {
     }
   }
 
-  // Non-liked songs that MUST NOT enter pure-liked distillation when liked >= 30
+  // Non-liked songs: own music playlist (included in curated pool), collected playlist & TED (strictly excluded)
   for (let i = 0; i < 20; i++) {
     songs.push({
       id: 9000 + i,
@@ -86,6 +86,18 @@ function buildFiveClusterLikedLibrary() {
       fromPlaylists: ['TED英语演讲'],
     });
   }
+  playlists.push({ id: 4, name: '他人收藏合集', trackCount: 10, isLiked: false, isUserCreated: false, creatorUid: 88888 });
+  for (let i = 0; i < 10; i++) {
+    songs.push({
+      id: 9800 + i,
+      name: `Collected Song ${i + 1}`,
+      artist: `Collected Artist ${i + 1}`,
+      durationMs: 210000,
+      pop: 80,
+      fromPlaylist: '他人收藏合集',
+      fromPlaylists: ['他人收藏合集'],
+    });
+  }
 
   return { playlists, songs, trackTags, user: { uid: 50001, nickname: 'Tester' } };
 }
@@ -100,8 +112,8 @@ async function run() {
 
   console.log('Running stations & 1D 7-station test suite...');
 
-  // T1: Pure liked 5-station distillation (2-char names, energy order, min 15 tracks, zero non-liked leakage, zero personal hardcoding)
-  await test('T1: pure liked 5-station distillation creates 7 stations, >=15 tracks each, low-to-high energy, 2-char names, SSE + persistence', async () => {
+  // T1: Curated 5-station distillation (2-char names, energy order, min 15 tracks, includes own music playlists, excludes collected/TED, zero personal hardcoding)
+  await test('T1: curated 5-station distillation creates 7 stations, >=15 tracks each, low-to-high energy, 2-char names, SSE + persistence', async () => {
     const { playlists, songs, trackTags, user } = buildFiveClusterLikedLibrary();
     let savedPayload = null;
     const sseEvents = [];
@@ -120,9 +132,10 @@ async function run() {
       emitEvent: (type, payload) => sseEvents.push({ type, payload }),
     });
 
-    assert.strictEqual(result.sourceKind, 'liked_only');
+    assert.strictEqual(result.sourceKind, 'liked_plus_own_playlists');
     assert.strictEqual(result.fallbackUsed, false);
     assert.strictEqual(result.likedCount, 100);
+    assert.strictEqual(result.poolCount, 120);
     assert.strictEqual(result.stations.length, 7);
 
     // Anchors
@@ -162,11 +175,28 @@ async function run() {
         );
       }
       for (const id of st.trackIds) {
-        assert.ok(Number(id) < 9000, `Non-liked track ${id} leaked into pure liked distillation`);
+        assert.ok(Number(id) < 9500, `Collected or non-music track ${id} leaked into curated distillation`);
         allBoundIds.add(String(id));
       }
     }
-    assert.strictEqual(allBoundIds.size, 100, 'All 100 liked tracks must be partitioned cleanly across s1..s5');
+    assert.strictEqual(allBoundIds.size, 120, 'All 100 liked + 20 own playlist tracks must be partitioned cleanly across s1..s5');
+
+    // Seamlessly defaults back to liked_only when no own non-liked playlists exist
+    const likedOnlyPlaylists = playlists.filter((p) => p.id !== 2);
+    const likedOnlyRes = await stations.distillLikedStations({
+      songs,
+      playlists: likedOnlyPlaylists,
+      trackTags,
+      user,
+      callModel: null,
+      persist: false,
+      emitEvent: null,
+    });
+    assert.strictEqual(likedOnlyRes.sourceKind, 'liked_only');
+    assert.strictEqual(likedOnlyRes.poolCount, 100);
+    const likedOnlyIds = likedOnlyRes.stations.slice(1, 6).flatMap((s) => s.trackIds);
+    assert.strictEqual(likedOnlyIds.length, 100);
+    assert.ok(likedOnlyIds.every((id) => Number(id) < 9000), 'Without own scene playlists, only liked songs enter');
 
     // Persistence & SSE
     assert.ok(savedPayload && savedPayload.stations.length === 7, 'Must save stations via stateApi.saveStations');
