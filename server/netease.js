@@ -872,6 +872,664 @@ async function getLyricSnippet(songId, maxChars = 180) {
   return parts.join(' / ').slice(0, limit).trim();
 }
 
+// --- Read-Only Account Signals APIs (Phase 3) ---
+
+let cachedRequestHelper = null;
+
+function getNeteaseRequestHelper() {
+  if (!cachedRequestHelper) {
+    const request = require('@neteasecloudmusicapienhanced/api/util/request');
+    const createOption = require('@neteasecloudmusicapienhanced/api/util/option');
+    const { cookieToJson } = require('@neteasecloudmusicapienhanced/api/util');
+    cachedRequestHelper = { request, createOption, cookieToJson };
+  }
+  return cachedRequestHelper;
+}
+
+function isOkBody(body) {
+  return Boolean(body && typeof body === 'object' && Number(body.code) === 200);
+}
+
+function round1(num) {
+  return Math.round(num * 10) / 10;
+}
+
+function parseRatioValue(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? { value: raw, hasPercent: false } : null;
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  const hasPercent = str.endsWith('%');
+  const num = Number(hasPercent ? str.slice(0, -1).trim() : str);
+  return Number.isFinite(num) ? { value: num, hasPercent } : null;
+}
+
+function normalizePercentRatios(entries, { forceFraction = null } = {}) {
+  if (!Array.isArray(entries) || !entries.length) return [];
+  const validRatios = entries.filter((e) => e._ratio && e._ratio.value >= 0);
+  if (validRatios.length > 0) {
+    const maxVal = Math.max(...validRatios.map((e) => e._ratio.value));
+    const anyPercentSign = validRatios.some((e) => e._ratio.hasPercent);
+    const isFraction =
+      forceFraction !== null
+        ? Boolean(forceFraction) && !anyPercentSign && maxVal <= 1
+        : !anyPercentSign && maxVal > 0 && maxVal <= 1;
+    return entries.map((e) => {
+      const rawVal = e._ratio ? e._ratio.value : 0;
+      const pct = isFraction ? rawVal * 100 : rawVal;
+      return { ...e, ratio: Math.max(0, round1(pct)) };
+    });
+  }
+  const totalWeight = entries.reduce((acc, e) => acc + (e._weight > 0 ? e._weight : 0), 0);
+  return entries.map((e) => ({
+    ...e,
+    ratio: totalWeight > 0 && e._weight > 0 ? round1((e._weight / totalWeight) * 100) : 0,
+  }));
+}
+
+function durationToHours(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  // NetEase listen_data_report returns duration in seconds (values > 1 year in seconds are treated as ms)
+  const hours = num > 31622400 ? num / 3600000 : num / 3600;
+  return round1(hours);
+}
+
+const TIME_SLOT_DEFS = [
+  { slot: 'dawn', label: '清晨', re: /清晨|早晨|早间|黎明|dawn|early[_\s-]?morning/i },
+  { slot: 'morning', label: '上午', re: /上午|早上|morning/i },
+  { slot: 'noon', label: '午间', re: /中午|午间|正午|noon|midday/i },
+  { slot: 'afternoon', label: '午后', re: /午后|下午|afternoon/i },
+  { slot: 'evening', label: '晚间', re: /傍晚|晚间|晚上|黄昏|evening/i },
+  { slot: 'night', label: '深夜', re: /深夜|凌晨|半夜|午夜|夜晚|夜里|late[_\s-]?night|midnight|night/i },
+];
+
+function canonicalTimeSlot(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  for (const def of TIME_SLOT_DEFS) {
+    if (def.re.test(text)) return { slot: def.slot, label: def.label };
+  }
+  return { slot: text.toLowerCase(), label: text };
+}
+
+function hourToTimeSlot(hour) {
+  const h = ((Math.floor(Number(hour)) % 24) + 24) % 24;
+  if (h >= 5 && h < 8) return { slot: 'dawn', label: '清晨' };
+  if (h >= 8 && h < 12) return { slot: 'morning', label: '上午' };
+  if (h >= 12 && h < 14) return { slot: 'noon', label: '午间' };
+  if (h >= 14 && h < 18) return { slot: 'afternoon', label: '午后' };
+  if (h >= 18 && h < 22) return { slot: 'evening', label: '晚间' };
+  return { slot: 'night', label: '深夜' };
+}
+
+function normalizeNamedRatioList(rawList) {
+  if (!rawList) return [];
+  const rows = [];
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const name = String(
+        item.name ?? item.tagName ?? item.styleName ?? item.langName ?? item.language ?? item.genre ?? item.label ?? ''
+      ).trim();
+      if (!name) continue;
+      const ratio = parseRatioValue(
+        item.ratio ?? item.percent ?? item.percentage ?? item.rate ?? item.proportion
+      );
+      const weight = Number(item.duration ?? item.listenDuration ?? item.count ?? item.playCount ?? item.value ?? 0) || 0;
+      rows.push({ name, _ratio: ratio, _weight: weight });
+    }
+  } else if (typeof rawList === 'object') {
+    for (const [key, val] of Object.entries(rawList)) {
+      const name = String(key || '').trim();
+      if (!name) continue;
+      if (val && typeof val === 'object') {
+        const ratio = parseRatioValue(val.ratio ?? val.percent ?? val.percentage ?? val.rate ?? val.proportion);
+        const weight = Number(val.duration ?? val.listenDuration ?? val.count ?? val.value ?? 0) || 0;
+        rows.push({ name, _ratio: ratio, _weight: weight });
+      } else {
+        const ratio = parseRatioValue(val);
+        rows.push({ name, _ratio: ratio, _weight: Number(val) || 0 });
+      }
+    }
+  }
+  return normalizePercentRatios(rows)
+    .map(({ name, ratio }) => ({ name, ratio }))
+    .filter((item) => item.name)
+    .sort((a, b) => b.ratio - a.ratio);
+}
+
+function normalizeTimeSlots(rawSlots, totalHours = 0) {
+  if (!rawSlots) return [];
+  const entries = [];
+
+  if (Array.isArray(rawSlots)) {
+    // Handle 24-hour bucket arrays like [{ hour: 14, duration: 3600 }, ...]
+    const looksHourly =
+      rawSlots.length > 0 &&
+      rawSlots.every((item) => item && typeof item === 'object' && item.hour !== undefined && item.slot === undefined && item.period === undefined && item.name === undefined);
+
+    if (looksHourly) {
+      const grouped = new Map();
+      for (const item of rawSlots) {
+        const mapped = hourToTimeSlot(item.hour);
+        const val = Number(item.duration ?? item.listenDuration ?? item.count ?? item.value ?? item.ratio ?? 0) || 0;
+        if (val <= 0) continue;
+        const prev = grouped.get(mapped.slot) || { ...mapped, weight: 0, seconds: 0 };
+        prev.weight += val;
+        if (item.duration !== undefined || item.listenDuration !== undefined) {
+          prev.seconds += Number(item.duration ?? item.listenDuration) || 0;
+        }
+        grouped.set(mapped.slot, prev);
+      }
+      for (const g of grouped.values()) {
+        entries.push({
+          slot: g.slot,
+          label: g.label,
+          hours: g.seconds > 0 ? durationToHours(g.seconds) : 0,
+          _ratio: null,
+          _weight: g.weight,
+        });
+      }
+    } else {
+      for (const item of rawSlots) {
+        if (!item || typeof item !== 'object') continue;
+        const mapped = canonicalTimeSlot(
+          item.label ?? item.name ?? item.period ?? item.slot ?? item.timeSlot ?? item.timePeriod ?? item.desc
+        );
+        if (!mapped) continue;
+        const ratio = parseRatioValue(item.ratio ?? item.percent ?? item.percentage ?? item.rate ?? item.proportion);
+        const rawDur = item.duration ?? item.listenDuration ?? item.time;
+        const explicitHours = Number(item.hours);
+        const hours = Number.isFinite(explicitHours) && explicitHours > 0
+          ? round1(explicitHours)
+          : durationToHours(rawDur);
+        const weight = Number(rawDur ?? item.hours ?? item.value ?? item.count ?? 0) || 0;
+        entries.push({
+          slot: mapped.slot,
+          label: mapped.label,
+          hours,
+          _ratio: ratio,
+          _weight: weight,
+        });
+      }
+    }
+  } else if (typeof rawSlots === 'object') {
+    const keys = Object.keys(rawSlots);
+    const looksHourlyMap =
+      keys.length > 0 &&
+      keys.every((k) => /^\d{1,2}$/.test(k) && Number(k) >= 0 && Number(k) <= 23);
+
+    if (looksHourlyMap) {
+      const grouped = new Map();
+      for (const [k, rawVal] of Object.entries(rawSlots)) {
+        const mapped = hourToTimeSlot(Number(k));
+        const val =
+          rawVal && typeof rawVal === 'object'
+            ? Number(rawVal.duration ?? rawVal.listenDuration ?? rawVal.count ?? rawVal.value ?? rawVal.ratio ?? 0) || 0
+            : Number(rawVal) || 0;
+        if (val <= 0) continue;
+        const prev = grouped.get(mapped.slot) || { ...mapped, weight: 0, seconds: 0 };
+        prev.weight += val;
+        if (rawVal && typeof rawVal === 'object' && (rawVal.duration !== undefined || rawVal.listenDuration !== undefined)) {
+          prev.seconds += Number(rawVal.duration ?? rawVal.listenDuration) || 0;
+        }
+        grouped.set(mapped.slot, prev);
+      }
+      for (const g of grouped.values()) {
+        entries.push({
+          slot: g.slot,
+          label: g.label,
+          hours: g.seconds > 0 ? durationToHours(g.seconds) : 0,
+          _ratio: null,
+          _weight: g.weight,
+        });
+      }
+    } else {
+      for (const [key, val] of Object.entries(rawSlots)) {
+        const mapped = canonicalTimeSlot(key);
+        if (!mapped) continue;
+        if (val && typeof val === 'object') {
+          const ratio = parseRatioValue(val.ratio ?? val.percent ?? val.percentage ?? val.rate ?? val.proportion);
+          const rawDur = val.duration ?? val.listenDuration ?? val.time;
+          const explicitHours = Number(val.hours);
+          const hours = Number.isFinite(explicitHours) && explicitHours > 0
+            ? round1(explicitHours)
+            : durationToHours(rawDur);
+          const weight = Number(rawDur ?? val.hours ?? val.value ?? val.count ?? 0) || 0;
+          entries.push({ slot: mapped.slot, label: mapped.label, hours, _ratio: ratio, _weight: weight });
+        } else {
+          const ratio = parseRatioValue(val);
+          entries.push({ slot: mapped.slot, label: mapped.label, hours: 0, _ratio: ratio, _weight: Number(val) || 0 });
+        }
+      }
+    }
+  }
+
+  return normalizePercentRatios(entries)
+    .map(({ slot, label, ratio, hours }) => ({
+      slot,
+      label,
+      ratio,
+      hours: hours > 0 ? hours : totalHours > 0 && ratio > 0 ? round1((totalHours * ratio) / 100) : 0,
+    }))
+    .filter((item) => item.ratio > 0 || item.hours > 0)
+    .sort((a, b) => b.ratio - a.ratio);
+}
+
+function normalizeTopSong(rawTop) {
+  if (!rawTop || typeof rawTop !== 'object') return null;
+  const songObj = rawTop.song || rawTop.songInfo || rawTop.music || null;
+  const playCount = Number(rawTop.playCount ?? rawTop.count ?? rawTop.times ?? rawTop.listenCount ?? 0) || 0;
+  if (songObj && typeof songObj === 'object' && (songObj.id != null || songObj.name)) {
+    const norm = normalizeSong(songObj);
+    return {
+      id: norm.id ?? null,
+      name: norm.name,
+      artist: norm.artist,
+      playCount,
+    };
+  }
+  const name = String(rawTop.songName ?? rawTop.name ?? '').trim();
+  if (!name) return null;
+  const artist =
+    String(rawTop.artistName ?? rawTop.artist ?? '').trim() ||
+    (Array.isArray(rawTop.artists) ? rawTop.artists.map((a) => a?.name || a).filter(Boolean).join(' / ') : '') ||
+    '未知歌手';
+  return {
+    id: rawTop.songId ?? rawTop.id ?? null,
+    name,
+    artist,
+    playCount,
+  };
+}
+
+function parseListenReport(body, type = 'month') {
+  if (!isOkBody(body)) return null;
+  const data = body.data;
+  if (!data || typeof data !== 'object') return null;
+
+  const normalizedType = type === 'week' ? 'week' : type === 'year' ? 'year' : 'month';
+  const base = data.baseInfo || data.summary || data.listenInfo || {};
+  const pref = data.preference || data.styleInfo || {};
+  const habit = data.habit || data.timeInfo || {};
+
+  const explicitHours = Number(data.totalHours ?? data.listenHours ?? base.totalHours ?? base.listenHours);
+  const totalHours =
+    Number.isFinite(explicitHours) && explicitHours > 0
+      ? round1(explicitHours)
+      : durationToHours(
+          data.listenDuration ??
+            data.totalListenDuration ??
+            data.totalDuration ??
+            data.duration ??
+            data.listenTime ??
+            base.listenDuration ??
+            base.totalDuration
+        );
+
+  const listenDays = Math.max(
+    0,
+    Math.floor(Number(data.listenDays ?? data.activeDays ?? data.days ?? data.listenDayCount ?? base.listenDays ?? 0) || 0)
+  );
+  const explicitAvg = Number(data.avgDailyHours ?? base.avgDailyHours);
+  const avgDailyHours =
+    Number.isFinite(explicitAvg) && explicitAvg > 0
+      ? round1(explicitAvg)
+      : totalHours > 0
+        ? round1(totalHours / (listenDays > 0 ? listenDays : normalizedType === 'week' ? 7 : 30))
+        : 0;
+
+  const playCount = Math.max(
+    0,
+    Math.floor(
+      Number(
+        data.playCount ?? data.listenSongCount ?? data.songCount ?? data.totalCount ?? base.playCount ?? base.songCount ?? 0
+      ) || 0
+    )
+  );
+
+  const rawTimeSlots =
+    data.timeSlots ??
+    data.timeSlot ??
+    data.timeDistribution ??
+    data.periodList ??
+    data.periodStat ??
+    data.listenPeriod ??
+    data.listenTimeDistribution ??
+    data.listenTimeSlot ??
+    data.dayTimeDistribution ??
+    data.hourDistribution ??
+    habit.timeSlots ??
+    habit.timeDistribution ??
+    habit.periodList ??
+    null;
+
+  const rawGenres =
+    data.topGenres ??
+    data.genres ??
+    data.styleList ??
+    data.styles ??
+    data.genreList ??
+    data.styleStat ??
+    data.musicStyle ??
+    data.tagList ??
+    pref.topGenres ??
+    pref.genres ??
+    pref.styleList ??
+    [];
+
+  const rawLanguages =
+    data.topLanguages ??
+    data.languages ??
+    data.langList ??
+    data.languageList ??
+    data.languageStat ??
+    data.langs ??
+    pref.topLanguages ??
+    pref.languages ??
+    pref.langList ??
+    [];
+
+  const rawTopSong =
+    data.topSong ??
+    data.mostPlayedSong ??
+    data.favoriteSong ??
+    data.maxPlaySong ??
+    data.repeatSong ??
+    data.songStat?.topSong ??
+    null;
+
+  return {
+    type: normalizedType,
+    startTime: Number(data.startTime ?? base.startTime ?? 0) || 0,
+    endTime: Number(data.endTime ?? base.endTime ?? 0) || 0,
+    listenDays,
+    totalHours,
+    avgDailyHours,
+    playCount,
+    timeSlots: normalizeTimeSlots(rawTimeSlots, totalHours),
+    topGenres: normalizeNamedRatioList(rawGenres),
+    topLanguages: normalizeNamedRatioList(rawLanguages),
+    topSong: normalizeTopSong(rawTopSong),
+  };
+}
+
+async function getUserRecord(uid, type = 0) {
+  const targetUid = uid ?? state.getUser()?.uid;
+  if (targetUid === undefined || targetUid === null || String(targetUid).trim() === '') {
+    return [];
+  }
+  const normalizedType = Number(type) === 1 ? 1 : 0;
+  try {
+    const cookie = getCookie();
+    const res = await callApiWithTimeout(api.user_record, {
+      uid: targetUid,
+      type: normalizedType,
+      cookie,
+    });
+    const body = res?.body;
+    if (!isOkBody(body)) return [];
+    const rawList = normalizedType === 1 ? body.weekData : body.allData;
+    if (!Array.isArray(rawList)) return [];
+    const results = [];
+    for (const item of rawList) {
+      if (!item || !item.song || item.song.id === undefined || item.song.id === null) continue;
+      results.push({
+        song: normalizeSong(item.song),
+        score: Number(item.score) || 0,
+        playCount: Number(item.playCount) || 0,
+      });
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+async function getRecentSongs(limit = 300) {
+  const cap = Math.max(1, Math.min(300, Math.floor(Number(limit) || 300)));
+  try {
+    const cookie = getCookie();
+    const res = await callApiWithTimeout(api.record_recent_song, { limit: cap, cookie });
+    const body = res?.body;
+    if (!isOkBody(body)) return [];
+    const rawList = Array.isArray(body.data?.list) ? body.data.list : [];
+    const results = [];
+    for (const item of rawList) {
+      const rawSong = item?.data || item?.song || (item?.id != null ? item : null);
+      if (!rawSong || rawSong.id === undefined || rawSong.id === null) continue;
+      results.push({
+        song: normalizeSong(rawSong),
+        playTime: Number(item?.playTime) || 0,
+      });
+      if (results.length >= cap) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+async function getStylePreference() {
+  try {
+    const cookie = getCookie();
+    const res = await callApiWithTimeout(api.style_preference, { cookie });
+    const body = res?.body;
+    if (!isOkBody(body)) return [];
+    const rawList =
+      (Array.isArray(body.data?.tagPreferenceVos) && body.data.tagPreferenceVos) ||
+      (Array.isArray(body.data?.tags) && body.data.tags) ||
+      (Array.isArray(body.data?.list) && body.data.list) ||
+      [];
+    if (!rawList.length) return [];
+
+    const parentParsedRatios = rawList
+      .map((item) => parseRatioValue(item?.ratio ?? item?.percent ?? item?.rate))
+      .filter((r) => r && r.value >= 0);
+    const parentMax = parentParsedRatios.length ? Math.max(...parentParsedRatios.map((r) => r.value)) : 0;
+    const parentAnyPct = parentParsedRatios.some((r) => r.hasPercent);
+    const parentIsFraction = !parentAnyPct && parentMax > 0 && parentMax <= 1;
+
+    const draft = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const tagName = String(item.tagName ?? item.name ?? '').trim();
+      if (!tagName) continue;
+      const tagId = Number(item.tagId ?? item.id) || 0;
+      const explicitSubs = item.childrenTags || item.subTags || item.childTags || item.children;
+      const rawSubs =
+        Array.isArray(explicitSubs) && explicitSubs.length
+          ? explicitSubs
+          : Array.isArray(body.data?.tags) && Array.isArray(body.data?.tagPreferenceVos) && tagId > 0
+            ? body.data.tags.filter((t) => t && Number(t.parentTagId ?? t.parentId) === tagId)
+            : [];
+      const subDraft = [];
+      for (const sub of Array.isArray(rawSubs) ? rawSubs : []) {
+        if (typeof sub === 'string') {
+          const clean = sub.trim();
+          if (clean) subDraft.push({ tagId: 0, tagName: clean, _ratio: null, _weight: 0 });
+        } else if (sub && typeof sub === 'object') {
+          const subName = String(sub.tagName ?? sub.name ?? '').trim();
+          if (!subName) continue;
+          subDraft.push({
+            tagId: Number(sub.tagId ?? sub.id) || 0,
+            tagName: subName,
+            _ratio: parseRatioValue(sub.ratio ?? sub.percent ?? sub.rate),
+            _weight: Number(sub.count ?? sub.value ?? 0) || 0,
+          });
+        }
+      }
+      const subTags = normalizePercentRatios(subDraft, { forceFraction: parentIsFraction }).map(
+        ({ tagId: sid, tagName: sname, ratio }) => ({
+          tagId: sid,
+          tagName: sname,
+          ratio,
+        })
+      );
+      draft.push({
+        tagId,
+        tagName,
+        subTags,
+        _ratio: parseRatioValue(item.ratio ?? item.percent ?? item.rate),
+        _weight: Number(item.count ?? item.value ?? 0) || 0,
+      });
+    }
+
+    return normalizePercentRatios(draft, { forceFraction: parentIsFraction })
+      .map(({ tagId, tagName, ratio, subTags }) => ({ tagId, tagName, ratio, subTags }))
+      .sort((a, b) => b.ratio - a.ratio);
+  } catch {
+    return [];
+  }
+}
+
+async function getListenReport(type = 'month') {
+  const normalizedType = type === 'week' ? 'week' : type === 'year' ? 'year' : 'month';
+  try {
+    const cookie = getCookie();
+    const res = await callApiWithTimeout(api.listen_data_report, { type: normalizedType, cookie });
+    return parseListenReport(res?.body, normalizedType);
+  } catch {
+    return null;
+  }
+}
+
+async function getFollowedArtists(limit = 100) {
+  const cap = Math.max(1, Math.min(500, Math.floor(Number(limit) || 100)));
+  const cookie = getCookie();
+  const collected = [];
+  const seen = new Set();
+  const pageSize = Math.min(100, cap);
+  let offset = 0;
+
+  for (let page = 0; page < 10 && collected.length < cap; page++) {
+    const reqLimit = Math.min(pageSize, cap - collected.length);
+    try {
+      const res = await callApiWithTimeout(api.artist_sublist, {
+        limit: reqLimit,
+        offset,
+        cookie,
+      });
+      const body = res?.body;
+      if (!isOkBody(body)) {
+        if (page === 0) return [];
+        break;
+      }
+      const batch = Array.isArray(body.data) ? body.data : [];
+      if (!batch.length) break;
+      offset += batch.length;
+      for (const a of batch) {
+        if (!a || a.id === undefined || a.id === null) continue;
+        const idKey = String(a.id);
+        if (seen.has(idKey)) continue;
+        const name = String(a.name || '').trim();
+        if (!name) continue;
+        seen.add(idKey);
+        collected.push({
+          id: Number.isFinite(Number(a.id)) ? Number(a.id) : a.id,
+          name,
+          albumSize: Number(a.albumSize) || 0,
+          mvSize: Number(a.mvSize) || 0,
+        });
+        if (collected.length >= cap) break;
+      }
+      if (!body.hasMore) break;
+    } catch {
+      if (page === 0) return [];
+      break;
+    }
+  }
+
+  return collected;
+}
+
+async function getRecentAlbums(limit = 30) {
+  const cap = Math.max(1, Math.min(100, Math.floor(Number(limit) || 30)));
+  try {
+    const cookie = getCookie();
+    const res = await callApiWithTimeout(api.record_recent_album, { limit: cap, cookie });
+    const body = res?.body;
+    if (!isOkBody(body)) return [];
+    const rawList = Array.isArray(body.data?.list) ? body.data.list : [];
+    const results = [];
+    for (const item of rawList) {
+      const al = item?.data || item?.album || (item?.id != null ? item : null);
+      if (!al || al.id === undefined || al.id === null) continue;
+      const artist =
+        String(al.artist?.name || '').trim() ||
+        (Array.isArray(al.artists) ? al.artists.map((a) => a?.name).filter(Boolean).join(' / ') : '') ||
+        (typeof al.artist === 'string' ? al.artist.trim() : '') ||
+        '未知歌手';
+      results.push({
+        id: Number.isFinite(Number(al.id)) ? Number(al.id) : al.id,
+        name: String(al.name || '').trim() || '未知专辑',
+        artist,
+        playTime: Number(item?.playTime) || 0,
+      });
+      if (results.length >= cap) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+function normalizeIdList(rawList) {
+  const out = [];
+  const seen = new Set();
+  for (const item of Array.isArray(rawList) ? rawList : []) {
+    const rawId = item && typeof item === 'object' ? item.id ?? item.songId ?? item.artistId : item;
+    if (rawId === undefined || rawId === null) continue;
+    const str = String(rawId).trim();
+    if (!str || seen.has(str)) continue;
+    seen.add(str);
+    out.push(str);
+  }
+  return out;
+}
+
+async function getDislikeList({ requestFn } = {}) {
+  const empty = { trackIds: [], artistIds: [] };
+  const cookieStr = getCookie();
+  let req;
+  let createOption;
+  let cookieToJson;
+  try {
+    const helper = getNeteaseRequestHelper();
+    req = typeof requestFn === 'function' ? requestFn : helper.request;
+    createOption = helper.createOption;
+    cookieToJson = helper.cookieToJson;
+  } catch {
+    return empty;
+  }
+
+  const parsedCookie = typeof cookieStr === 'string' && cookieStr ? cookieToJson(cookieStr) : cookieStr || {};
+  // Use eapi first and fall back to weapi; never invoke broken xeapi ("xeapi public key is missing").
+  for (const cryptoMode of ['eapi', 'weapi']) {
+    try {
+      const options = createOption({ cookie: parsedCookie }, cryptoMode);
+      const res = await callApiWithTimeout(
+        (opts) => req('/api/music/dislike/get', {}, opts),
+        options
+      );
+      const body = res?.body;
+      if (!isOkBody(body)) continue;
+      const data = body.data && typeof body.data === 'object' ? body.data : {};
+      return {
+        trackIds: normalizeIdList(data.songIdList ?? data.trackIds ?? data.songIds),
+        artistIds: normalizeIdList(data.artistIdList ?? data.artistIds),
+      };
+    } catch {
+      // Try next crypto mode
+    }
+  }
+
+  return empty;
+}
+
 module.exports = {
   NON_MUSIC_PLAYLIST_RE,
   NETEASE_API_TIMEOUT_MS,
@@ -902,4 +1560,12 @@ module.exports = {
   getLyricSnippet,
   parseLrc,
   normalizeSong,
+  getUserRecord,
+  getRecentSongs,
+  getStylePreference,
+  getListenReport,
+  parseListenReport,
+  getFollowedArtists,
+  getRecentAlbums,
+  getDislikeList,
 };
