@@ -25,6 +25,7 @@ const agentMemory = require('../server/agent-memory');
 const hostAgent = require('../server/host-agent');
 const llmTransport = require('../server/llm-transport');
 const audioCache = require('../server/audio-cache');
+const broadcast = require('../server/broadcast');
 const { app, startServer, getBlocklistSafe, resetRuntimeLimitsForTests } = require('../server/index');
 
 let passed = 0;
@@ -79,7 +80,7 @@ function httpJson(port, method, reqPath, body = null, headers = {}) {
 }
 
 async function run() {
-  console.log('Running Wave 2 Kernel Integration test suite (IK1-IK7)...');
+  console.log('Running Wave 2 Kernel Integration test suite (IK1-IK10)...');
 
   const server = startServer(0, '127.0.0.1');
   await new Promise((resolve) => {
@@ -97,8 +98,11 @@ async function run() {
   const origRunHostTurn = hostAgent.runHostTurn;
   const origSynthesizeParts = tts.synthesizeParts;
   const origSynthesize = tts.synthesize;
+  const origHasApiKey = tts.hasApiKey;
   const origComplete = llmTransport.complete;
   const origIsConfigured = llmTransport.isDirectGatewayConfigured;
+  const origGetArtistMusicology = musicology.getArtistMusicology;
+  const origChatWithDJ = brain.chatWithDJ;
   const origPreloadTracks = audioCache.preloadTracks;
   const origPreloadTrack = audioCache.preloadTrack;
   const origIsTrackPlayable = audioCache.isTrackPlayable;
@@ -777,6 +781,427 @@ async function run() {
       assert.strictEqual(brRes.json.ready['401->402'].firstVocalSec, 18.4, 'Bridge must carry firstVocalSec from parsed LRC');
       assert.strictEqual(brRes.json.ready['401->402'].nextInstrumental, false);
     });
+
+    // =========================================================================
+    // IK8: QA Defect #1 — musicology.getArtistMusicology 3-arg arity, 2-arg normalization & 0 network calls
+    // =========================================================================
+    await test('IK8: getArtistMusicology honors allowNetwork:false & isolated stateApi in 3-arg and 2-arg calls + feature-service call sites', async () => {
+      let networkCalls = 0;
+      const failFetch = async () => {
+        networkCalls += 1;
+        throw new Error('NETWORK_MUST_NOT_BE_CALLED');
+      };
+
+      // 1. Direct 3-arg call with allowNetwork: false
+      const c3 = await musicology.getArtistMusicology('Isolated QA Band', 55501, {
+        stateApi: state,
+        allowNetwork: false,
+        fetchFn: failFetch,
+        neteaseApi: { getArtistDetail: async () => { networkCalls += 1; return null; } },
+      });
+      assert.strictEqual(networkCalls, 0, '3-arg getArtistMusicology with allowNetwork:false must make 0 network calls');
+      assert.ok(c3 && c3.artistId === 55501 && c3.mbStatus === 'skipped' && c3.sources.length === 0);
+
+      // 2. Defensive 2-arg normalization: getArtistMusicology(name, optsObj)
+      const c2 = await musicology.getArtistMusicology('Isolated QA Band 2', {
+        stateApi: state,
+        allowNetwork: false,
+        fetchFn: failFetch,
+        neteaseApi: { getArtistDetail: async () => { networkCalls += 1; return null; } },
+      });
+      assert.strictEqual(networkCalls, 0, '2-arg defensive getArtistMusicology(name, opts) must honor allowNetwork:false');
+      assert.ok(c2 && c2.mbStatus === 'skipped' && c2.sources.length === 0);
+
+      // 3. Verify feature-service album Show Bible & lineage pass 3 args with allowNetwork:false and isolated stateApi
+      const capturedArgs = [];
+      musicology.getArtistMusicology = async (artistName, artistId, opts) => {
+        capturedArgs.push({ artistName, artistId, opts });
+        return {
+          artist: artistName,
+          artistId: artistId || null,
+          origin: 'Taipei',
+          beginYear: '2011',
+          wikiBio: `${artistName} 2011年在台北组建，2016年发行《Jinji Kikko》。`,
+          years: ['2011', '2016'],
+        };
+      };
+
+      try {
+        await featureService.startFeature(
+          { kind: 'album', id: 8809, query: 'QA Album' },
+          {
+            stateApi: state,
+            allowMusicologyNetwork: false,
+            enableShowBible: true,
+            runBackground: false,
+            netease: {
+              getAlbum: async () => ({
+                album: { id: 8809, name: 'QA Album', artist: '落日飞车', artistId: 777888, publishTime: Date.UTC(2016, 2, 1) },
+                songs: [
+                  { id: 88091, name: 'My Jinji', artist: '落日飞车', album: 'QA Album', albumId: 8809 },
+                  { id: 88092, name: 'Burgundy Red', artist: '落日飞车', album: 'QA Album', albumId: 8809 },
+                ],
+              }),
+            },
+            isPlayableFn: async () => true,
+            callModel: async () =>
+              JSON.stringify({
+                episodeTheme: '测试 Show Bible',
+                chapters: [{ index: 0, angle: '开场角度', keyPoints: [], forbiddenRepeats: [] }],
+                segmentTitle: '测试开场',
+                parts: ['2016年的《QA Album》，先听《My Jinji》。'],
+                say: '2016年的《QA Album》，先听《My Jinji》。',
+              }),
+          }
+        );
+        featureService.endActive('cleanup');
+
+        assert.ok(capturedArgs.length >= 1, 'Album Show Bible must invoke musicology.getArtistMusicology');
+        assert.strictEqual(capturedArgs[0].artistName, '落日飞车');
+        assert.strictEqual(capturedArgs[0].artistId, 777888, 'Album feature must pass artistId as 2nd arg');
+        assert.strictEqual(capturedArgs[0].opts.allowNetwork, false, 'Album feature must forward allowNetwork:false in 3rd arg');
+        assert.strictEqual(capturedArgs[0].opts.stateApi, state, 'Album feature must forward isolated stateApi in 3rd arg');
+
+        // Lineage feature call site + Defect #5b verification: musicology years/titles flow into session.facts
+        capturedArgs.length = 0;
+        let linModelCalls = 0;
+        const linRes = await featureService.startFeature(
+          { kind: 'lineage', query: '从 Radiohead 到草东没有派对的脉络' },
+          {
+            stateApi: state,
+            allowMusicologyNetwork: false,
+            runBackground: false,
+            netease: { searchSongs: async () => [] },
+            isPlayableFn: async () => true,
+            callModel: async () => {
+              linModelCalls += 1;
+              return JSON.stringify({
+                segmentTitle: '血脉考据',
+                parts: ['2011年组建的脉络延伸到2016年的《Jinji Kikko》，先听这一首。'],
+                say: '2011年组建的脉络延伸到2016年的《Jinji Kikko》，先听这一首。',
+              });
+            },
+          }
+        );
+        assert.ok(capturedArgs.length >= 1, 'Lineage feature must call musicology.getArtistMusicology');
+        assert.strictEqual(capturedArgs[0].artistId, null, 'Lineage feature must pass null as 2nd arg (artistId)');
+        assert.strictEqual(capturedArgs[0].opts.allowNetwork, false, 'Lineage feature must pass allowNetwork:false in 3rd arg');
+        assert.strictEqual(capturedArgs[0].opts.stateApi, state, 'Lineage feature must pass isolated stateApi in 3rd arg');
+        assert.strictEqual(linModelCalls, 1, 'Verified musicology year/title in lineage narration must pass factGuard with 0 rewrites');
+        assert.ok(linRes.dj.say.includes('2011') && linRes.dj.say.includes('Jinji Kikko'), 'factGuard must NOT falsely reject verified musicology facts');
+        featureService.endActive('cleanup');
+      } finally {
+        musicology.getArtistMusicology = origGetArtistMusicology;
+      }
+    });
+
+    // =========================================================================
+    // IK9: QA Defect #5 — Theme waypoint background TTS (+ abort guard) & fast-tier invokeModel in factGuard
+    // =========================================================================
+    await test('IK9: theme_set synthesizes waypoint TTS in background (guarded by session abort) & factGuard rewrite uses brain.invokeModel fast tier', async () => {
+      state.updateSettings({ ttsEnabled: true, talkFrequency: 'normal', pinnedHost: 'hean' });
+      const themeSongs = [
+        { id: 9301, name: 'WP Peak A', artist: 'Art 1' },
+        { id: 9302, name: 'WP Warmup A', artist: 'Art 2' },
+        { id: 9303, name: 'WP Glide A', artist: 'Art 3' },
+        { id: 9304, name: 'WP Peak B', artist: 'Art 4' },
+        { id: 9305, name: 'WP Mid A', artist: 'Art 5' },
+        { id: 9306, name: 'WP Warmup B', artist: 'Art 6' },
+      ];
+      state.setSongs(themeSongs);
+      state.saveTrackTags({
+        version: 1,
+        tracks: {
+          9301: { energy: 0.9, bpm: 130, genres: ['electronic'] },
+          9302: { energy: 0.25, bpm: 80, genres: ['ambient'] },
+          9303: { energy: 0.3, bpm: 85, genres: ['ambient'] },
+          9304: { energy: 0.85, bpm: 126, genres: ['electronic'] },
+          9305: { energy: 0.55, bpm: 105, genres: ['indie'] },
+          9306: { energy: 0.35, bpm: 92, genres: ['indie'] },
+        },
+      });
+
+      let ttsSynthCalls = 0;
+      tts.hasApiKey = () => true;
+      tts.synthesizeParts = async (parts) => {
+        ttsSynthCalls += 1;
+        const list = Array.isArray(parts) ? parts : [parts];
+        return list.map((text, idx) => ({
+          text,
+          ttsUrl: `/api/tts/wp-${ttsSynthCalls}-${idx}.mp3`,
+          file: `wp-${ttsSynthCalls}-${idx}.mp3`,
+          bytes: 1024,
+          voice: 'stub',
+        }));
+      };
+
+      try {
+        const res = await featureService.startFeature(
+          { kind: 'theme_set', query: '午夜电子递进专场' },
+          {
+            stateApi: state,
+            netease: { searchSongs: async () => [] },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async () =>
+              JSON.stringify({
+                title: '午夜电子递进',
+                arc: '暖场 -> 推高 -> 回落',
+                say: '开启三段律动。',
+                tracks: themeSongs.map((s) => ({ name: s.name, artist: s.artist })),
+              }),
+          }
+        );
+
+        // Give microtasks/background waypoint synthesis a brief moment to complete
+        await new Promise((r) => setTimeout(r, 80));
+        assert.ok(res.waypoints.length === 2);
+        const wp0 = radioEngine.getBridge(res.waypoints[0].prevTrackId, res.waypoints[0].nextTrackId);
+        const wp1 = radioEngine.getBridge(res.waypoints[1].prevTrackId, res.waypoints[1].nextTrackId);
+        assert.ok(wp0 && wp0.parts[0].ttsUrl.startsWith('/api/tts/wp-'), 'Waypoint 1 must have synthesized TTS url');
+        assert.ok(wp1 && wp1.parts[0].ttsUrl.startsWith('/api/tts/wp-'), 'Waypoint 2 must have synthesized TTS url');
+        featureService.endActive('cleanup');
+
+        // Verify abort guard: if session ends while waypoint TTS is still pending, stale waypoint write is ignored
+        const pendingResolvers = [];
+        tts.synthesizeParts = (parts, _hostId, opts = {}) => {
+          const list = Array.isArray(parts) ? parts : [parts];
+          // Opening narration (cold_open) resolves immediately; background waypoint TTS (bridge) waits until after abort
+          if (opts?.delivery?.segmentType === 'cold_open') {
+            return Promise.resolve(list.map((text) => ({ text, ttsUrl: '/api/tts/open.mp3', file: 'open.mp3', bytes: 1024 })));
+          }
+          return new Promise((resolve) => {
+            pendingResolvers.push(() =>
+              resolve(list.map((text) => ({ text, ttsUrl: '/api/tts/stale.mp3', file: 'stale.mp3', bytes: 1024 })))
+            );
+          });
+        };
+
+        const res2 = await featureService.startFeature(
+          { kind: 'theme_set', query: '测试中断专场' },
+          {
+            stateApi: state,
+            netease: { searchSongs: async () => [] },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async () =>
+              JSON.stringify({
+                title: '中断测试',
+                arc: '暖场 -> 推高 -> 回落',
+                say: '准备开始。',
+                tracks: themeSongs.map((s) => ({ name: s.name, artist: s.artist })),
+              }),
+          }
+        );
+        // Immediately end session BEFORE waypoint TTS resolves
+        const wpKeyPrev = res2.waypoints[0].prevTrackId;
+        const wpKeyNext = res2.waypoints[0].nextTrackId;
+        featureService.endActive('preempt');
+        for (const release of pendingResolvers) release();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.strictEqual(radioEngine.getBridge(wpKeyPrev, wpKeyNext), null, 'Aborted feature must NOT write stale waypoint TTS into radioEngine');
+      } finally {
+        tts.hasApiKey = origHasApiKey;
+        tts.synthesizeParts = origSynthesizeParts;
+        state.updateSettings({ ttsEnabled: false });
+      }
+
+      // Defect #5c: verify sanitizeWithFactGuard rewrite routes via brain.invokeModel -> llmTransport.complete (tier: 'fast', jsonMode: false)
+      const gwCalls = [];
+      llmTransport.isDirectGatewayConfigured = () => true;
+      llmTransport.complete = async (opts) => {
+        gwCalls.push({ tier: opts.tier, jsonMode: opts.jsonMode });
+        if (gwCalls.length === 1) {
+          // Chapter 0 narration with hallucinated year 1977 to trigger sanitizeWithFactGuard rewrite
+          return {
+            text: JSON.stringify({
+              segmentTitle: '测试开场',
+              parts: ['1977年发行了《Gateway Test LP》，先听《Track Alpha》。'],
+              say: '1977年发行了《Gateway Test LP》，先听《Track Alpha》。',
+            }),
+          };
+        }
+        if (gwCalls.length === 2) {
+          // Rewrite response from sanitizeWithFactGuard
+          return { text: '2021年发行了《Gateway Test LP》，先听《Track Alpha》。' };
+        }
+        return { text: JSON.stringify({ segmentTitle: '开场引子', text: '这里是 ChrisFM。' }) };
+      };
+      try {
+        const fgRes = await featureService.startFeature(
+          { kind: 'album', id: 8815, query: 'Gateway Test LP' },
+          {
+            stateApi: state,
+            allowMusicologyNetwork: false,
+            enableShowBible: false,
+            runBackground: false,
+            netease: {
+              getAlbum: async () => ({
+                album: { id: 8815, name: 'Gateway Test LP', artist: 'Test Duo', publishTime: Date.UTC(2021, 5, 1) },
+                songs: [{ id: 88151, name: 'Track Alpha', artist: 'Test Duo', album: 'Gateway Test LP', albumId: 8815 }],
+              }),
+            },
+            isPlayableFn: async () => true,
+          }
+        );
+        assert.ok(gwCalls.length >= 2, 'Expected chapter narration + factGuard rewrite through direct gateway');
+        assert.strictEqual(gwCalls[1].tier, 'fast', 'sanitizeWithFactGuard rewrite must use fast tier');
+        assert.strictEqual(gwCalls[1].jsonMode, false, 'sanitizeWithFactGuard rewrite must set jsonMode: false');
+        assert.ok(!fgRes.dj.say.includes('1977') && fgRes.dj.say.includes('2021'), 'Hallucinated year must be corrected by rewrite');
+        featureService.endActive('cleanup');
+      } finally {
+        llmTransport.complete = origComplete;
+        llmTransport.isDirectGatewayConfigured = origIsConfigured;
+      }
+    });
+
+    // =========================================================================
+    // IK10: QA Defects #3 & #6 — Single L3 airedLines record on /api/chat,
+    //       allowLongMix -> buildCandidateSet, public broadcast queue rebalance preserving hotlines,
+    //       and public/app.js reportEarlySkipFeedback wiring
+    // =========================================================================
+    await test('IK10: /api/chat records L3 airedLines once, forwards allowLongMix to buildCandidateSet, & public skip-feedback rebalances non-protected broadcast queue', async () => {
+      agentMemory.resetNotebook();
+      state.updateSettings({ ttsEnabled: false });
+
+      // 1. Verify /api/chat passes recordToNotebook: false to hostAgent so L3 airedLines records strictly ONCE
+      let capturedDeps = null;
+      hostAgent.runHostTurn = async (args) => {
+        capturedDeps = args.deps;
+        // Mirror real hostAgent.runHostTurn check: only records when allowActions && deps.recordToNotebook !== false
+        const say = '今晚这首器乐单曲鼓点稳健，窗外灯影轻轻滑过。';
+        if (args.allowActions && args.deps.recordToNotebook !== false) {
+          agentMemory.recordAiredBroadcast({ text: say, segmentTitle: '单次记录测试', segmentType: 'bridge' });
+        }
+        return {
+          segmentTitle: '单次记录测试',
+          segmentType: 'bridge',
+          segueStyle: 'cross',
+          parts: [say],
+          say,
+          reply: say,
+          action: 'chat',
+          tracks: [],
+          seriesOptions: [],
+          actions: [],
+          hostId: 'hean',
+          hostName: '何安',
+        };
+      };
+      const chatRes = await httpJson(port, 'POST', '/api/chat', { message: '聊聊今晚的编曲细节' });
+      assert.strictEqual(chatRes.status, 200);
+      assert.strictEqual(capturedDeps.recordToNotebook, false, '/api/chat must pass recordToNotebook:false to hostAgent');
+      assert.strictEqual(
+        agentMemory.getNotebook().airedLines.length,
+        1,
+        '/api/chat must record aired broadcast strictly ONCE into L3 notebook (no duplicate)'
+      );
+      hostAgent.runHostTurn = origRunHostTurn;
+
+      // 2. Verify allowLongMix forwards through prepareSelectionContext -> candidates.buildCandidateSet on chatWithDJ fallback
+      const mixSongs = [
+        { id: 9801, name: 'Normal Cut', artist: 'Mix Artist', durationMs: 210000, fromPlaylist: '我喜欢的音乐', fromPlaylists: ['我喜欢的音乐'] },
+        { id: 9802, name: 'Epic 20m DJ Set', artist: 'DJ Marathon', durationMs: 20 * 60 * 1000, fromPlaylist: '我喜欢的音乐', fromPlaylists: ['我喜欢的音乐'] },
+      ];
+      state.setSongs(mixSongs);
+      state.setPlaylists([{ id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true, trackCount: 2 }]);
+
+      let seenCandidateTextLong = '';
+      let seenCandidateTextNormal = '';
+      brain.chatWithDJ = async (args) => {
+        if (args.message.includes('长混音')) seenCandidateTextLong = args.candidateText || '';
+        else seenCandidateTextNormal = args.candidateText || '';
+        return {
+          segmentTitle: '选曲回复',
+          segmentType: 'bridge',
+          segueStyle: 'cross',
+          parts: ['好的。'],
+          say: '好的。',
+          reply: '好的。',
+          action: 'chat',
+          tracks: [],
+          seriesOptions: [],
+          actions: [],
+        };
+      };
+      try {
+        await httpJson(port, 'POST', '/api/chat', { message: '帮我选几首歌放一下' });
+        await httpJson(port, 'POST', '/api/chat', { message: '今晚来一段长混音 DJ set' });
+        assert.ok(!seenCandidateTextNormal.includes('Epic 20m DJ Set'), 'Normal chat must exclude >12m long mixes from candidate set');
+        assert.ok(seenCandidateTextLong.includes('Epic 20m DJ Set'), 'Long-mix request must forward allowLongMix:true so >12m mix enters candidate set');
+      } finally {
+        brain.chatWithDJ = origChatWithDJ;
+      }
+
+      // 3. Public broadcast mode: /api/radio/skip-feedback reorders non-protected queue tracks while preserving protected hotline/feature slots
+      agentMemory.resetNotebook();
+      radioEngine.resetShortTermState();
+      state.saveTrackTags({
+        version: 1,
+        tracks: {
+          501: { energy: 0.90, genres: ['rock_punk_metal'] },
+          502: { energy: 0.87, genres: ['rock_punk_metal'] },
+          503: { energy: 0.89, genres: ['rock_punk_metal'] },
+          504: { energy: 0.30, genres: ['jazz_soul'] },
+          505: { energy: 0.25, genres: ['ambient'] },
+        },
+      });
+      const prevPubMode = process.env.CHRISFM_PUBLIC_MODE;
+      const origQueue = broadcast.defaultBroadcast.queue;
+      const origBroadcastState = broadcast.defaultBroadcast._broadcastState;
+      let broadcastStateCalls = 0;
+      process.env.CHRISFM_PUBLIC_MODE = '1';
+      broadcast.defaultBroadcast._broadcastState = () => {
+        broadcastStateCalls += 1;
+      };
+      broadcast.defaultBroadcast.queue = [
+        { id: 9001, name: 'Protected Hotline', artist: 'Listener Pick', origin: 'hotline', hotlineId: 'hl_1' },
+        { id: 503, name: 'Heavy Station Track', artist: 'Loud', origin: 'station' },
+        { id: 9002, name: 'Protected Feature Track', artist: 'Band X', origin: 'feature_hotline', featureGroupId: 'fg_1' },
+        { id: 504, name: 'Soft Jazz Station', artist: 'Mellow', origin: 'station' },
+        { id: 505, name: 'Ambient Station', artist: 'Calm', origin: 'station' },
+      ];
+      try {
+        const s1 = await httpJson(port, 'POST', '/api/radio/skip-feedback', {
+          trackId: 501,
+          name: 'Heavy Skip 1',
+          artist: 'Loud',
+          elapsedSec: 10,
+        });
+        assert.strictEqual(s1.status, 200);
+        assert.strictEqual(s1.json.broadcastRebalanced, false);
+
+        const s2 = await httpJson(port, 'POST', '/api/radio/skip-feedback', {
+          trackId: 502,
+          name: 'Heavy Skip 2',
+          artist: 'Loud',
+          elapsedSec: 8,
+        });
+        assert.strictEqual(s2.status, 200);
+        assert.strictEqual(s2.json.rebalance.shouldRebalance, true);
+        assert.strictEqual(s2.json.broadcastRebalanced, true, 'Public broadcast queue must be rebalanced on 2-skip streak');
+        assert.strictEqual(broadcastStateCalls, 1, '_broadcastState() must emit updated queue to live listeners');
+        const qAfter = broadcast.defaultBroadcast.queue;
+        assert.strictEqual(qAfter[0].id, 9001, 'Protected hotline at index 0 MUST stay pinned in place');
+        assert.strictEqual(qAfter[2].id, 9002, 'Protected feature at index 2 MUST stay pinned in place');
+        assert.notStrictEqual(qAfter[1].id, 503, 'Heavy station track at index 1 must be demoted behind calmer station tracks');
+        assert.strictEqual(qAfter[4].id, 503, 'Demoted heavy station track must move to tail');
+      } finally {
+        process.env.CHRISFM_PUBLIC_MODE = prevPubMode;
+        broadcast.defaultBroadcast.queue = origQueue;
+        broadcast.defaultBroadcast._broadcastState = origBroadcastState;
+      }
+
+      // 4. Client contract: public/app.js reportEarlySkipFeedback sends currentQueue and applies rebalancedTracks
+      const appJsSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+      const fnIdx = appJsSrc.indexOf('function reportEarlySkipFeedback(');
+      assert.ok(fnIdx !== -1, 'reportEarlySkipFeedback must exist in public/app.js');
+      const fnEndIdx = appJsSrc.indexOf('function applyChatClientActions(', fnIdx);
+      const snippet = appJsSrc.slice(fnIdx, fnEndIdx > fnIdx ? fnEndIdx : fnIdx + 4000);
+      assert.ok(snippet.includes('currentQueue: upcomingQueue'), 'reportEarlySkipFeedback must send upcoming currentQueue');
+      assert.ok(snippet.includes('data.rebalancedTracks'), 'reportEarlySkipFeedback must apply rebalancedTracks to appState.queue');
+      assert.ok(snippet.includes('renderQueue()'), 'reportEarlySkipFeedback must re-render queue after silent rebalance');
+    });
   } finally {
     // Restore all patched functions & shutdown test server cleanly
     netease.syncUserLibrary = origSyncUserLibrary;
@@ -787,8 +1212,11 @@ async function run() {
     hostAgent.runHostTurn = origRunHostTurn;
     tts.synthesizeParts = origSynthesizeParts;
     tts.synthesize = origSynthesize;
+    tts.hasApiKey = origHasApiKey;
     llmTransport.complete = origComplete;
     llmTransport.isDirectGatewayConfigured = origIsConfigured;
+    musicology.getArtistMusicology = origGetArtistMusicology;
+    brain.chatWithDJ = origChatWithDJ;
     audioCache.preloadTracks = origPreloadTracks;
     audioCache.preloadTrack = origPreloadTrack;
     audioCache.isTrackPlayable = origIsTrackPlayable;

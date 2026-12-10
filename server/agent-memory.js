@@ -620,18 +620,26 @@ function recordAiredBroadcast({
   }
 
   if (fullText) {
-    const entry = {
-      text: fullText.slice(0, 400),
-      segmentTitle: collapseSpaces(segmentTitle).slice(0, 60),
-      segmentType: String(segmentType || 'bridge').trim().toLowerCase(),
-      ts: nowTs,
-      openingPhrase: extractOpeningPhrase(fullText),
-      ngrams: extractNgrams(fullText),
-      imageryTokens: extractImageryTokens(fullText),
-    };
-    liveNotebook.airedLines.push(entry);
-    if (liveNotebook.airedLines.length > MAX_AIRED_LINES) {
-      liveNotebook.airedLines = liveNotebook.airedLines.slice(-MAX_AIRED_LINES);
+    const trimmedText = fullText.slice(0, 400);
+    const prev = liveNotebook.airedLines[liveNotebook.airedLines.length - 1];
+    const isConsecutiveDuplicate =
+      prev &&
+      prev.text === trimmedText &&
+      Math.abs(nowTs - (Number(prev.ts) || 0)) < 15000;
+    if (!isConsecutiveDuplicate) {
+      const entry = {
+        text: trimmedText,
+        segmentTitle: collapseSpaces(segmentTitle).slice(0, 60),
+        segmentType: String(segmentType || 'bridge').trim().toLowerCase(),
+        ts: nowTs,
+        openingPhrase: extractOpeningPhrase(fullText),
+        ngrams: extractNgrams(fullText),
+        imageryTokens: extractImageryTokens(fullText),
+      };
+      liveNotebook.airedLines.push(entry);
+      if (liveNotebook.airedLines.length > MAX_AIRED_LINES) {
+        liveNotebook.airedLines = liveNotebook.airedLines.slice(-MAX_AIRED_LINES);
+      }
     }
   }
 
@@ -698,10 +706,13 @@ function recordSkipSignal(entry = {}) {
     .trim()
     .toLowerCase();
 
+  const rawTrackId = String(entry.trackId ?? entry.id ?? '');
+  const rawName = String(entry.name || '');
+  const rawArtist = String(entry.artist || '');
   const item = {
-    trackId: String(entry.trackId ?? entry.id ?? '').trim(),
-    name: collapseSpaces(entry.name || '').slice(0, 80),
-    artist: collapseSpaces(entry.artist || '').slice(0, 80),
+    trackId: memory.containsPromptInjection(rawTrackId) ? '' : sanitizeUntrustedText(rawTrackId, 48),
+    name: memory.containsPromptInjection(rawName) ? '' : sanitizeUntrustedText(rawName, 80),
+    artist: memory.containsPromptInjection(rawArtist) ? '' : sanitizeUntrustedText(rawArtist, 80),
     elapsedSec: elapsedSec !== null ? Math.round(elapsedSec) : 0,
     energy: energyNum,
     cluster,
@@ -731,10 +742,14 @@ function recordFavoriteSignal(entry = {}) {
     return getNotebook().recentFavorites;
   }
 
-  const trackId = String(entry.trackId ?? entry.id ?? '').trim();
-  const name = sanitizeUntrustedText(entry.name || '', 80);
-  const artist = sanitizeUntrustedText(entry.artist || '', 80);
-  const album = sanitizeUntrustedText(entry.album || '', 80);
+  const rawTrackId = String(entry.trackId ?? entry.id ?? '');
+  const rawName = String(entry.name || '');
+  const rawArtist = String(entry.artist || '');
+  const rawAlbum = String(entry.album || '');
+  const trackId = memory.containsPromptInjection(rawTrackId) ? '' : sanitizeUntrustedText(rawTrackId, 48);
+  const name = memory.containsPromptInjection(rawName) ? '' : sanitizeUntrustedText(rawName, 80);
+  const artist = memory.containsPromptInjection(rawArtist) ? '' : sanitizeUntrustedText(rawArtist, 80);
+  const album = memory.containsPromptInjection(rawAlbum) ? '' : sanitizeUntrustedText(rawAlbum, 80);
   if (!trackId && !name && !album) {
     return getNotebook().recentFavorites;
   }
@@ -915,31 +930,65 @@ function formatNotebookForPrompt(notebookArg = null, { maxChars = 750, isEn = fa
 
   const rebalance = checkSkipRebalanceNeeded(nb);
   if (nb.skipStreak && nb.skipStreak.count > 0 && nb.skipStreak.tracks?.length) {
-    const skipped = nb.skipStreak.tracks
+    const skippedItems = nb.skipStreak.tracks
       .slice(-3)
-      .map((t) => `《${t.name || t.trackId}》(${t.elapsedSec}s)`)
-      .join('、');
-    lines.push(
-      isEn
-        ? `- Fast-skip signal (${nb.skipStreak.count} in a row): ${skipped}${rebalance.shouldRebalance ? ` -> shift toward ${rebalance.targetDirection}` : ''}`
-        : `- 听众连跳信号（连续 ${nb.skipStreak.count} 首）：${skipped}${rebalance.shouldRebalance ? `，暗中转向 ${rebalance.targetDirection}，勿刻意点破` : ''}`
-    );
+      .map((t) => {
+        const rawName = String(t.name || '');
+        const safeName = !memory.containsPromptInjection(rawName)
+          ? sanitizeUntrustedText(rawName, 60)
+          : '';
+        const rawId = String(t.trackId || '');
+        const safeId = !memory.containsPromptInjection(rawId)
+          ? sanitizeUntrustedText(rawId, 32)
+          : '';
+        const label = safeName || safeId;
+        if (!label) return '';
+        return `《${label}》(${t.elapsedSec}s)`;
+      })
+      .filter(Boolean);
+    if (skippedItems.length) {
+      const skipped = skippedItems.join('、');
+      lines.push(
+        isEn
+          ? `- Fast-skip signal (${nb.skipStreak.count} in a row): ${skipped}${rebalance.shouldRebalance ? ` -> shift toward ${rebalance.targetDirection}` : ''}`
+          : `- 听众连跳信号（连续 ${nb.skipStreak.count} 首）：${skipped}${rebalance.shouldRebalance ? `，暗中转向 ${rebalance.targetDirection}，勿刻意点破` : ''}`
+      );
+    }
   }
 
   if (Array.isArray(nb.recentFavorites) && nb.recentFavorites.length) {
-    const favs = nb.recentFavorites
+    const favItems = nb.recentFavorites
       .slice(-3)
-      .map((f) =>
-        f.kind === 'album_completed'
-          ? `听完专辑《${f.album || f.name}》`
-          : `收藏《${f.name}》${f.artist ? `-${f.artist}` : ''}`
-      )
-      .join('、');
-    lines.push(
-      isEn
-        ? `- Recent positive signals (can warmly acknowledge once naturally): ${favs}`
-        : `- 近期正向反馈（可在自然组界轻声回应一句）：${favs}`
-    );
+      .map((f) => {
+        const rawName = String(f.name || '');
+        const rawArtist = String(f.artist || '');
+        const rawAlbum = String(f.album || '');
+        if (
+          memory.containsPromptInjection(rawName) ||
+          memory.containsPromptInjection(rawArtist) ||
+          memory.containsPromptInjection(rawAlbum)
+        ) {
+          return '';
+        }
+        const safeName = sanitizeUntrustedText(rawName, 60);
+        const safeArtist = sanitizeUntrustedText(rawArtist, 60);
+        const safeAlbum = sanitizeUntrustedText(rawAlbum, 60);
+        if (f.kind === 'album_completed') {
+          const albumLabel = safeAlbum || safeName;
+          return albumLabel ? `听完专辑《${albumLabel}》` : '';
+        }
+        if (!safeName) return '';
+        return `收藏《${safeName}》${safeArtist ? `-${safeArtist}` : ''}`;
+      })
+      .filter(Boolean);
+    if (favItems.length) {
+      const favs = favItems.join('、');
+      lines.push(
+        isEn
+          ? `- Recent positive signals (can warmly acknowledge once naturally): ${favs}`
+          : `- 近期正向反馈（可在自然组界轻声回应一句）：${favs}`
+      );
+    }
   }
 
   if (Array.isArray(nb.notes) && nb.notes.length) {

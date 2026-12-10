@@ -432,9 +432,34 @@ function storeIntraChapterSilentBridges(chapters, featureId, host) {
   return created;
 }
 
-function buildFactSheet({ kind, albumDetail, artistInfo, bioRecord, musicologyCard = null, chapters, extraTitles = [] }) {
+function buildFactSheet({
+  kind,
+  albumDetail,
+  artistInfo,
+  bioRecord,
+  musicologyCard = null,
+  musicologyCards = [],
+  lineageContext = '',
+  chapters,
+  extraTitles = [],
+}) {
   const years = new Set([new Date().getFullYear()]);
   const titles = new Set();
+
+  const ingestCard = (card) => {
+    if (!card || typeof card !== 'object') return;
+    if (Number.isFinite(Number(card.beginYear))) years.add(Number(card.beginYear));
+    if (Number.isFinite(Number(card.year))) years.add(Number(card.year));
+    for (const y of card.years || []) {
+      if (Number.isFinite(Number(y))) years.add(Number(y));
+    }
+    for (const txt of [card.neteaseStory, card.wikiBio, card.albumNote, card.summary]) {
+      if (!txt) continue;
+      for (const y of artistBio.extractYears(txt)) years.add(y);
+      const quoted = String(txt).match(/《([^》]+)》/g) || [];
+      for (const q of quoted) titles.add(q.replace(/[《》]/g, ''));
+    }
+  };
 
   if (albumDetail?.album) {
     const y = yearFromTs(albumDetail.album.publishTime);
@@ -462,18 +487,14 @@ function buildFactSheet({ kind, albumDetail, artistInfo, bioRecord, musicologyCa
     const quoted = String(bioRecord.summary || '').match(/《([^》]+)》/g) || [];
     for (const q of quoted) titles.add(q.replace(/[《》]/g, ''));
   }
-  if (musicologyCard && typeof musicologyCard === 'object') {
-    if (Number.isFinite(Number(musicologyCard.beginYear))) years.add(Number(musicologyCard.beginYear));
-    if (Number.isFinite(Number(musicologyCard.year))) years.add(Number(musicologyCard.year));
-    for (const y of musicologyCard.years || []) {
-      if (Number.isFinite(Number(y))) years.add(Number(y));
-    }
-    for (const txt of [musicologyCard.neteaseStory, musicologyCard.wikiBio, musicologyCard.albumNote]) {
-      if (!txt) continue;
-      for (const y of artistBio.extractYears(txt)) years.add(y);
-      const quoted = String(txt).match(/《([^》]+)》/g) || [];
-      for (const q of quoted) titles.add(q.replace(/[《》]/g, ''));
-    }
+  ingestCard(musicologyCard);
+  for (const mc of Array.isArray(musicologyCards) ? musicologyCards : []) {
+    ingestCard(mc);
+  }
+  if (lineageContext) {
+    for (const y of artistBio.extractYears(lineageContext)) years.add(y);
+    const quoted = String(lineageContext).match(/《([^》]+)》/g) || [];
+    for (const q of quoted) titles.add(q.replace(/[《》]/g, ''));
   }
   for (const t of Array.isArray(extraTitles) ? extraTitles : []) {
     if (t) titles.add(String(t));
@@ -979,7 +1000,14 @@ ${taskText}
       : `刚才的口播稿包含资料表里不存在的事实（${vioList}）。请重写这一段口播，删除或修正这些未证实的年份或书名号，保持自然电台口语，严禁编造新事实${
           evergreen ? '，且严禁加入任何早晚/钟点/星期/相对时间/天气词' : ''
         }。\n原稿：${badText}\n只输出重写后的纯文本：`;
-    return brain.cleanSpokenText(await callModel(fixPrompt, { effort: 'low' }));
+    return brain.cleanSpokenText(
+      await brain.invokeModel(callModel, fixPrompt, {
+        tier: 'fast',
+        effort: 'low',
+        priority: isOpening ? 'interactive' : 'background',
+        jsonMode: false,
+      })
+    );
   });
 
   let finalSay =
@@ -1008,7 +1036,14 @@ ${taskText}
         : `下面这段需要永久留档的电台口播里出现了实时时间/星期/天气词（${vioList}）。请只做一次定向重写清洗，去掉所有早晚问候、钟点、星期几、今晚/今天/此刻等相对时间词与窗外天气词，保持原有音乐故事与自然电台口语，严禁编造新年份或新曲名。\n原稿：${finalSay}\n只输出重写后的纯文本：`;
       try {
         const rewrittenRaw = stripForbiddenMeta(
-          brain.cleanSpokenText(await callModel(evFixPrompt, { effort: 'low' }))
+          brain.cleanSpokenText(
+            await brain.invokeModel(callModel, evFixPrompt, {
+              tier: 'fast',
+              effort: 'low',
+              priority: isOpening ? 'interactive' : 'background',
+              jsonMode: false,
+            })
+          )
         );
         if (rewrittenRaw) {
           const reFactGuarded = await sanitizeWithFactGuard(rewrittenRaw, session.facts, null);
@@ -1661,10 +1696,15 @@ ${arcHint ? `建议弧线：${arcHint}` : ''}
   };
 }
 
-function scheduleThemeWaypoints(session, orderedTracks = [], { host = null } = {}) {
+function scheduleThemeWaypoints(
+  session,
+  orderedTracks = [],
+  { host = null, settings = null, runBackground = true } = {}
+) {
   const list = Array.isArray(orderedTracks) ? orderedTracks.filter((t) => t && t.id) : [];
   if (!session || list.length < 4) return [];
   const activeHost = host || session.host || hosts.HOSTS.hean;
+  const effectiveSettings = settings || session.settings || {};
   const isEn = activeHost.language === 'en';
   const total = list.length;
 
@@ -1695,6 +1735,15 @@ function scheduleThemeWaypoints(session, orderedTracks = [], { host = null } = {
     },
   ];
 
+  const canSynthAudio = Boolean(
+    runBackground !== false &&
+      effectiveSettings.ttsEnabled !== false &&
+      tts.hasApiKey() &&
+      !(typeof radioEngine.isQuietActive === 'function' && radioEngine.isQuietActive(effectiveSettings)) &&
+      !(typeof radioEngine.isPublicModeIdle === 'function' && radioEngine.isPublicModeIdle()) &&
+      !(typeof radioEngine.isSleepStopped === 'function' && radioEngine.isSleepStopped())
+  );
+
   const waypoints = [];
   for (const def of defs) {
     const prev = list[def.idx - 1];
@@ -1721,6 +1770,34 @@ function scheduleThemeWaypoints(session, orderedTracks = [], { host = null } = {
       createdAt: Date.now(),
     };
     radioEngine.storeBridge(key, bridge);
+    if (canSynthAudio) {
+      Promise.resolve(
+        tts.synthesizeParts([say], activeHost.id, {
+          ttsEnabled: true,
+          customSpeaker: effectiveSettings.customSpeaker,
+          delivery: {
+            trackEnergy: typeof radioEngine.getTrackEnergy === 'function' ? radioEngine.getTrackEnergy(next) : null,
+            segmentType: 'bridge',
+            slotId: brain.getTimeContext().slotId,
+            liveScene:
+              typeof radioEngine.getActiveUserScene === 'function' ? radioEngine.getActiveUserScene()?.text || '' : '',
+          },
+        })
+      )
+        .then((synthParts) => {
+          if (activeSession !== session || session.aborted) return;
+          if (!Array.isArray(synthParts) || !synthParts.length || !synthParts[0]?.ttsUrl) return;
+          const updated = {
+            ...bridge,
+            parts: synthParts,
+            ttsUrl: synthParts[0].ttsUrl || '',
+            voice: synthParts[0].voice || activeHost.label,
+          };
+          radioEngine.storeBridge(key, updated);
+          radioEngine.emitEvent('bridge-ready', updated);
+        })
+        .catch(() => {});
+    }
     waypoints.push({
       id: def.id,
       fromPhase: def.fromPhase,
@@ -1829,8 +1906,9 @@ async function runPersistentFeatureSession({
 
   let resolvedMusicology = musicologyCard;
   if (!resolvedMusicology && artistName && typeof musicology.getArtistMusicology === 'function') {
+    const resolvedArtistId = artistInfo?.artist?.id || albumDetail?.album?.artistId || null;
     try {
-      resolvedMusicology = await musicology.getArtistMusicology(artistName, {
+      resolvedMusicology = await musicology.getArtistMusicology(artistName, resolvedArtistId, {
         stateApi,
         allowNetwork: Boolean(allowMusicologyNetwork),
         timeoutMs: 3000,
@@ -2432,11 +2510,13 @@ async function buildLineageChapters({
   }
 
   const cardSummaries = [];
+  const musicologyCards = [];
   for (const anchor of anchors.slice(0, 2)) {
     if (typeof musicology.getArtistMusicology === 'function') {
       try {
-        const mc = await musicology.getArtistMusicology(anchor, { stateApi, allowNetwork, timeoutMs: 2500 });
+        const mc = await musicology.getArtistMusicology(anchor, null, { stateApi, allowNetwork, timeoutMs: 2500 });
         if (mc) {
+          musicologyCards.push(mc);
           for (const rel of mc.relatedArtists || []) addNeighbor(rel, 4);
           const formatted = musicology.formatCardForPrompt(mc, { maxChars: 160 });
           if (formatted) cardSummaries.push(formatted);
@@ -2528,6 +2608,7 @@ async function buildLineageChapters({
           : '音乐血脉对照',
     chapters,
     lineageContext,
+    musicologyCards,
     anchors,
     neighbors: topNeighbors.slice(0, 5),
   };
@@ -2538,6 +2619,7 @@ async function runDynamicChapteredFeatureSession({
   title,
   rawChapters = [],
   lineageContext = '',
+  musicologyCards = [],
   personalHistory = null,
   enableShowBible = undefined,
   settings,
@@ -2572,6 +2654,8 @@ async function runDynamicChapteredFeatureSession({
   session.facts = buildFactSheet({
     kind,
     chapters: session.chapters,
+    musicologyCards,
+    lineageContext,
   });
   activeSession = session;
 
@@ -2748,7 +2832,7 @@ async function startFeature(
       { index: 0, title: planned.title, tracks: taggedTracks, status: 'ready' },
     ];
     session.status = 'playing';
-    const initialWaypoints = scheduleThemeWaypoints(session, taggedTracks, { host });
+    const initialWaypoints = scheduleThemeWaypoints(session, taggedTracks, { host, settings, runBackground });
 
     const synthParts = await tts.synthesizeParts(planned.partsText, host.id, {
       ttsEnabled: settings.ttsEnabled,
@@ -2787,7 +2871,7 @@ async function startFeature(
           if (activeSession !== session || session.aborted) return;
           const taggedMore = tagTracksForFeature(more, session.id, 1);
           session.pendingPool.push(...taggedMore);
-          scheduleThemeWaypoints(session, [...taggedTracks, ...taggedMore], { host });
+          scheduleThemeWaypoints(session, [...taggedTracks, ...taggedMore], { host, settings, runBackground });
           radioEngine.emitEvent('feature-chapter-ready', {
             featureId: session.id,
             chapterIndex: 1,
@@ -2861,6 +2945,7 @@ async function startFeature(
       title: built.title,
       rawChapters: built.chapters,
       lineageContext: built.lineageContext,
+      musicologyCards: built.musicologyCards,
       enableShowBible: deps.enableShowBible,
       settings,
       time,

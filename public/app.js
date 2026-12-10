@@ -2381,11 +2381,21 @@ $('playlistExitBtn')?.addEventListener('click', async () => {
   setStatus('已退出歌单接管，恢复日常电台');
 });
 
-// --- Phase 3: Manual Early-Skip Feedback (< 25s) ---
+// --- Phase 3: Manual Early-Skip Feedback (< 25s) + Silent Reactive Rebalance ---
 function reportEarlySkipFeedback(track, elapsedSec) {
   if (!track || !track.id) return;
   const sec = Number(elapsedSec);
   if (!Number.isFinite(sec) || sec <= 0 || sec >= 25) return;
+  const baseIdx = pendingTrackTargetIdx >= 0 ? pendingTrackTargetIdx : appState.currentIndex;
+  const upcomingStart = Math.max(0, baseIdx + 2);
+  const upcomingQueue = Array.isArray(appState.queue)
+    ? appState.queue.slice(upcomingStart, upcomingStart + 8).map((t) => ({
+        id: String(t.id),
+        name: t.name || '',
+        artist: t.artist || '',
+        album: t.album || '',
+      }))
+    : [];
   fetch('/api/radio/skip-feedback', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -2394,8 +2404,53 @@ function reportEarlySkipFeedback(track, elapsedSec) {
       name: track.name || '',
       artist: track.artist || '',
       elapsedSec: Math.round(sec),
+      currentQueue: upcomingQueue,
     }),
-  }).catch(() => {});
+  })
+    .then((res) => (res && res.ok ? res.json() : null))
+    .then((data) => {
+      if (
+        !data ||
+        !data.rebalance ||
+        !data.rebalance.shouldRebalance ||
+        !Array.isArray(data.rebalancedTracks) ||
+        data.rebalancedTracks.length < 2 ||
+        isPublicListener() ||
+        appState.activePlaylistSession?.active ||
+        programClientHooks?.getActiveFeature?.()
+      ) {
+        return;
+      }
+      const safeStart =
+        Math.max(appState.currentIndex, pendingTrackTargetIdx >= 0 ? pendingTrackTargetIdx : appState.currentIndex) + 1;
+      if (!Array.isArray(appState.queue) || safeStart >= appState.queue.length - 1) return;
+      const tail = appState.queue.slice(safeStart);
+      const tailById = new Map();
+      for (const item of tail) {
+        if (item && item.id !== undefined) tailById.set(String(item.id), item);
+      }
+      const reorderedWindow = [];
+      const usedIds = new Set();
+      for (const t of data.rebalancedTracks) {
+        const idStr = String(t?.id ?? '');
+        if (!idStr || usedIds.has(idStr)) continue;
+        const existing = tailById.get(idStr);
+        if (existing) {
+          reorderedWindow.push(existing);
+          usedIds.add(idStr);
+        }
+      }
+      if (reorderedWindow.length < 2) return;
+      const untouchedRest = tail.filter((item) => !usedIds.has(String(item?.id ?? '')));
+      const nextTail = [...reorderedWindow, ...untouchedRest];
+      const changed = nextTail.some((item, idx) => String(item?.id) !== String(tail[idx]?.id));
+      if (!changed) return;
+      appState.queue.splice(safeStart, tail.length, ...nextTail);
+      renderQueue();
+      requestPreload(appState.queue.slice(safeStart, safeStart + 3));
+      requestBridges(appState.queue.slice(Math.max(0, safeStart - 1), safeStart + 4));
+    })
+    .catch(() => {});
 }
 
 // --- Phase 3: Composite /api/chat Client Actions Handler ---

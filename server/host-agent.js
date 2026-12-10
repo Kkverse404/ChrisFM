@@ -852,6 +852,9 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
     }
 
     case 'update_show_notebook': {
+      if (runtime.allowActions === false) {
+        return { ok: false, error: 'tool_not_allowed', tool: toolName };
+      }
       const noteText = String(args.note || '').trim();
       const memApi = deps.agentMemory || agentMemory;
       const res = memApi.addNotebookNote(noteText);
@@ -922,6 +925,7 @@ async function runDirector({
   episodesText = '',
   notebookText = '',
   deterministicActions = [],
+  allowActions = true,
   deps = {},
 } = {}) {
   const brain = getBrainSafe();
@@ -1016,6 +1020,10 @@ async function runDirector({
   let lastResponse = null;
   let parsedPlan = null;
 
+  const offeredTools = allowActions
+    ? TOOL_DEFS
+    : TOOL_DEFS.filter((t) => t.name !== 'update_show_notebook');
+
   for (let step = 0; step <= maxRounds; step++) {
     const elapsed = Date.now() - loopStartedAt;
     const remainingForTools = loopBudgetMs - elapsed;
@@ -1028,7 +1036,7 @@ async function runDirector({
       res = await transport.complete({
         systemBlocks,
         messages: conversation,
-        tools: canOfferTools ? TOOL_DEFS : [],
+        tools: canOfferTools ? offeredTools : [],
         tier: directorTier,
         jsonMode: !canOfferTools,
         timeoutMs: canOfferTools ? Math.min(remainingForTools, 7000) : Math.min(20000, Number(deps.timeoutMs) || 20000),
@@ -1094,6 +1102,7 @@ async function runDirector({
               settings,
               time,
               isEn,
+              allowActions: Boolean(allowActions),
             }),
           rem,
           `tool:${tc.name}`
@@ -1854,7 +1863,7 @@ async function runHostTurn({
   const cleanMsg = String(message || '').trim();
 
   // Capture live listener scene immediately into L3 Notebook so Director, Writer, and Critic share it
-  if (cleanMsg && LIVE_SCENE_DETECT_RE.test(cleanMsg) && deps.autoDetectScene !== false) {
+  if (allowActions && cleanMsg && LIVE_SCENE_DETECT_RE.test(cleanMsg) && deps.autoDetectScene !== false) {
     memApi.setActiveScene(cleanMsg);
   }
 
@@ -1920,6 +1929,7 @@ async function runHostTurn({
     episodesText,
     notebookText,
     deterministicActions,
+    allowActions,
     deps: { ...deps, time },
   });
 
@@ -2007,8 +2017,8 @@ async function runHostTurn({
     }
   }
 
-  // Record aired speech into L3 Live Show Notebook
-  if (deps.recordToNotebook !== false && draft.say && draft.segmentType !== 'silence') {
+  // Record aired speech into L3 Live Show Notebook (only when mutations are allowed)
+  if (allowActions && deps.recordToNotebook !== false && draft.say && draft.segmentType !== 'silence') {
     memApi.recordAiredBroadcast({
       text: draft.say,
       segmentTitle: draft.segmentTitle,
@@ -2016,8 +2026,8 @@ async function runHostTurn({
     });
   }
 
-  // Record substantive episode into L2 Episodic Memory
-  if (deps.recordEpisode !== false && cleanMsg) {
+  // Record substantive episode into L2 Episodic Memory (only when mutations are allowed)
+  if (allowActions && deps.recordEpisode !== false && cleanMsg) {
     try {
       const artists = directorResult.lockedTracks.map((t) => t.artist).filter(Boolean);
       memApi.recordEpisode(

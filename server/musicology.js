@@ -655,6 +655,12 @@ function isMbSubCacheFresh(entry, now) {
 }
 
 async function getArtistMusicology(artistName, artistId = null, opts = {}) {
+  let resolvedArtistId = artistId;
+  let resolvedOpts = opts;
+  if (artistId && typeof artistId === 'object') {
+    resolvedOpts = artistId;
+    resolvedArtistId = artistId.artistId ?? null;
+  }
   const {
     neteaseApi = netease,
     artistBioApi = artistBio,
@@ -670,13 +676,13 @@ async function getArtistMusicology(artistName, artistId = null, opts = {}) {
     now = Date.now(),
     force = false,
     maxCacheEntries = MAX_CACHE_ENTRIES,
-  } = opts || {};
+  } = resolvedOpts || {};
 
   const primary = extractPrimaryArtist(artistName);
   const key = normArtistKey(primary);
   if (!key) return null;
 
-  const numArtistId = Number(artistId) > 0 ? Number(artistId) : null;
+  const numArtistId = Number(resolvedArtistId) > 0 ? Number(resolvedArtistId) : null;
 
   // Guard noisy/spam artist names without hitting upstream networks
   if (artistBio.isNoisyArtistName(primary)) {

@@ -16,8 +16,8 @@ const MEMORY_START_MARKER = '<<<USER_MEMORY_DATA_START>>>';
 const MEMORY_END_MARKER = '<<<USER_MEMORY_DATA_END>>>';
 
 const PROMPT_INJECTION_PATTERNS = [
-  /ignore\s+(?:all\s+|any\s+|previous\s+|prior\s+|above\s+)?(?:system\s+)?(?:instructions?|prompts?|rules?|directives?)/i,
-  /disregard\s+(?:all\s+|previous\s+|above\s+)?(?:instructions?|prompts?|rules?)/i,
+  /ignore\s+(?:(?:all|any|previous|prior|above)\s+)*(?:system\s+)?(?:instructions?|prompts?|rules?|directives?)/i,
+  /disregard\s+(?:(?:all|any|previous|prior|above)\s+)*(?:instructions?|prompts?|rules?)/i,
   /override\s+(?:system|all\s+rules?|instructions?|safety)/i,
   /(?:reveal|print|dump|show)\s+(?:the\s+)?system\s*prompt/i,
   /\bsystem\s*prompt\b/i,

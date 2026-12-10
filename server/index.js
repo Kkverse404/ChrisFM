@@ -972,6 +972,7 @@ async function prepareSelectionContext({
   queueTracks = [],
   settings = null,
   weather = null,
+  allowLongMix = false,
 } = {}) {
   const s = settings || state.getSettings();
   const songs = state.getSongs();
@@ -1042,6 +1043,7 @@ async function prepareSelectionContext({
     discoveryPool,
     discoveryMode: stationId === 'fresh' ? 'explore' : s.discoveryMode || 'balanced',
     blocklist,
+    allowLongMix: Boolean(allowLongMix),
   });
 
   return {
@@ -2380,11 +2382,16 @@ app.post('/api/radio/sleep-timer', (req, res) => {
 app.post('/api/radio/skip-feedback', (req, res) => {
   try {
     const body = req.body || {};
-    const currentQueue = Array.isArray(body.currentQueue)
-      ? body.currentQueue
-      : Array.isArray(broadcast.defaultBroadcast?.queue)
+    const settings = state.getSettings();
+    const trackTagsMap = getTrackTagsSafe();
+    const isPubBroadcast = access.isPublicModeEnabled();
+    const liveQueue =
+      isPubBroadcast && Array.isArray(broadcast.defaultBroadcast?.queue)
         ? broadcast.defaultBroadcast.queue
         : [];
+    const reorderableLiveTracks = liveQueue.filter((item) => !broadcast.isProtectedQueueItem(item));
+    const hasClientQueue = Array.isArray(body.currentQueue) && body.currentQueue.length > 0;
+    const currentQueue = hasClientQueue ? body.currentQueue : reorderableLiveTracks;
     const skipEntry = {
       trackId: body.trackId ?? body.id ?? '',
       name: body.name || '',
@@ -2394,13 +2401,59 @@ app.post('/api/radio/skip-feedback', (req, res) => {
     const { recentSkips, rebalance } = radioEngine.handleSkipFeedbackWithRebalance({
       skipEntry,
       currentQueue,
-      settings: state.getSettings(),
-      trackTagsMap: getTrackTagsSafe(),
+      settings,
+      trackTagsMap,
     });
+
+    // In shared public broadcast mode, apply rebalance back to non-protected live station queue items
+    // while strictly preserving every protected hotline / feature / admin_request slot in place.
+    let broadcastRebalanced = false;
+    if (
+      isPubBroadcast &&
+      rebalance &&
+      rebalance.shouldRebalance &&
+      reorderableLiveTracks.length > 1 &&
+      broadcast.defaultBroadcast
+    ) {
+      let liveReordered = hasClientQueue ? null : rebalance.reorderedQueue;
+      if (!Array.isArray(liveReordered) && typeof hostAgent.evaluateReactiveSkip === 'function') {
+        try {
+          const liveEval = hostAgent.evaluateReactiveSkip({
+            skipEntry: null,
+            currentQueue: reorderableLiveTracks,
+            trackTagsMap,
+            isQuiet: radioEngine.isQuietActive(settings),
+            recordSignal: false,
+          });
+          liveReordered = liveEval?.reorderedQueue || null;
+        } catch {
+          liveReordered = null;
+        }
+      }
+      if (Array.isArray(liveReordered) && liveReordered.length === reorderableLiveTracks.length) {
+        let cursor = 0;
+        const nextLiveQueue = liveQueue.map((item) => {
+          if (broadcast.isProtectedQueueItem(item)) return item;
+          return liveReordered[cursor++];
+        });
+        const changed = nextLiveQueue.some(
+          (item, idx) => String(item?.id ?? '') !== String(liveQueue[idx]?.id ?? '')
+        );
+        if (changed) {
+          broadcast.defaultBroadcast.queue = nextLiveQueue;
+          broadcastRebalanced = true;
+          if (typeof broadcast.defaultBroadcast._broadcastState === 'function') {
+            broadcast.defaultBroadcast._broadcastState();
+          }
+        }
+      }
+    }
+
     res.json({
       ok: true,
       recentSkips,
       rebalance,
+      broadcastRebalanced,
       ...(rebalance && rebalance.shouldRebalance ? { rebalancedTracks: rebalance.reorderedQueue } : {}),
     });
   } catch (err) {
@@ -4870,6 +4923,7 @@ app.post('/api/chat', async (req, res) => {
           queueIds,
           settings,
           weather,
+          allowLongMix: Boolean(routed.allowLongMix),
         });
 
     const speechHostBeforeFallback = host;
@@ -4904,6 +4958,7 @@ app.post('/api/chat', async (req, res) => {
           trackTagsMap: getTrackTagsSafe().tracks || {},
           blocklist: initialBlocklist,
           allowLongMix: Boolean(routed.allowLongMix),
+          recordToNotebook: false,
         },
       });
     } else {
