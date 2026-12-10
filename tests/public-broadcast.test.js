@@ -1983,6 +1983,1186 @@ async function runTests() {
     ctrl.destroy();
   });
 
+  // B25 (#25, #20, #1, #17, #18): normalizeLiveTrack/toPublicTrack 7 fields, splitBroadcastIntoOutroAndIntro,
+  // _synthesizePartsSafe all-or-nothing, airHourlyCheck & outro/intro single pacing/aired recording
+  await test('B25 (#25, #20, #1, #17, #18): track fields, broadcast split alignment, all-or-nothing TTS, airHourlyCheck & outro/intro pacing parity', async () => {
+    const { normalizeLiveTrack, toPublicTrack } = require('../server/broadcast');
+    const brainMod = require('../server/brain');
+    const fakeNow = 1_700_000_000_000;
+
+    // 1. #25: normalizeLiveTrack & toPublicTrack preserve all 7 fields
+    const norm = normalizeLiveTrack({
+      id: '2501',
+      name: 'Discovery Gem',
+      artist: 'Indie Band',
+      album: 'Night Album',
+      albumId: 9088,
+      artistIds: [101, 102],
+      source: 'discovery',
+      featureId: 'feat_25',
+      chapterIndex: 2,
+      durationMs: 245000,
+    });
+    assert.strictEqual(norm.albumId, 9088);
+    assert.deepStrictEqual(norm.artistIds, [101, 102]);
+    assert.strictEqual(norm.isDiscovery, true);
+    assert.strictEqual(norm.discoverySource, 'discovery');
+    assert.strictEqual(norm.featureId, 'feat_25');
+    assert.strictEqual(norm.chapterIndex, 2);
+    assert.strictEqual(norm.durationMs, 245000);
+
+    const pub = toPublicTrack(norm);
+    assert.strictEqual(pub.albumId, 9088);
+    assert.deepStrictEqual(pub.artistIds, [101, 102]);
+    assert.strictEqual(pub.isDiscovery, true);
+    assert.strictEqual(pub.discoverySource, 'discovery');
+    assert.strictEqual(pub.featureId, 'feat_25');
+    assert.strictEqual(pub.chapterIndex, 2);
+    assert.strictEqual(pub.durationMs, 245000);
+
+    // 2. #20 & #18: splitBroadcastIntoOutroAndIntro handles empty parts on multi-sentence fullText, preserves all parts.slice(1), aligns audioUrls, sets pacing/aired flags
+    const splitEmptyParts = splitBroadcastIntoOutroAndIntro({
+      host: { id: 'hean', name: '何安' },
+      text: '第一句是尾奏引子。第二句是新歌开场。第三句继续展开背景。',
+      parts: [],
+      audioUrls: ['/api/tts/p0.mp3'], // mismatched length vs 3 split parts
+    });
+    assert.ok(splitEmptyParts.outro, 'Multi-sentence fullText with empty parts must produce outro');
+    assert.strictEqual(splitEmptyParts.outro.parts.length, 1);
+    assert.strictEqual(splitEmptyParts.intro.parts.length, 2, 'Must preserve ALL parts.slice(1)');
+    assert.deepStrictEqual(splitEmptyParts.outro.audioUrls, [], 'Mismatched audioUrls must strip to []');
+    assert.deepStrictEqual(splitEmptyParts.intro.audioUrls, [], 'Mismatched audioUrls must strip to []');
+    assert.strictEqual(splitEmptyParts.outro.recordPacingOnAir, true);
+    assert.strictEqual(splitEmptyParts.intro.recordPacingOnAir, false);
+    assert.strictEqual(splitEmptyParts.intro.skipAiredRecord, true);
+    assert.strictEqual(splitEmptyParts.intro.fullFallback.recordPacingOnAir, true);
+    assert.strictEqual(splitEmptyParts.intro.fullFallback.skipAiredRecord, false);
+
+    const splitAligned = splitBroadcastIntoOutroAndIntro({
+      host: { id: 'hean', name: '何安' },
+      text: 'A句。B句。C句。',
+      parts: ['A句。', 'B句。', 'C句。'],
+      audioUrls: ['/api/tts/a.mp3', '/api/tts/b.mp3', '/api/tts/c.mp3'],
+    });
+    assert.deepStrictEqual(splitAligned.outro.audioUrls, ['/api/tts/a.mp3']);
+    assert.deepStrictEqual(splitAligned.intro.audioUrls, ['/api/tts/b.mp3', '/api/tts/c.mp3']);
+    assert.deepStrictEqual(splitAligned.intro.fullFallback.audioUrls, ['/api/tts/a.mp3', '/api/tts/b.mp3', '/api/tts/c.mp3']);
+
+    // brain.normalizeParts preserves multi-sentence spoken text without truncation
+    const normBrainParts = brainMod.normalizeParts(
+      ['第一句电台开播词。', '第二句乐队背景。', '第三句进入主旋律。'],
+      '第一句电台开播词。',
+      'bridge',
+      false
+    );
+    assert.ok(
+      normBrainParts.join('').includes('第一句') &&
+        normBrainParts.join('').includes('第二句') &&
+        normBrainParts.join('').includes('第三句'),
+      'brain.normalizeParts must preserve all spoken text'
+    );
+
+    // 3. #1 & #17 & #18 on LiveBroadcastController
+    const pacingCalls = [];
+    const airedCalls = [];
+    const weatherCalls = [];
+    const topicCalls = [];
+    const appendedMessages = [];
+    const emittedEvents = [];
+    let featureActiveFlag = false;
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      autoStationDj: false,
+      state: {
+        getSettings: () => ({ ttsEnabled: true }),
+        getSongs: () => [],
+        getPlaylists: () => [],
+        recordPlay: () => {},
+        appendMessage: (m) => {
+          appendedMessages.push(m);
+          return appendedMessages;
+        },
+      },
+      tts: {
+        hasApiKey: () => true,
+        MIN_TTS_AUDIO_BYTES: 500,
+        synthesizeParts: async () => [
+          { text: '第一句。', ttsUrl: '/api/tts/ok.mp3', bytes: 1200 },
+          { text: '第二句。', ttsUrl: '', bytes: 0 },
+        ],
+      },
+      agentMemory: {
+        recordAiredBroadcast: (entry) => airedCalls.push(entry),
+      },
+      featureService: {
+        isFeatureActive: () => featureActiveFlag,
+      },
+      radioEngine: {
+        emitEvent: (t, p) => emittedEvents.push({ t, p }),
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => null,
+        getCachedWeather: () => null,
+        isPlaylistActive: () => false,
+        recordPacingOutcome: (p) => pacingCalls.push(p),
+        recordWeatherMention: (w) => weatherCalls.push(w),
+        recordTopic: (tp) => topicCalls.push(tp),
+        detectWeatherMentionInText: () => true,
+      },
+    });
+
+    // _synthesizePartsSafe returns [] on partial audio
+    const partialUrls = await ctrl._synthesizePartsSafe(['第一句。', '第二句。'], { id: 'hean' }, { ttsEnabled: true });
+    assert.deepStrictEqual(partialUrls, [], '_synthesizePartsSafe must enforce all-or-nothing audio');
+
+    // airHourlyCheck Zero-Idle guard when 0 listeners or paused
+    assert.strictEqual(
+      ctrl.airHourlyCheck({ say: '整点报时。', parts: [{ text: '整点报时。', ttsUrl: '/api/tts/h.mp3' }] }),
+      null,
+      'airHourlyCheck must respect Zero-Idle when 0 listeners'
+    );
+
+    ctrl.currentTrack = { id: '2500', name: 'Current', artist: 'Host', durationSec: 200, origin: 'station' };
+    ctrl.queue = [{ id: '2509', name: 'Upcoming', artist: 'Band', durationSec: 200, origin: 'station' }];
+    ctrl.status = 'playing';
+    ctrl.registerListener({ clientId: 'u-b25', role: 'listener', nickname: '听众' });
+
+    // airHourlyCheck while feature is active does NOT enqueue tracks, still airs hourly chime with zero duplicate pacing/aired/messages/metadata
+    featureActiveFlag = true;
+    const hrWhileFeat = ctrl.airHourlyCheck({
+      segmentType: 'station_id',
+      segmentTitle: '10:00 整点频率',
+      say: '现在是十点整，上海夜色很轻。',
+      parts: [{ text: '现在是十点整，上海夜色很轻。', ttsUrl: '/api/tts/hr.mp3' }],
+      tracks: [{ id: '2510', name: 'Hourly Track', artist: 'Artist H', durationMs: 180000 }],
+      host: { id: 'hean', name: '何安' },
+    });
+    assert.ok(hrWhileFeat && hrWhileFeat.kind === 'hourly');
+    assert.strictEqual(ctrl.queue.some((t) => t.id === '2510'), false, 'Hourly tracks must not disrupt active feature');
+    assert.strictEqual(pacingCalls.length, 0, 'airHourlyCheck must not double-record pacing');
+    assert.strictEqual(airedCalls.length, 0, 'airHourlyCheck must not double-record airedBroadcast');
+    assert.strictEqual(weatherCalls.length, 0, 'airHourlyCheck must honor skipMetadataRecord');
+    assert.strictEqual(topicCalls.length, 0, 'airHourlyCheck must honor skipMetadataRecord');
+    assert.strictEqual(appendedMessages.length, 0, 'airHourlyCheck must honor skipAppendMessage');
+
+    // airHourlyCheck when no feature/playlist is active queues tracks non-disruptively
+    featureActiveFlag = false;
+    ctrl.airHourlyCheck({
+      segmentType: 'station_id',
+      segmentTitle: '11:00 整点频率',
+      say: '十一点整，带来一首新歌。',
+      parts: [{ text: '十一点整，带来一首新歌。', ttsUrl: '/api/tts/hr2.mp3' }],
+      tracks: [{ id: '2511', name: 'Hourly Track 2', artist: 'Artist H2', durationMs: 180000 }],
+      host: { id: 'hean', name: '何安' },
+    });
+    assert.strictEqual(ctrl.queue[0].id, '2511', 'Hourly track must queue non-disruptively ahead of non-hotline upcoming');
+
+    // _emitBroadcastSegment strips incomplete audioUrls on partial audio
+    const partialSeg = ctrl._emitBroadcastSegment(
+      {
+        kind: 'intro',
+        text: 'A。B。',
+        parts: ['A。', 'B。'],
+        audioUrls: ['/api/tts/only_one.mp3'],
+        skipAppendMessage: true,
+      },
+      '2500'
+    );
+    assert.deepStrictEqual(partialSeg.audioUrls, [], '_emitBroadcastSegment must strip mismatched audioUrls');
+
+    // Outro + Intro two-part air records pacing and airedBroadcast strictly ONCE
+    pacingCalls.length = 0;
+    airedCalls.length = 0;
+    ctrl._emitBroadcastSegment({ ...splitAligned.outro, skipAppendMessage: true }, '2511');
+    ctrl._emitBroadcastSegment({ ...splitAligned.intro, skipAppendMessage: true }, '2511');
+    assert.strictEqual(pacingCalls.length, 1, 'Outro + Intro pair must record pacing strictly ONCE');
+    assert.strictEqual(airedCalls.length, 1, 'Outro + Intro pair must record airedBroadcast strictly ONCE');
+
+    ctrl.destroy();
+  });
+
+  // B26 (#18): Route-level + syncFromAdminAction in CHRISFM_PUBLIC_MODE=1 records pacing & airedBroadcast strictly ONCE
+  await test('B26 (#18): /api/radio/start, tune-station(now), /api/chat, /api/feature/start & /api/plan/slots/:id/listen record pacing & aired once in public mode', async () => {
+    const http = require('http');
+    const state = require('../server/state');
+    const brainMod = require('../server/brain');
+    const radioEngineMod = require('../server/radio-engine');
+    const agentMemoryMod = require('../server/agent-memory');
+    const featureServiceMod = require('../server/feature-service');
+    const planService = require('../server/plan-service');
+    const broadcastMod = require('../server/broadcast');
+    const { app, resetRuntimeLimitsForTests } = require('../server/index');
+
+    const prevPubMode = process.env.CHRISFM_PUBLIC_MODE;
+    const prevDisableBg = process.env.CHRISFM_DISABLE_BACKGROUND;
+    process.env.CHRISFM_PUBLIC_MODE = '1';
+    process.env.CHRISFM_DISABLE_BACKGROUND = '1';
+    resetRuntimeLimitsForTests();
+
+    const origDestroyed = broadcastMod.defaultBroadcast._destroyed;
+    const origRecordPacing = radioEngineMod.recordPacingOutcome;
+    const origRecordAiredRe = radioEngineMod.recordAiredBroadcast;
+    const origRecordAiredAm = agentMemoryMod.recordAiredBroadcast;
+    const origConsumePrewarm = radioEngineMod.consumePrewarmed;
+    const origFetchWeather = radioEngineMod.fetchWeatherSafe;
+    const origResolveTracks = radioEngineMod.resolvePlayableTracksSafe;
+    const origRetuneByMood = brainMod.retuneByMood;
+    const origChatWithDJ = brainMod.chatWithDJ;
+    const origStartFeature = featureServiceMod.startFeature;
+    const origListenSlot = planService.listenSlot;
+
+    let pacingCount = 0;
+    let airedCount = 0;
+    const sampleTracks = [
+      { id: '18001', name: 'Route Track 1', artist: 'Route Artist 1', durationMs: 180000 },
+      { id: '18002', name: 'Route Track 2', artist: 'Route Artist 2', durationMs: 190000 },
+    ];
+
+    let server = null;
+    try {
+      state.setSongs(sampleTracks);
+      state.updateSettings({ ttsEnabled: false, activeStationId: 'now', djLanguage: 'zh', pinnedHost: 'hean' });
+      broadcastMod.defaultBroadcast._destroyed = false;
+      broadcastMod.defaultBroadcast.listeners.clear();
+      broadcastMod.defaultBroadcast.status = 'playing';
+      broadcastMod.defaultBroadcast.registerListener({ clientId: 'b26-admin', role: 'admin', ip: '127.0.0.1' });
+
+      radioEngineMod.recordPacingOutcome = (...args) => {
+        pacingCount += 1;
+        return origRecordPacing(...args);
+      };
+      agentMemoryMod.recordAiredBroadcast = (...args) => {
+        airedCount += 1;
+        return origRecordAiredAm(...args);
+      };
+      radioEngineMod.fetchWeatherSafe = async () => null;
+      radioEngineMod.resolvePlayableTracksSafe = async (raw) =>
+        (Array.isArray(raw) && raw.length ? raw : sampleTracks).map((t) => ({ ...t }));
+      radioEngineMod.consumePrewarmed = () => ({
+        host: { id: 'hean', name: '何安', label: '何安', language: 'zh' },
+        weather: null,
+        ai: { segmentTitle: '开播', segmentType: 'cold_open', say: '晚上好，开始第一首歌。', parts: ['晚上好，开始第一首歌。'] },
+        tracks: sampleTracks,
+        parts: [{ text: '晚上好，开始第一首歌。', ttsUrl: '', voice: '何安', hostId: 'hean', hostName: '何安' }],
+      });
+      brainMod.retuneByMood = async ({ host }) => ({
+        segmentTitle: '切台',
+        segmentType: 'bridge',
+        say: '切到新频点了。',
+        parts: ['切到新频点了。'],
+        tracks: sampleTracks,
+        hostId: host.id,
+        hostName: host.name,
+      });
+      brainMod.chatWithDJ = async ({ host }) => ({
+        segmentTitle: '点播',
+        segmentType: 'bridge',
+        action: 'play',
+        say: '为你放这首歌。',
+        reply: '为你放这首歌。',
+        parts: ['为你放这首歌。'],
+        tracks: sampleTracks,
+        actions: [],
+        hostId: host.id,
+        hostName: host.name,
+      });
+      featureServiceMod.startFeature = async () => ({
+        feature: { id: 'f_18', kind: 'artist', title: '艺人特辑' },
+        tracks: sampleTracks,
+        host: { id: 'hean', name: '何安', label: '何安', language: 'zh' },
+        dj: {
+          role: 'dj',
+          kind: 'feature_start',
+          segmentTitle: '艺人特辑',
+          segmentType: 'cold_open',
+          say: '今晚的艺人特辑开播。',
+          parts: [{ text: '今晚的艺人特辑开播。', ttsUrl: '' }],
+          tracks: sampleTracks,
+        },
+        readyBridges: [],
+        returnTracks: [],
+      });
+      planService.listenSlot = async () => ({
+        slot: { id: 'night', title: '深夜' },
+        tracks: sampleTracks,
+        host: { id: 'hean', name: '何安', label: '何安', language: 'zh' },
+        dj: {
+          role: 'dj',
+          kind: 'plan_slot',
+          segmentTitle: '深夜时段',
+          segmentType: 'cold_open',
+          say: '进入今晚深夜时段。',
+          parts: [{ text: '进入今晚深夜时段。', ttsUrl: '' }],
+          tracks: sampleTracks,
+        },
+      });
+
+      server = await new Promise((resolve) => {
+        const s = app.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const port = server.address().port;
+      const post = (p, body) =>
+        new Promise((resolve, reject) => {
+          const raw = JSON.stringify(body || {});
+          const req = http.request(
+            {
+              hostname: '127.0.0.1',
+              port,
+              path: p,
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(raw),
+                Connection: 'close',
+              },
+            },
+            (res) => {
+              let data = '';
+              res.on('data', (c) => (data += c.toString('utf8')));
+              res.on('end', () => resolve({ status: res.statusCode, json: data ? JSON.parse(data) : null }));
+            }
+          );
+          req.on('error', reject);
+          req.write(raw);
+          req.end();
+        });
+
+      for (const [label, routePath, body] of [
+        ['/api/radio/start', '/api/radio/start', {}],
+        ['/api/radio/tune-station(now)', '/api/radio/tune-station', { stationId: 'now', mode: 'now' }],
+        ['/api/chat(play)', '/api/chat', { message: '放首适合夜里的歌' }],
+        ['/api/feature/start', '/api/feature/start', { kind: 'artist', query: 'Route Artist 1' }],
+        ['/api/plan/slots/:id/listen', '/api/plan/slots/night/listen', {}],
+      ]) {
+        pacingCount = 0;
+        airedCount = 0;
+        const resp = await post(routePath, body);
+        assert.strictEqual(resp.status, 200, `${label} must return 200`);
+        assert.strictEqual(pacingCount, 1, `${label} in public mode must record pacing strictly ONCE (got ${pacingCount})`);
+        assert.strictEqual(airedCount, 1, `${label} in public mode must record airedBroadcast strictly ONCE (got ${airedCount})`);
+      }
+    } finally {
+      radioEngineMod.recordPacingOutcome = origRecordPacing;
+      radioEngineMod.recordAiredBroadcast = origRecordAiredRe;
+      agentMemoryMod.recordAiredBroadcast = origRecordAiredAm;
+      radioEngineMod.consumePrewarmed = origConsumePrewarm;
+      radioEngineMod.fetchWeatherSafe = origFetchWeather;
+      radioEngineMod.resolvePlayableTracksSafe = origResolveTracks;
+      brainMod.retuneByMood = origRetuneByMood;
+      brainMod.chatWithDJ = origChatWithDJ;
+      featureServiceMod.startFeature = origStartFeature;
+      planService.listenSlot = origListenSlot;
+      broadcastMod.defaultBroadcast.listeners.clear();
+      broadcastMod.defaultBroadcast.destroy();
+      broadcastMod.defaultBroadcast._destroyed = origDestroyed;
+      if (prevPubMode === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+      else process.env.CHRISFM_PUBLIC_MODE = prevPubMode;
+      if (prevDisableBg === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+      else process.env.CHRISFM_DISABLE_BACKGROUND = prevDisableBg;
+      if (server) {
+        server.closeAllConnections?.();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    }
+  });
+
+  // B27 (M2B #19, #7, #5, #6, #12, #23): feature/playlist/autoDrift live integration & clean band/request matching
+  await test('B27 (#19, #7, #5, #6, #12, #23): feature/playlist/drift wiring and Trad/Simp + overlap matching', async () => {
+    const radioEngineMod = require('../server/radio-engine');
+    const broadcastMod = require('../server/broadcast');
+    const prevPubMode = process.env.CHRISFM_PUBLIC_MODE;
+    process.env.CHRISFM_PUBLIC_MODE = '1';
+
+    const playedCalls = [];
+    const emittedEvents = [];
+    let settingsObj = { activeStationId: 'now', autoDriftEnabled: true, ttsEnabled: false, djLanguage: 'zh', autoDj: true };
+    let activeFeatureSnap = null;
+    let driftCalled = 0;
+
+    const ctrl = new LiveBroadcastController({
+      autoStationDj: false,
+      state: {
+        getSettings: () => settingsObj,
+        updateSettings: (patch) => {
+          settingsObj = { ...settingsObj, ...patch };
+          return settingsObj;
+        },
+        getSongs: () => [
+          { id: 'st1', name: 'Drift Song 1', artist: 'Artist One', durationSec: 200 },
+          { id: 'st2', name: 'Drift Song 2', artist: 'Artist Two', durationSec: 200 },
+          { id: 'st3', name: 'Drift Song 3', artist: 'Artist Three', durationSec: 200 },
+          { id: 'u1', name: '夜曲', artist: '周杰伦', durationSec: 220 },
+          { id: 's2', name: '我你', artist: '某歌手', durationSec: 180 },
+          { id: 'bx1', name: 'Band X Tribute', artist: 'Other Artist', durationSec: 190 },
+          { id: 'bx2', name: 'Real Track', artist: 'Band X', durationSec: 210 },
+        ],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getUser: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      memory: {
+        getBlocklist: () => ({ version: 1, trackIds: [], artists: [] }),
+        isTrackBlocked: () => false,
+        filterBlockedTracks: (arr) => arr,
+      },
+      radioEngine: {
+        emitEvent: (type, data, opts) => {
+          emittedEvents.push({ type, data, opts });
+        },
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安', label: '何安' }),
+        setNowPlaying: () => {},
+        isQuietActive: () => false,
+        isPlaylistActive: () => false,
+        getLastManualTuneAt: () => 0,
+        getAudioCacheModule: () => ({
+          isTrackPlayable: async (t) => String(t?.id) !== 'u1',
+        }),
+      },
+      featureService: {
+        onTrackPlayed: (t) => playedCalls.push(String(t?.id || '')),
+        isFeatureActive: () => Boolean(activeFeatureSnap),
+        getActiveSnapshot: () => activeFeatureSnap,
+        refillThemeSet: async ({ count }) => ({
+          tracks: Array.from({ length: count }, (_, idx) => ({
+            id: `theme_refill_${idx}`,
+            name: `Theme Refill ${idx}`,
+            artist: 'Theme Artist',
+            durationSec: 180,
+          })),
+        }),
+      },
+      autoDrift: {
+        defaultTracker: {
+          step: ({ stationId, enabled, featureActive }) => {
+            driftCalled += 1;
+            if (!enabled || featureActive) return { drifted: false, stationId };
+            return { drifted: true, fromStationId: stationId, stationId: 'deep', stepDelta: 1 };
+          },
+        },
+      },
+      netease: {
+        searchSongs: async (q) => {
+          if (q === '夜曲 周杰伦') {
+            return [{ id: 'ne_ye', name: '夜曲', artist: '周杰伦', durationMs: 225000 }];
+          }
+          if (q === '晴天 周杰伦') return [];
+          if (q === '晴天') {
+            return [
+              { id: 'ne_fake', name: '晴天 (翻唱版)', artist: '不相干路人', durationMs: 200000 },
+              { id: 'ne_real', name: '晴天', artist: '周杰伦', durationMs: 269000 },
+            ];
+          }
+          return [];
+        },
+      },
+    });
+
+    try {
+      ctrl.registerListener({ clientId: 'u-m2b-1', role: 'listener', nickname: 'M2BListener' });
+      ctrl.syncFromAdminAction({
+        tracks: [{ id: 'f1', name: 'Feature Opening', artist: 'Band X', origin: 'feature', featureId: 'feat-1', durationSec: 200 }],
+        replaceCurrent: true,
+      });
+      assert.ok(playedCalls.includes('f1'), 'syncFromAdminAction must notify featureService.onTrackPlayed');
+
+      // #19: feature-chapter-ready dedups currentTrack & attaches bridge to matching nextId
+      ctrl.handleFeatureChapterReady({
+        featureId: 'feat-1',
+        kind: 'artist',
+        tracks: [
+          { id: 'f1', name: 'Feature Opening', artist: 'Band X', featureId: 'feat-1' },
+          { id: 'f2', name: 'Feature Ch1', artist: 'Band X', featureId: 'feat-1' },
+        ],
+        bridge: {
+          nextId: 'f2',
+          text: '上一句收尾。下一句引入。',
+          parts: ['上一句收尾。', '下一句引入。'],
+          audioUrls: ['/api/tts/fc0.mp3', '/api/tts/fc1.mp3'],
+          host: { id: 'hean', name: '何安' },
+        },
+      });
+      assert.strictEqual(ctrl.queue.filter((t) => String(t.id) === 'f1').length, 0, 'chapter-ready must dedup currentTrack');
+      const f2Item = ctrl.queue.find((t) => String(t.id) === 'f2');
+      assert.ok(f2Item && f2Item.pendingOutro && f2Item.pendingIntro, 'chapter-ready bridge must attach to matching nextId');
+
+      // #19: feature-final attaches outroBridge and keeps protected hotline in front
+      ctrl.queue.unshift({ id: 'hl_keep', name: 'Hotline Cut', artist: 'H', hotlineId: 'hl_1', origin: 'hotline', durationSec: 180 });
+      ctrl.handleFeatureFinal({
+        featureId: 'feat-1',
+        returnTracks: [{ id: 'ret_1', name: 'Return Song', artist: 'Return Artist', durationSec: 200 }],
+        outroBridge: {
+          text: '专场告一段落。',
+          parts: ['专场告一段落。'],
+          audioUrls: ['/api/tts/end.mp3'],
+          host: { id: 'hean', name: '何安' },
+        },
+      });
+      assert.strictEqual(ctrl.queue[0].id, 'hl_keep', 'feature-final must preserve protected hotline ahead of returnTracks');
+      const retItem = ctrl.queue.find((t) => String(t.id) === 'ret_1');
+      assert.ok(retItem && retItem.pendingIntro, 'feature-final must attach outroBridge onto returnTracks[0]');
+
+      // #19: forwardFeatureEventToBroadcast bridges radioEngine.emitEvent -> defaultBroadcast
+      const origDefCur = broadcastMod.defaultBroadcast.currentTrack;
+      const origDefQueue = broadcastMod.defaultBroadcast.queue.slice();
+      broadcastMod.defaultBroadcast.registerListener({ clientId: 'u-fwd', role: 'listener', nickname: 'Fwd' });
+      broadcastMod.defaultBroadcast.currentTrack = { id: 'df1', name: 'DF1', artist: 'A', durationSec: 200 };
+      broadcastMod.defaultBroadcast.queue = [];
+      try {
+        radioEngineMod.emitEvent('feature-chapter-ready', {
+          featureId: 'df-feat',
+          kind: 'theme_set',
+          tracks: [{ id: 'df2', name: 'Theme More', artist: 'B', featureId: 'df-feat', durationSec: 190 }],
+          bridge: { nextId: 'df2', text: '主题继续。', parts: ['主题继续。'], audioUrls: ['/api/tts/t0.mp3'] },
+        });
+        assert.ok(broadcastMod.defaultBroadcast.queue.some((t) => String(t.id) === 'df2'), 'radioEngine feature-chapter-ready must forward into defaultBroadcast');
+      } finally {
+        broadcastMod.defaultBroadcast.listeners.clear();
+        broadcastMod.defaultBroadcast.currentTrack = origDefCur;
+        broadcastMod.defaultBroadcast.queue = origDefQueue;
+      }
+
+      // #19: theme_set refill, activePlaylistSession refill & autoDrift step inside _fetchStationTracks
+      activeFeatureSnap = { id: 'ft-theme', kind: 'theme_set' };
+      const themeBatch = await ctrl._fetchStationTracks(2);
+      assert.strictEqual(themeBatch[0].origin, 'feature');
+      assert.ok(String(themeBatch[0].id).startsWith('theme_refill_'));
+
+      activeFeatureSnap = null;
+      ctrl.setActivePlaylistTracksProvider(async ({ count }) =>
+        Array.from({ length: count }, (_, i) => ({ id: `pl_${i}`, name: `PL ${i}`, artist: 'PL Artist', durationSec: 180 }))
+      );
+      const plBatch = await ctrl._fetchStationTracks(2);
+      assert.strictEqual(plBatch[0].origin, 'playlist');
+      assert.strictEqual(plBatch[0].id, 'pl_0');
+
+      ctrl.setActivePlaylistTracksProvider(null);
+      await ctrl._fetchStationTracks(2, { allowAutoDrift: true });
+      assert.ok(driftCalled >= 1, 'autoDrift.defaultTracker.step must run when allowAutoDrift=true');
+      assert.strictEqual(settingsObj.activeStationId, 'deep', 'autoDrift must persist drifted stationId');
+      assert.ok(
+        emittedEvents.some((e) => e.type === 'station-drifted' && e.opts?.adminOnly === true && e.data?.stationId === 'deep'),
+        'autoDrift must emit adminOnly station-drifted'
+      );
+
+      // #7: detectBandOrFeatureRequest handles spaced & Traditional Chinese band names
+      const bandSongs = [
+        { id: 'cd1', name: '大风吹', artist: '草东没有派对' },
+        { id: 'cd2', name: '山海', artist: '草东没有派对' },
+        { id: 'cd3', name: '烂泥', artist: '草东没有派对' },
+        { id: 'wn1', name: '杀死那个石家庄人', artist: '万能青年旅店' },
+      ];
+      assert.strictEqual(detectBandOrFeatureRequest('想听草东 没有派对的歌', bandSongs)?.query, '草东没有派对');
+      assert.strictEqual(detectBandOrFeatureRequest('想听草東沒有派對', bandSongs)?.query, '草东没有派对');
+      assert.strictEqual(detectBandOrFeatureRequest('来一期萬能青年旅店特辑', bandSongs)?.query, '万能青年旅店');
+
+      // #5, #6, #12, #23: _findBandFeatureTracks avoids title substring false-positives & _findRequestTracks runs clean fallback
+      const bandTracks = await ctrl._findBandFeatureTracks('Band X', 4);
+      assert.ok(bandTracks.some((t) => String(t.id) === 'bx2'), '_findBandFeatureTracks must keep real Band X track');
+      assert.ok(!bandTracks.some((t) => String(t.id) === 'bx1'), '_findBandFeatureTracks must NOT match Band X Tribute by Other Artist');
+
+      const unplayableFallback = await ctrl._findRequestTracks('点一首周杰伦的夜曲');
+      assert.strictEqual(unplayableFallback[0]?.id, 'ne_ye', 'Unplayable local match must still fall back to NetEase search');
+
+      const noTwoCharCollision = await ctrl._findRequestTracks('点一首周杰伦的《晴天》');
+      assert.strictEqual(noTwoCharCollision[0]?.id, 'ne_real', 'Must resolve bare title fallback sorted/filtered by artist');
+      assert.ok(!noTwoCharCollision.some((t) => String(t.id) === 's2' || String(t.id) === 'ne_fake'));
+
+      const twoCharGuardOnly = await ctrl._findRequestTracks('点一首我你之外的歌吧');
+      assert.ok(!twoCharGuardOnly.some((t) => String(t.id) === 's2'), '2-char local song title must NOT trigger substring collision');
+    } finally {
+      ctrl.destroy();
+      if (prevPubMode === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+      else process.env.CHRISFM_PUBLIC_MODE = prevPubMode;
+    }
+  });
+
+  // B28 (M2B #8, #9, #14, #21, #27, #29, #30): queue preservation, fast skip purge, feature bridge guard, paused sync, sleep timer, grace & prev/rebalance
+  await test('B28 (#8, #9, #14, #21, #27, #29, #30): preserveUpcoming, skip purge, paused jump/sync, sleep timer, 20s grace & prev/rebalance', async () => {
+    let fakeNow = 1_700_500_000_000;
+    const emittedEvents = [];
+    let sleepState = { active: true, mode: 'songs', songsLeft: 1, deadlineTs: null, stopped: false };
+    let bridgeGenCalls = 0;
+    let reactiveSkipCalls = 0;
+
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      autoStationDj: true,
+      state: {
+        getSettings: () => ({ ttsEnabled: false, activeStationId: 'now', djLanguage: 'zh', autoDj: true }),
+        getSongs: () => [
+          { id: 'q1', name: 'Q1', artist: 'A1', durationSec: 200 },
+          { id: 'q2', name: 'Q2', artist: 'A2', durationSec: 200 },
+          { id: 'q3', name: 'Q3', artist: 'A3', durationSec: 200 },
+        ],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      memory: {
+        getBlocklist: () => ({ version: 1, trackIds: [], artists: [] }),
+        isTrackBlocked: () => false,
+        filterBlockedTracks: (arr) => arr,
+      },
+      radioEngine: {
+        emitEvent: (type, data, opts) => emittedEvents.push({ type, data, opts }),
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安', label: '何安' }),
+        setNowPlaying: () => {},
+        isQuietActive: () => false,
+        getAudioCacheModule: () => null,
+        getShortTermContext: () => ({ sleepTimerState: { ...sleepState } }),
+        isSleepStopped: (ts = fakeNow) => {
+          if (sleepState.stopped) return true;
+          if (sleepState.active && sleepState.mode === 'deadline' && sleepState.deadlineTs && ts >= sleepState.deadlineTs) {
+            sleepState.stopped = true;
+            return true;
+          }
+          return false;
+        },
+        decrementSleepSongs: () => {
+          if (sleepState.active && sleepState.mode === 'songs' && typeof sleepState.songsLeft === 'number') {
+            sleepState.songsLeft = Math.max(0, sleepState.songsLeft - 1);
+            if (sleepState.songsLeft === 0) {
+              sleepState.active = false;
+              sleepState.stopped = true;
+            }
+          }
+          return sleepState;
+        },
+        setSleepTimerState: (patch) => {
+          sleepState = { ...sleepState, ...patch };
+          return sleepState;
+        },
+        generateAndStoreSingleBridge: async () => {
+          bridgeGenCalls += 1;
+          return null;
+        },
+      },
+      hostAgent: {
+        evaluateReactiveSkip: ({ currentQueue }) => {
+          reactiveSkipCalls += 1;
+          return {
+            shouldRebalance: true,
+            reorderedQueue: [...currentQueue].reverse(),
+          };
+        },
+      },
+    });
+
+    try {
+      ctrl.registerListener({ clientId: 'u-m2b-2', role: 'listener', nickname: 'GraceTester' });
+
+      // #8: preserveUpcoming retains existing non-protected queue after new single track
+      ctrl.syncFromAdminAction({
+        tracks: [
+          { id: 't1', name: 'Track 1', artist: 'A1', durationSec: 200 },
+          { id: 't2', name: 'Track 2', artist: 'A2', durationSec: 200 },
+          { id: 't3', name: 'Track 3', artist: 'A3', durationSec: 200 },
+        ],
+        replaceCurrent: true,
+      });
+      ctrl.syncFromAdminAction({
+        tracks: [{ id: 't4', name: 'Track 4', artist: 'A4', durationSec: 200 }],
+        replaceCurrent: true,
+        preserveHotlines: true,
+        preserveUpcoming: true,
+      });
+      assert.strictEqual(ctrl.currentTrack.id, 't4');
+      assert.deepStrictEqual(
+        ctrl.queue.slice(0, 2).map((t) => String(t.id)),
+        ['t2', 't3'],
+        'preserveUpcoming must preserve existing upcoming queue behind new single track'
+      );
+
+      // #29: isTrackRecentlyAired enforces 20s grace window after t1 leaves air
+      assert.strictEqual(ctrl.isTrackRecentlyAired('t1', 20000), true, 't1 must be allowed within 20s grace');
+      fakeNow += 25_000;
+      assert.strictEqual(ctrl.isTrackRecentlyAired('t1', 20000), false, 't1 must expire after 20s grace');
+
+      // #9 & #30: fast skip (<25s) clears activeBroadcast, triggers evaluateReactiveSkip preserving hotline, and prev restores history
+      ctrl.activeBroadcast = { id: 'stale-bc', kind: 'intro', text: '旧串场', startedAtMs: fakeNow, durationSec: 20 };
+      ctrl.queue = [
+        { id: 'hl_p', name: 'Protected Hotline', artist: 'HP', hotlineId: 'hl_p', origin: 'hotline', durationSec: 180 },
+        { id: 'rk1', name: 'Rebalance 1', artist: 'R1', durationSec: 180, pendingIntro: { text: '旧头接' } },
+        { id: 'rk2', name: 'Rebalance 2', artist: 'R2', durationSec: 180 },
+        { id: 'rk3', name: 'Rebalance 3', artist: 'R3', durationSec: 180 },
+      ];
+      ctrl.trackStartedAtMs = fakeNow - 5_000;
+      await ctrl.adminControl('next');
+      assert.strictEqual(ctrl.activeBroadcast, null, 'adminControl(next) must clear superseded activeBroadcast');
+      assert.ok(reactiveSkipCalls >= 1, 'early next (<25s) must invoke hostAgent.evaluateReactiveSkip');
+      assert.strictEqual(ctrl.currentTrack.id, 'hl_p', 'next must advance to first queued item');
+      assert.strictEqual(ctrl.queue[0].id, 'rk3', 'reorderedQueue must apply while keeping protected hotline position');
+      assert.strictEqual(ctrl.queue.find((t) => t.id === 'rk1')?.pendingIntro, null, 'stale pendingIntro must be cleared after reorder');
+
+      await ctrl.adminControl('prev');
+      assert.strictEqual(ctrl.currentTrack.id, 't4', 'adminControl(prev) must restore previous track from history');
+      assert.strictEqual(ctrl.queue[0].id, 'hl_p', 'prev must push previous currentTrack back to front of queue');
+
+      // #14: feature tracks skip station bridge generation and purge existing station bridges
+      ctrl.activeBroadcast = { id: 'station-bc', kind: 'intro', isHotline: false, text: '旧电台开场', startedAtMs: fakeNow, durationSec: 15 };
+      bridgeGenCalls = 0;
+      ctrl.syncFromAdminAction({
+        tracks: [
+          { id: 'ft1', name: 'Feat 1', artist: 'FA', featureId: 'f-14', origin: 'feature', durationSec: 200 },
+          { id: 'ft2', name: 'Feat 2', artist: 'FA', featureId: 'f-14', origin: 'feature', durationSec: 200 },
+        ],
+        replaceCurrent: true,
+      });
+      assert.strictEqual(ctrl.activeBroadcast, null, 'syncFromAdminAction with featureId must purge non-hotline activeBroadcast');
+      await ctrl._prepareNextStationBridge();
+      assert.strictEqual(bridgeGenCalls, 0, '_prepareNextStationBridge must never generate station bridge across featureId tracks');
+
+      // #21: jump & syncFromAdminAction preserve paused_admin without emitting TTS
+      await ctrl.adminControl('pause');
+      assert.strictEqual(ctrl.status, 'paused_admin');
+      await ctrl.adminControl('jump', { index: 0 });
+      assert.strictEqual(ctrl.status, 'paused_admin', 'jump while paused must preserve paused_admin');
+      assert.strictEqual(ctrl.activeBroadcast, null, 'jump while paused must NOT emit TTS narration');
+
+      ctrl.syncFromAdminAction({
+        tracks: [{ id: 'p_sync', name: 'Paused Sync', artist: 'PA', durationSec: 200 }],
+        replaceCurrent: true,
+        broadcast: { text: '暂停期间不应直接播报', parts: ['暂停期间不应直接播报'] },
+      });
+      assert.strictEqual(ctrl.status, 'paused_admin', 'syncFromAdminAction without forcePlay must keep paused_admin');
+      assert.strictEqual(ctrl.activeBroadcast, null, 'syncFromAdminAction while paused must NOT emit activeBroadcast');
+
+      // #27: forcePlay clears sleepStopped + emits sleep-timer-updated; song-cap stop & deadline mid-song stop pause and emit sleep-timer-updated
+      sleepState = { active: false, mode: 'songs', songsLeft: 0, deadlineTs: null, stopped: true };
+      emittedEvents.length = 0;
+      ctrl.syncFromAdminAction({
+        tracks: [{ id: 'res_1', name: 'Resume Track', artist: 'R', durationSec: 120 }],
+        replaceCurrent: true,
+        forcePlay: true,
+      });
+      assert.strictEqual(sleepState.stopped, false, 'forcePlay must clear sleepStopped');
+      assert.ok(
+        emittedEvents.some((e) => e.type === 'sleep-timer-updated' && e.opts?.adminOnly === true),
+        'forcePlay resume must emit sleep-timer-updated'
+      );
+
+      // Song-cap expiry at natural track end
+      sleepState = { active: true, mode: 'songs', songsLeft: 1, deadlineTs: null, stopped: false };
+      emittedEvents.length = 0;
+      await ctrl.advanceToNextTrack({ reason: 'ended' });
+      assert.strictEqual(ctrl.status, 'paused_admin', 'song-cap expiry must pause broadcast');
+      assert.ok(
+        emittedEvents.some((e) => e.type === 'sleep-timer-updated' && e.opts?.adminOnly === true),
+        'song-cap sleep stop must emit sleep-timer-updated'
+      );
+
+      // Resume via adminControl('play') clears stopped sleep state; mid-song deadline pauses in tick()
+      await ctrl.adminControl('play');
+      assert.strictEqual(sleepState.stopped, false, 'adminControl(play) must clear sleepStopped');
+      sleepState = { active: true, mode: 'deadline', songsLeft: null, deadlineTs: fakeNow + 5000, stopped: false };
+      fakeNow += 6000;
+      emittedEvents.length = 0;
+      await ctrl.tick();
+      assert.strictEqual(ctrl.status, 'paused_admin', 'mid-song deadline expiry in tick() must pause broadcast');
+      assert.ok(
+        emittedEvents.some((e) => e.type === 'sleep-timer-updated' && e.opts?.adminOnly === true),
+        'mid-song sleep deadline in tick() must emit sleep-timer-updated'
+      );
+    } finally {
+      ctrl.destroy();
+    }
+  });
+
+  // B29 (M3A #3, #32, #24): tune-station mode=next records once on air, jump/prev/sync recordPlay & pause guard, disliked.artistIds in broadcast
+  await test('B29 (#3, #32, #24): tune-station mode=next recording, jump/prev/sync recordPlay + pause guard & disliked.artistIds', async () => {
+    // 1. #32: jump / prev / syncFromAdminAction({ replaceCurrent: true }) recordPlay & empty-history prev skips recordPlay
+    const recordedPlays = [];
+    const ctrl = new LiveBroadcastController({
+      autoStationDj: false,
+      state: {
+        getSettings: () => ({ ttsEnabled: false, activeStationId: 'now', djLanguage: 'zh', autoDj: true }),
+        getSongs: () => [
+          { id: 'rp1', name: 'RP 1', artist: 'Band 1', artistIds: [11], durationSec: 200 },
+          { id: 'rp2', name: 'RP 2', artist: 'Band 2', artistIds: [22], durationSec: 200 },
+          { id: 'rp3', name: 'RP 3', artist: 'Bad Disliked Artist', artistIds: [9999], durationSec: 200 },
+          { id: 'rp4', name: 'RP 4', artist: 'Clean Band', artistIds: [33], durationSec: 200 },
+        ],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: (t) => recordedPlays.push(String(t?.id || '')),
+        appendMessage: () => [],
+      },
+      memory: {
+        getBlocklist: () => ({ version: 1, trackIds: [], artistIds: [], artists: [] }),
+        isTrackBlocked: (t, bl) => {
+          const memoryReal = require('../server/memory');
+          return memoryReal.isTrackBlocked(t, bl);
+        },
+        filterBlockedTracks: (arr, bl) => {
+          const memoryReal = require('../server/memory');
+          return memoryReal.filterBlockedTracks(arr, bl);
+        },
+      },
+      accountSignals: {
+        getEffectiveBlocklist: ({ baseBlocklist }) => ({
+          ...baseBlocklist,
+          artistIds: ['9999'],
+          dislikedArtists: ['Bad Disliked Artist'],
+        }),
+      },
+      radioEngine: {
+        emitEvent: () => {},
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安', label: '何安' }),
+        setNowPlaying: () => {},
+        isQuietActive: () => false,
+        getAudioCacheModule: () => null,
+      },
+    });
+
+    try {
+      ctrl.registerListener({ clientId: 'u-m3a-32', role: 'listener', nickname: 'RecordTester' });
+
+      // Empty history prev -> restarts from 0 WITHOUT calling recordPlay
+      ctrl.syncFromAdminAction({
+        tracks: [
+          { id: 'rp1', name: 'RP 1', artist: 'Band 1', durationSec: 200 },
+          { id: 'rp2', name: 'RP 2', artist: 'Band 2', durationSec: 200 },
+        ],
+        replaceCurrent: true,
+      });
+      recordedPlays.length = 0;
+      await ctrl.adminControl('prev');
+      assert.deepStrictEqual(recordedPlays, [], 'empty-history prev must NOT call state.recordPlay');
+
+      // syncFromAdminAction({ replaceCurrent: true }) -> calls recordPlay(rp1)
+      ctrl.syncFromAdminAction({
+        tracks: [
+          { id: 'rp4', name: 'RP 4', artist: 'Clean Band', durationSec: 200 },
+          { id: 'rp2', name: 'RP 2', artist: 'Band 2', durationSec: 200 },
+        ],
+        replaceCurrent: true,
+      });
+      assert.deepStrictEqual(recordedPlays, ['rp1'], 'syncFromAdminAction({ replaceCurrent: true }) must recordPlay replaced track');
+
+      // adminControl('jump') while paused_admin -> calls recordPlay(rp4), keeps paused_admin, emits no TTS
+      await ctrl.adminControl('pause');
+      ctrl.queue[0].pendingIntro = { kind: 'intro', text: '不应该在暂停时播报', parts: ['不应该在暂停时播报'], audioUrls: [] };
+      await ctrl.adminControl('jump', { index: 0 });
+      assert.deepStrictEqual(recordedPlays, ['rp1', 'rp4'], 'adminControl(jump) must recordPlay replaced track');
+      assert.strictEqual(ctrl.status, 'paused_admin', 'jump must preserve paused_admin');
+      assert.strictEqual(ctrl.activeBroadcast, null, 'jump while paused must emit no TTS');
+
+      // adminControl('prev') with non-empty history -> calls recordPlay(rp2)
+      await ctrl.adminControl('prev');
+      assert.deepStrictEqual(recordedPlays, ['rp1', 'rp4', 'rp2'], 'non-empty history prev must recordPlay outgoing track');
+
+      // #24: Broadcast paths enforce disliked.artistIds via _getEffectiveBlocklist
+      const fetchedStation = await ctrl._fetchStationTracks(4);
+      assert.ok(!fetchedStation.some((t) => String(t.id) === 'rp3'), '_fetchStationTracks must exclude disliked.artistIds');
+      const bandHits = await ctrl._findBandFeatureTracks('Bad Disliked Artist', 4);
+      assert.strictEqual(bandHits.length, 0, '_findBandFeatureTracks must exclude disliked.artistIds');
+      const reqHits = await ctrl._findRequestTracks('点一首《RP 3》');
+      assert.ok(!reqHits.some((t) => String(t.id) === 'rp3'), '_findRequestTracks must exclude disliked.artistIds');
+      ctrl.queue.push({ id: 'rp3', name: 'RP 3', artist: 'Bad Disliked Artist', artistIds: [9999], durationSec: 200 });
+      const remRes = ctrl.removeBlockedTracks(null, { skipCurrent: false });
+      assert.strictEqual(remRes.removedCount, 1, 'removeBlockedTracks() must drop disliked.artistIds');
+    } finally {
+      ctrl.destroy();
+    }
+
+    // 2. #3: HTTP /api/radio/tune-station mode='next' in public shared mode + /api/radio/bridge-aired local check
+    const http = require('http');
+    const state = require('../server/state');
+    const radioEngineMod = require('../server/radio-engine');
+    const agentMemoryMod = require('../server/agent-memory');
+    const brainMod = require('../server/brain');
+    const broadcastMod = require('../server/broadcast');
+    const { app } = require('../server/index');
+
+    const prevPubMode = process.env.CHRISFM_PUBLIC_MODE;
+    const prevDisableBg = process.env.CHRISFM_DISABLE_BACKGROUND;
+    process.env.CHRISFM_PUBLIC_MODE = '1';
+    process.env.CHRISFM_DISABLE_BACKGROUND = '1';
+
+    const origRecordPacing = radioEngineMod.recordPacingOutcome;
+    const origRecordAiredAm = agentMemoryMod.recordAiredBroadcast;
+    const origFetchWeather = radioEngineMod.fetchWeatherSafe;
+    const origResolveTracks = radioEngineMod.resolvePlayableTracksSafe;
+    const origRetuneByMood = brainMod.retuneByMood;
+    const audioCacheMod = require('../server/audio-cache');
+    const origIsPlayable = audioCacheMod.isTrackPlayable;
+    const origDestroyed = broadcastMod.defaultBroadcast._destroyed;
+
+    let pacingCount = 0;
+    let airedCount = 0;
+    const nextTrackList = [
+      { id: '30002', name: 'Next Tune Song', artist: 'Next Artist', durationMs: 200000 },
+      { id: '30003', name: 'After Next Song', artist: 'After Artist', durationMs: 200000 },
+    ];
+
+    let server = null;
+    try {
+      state.setSongs([
+        { id: '30001', name: 'Current Playing', artist: 'Cur Artist', durationMs: 200000 },
+        ...nextTrackList,
+      ]);
+      state.updateSettings({ ttsEnabled: false, activeStationId: 'now', djLanguage: 'zh', pinnedHost: 'hean' });
+      broadcastMod.defaultBroadcast._destroyed = false;
+      broadcastMod.defaultBroadcast.listeners.clear();
+      broadcastMod.defaultBroadcast.queue = [];
+      broadcastMod.defaultBroadcast.history = [];
+      broadcastMod.defaultBroadcast.currentTrack = null;
+      broadcastMod.defaultBroadcast.activeBroadcast = null;
+      broadcastMod.defaultBroadcast._refillingPromise = null;
+      broadcastMod.defaultBroadcast._refillingEpoch = -1;
+      broadcastMod.defaultBroadcast.status = 'playing';
+      broadcastMod.defaultBroadcast.registerListener({ clientId: 'b29-admin', role: 'admin', ip: '127.0.0.1' });
+      broadcastMod.defaultBroadcast.syncFromAdminAction({
+        tracks: [{ id: '30001', name: 'Current Playing', artist: 'Cur Artist', durationSec: 200 }],
+        replaceCurrent: true,
+      });
+
+      audioCacheMod.isTrackPlayable = async () => true;
+      radioEngineMod.recordPacingOutcome = (...args) => {
+        pacingCount += 1;
+        return origRecordPacing(...args);
+      };
+      agentMemoryMod.recordAiredBroadcast = (...args) => {
+        airedCount += 1;
+        return origRecordAiredAm(...args);
+      };
+      radioEngineMod.fetchWeatherSafe = async () => null;
+      radioEngineMod.resolvePlayableTracksSafe = async () => nextTrackList.map((t) => ({ ...t }));
+      brainMod.retuneByMood = async ({ host }) => ({
+        segmentTitle: '下一首切台',
+        segmentType: 'bridge',
+        segueStyle: 'intro',
+        say: '下一首为你切入新频点。',
+        parts: ['下一首为你切入新频点。'],
+        tracks: nextTrackList,
+        hostId: host.id,
+        hostName: host.name,
+      });
+
+      server = http.createServer(app);
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address();
+      const post = (reqPath, body) =>
+        new Promise((resolve, reject) => {
+          const raw = JSON.stringify(body || {});
+          const req = http.request(
+            {
+              hostname: '127.0.0.1',
+              port,
+              path: reqPath,
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(raw), Connection: 'close' },
+            },
+            (res) => {
+              let data = '';
+              res.on('data', (c) => (data += c.toString('utf8')));
+              res.on('end', () => resolve({ status: res.statusCode, json: data ? JSON.parse(data) : null }));
+            }
+          );
+          req.on('error', reject);
+          req.write(raw);
+          req.end();
+        });
+
+      const msgsBefore = state.getMessages().length;
+      const tuneRes = await post('/api/radio/tune-station', { stationId: 's2', mode: 'next' });
+      assert.strictEqual(tuneRes.status, 200);
+      assert.strictEqual(
+        tuneRes.json.pendingBridge?.key,
+        '30001->30002',
+        'mode=next without req.body.nowPlaying must fall back to defaultBroadcast.currentTrack.id'
+      );
+      assert.strictEqual(pacingCount, 0, 'mode=next must NOT record pacing before pendingIntro airs');
+      assert.strictEqual(airedCount, 0, 'mode=next must NOT record airedBroadcast before pendingIntro airs');
+      assert.strictEqual(state.getMessages().length, msgsBefore, 'mode=next must NOT append DJ message before air time');
+
+      const queued30002 = broadcastMod.defaultBroadcast.queue.find((t) => String(t.id) === '30002');
+      assert.ok(queued30002 && queued30002.pendingIntro, 'mode=next must attach pendingIntro onto next track');
+      assert.strictEqual(queued30002.pendingIntro.skipAppendMessage, false, 'mode=next must set skipAppendMessage:false');
+      await broadcastMod.defaultBroadcast._prepareNextStationBridge();
+      assert.strictEqual(
+        queued30002.pendingIntro.text,
+        '下一首为你切入新频点。',
+        '_prepareNextStationBridge must NOT overwrite mode=next pendingIntro'
+      );
+
+      // Advance onto 30002 -> airs pendingIntro -> records pacing, airedBroadcast, and appends DJ message strictly ONCE
+      await broadcastMod.defaultBroadcast.advanceToNextTrack({ reason: 'ended' });
+      assert.strictEqual(broadcastMod.defaultBroadcast.currentTrack?.id, '30002');
+      assert.strictEqual(pacingCount, 1, 'airing mode=next pendingIntro must record pacing strictly ONCE');
+      assert.strictEqual(airedCount, 1, 'airing mode=next pendingIntro must record airedBroadcast strictly ONCE');
+      assert.strictEqual(state.getMessages().length, msgsBefore + 1, 'airing mode=next pendingIntro must append DJ message ONCE');
+
+      // Local mode: POST /api/radio/bridge-aired cleanly records once
+      process.env.CHRISFM_PUBLIC_MODE = '0';
+      pacingCount = 0;
+      airedCount = 0;
+      const bridgeRes = await post('/api/radio/bridge-aired', {
+        key: 'local_1->local_2',
+        segmentType: 'bridge',
+        segmentTitle: '本地过渡',
+        say: '本地模式过渡播报。',
+        parts: [{ text: '本地模式过渡播报。' }],
+      });
+      assert.strictEqual(bridgeRes.status, 200);
+      assert.strictEqual(pacingCount, 1, 'local bridge-aired must record pacing once');
+      assert.strictEqual(airedCount, 1, 'local bridge-aired must record airedBroadcast once');
+    } finally {
+      radioEngineMod.recordPacingOutcome = origRecordPacing;
+      agentMemoryMod.recordAiredBroadcast = origRecordAiredAm;
+      radioEngineMod.fetchWeatherSafe = origFetchWeather;
+      radioEngineMod.resolvePlayableTracksSafe = origResolveTracks;
+      brainMod.retuneByMood = origRetuneByMood;
+      audioCacheMod.isTrackPlayable = origIsPlayable;
+      broadcastMod.defaultBroadcast.listeners.clear();
+      broadcastMod.defaultBroadcast.destroy();
+      broadcastMod.defaultBroadcast._destroyed = origDestroyed;
+      if (prevPubMode === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+      else process.env.CHRISFM_PUBLIC_MODE = prevPubMode;
+      if (prevDisableBg === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+      else process.env.CHRISFM_DISABLE_BACKGROUND = prevDisableBg;
+      if (server) {
+        server.closeAllConnections?.();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    }
+  });
+
+  // B30 (Gate 1/2 repairs: #1/#2/#20, #30, #27): _synthesizePartsSafe length/split alignment, getSnapshot().history & active sleep timer pause/resume guard
+  await test('B30 (#1/#2/#20, #30, #27): _synthesizePartsSafe preserves 75c ZH / 185c EN & expanded split audio, getSnapshot().history & active sleep timer guard', async () => {
+    const ttsReal = require('../server/tts');
+    const prevKey = process.env.DOUBAO_API_KEY;
+    const origFetch = global.fetch;
+    process.env.DOUBAO_API_KEY = 'offline-b30-key';
+    const validBuf = Buffer.alloc(1200, 0x43).toString('base64');
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ code: 0, data: validBuf }),
+    });
+
+    let sleepState = { active: true, mode: 'songs', songsLeft: 3, deadlineTs: null, stopped: false };
+    let sleepUpdates = 0;
+
+    const ctrl = new LiveBroadcastController({
+      autoStationDj: false,
+      tts: ttsReal,
+      state: {
+        getSettings: () => ({ ttsEnabled: true, activeStationId: 'now', djLanguage: 'zh', autoDj: true }),
+        getSongs: () => [],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      radioEngine: {
+        emitEvent: (type) => {
+          if (type === 'sleep-timer-updated') sleepUpdates += 1;
+        },
+        getCachedWeather: () => null,
+        getActiveHost: () => ({ id: 'hean', name: '何安', label: '何安' }),
+        setNowPlaying: () => {},
+        isQuietActive: () => false,
+        getAudioCacheModule: () => null,
+        getShortTermContext: () => ({ sleepTimerState: { ...sleepState } }),
+        isSleepStopped: () => Boolean(sleepState.stopped),
+        setSleepTimerState: (patch) => {
+          sleepState = { ...sleepState, ...patch };
+          return sleepState;
+        },
+      },
+    });
+
+    try {
+      // 1. Real ttsReal with ~75-char ZH & ~190-char EN parts -> keeps full audioUrls without returning []
+      const zh75 = '今晚月色刚刚好，微风沿着老街缓缓吹过梧桐树梢，窗边那盏暖黄台灯显得格外温暖安静。黑胶唱盘上的旧旋律像水波在空气里慢慢铺开，让整间屋子都变得很温柔。';
+      assert.ok(zh75.length >= 69 && zh75.length <= ttsReal.MAX_PART_CHARS_ZH);
+      const zhParts = [zh75, '第一遍听就记住了这句副歌。'];
+      const zhUrls = await ctrl._synthesizePartsSafe(zhParts, { id: 'hean', name: '何安' }, { ttsEnabled: true });
+      assert.strictEqual(zhUrls.length, 2, '_synthesizePartsSafe must preserve 75-char ZH audioUrls');
+      assert.ok(zhUrls.every(Boolean));
+
+      const en185 =
+        'Late night rain taps gently along the studio windowpane while warm analog tape hiss settles over the room and carries the midnight brass arrangement slowly into focus for everyone listening.';
+      const enParts = [en185, 'Stay right here with us.'];
+      const enUrls = await ctrl._synthesizePartsSafe(enParts, { id: 'tim', name: 'Tim' }, { ttsEnabled: true });
+      assert.strictEqual(enUrls.length, 2, '_synthesizePartsSafe must preserve 185-char EN audioUrls');
+      assert.ok(enUrls.every(Boolean));
+
+      // 2. Expanded split from tts.synthesizeParts synchronizes `parts` in place instead of dropping audio to []
+      const ctrlExpand = new LiveBroadcastController({
+        autoStationDj: false,
+        tts: {
+          hasApiKey: () => true,
+          MIN_TTS_AUDIO_BYTES: 500,
+          MAX_PART_CHARS_ZH: 95,
+          MAX_PART_CHARS_EN: 220,
+          synthesizeParts: async () => [
+            { text: '拆分第一段。', ttsUrl: '/api/tts/exp_0.mp3', bytes: 1200 },
+            { text: '拆分第二段。', ttsUrl: '/api/tts/exp_1.mp3', bytes: 1200 },
+            { text: '结尾第三段。', ttsUrl: '/api/tts/exp_2.mp3', bytes: 1200 },
+          ],
+        },
+      });
+      const expandable = ['前半句需要内部拆成两段。', '结尾第三段。'];
+      const expUrls = await ctrlExpand._synthesizePartsSafe(expandable, { id: 'hean' }, { ttsEnabled: true });
+      assert.deepStrictEqual(expUrls, ['/api/tts/exp_0.mp3', '/api/tts/exp_1.mp3', '/api/tts/exp_2.mp3']);
+      assert.deepStrictEqual(expandable, ['拆分第一段。', '拆分第二段。', '结尾第三段。'], 'parts must sync 1:1 with expanded synthParts');
+      ctrlExpand.destroy();
+
+      // 3. #30: getSnapshot().history exposes played history tracks for #prevBtn
+      ctrl.registerListener({ clientId: 'u-b30', role: 'listener', nickname: 'SnapHist' });
+      ctrl.syncFromAdminAction({
+        tracks: [
+          { id: 'h1', name: 'Hist 1', artist: 'A', durationSec: 180 },
+          { id: 'h2', name: 'Hist 2', artist: 'B', durationSec: 180 },
+        ],
+        replaceCurrent: true,
+      });
+      assert.strictEqual(ctrl.getSnapshot().history.length, 0);
+      await ctrl.advanceToNextTrack({ reason: 'ended' });
+      const snapAfter = ctrl.getSnapshot();
+      assert.ok(Array.isArray(snapAfter.history) && snapAfter.history.length === 1, 'getSnapshot().history must expose history');
+      assert.strictEqual(snapAfter.history[0].id, 'h1');
+
+      // 4. #27: pause/resume & forcePlay must NOT cancel active running sleep timer (stopped: false)
+      const updatesBeforeResume = sleepUpdates;
+      await ctrl.adminControl('pause');
+      await ctrl.adminControl('play');
+      assert.strictEqual(sleepState.active, true, 'normal play/resume must NOT cancel active sleep timer');
+      assert.strictEqual(sleepState.songsLeft, 3);
+      ctrl.syncFromAdminAction({
+        tracks: [{ id: 'h3', name: 'Hist 3', artist: 'C', durationSec: 180 }],
+        replaceCurrent: true,
+        forcePlay: true,
+      });
+      assert.strictEqual(sleepState.active, true, 'forcePlay while stopped=false must NOT cancel active sleep timer');
+      assert.strictEqual(sleepUpdates, updatesBeforeResume, 'pause/play/forcePlay must NOT emit sleep-timer-updated when not stopped');
+    } finally {
+      ctrl.destroy();
+      global.fetch = origFetch;
+      if (prevKey === undefined) delete process.env.DOUBAO_API_KEY;
+      else process.env.DOUBAO_API_KEY = prevKey;
+    }
+  });
+
   console.log(`\nAll ${passed} public-broadcast tests passed!`);
 }
 

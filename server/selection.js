@@ -13,6 +13,14 @@ const stations = require('./stations');
 const candidates = require('./candidates');
 const memory = require('./memory');
 const sequencer = require('./sequencer');
+const accountSignals = require('./account-signals');
+
+function resolveDefaultBlocklist() {
+  if (typeof accountSignals.getEffectiveBlocklist === 'function') {
+    return accountSignals.getEffectiveBlocklist({ stateApi: state });
+  }
+  return memory.getBlocklist();
+}
 
 const EXPLICIT_LONG_MIX_RE = /长混音|dj\s*set|串烧|mix\s*tape/i;
 
@@ -146,7 +154,7 @@ async function resolveSelection({
   const userAskedLongMix = Boolean(allowLongMix) || EXPLICIT_LONG_MIX_RE.test(String(explicitText || ''));
 
   const effectiveBlocklist =
-    blocklist && typeof blocklist === 'object' ? blocklist : memory.getBlocklist();
+    blocklist && typeof blocklist === 'object' ? blocklist : resolveDefaultBlocklist();
   const localSongs = memory.filterBlockedTracks(allLocalSongs, effectiveBlocklist).filter((s) => {
     if (!s || s.id === undefined || s.id === null) return false;
     if (candidates.isNonMusicSong(s)) return false;

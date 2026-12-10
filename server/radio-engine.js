@@ -166,6 +166,16 @@ let prewarmTimer = null;
 let lastHourlyKey = '';
 let hourlyInFlight = false;
 let playlistActiveProvider = null;
+let onHourlyCheckHook = null;
+let onFeatureEventHook = null;
+
+function setOnHourlyCheckHook(fn) {
+  onHourlyCheckHook = typeof fn === 'function' ? fn : null;
+}
+
+function setOnFeatureEventHook(fn) {
+  onFeatureEventHook = typeof fn === 'function' ? fn : null;
+}
 
 function setPlaylistActiveProvider(fn) {
   playlistActiveProvider = typeof fn === 'function' ? fn : null;
@@ -816,7 +826,83 @@ function addSseClient(res, { onClose, req, role } = {}) {
   return { ok: true, cleanup };
 }
 
+function forwardFeatureEventToBroadcast(type, payload) {
+  if (!access.isPublicModeEnabled()) return false;
+  if (type !== 'feature-chapter-ready' && type !== 'feature-final') return false;
+  try {
+    if (typeof onFeatureEventHook === 'function') {
+      onFeatureEventHook(type, payload);
+      return true;
+    }
+    const broadcastMod = require('./broadcast');
+    const defB = broadcastMod?.defaultBroadcast;
+    if (!defB || !defB.listeners || defB.listeners.size === 0) return false;
+    if (type === 'feature-chapter-ready' && typeof defB.handleFeatureChapterReady === 'function') {
+      defB.handleFeatureChapterReady(payload);
+      return true;
+    }
+    if (type === 'feature-final' && typeof defB.handleFeatureFinal === 'function') {
+      defB.handleFeatureFinal(payload);
+      return true;
+    }
+  } catch {
+    // non-fatal public feature event forward
+  }
+  return false;
+}
+
+function forwardSlotHandoverToBroadcast(ho) {
+  if (!ho || ho.action !== 'handed_over' || !access.isPublicModeEnabled()) return false;
+  if (!Array.isArray(ho.tracks) || ho.tracks.length === 0) return false;
+  try {
+    const broadcastMod = require('./broadcast');
+    const defB = broadcastMod?.defaultBroadcast;
+    if (!defB || !defB.listeners || defB.listeners.size === 0) return false;
+    let bc = null;
+    if (ho.pendingBridge) {
+      const pb = ho.pendingBridge;
+      const text = String(pb.text || pb.say || '').trim();
+      if (text) {
+        const rawParts = Array.isArray(pb.parts) ? pb.parts : [];
+        const parts = rawParts.length
+          ? rawParts.map((p) => (typeof p === 'string' ? p.trim() : String(p?.text || '').trim())).filter(Boolean)
+          : [text];
+        const audioUrls = rawParts.length
+          ? rawParts.map((p) => (typeof p === 'object' ? String(p?.ttsUrl || '').trim() : ''))
+          : [String(pb.ttsUrl || '').trim()];
+        const hostObj =
+          pb.host ||
+          (pb.hostId
+            ? hosts.toPublicHost(hosts.getHost(pb.hostId))
+            : null);
+        bc = {
+          kind: 'intro',
+          host: hostObj,
+          segmentType: pb.segmentType || 'bridge',
+          segmentTitle: pb.segmentTitle || '',
+          text,
+          parts,
+          audioUrls,
+          skipAppendMessage: false,
+        };
+      }
+    }
+    defB.syncFromAdminAction({
+      tracks: ho.tracks,
+      broadcast: bc,
+      replaceCurrent: false,
+      preserveHotlines: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function emitEvent(type, payload, options = {}) {
+  if (type === 'feature-chapter-ready' || type === 'feature-final') {
+    forwardFeatureEventToBroadcast(type, payload);
+  }
   if (!sseClients.size) return 0;
   const isAdminOnly = Boolean(options?.adminOnly) || ADMIN_ONLY_SSE_EVENTS.has(type);
   const suppressHourlyForListener = type === 'hourly-check' && access.isPublicModeEnabled();
@@ -2136,7 +2222,7 @@ async function getOrCreateTrackLiner({
       }
 
       const allComplete =
-        synthParts.length === partTexts.length &&
+        synthParts.length >= partTexts.length &&
         synthParts.length > 0 &&
         synthParts.every((p) => Boolean(p?.ttsUrl) && Number(p?.bytes) > voiceAssets.MIN_ASSET_AUDIO_BYTES);
 
@@ -2306,6 +2392,17 @@ async function getOrCreateTrackLiner({
 
     const evergreenValid = Boolean(validation.ok);
 
+    if (finalPartsText.length === 1 && typeof tts.splitSpeechParts === 'function') {
+      const split = tts.splitSpeechParts(finalPartsText[0]);
+      if (split.length) finalPartsText = split;
+    } else if (finalPartsText.length > 1 && typeof tts.splitLongClause === 'function') {
+      const split = finalPartsText.flatMap((part) => tts.splitLongClause(part));
+      if (split.length) finalPartsText = split;
+    }
+    if (!finalPartsText.length && finalSay) {
+      finalPartsText = [finalSay];
+    }
+
     // Secondary Zero-Idle guard after LLM and before paid TTS
     if (isPublicModeIdle() || isSleepStopped()) {
       return null;
@@ -2397,7 +2494,7 @@ async function getOrCreateTrackLiner({
     }
 
     const allComplete =
-      synthParts.length === finalPartsText.length &&
+      synthParts.length >= finalPartsText.length &&
       synthParts.length > 0 &&
       synthParts.every((p) => Boolean(p?.ttsUrl) && Number(p?.bytes) > voiceAssets.MIN_ASSET_AUDIO_BYTES);
 
@@ -2616,6 +2713,17 @@ async function composeOpeningBroadcast({
       hostId: resolvedHost.id,
       hostName: resolvedHost.name,
     });
+  }
+
+  const allHaveAudio =
+    parts.length > 0 &&
+    parts.every((p) => Boolean(p?.ttsUrl) && Number(p?.bytes) > voiceAssets.MIN_ASSET_AUDIO_BYTES);
+  if (s.ttsEnabled === false || !allHaveAudio) {
+    for (const p of parts) {
+      p.ttsUrl = '';
+      p.file = '';
+      p.bytes = 0;
+    }
   }
 
   const say = brain.joinSpeechParts(
@@ -2866,6 +2974,18 @@ async function generateAndStoreSingleBridge({
           });
         }
 
+        const requireModularAudio = s.ttsEnabled !== false && tts.hasApiKey();
+        const hasFullModularAudio =
+          combinedParts.length > 0 &&
+          combinedParts.every((p) => Boolean(p?.ttsUrl) && Number(p?.bytes) > voiceAssets.MIN_ASSET_AUDIO_BYTES);
+        if (requireModularAudio && !hasFullModularAudio) {
+          for (const p of combinedParts) {
+            p.ttsUrl = '';
+            p.file = '';
+            p.bytes = 0;
+          }
+        }
+
         const spokenSay = brain.joinSpeechParts(
           combinedParts.map((p) => p.text),
           host.language === 'en'
@@ -2902,7 +3022,9 @@ async function generateAndStoreSingleBridge({
           createdAt: Date.now(),
         };
 
-        storeBridge(key, bridge);
+        if (!requireModularAudio || hasFullModularAudio) {
+          storeBridge(key, bridge);
+        }
         emitEvent('bridge-ready', bridge);
         return bridge;
       }
@@ -3011,6 +3133,17 @@ async function generateAndStoreSingleBridge({
       );
     }
 
+    const requireBridgeAudio = s.ttsEnabled !== false && tts.hasApiKey();
+    let hasFullBridgeAudio = true;
+    if (requireBridgeAudio && parts.length > 0) {
+      hasFullBridgeAudio = parts.every(
+        (p) => Boolean(p?.ttsUrl) && Number(p?.bytes) > voiceAssets.MIN_ASSET_AUDIO_BYTES
+      );
+      if (!hasFullBridgeAudio) {
+        parts = parts.map((p) => ({ ...p, ttsUrl: '', file: '', bytes: 0 }));
+      }
+    }
+
     const spokenSay = ai.say || '';
     const mentionedWeather = ai.segmentType !== 'silence' && detectWeatherMentionInText(spokenSay);
     if (spokenSay && activeThemeAnchor && Array.isArray(activeThemeAnchor.storyBeats)) {
@@ -3044,7 +3177,9 @@ async function generateAndStoreSingleBridge({
       createdAt: Date.now(),
     };
 
-    storeBridge(key, bridge);
+    if (!requireBridgeAudio || parts.length === 0 || hasFullBridgeAudio) {
+      storeBridge(key, bridge);
+    }
     emitEvent('bridge-ready', bridge);
     return bridge;
   })();
@@ -3197,27 +3332,45 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
       const cachedSilent =
         cached.segmentType === 'silence' ||
         (!(cached.parts && cached.parts.length) && !String(cached.say || '').trim());
-      if (cachedSilent && !isLess && microSetRole === 'set_boundary' && simPacing.consecutiveSilentTracks >= 1) {
+      const shouldInvalidateCachedSilence =
+        cachedSilent &&
+        (isLess
+          ? simPacing.consecutiveSilentTracks >= 3
+          : (microSetRole === 'set_boundary' && simPacing.consecutiveSilentTracks >= 1) ||
+            (microSetRole !== 'intra_set' && simPacing.consecutiveSilentTracks >= 1) ||
+            (microSetRole === 'intra_set' && simPacing.consecutiveSilentTracks >= 2));
+      if (shouldInvalidateCachedSilence) {
         bridgeCache.delete(key);
         if (s.autoDj !== false) {
           pendingPairs.push({
             key,
             prevTrack,
             nextTrack,
-            microSetRole: 'set_boundary',
+            microSetRole: microSetRole || 'set_boundary',
             pacing: { ...simPacing, forceSpeak: true },
           });
           simPacing = {
             ...simPacing,
             consecutiveSilentTracks: 0,
             consecutiveSpokenTracks: simPacing.consecutiveSpokenTracks + 1,
+            lastSpokenLen: 0,
           };
         }
       } else {
         ready[key] = cached;
         simPacing = cachedSilent
-          ? { ...simPacing, consecutiveSilentTracks: simPacing.consecutiveSilentTracks + 1, consecutiveSpokenTracks: 0 }
-          : { ...simPacing, consecutiveSilentTracks: 0, consecutiveSpokenTracks: simPacing.consecutiveSpokenTracks + 1 };
+          ? {
+              ...simPacing,
+              consecutiveSilentTracks: simPacing.consecutiveSilentTracks + 1,
+              consecutiveSpokenTracks: 0,
+              lastSpokenLen: 0,
+            }
+          : {
+              ...simPacing,
+              consecutiveSilentTracks: 0,
+              consecutiveSpokenTracks: simPacing.consecutiveSpokenTracks + 1,
+              lastSpokenLen: String(cached.say || '').length,
+            };
       }
     } else if (s.autoDj !== false) {
       const elevateSetBoundary =
@@ -3237,10 +3390,23 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
         : (microSetRole === 'intra_set' &&
             !nextTrack?.isDiscovery &&
             (simPacing.consecutiveSilentTracks ?? 0) < 2) ||
-          (!elevateSetBoundary && simPacing.consecutiveSpokenTracks >= 3);
+          (!elevateSetBoundary &&
+            simPacing.consecutiveSilentTracks === 0 &&
+            (simPacing.consecutiveSpokenTracks >= 3 ||
+              (simPacing.consecutiveSpokenTracks >= 2 && (simPacing.lastSpokenLen || 0) >= 90)));
       simPacing = predictedSilent
-        ? { ...simPacing, consecutiveSilentTracks: simPacing.consecutiveSilentTracks + 1, consecutiveSpokenTracks: 0 }
-        : { ...simPacing, consecutiveSilentTracks: 0, consecutiveSpokenTracks: simPacing.consecutiveSpokenTracks + 1 };
+        ? {
+            ...simPacing,
+            consecutiveSilentTracks: simPacing.consecutiveSilentTracks + 1,
+            consecutiveSpokenTracks: 0,
+            lastSpokenLen: 0,
+          }
+        : {
+            ...simPacing,
+            consecutiveSilentTracks: 0,
+            consecutiveSpokenTracks: simPacing.consecutiveSpokenTracks + 1,
+            lastSpokenLen: 0,
+          };
     }
   }
 
@@ -3375,6 +3541,28 @@ async function runHourlyCheck({ force = false } = {}) {
     };
 
     emitEvent('hourly-check', payload);
+    if (
+      access.isPublicModeEnabled() &&
+      payload &&
+      payload.dj &&
+      (payload.say || (Array.isArray(payload.parts) && payload.parts.length > 0))
+    ) {
+      try {
+        if (typeof onHourlyCheckHook === 'function') {
+          onHourlyCheckHook(payload);
+        } else {
+          const broadcastMod = require('./broadcast');
+          if (
+            broadcastMod?.defaultBroadcast &&
+            typeof broadcastMod.defaultBroadcast.airHourlyCheck === 'function'
+          ) {
+            broadcastMod.defaultBroadcast.airHourlyCheck(payload);
+          }
+        }
+      } catch {
+        // non-fatal public hourly broadcast handoff
+      }
+    }
     return payload;
   } catch {
     return null;
@@ -3418,6 +3606,7 @@ function startBackgroundLoops() {
               .catch(() => null);
             if (ho && ho.action === 'handed_over') {
               handoverAiredThisTick = true;
+              forwardSlotHandoverToBroadcast(ho);
             }
           }
           const curSettings = state.getSettings();
@@ -3571,6 +3760,9 @@ module.exports = {
   getBridgesForTracks,
   clearBridges,
   runHourlyCheck,
+  setOnHourlyCheckHook,
+  setOnFeatureEventHook,
+  forwardSlotHandoverToBroadcast,
   startBackgroundLoops,
   stopBackgroundLoops,
   setPlaylistActiveProvider,

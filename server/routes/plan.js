@@ -31,6 +31,7 @@ function buildBroadcastFromDj(dj, host) {
       : Math.max(5, Math.ceil(String(dj.say).length / 4.2));
   return {
     kind: 'intro',
+    segmentType: dj.segmentType || 'cold_open',
     host: hostObj,
     segmentTitle: dj.segmentTitle || '',
     text: String(dj.say).trim(),
@@ -111,21 +112,36 @@ function createPlanRouter({ planService, featureService = null, onSlotListen = n
         state.updateSettings({ persona: resHostObj.id });
       }
 
+      const hasPublicTracks = access.isPublicModeEnabled() && Array.isArray(result.tracks) && result.tracks.length > 0;
+      const liveBroadcast = hasPublicTracks ? buildBroadcastFromDj(result.dj, result.host) : null;
+      const handedBroadcastToLive = Boolean(hasPublicTracks && liveBroadcast);
+
       const messages = state.appendMessage(result.dj);
-      radioEngine.recordPacingOutcome({
-        spoke: Boolean(result.dj.say),
-        segmentType: result.dj.segmentType,
-        textLength: String(result.dj.say || '').length,
-      });
-      if (
-        result.dj?.say &&
-        result.dj.segmentType !== 'silence' &&
-        typeof agentMemory?.recordAiredBroadcast === 'function'
-      ) {
-        agentMemory.recordAiredBroadcast({
-          text: result.dj.say,
-          segmentTitle: result.dj.segmentTitle || '',
-          segmentType: result.dj.segmentType || 'cold_open',
+      if (!handedBroadcastToLive) {
+        radioEngine.recordPacingOutcome({
+          spoke: Boolean(result.dj.say),
+          segmentType: result.dj.segmentType,
+          textLength: String(result.dj.say || '').length,
+        });
+        if (
+          result.dj?.say &&
+          result.dj.segmentType !== 'silence' &&
+          typeof agentMemory?.recordAiredBroadcast === 'function'
+        ) {
+          agentMemory.recordAiredBroadcast({
+            text: result.dj.say,
+            segmentTitle: result.dj.segmentTitle || '',
+            segmentType: result.dj.segmentType || 'cold_open',
+          });
+        }
+      }
+
+      if (hasPublicTracks) {
+        broadcast.defaultBroadcast.syncFromAdminAction({
+          tracks: result.tracks,
+          broadcast: liveBroadcast,
+          replaceCurrent: true,
+          preserveHotlines: true,
         });
       }
 
@@ -139,15 +155,6 @@ function createPlanRouter({ planService, featureService = null, onSlotListen = n
           weather,
         });
         readyBridges = prep.ready || {};
-      }
-
-      if (access.isPublicModeEnabled() && Array.isArray(result.tracks) && result.tracks.length) {
-        broadcast.defaultBroadcast.syncFromAdminAction({
-          tracks: result.tracks,
-          broadcast: buildBroadcastFromDj(result.dj, result.host),
-          replaceCurrent: true,
-          preserveHotlines: true,
-        });
       }
 
       res.json({

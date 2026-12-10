@@ -412,6 +412,10 @@ function normalizeArtistName(name) {
   return clean.toLowerCase();
 }
 
+function compactArtistKey(str) {
+  return normalizeArtistName(str).replace(/[\s\p{P}\p{S}_]+/gu, '');
+}
+
 function splitTrackArtists(artistStr) {
   const raw = String(artistStr || '').trim();
   if (!raw) return [];
@@ -446,16 +450,22 @@ function splitTrackArtists(artistStr) {
   return Array.from(tokens);
 }
 
-function normalizeBlocklistData(raw) {
-  const trackIdSet = new Set();
-  const trackIds = [];
-  for (const id of Array.isArray(raw?.trackIds) ? raw.trackIds : []) {
+function normalizeStringIdArray(list) {
+  const out = [];
+  const seen = new Set();
+  for (const id of Array.isArray(list) ? list : []) {
     const s = String(id ?? '').trim();
-    if (s && !trackIdSet.has(s)) {
-      trackIdSet.add(s);
-      trackIds.push(s);
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
     }
   }
+  return out;
+}
+
+function normalizeBlocklistData(raw) {
+  const trackIds = normalizeStringIdArray(raw?.trackIds);
+  const artistIds = normalizeStringIdArray(raw?.artistIds);
 
   const artistNormSet = new Set();
   const artists = [];
@@ -471,6 +481,7 @@ function normalizeBlocklistData(raw) {
   return {
     version: 1,
     trackIds,
+    artistIds,
     artists,
   };
 }
@@ -549,9 +560,39 @@ function isTrackBlocked(track, blocklist = null) {
     }
   }
 
-  if (Array.isArray(bl.artists) && bl.artists.length) {
+  if (Array.isArray(bl.artistIds) && bl.artistIds.length) {
+    const bannedArtistIdSet = new Set(
+      bl.artistIds.map((aid) => String(aid ?? '').trim()).filter(Boolean)
+    );
+    if (bannedArtistIdSet.size) {
+      if (Array.isArray(track.artistIds)) {
+        for (const aid of track.artistIds) {
+          const s = String(aid ?? '').trim();
+          if (s && bannedArtistIdSet.has(s)) return true;
+        }
+      }
+      if (Array.isArray(track.artists)) {
+        for (const a of track.artists) {
+          if (a && typeof a === 'object' && a.id !== undefined && a.id !== null) {
+            const s = String(a.id).trim();
+            if (s && bannedArtistIdSet.has(s)) return true;
+          }
+        }
+      }
+      if (track.artistId !== undefined && track.artistId !== null) {
+        const s = String(track.artistId).trim();
+        if (s && bannedArtistIdSet.has(s)) return true;
+      }
+    }
+  }
+
+  const artistSources = [
+    ...(Array.isArray(bl.artists) ? bl.artists : []),
+    ...(Array.isArray(bl.dislikedArtists) ? bl.dislikedArtists : []),
+  ];
+  if (artistSources.length) {
     const bannedSet = new Set();
-    for (const ar of bl.artists) {
+    for (const ar of artistSources) {
       const norm = normalizeArtistName(ar);
       if (norm) bannedSet.add(norm);
       // If a multi-artist collab string (e.g. "Artist A / Artist B") was saved, also match its primary/split tokens
@@ -581,7 +622,9 @@ function filterBlockedTracks(tracks, blocklist = null) {
   const bl = blocklist && typeof blocklist === 'object' ? blocklist : getBlocklist();
   if (
     (!Array.isArray(bl.trackIds) || bl.trackIds.length === 0) &&
-    (!Array.isArray(bl.artists) || bl.artists.length === 0)
+    (!Array.isArray(bl.artistIds) || bl.artistIds.length === 0) &&
+    (!Array.isArray(bl.artists) || bl.artists.length === 0) &&
+    (!Array.isArray(bl.dislikedArtists) || bl.dislikedArtists.length === 0)
   ) {
     return tracks.slice();
   }
@@ -598,12 +641,14 @@ module.exports = {
   containsPromptInjection,
   isConflictingMemory,
   normalizeArtistName,
+  compactArtistKey,
   splitTrackArtists,
   addMemory,
   listMemory,
   deleteMemory,
   clearMemory,
   formatMemoryForPrompt,
+  normalizeBlocklistData,
   getBlocklist,
   addBlockedTrack,
   addBlockedArtist,

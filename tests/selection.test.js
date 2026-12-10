@@ -325,6 +325,120 @@ async function run() {
     assert.strictEqual(String(pickedSub.id), '88003', 'pickPlayableSubstitute must exclude tracks & artists in blocklist');
   });
 
+  // S10 (#5, #6, #11, #12, #23): Trad/Simp + space-insensitive matching, 2-char collision guard,
+  // unplayable local fallback to NetEase, and bare-title fallback
+  await test('S10 (#5,#6,#11,#12,#23): entity matching, 2-char collision guard, unplayable local bypass & bare-title fallback', async () => {
+    const memory = require('../server/memory');
+
+    // #11 & #12: compactArtistKey & artistsOverlap (Trad/Simp, space-insensitive, no 2-char ASCII substring leaks)
+    assert.strictEqual(memory.compactArtistKey('張學友'), memory.compactArtistKey('张学友'));
+    assert.strictEqual(memory.compactArtistKey('Pink Floyd'), memory.compactArtistKey('pinkfloyd'));
+    assert.strictEqual(audioCache.artistsOverlap('張學友', '张学友'), true);
+    assert.strictEqual(audioCache.artistsOverlap('Pink Floyd', 'pinkfloyd'), true);
+    assert.strictEqual(audioCache.artistsOverlap('落日 飞车', '落日飞车'), true);
+    assert.strictEqual(audioCache.artistsOverlap('Ai', 'David'), false);
+    assert.strictEqual(audioCache.artistsOverlap('Li', 'Billie'), false);
+
+    // #11: findLocalMatch matches Trad/Simp and ranks liked/higher-pop local candidate first
+    const localDupes = [
+      { id: 7001, name: '海阔天空', artist: 'Beyond', isLiked: false, pop: 20 },
+      { id: 7002, name: '海阔天空', artist: 'Beyond', isLiked: true, pop: 95 },
+    ];
+    const bestLocal = audioCache.findLocalMatch('海闊天空', 'Beyond', localDupes, new Set());
+    assert.ok(bestLocal && bestLocal.id === 7002, 'findLocalMatch must match Trad->Simp and prefer liked/high-pop track');
+
+    // #6: prevent bogus 2-char partial collisions while allowing exact/parenthetical version matches
+    assert.strictEqual(audioCache.isReasonableSearchMatch({ name: '晴天娃娃' }, '晴天'), false);
+    assert.strictEqual(audioCache.isReasonableSearchMatch({ name: 'Yesterday Once More' }, 'Or'), false);
+    assert.strictEqual(audioCache.isReasonableSearchMatch({ name: 'Ago' }, 'Go'), false);
+    assert.strictEqual(audioCache.isReasonableSearchMatch({ name: '晴天 (Live)' }, '晴天'), true);
+
+    // #23 & #5: local match unplayable -> still searches remote NetEase; if `${name} ${artist}` misses -> bare-title fallback
+    const searchCalls = [];
+    const res = await audioCache.resolvePlayableTracks(
+      [{ name: '海闊天空', artist: 'Beyond' }],
+      [{ id: 7101, name: '海阔天空', artist: 'Beyond', album: '乐与怒', isLiked: true, pop: 90 }],
+      {
+        searchSongsFn: async (q) => {
+          searchCalls.push(q);
+          if (q === '海闊天空 Beyond') return [];
+          if (q === '海闊天空') {
+            return [
+              { id: 7102, name: '海阔天空', artist: 'Other Cover', pop: 99 },
+              { id: 7103, name: '海阔天空', artist: 'Beyond', pop: 95 },
+            ];
+          }
+          return [];
+        },
+        isPlayableFn: async (t) => Number(t.id) === 7103,
+        preload: false,
+      }
+    );
+    assert.deepStrictEqual(searchCalls, ['海闊天空 Beyond', '海闊天空']);
+    assert.strictEqual(res.length, 1);
+    assert.strictEqual(Number(res[0].id), 7103, 'Must bypass unplayable local contextSong and resolve via bare-title fallback matching artist');
+  });
+
+  // S11 (#24): When blocklist is omitted, resolveSelection enforces accountSignals disliked.trackIds & disliked.artistIds
+  await test('S11 (#24): resolveSelection blocks disliked.trackIds and disliked.artistIds via accountSignals.getEffectiveBlocklist', async () => {
+    const fs = require('fs');
+    const os = require('os');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-sel-m3a-'));
+    const prevDataDir = process.env.CHRISFM_DATA_DIR;
+    const mods = ['../server/state', '../server/memory', '../server/account-signals', '../server/candidates', '../server/selection'];
+    const resolved = mods.map((m) => require.resolve(m));
+    try {
+      process.env.CHRISFM_DATA_DIR = tmpDir;
+      for (const id of resolved) delete require.cache[id];
+      const st = require('../server/state');
+      const selMod = require('../server/selection');
+      st.writeJsonAtomic(path.join(tmpDir, 'account-signals.json'), {
+        version: 1,
+        uid: 1,
+        updatedAt: Date.now(),
+        fetchedAt: Date.now(),
+        followedArtists: [{ id: 8801, name: 'Disliked Artist' }],
+        allTimeTop: [],
+        weekTop: [],
+        recentSongs: [],
+        stylePreference: [],
+        recentAlbums: [],
+        disliked: { trackIds: ['401'], artistIds: ['8801'] },
+      });
+
+      const songs = [
+        { id: 401, name: 'Disliked Track', artist: 'Clean A', artistIds: [10] },
+        { id: 402, name: 'Disliked By ArtistId', artist: 'Alias Name', artistIds: [8801] },
+        { id: 403, name: 'Disliked By Name', artist: 'Disliked Artist', artistIds: [] },
+        { id: 404, name: 'Clean Song 1', artist: 'Clean B', artistIds: [20] },
+        { id: 405, name: 'Clean Song 2', artist: 'Clean C', artistIds: [30] },
+      ];
+      const out = await selMod.resolveSelection({
+        rawTracks: [
+          { id: 401, name: 'Disliked Track', artist: 'Clean A' },
+          { id: 402, name: 'Disliked By ArtistId', artist: 'Alias Name', artistIds: [8801] },
+          { id: 403, name: 'Disliked By Name', artist: 'Disliked Artist' },
+          { id: 404, name: 'Clean Song 1', artist: 'Clean B' },
+        ],
+        songs,
+        discoveryMode: 'library_only',
+        targetCount: 2,
+        isPlayableFn: async () => true,
+        preload: false,
+      });
+      const outIds = out.tracks.map((t) => String(t.id));
+      assert.ok(!outIds.includes('401'), 'disliked.trackIds must be blocked');
+      assert.ok(!outIds.includes('402'), 'disliked.artistIds must be blocked');
+      assert.ok(!outIds.includes('403'), 'resolved disliked artist name must be blocked');
+      assert.ok(outIds.includes('404') && outIds.includes('405'), 'clean songs must fill selection');
+    } finally {
+      for (const id of resolved) delete require.cache[id];
+      if (prevDataDir === undefined) delete process.env.CHRISFM_DATA_DIR;
+      else process.env.CHRISFM_DATA_DIR = prevDataDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\nAll ${passed} selection tests passed!`);
 }
 

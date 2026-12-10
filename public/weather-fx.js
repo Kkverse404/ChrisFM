@@ -494,7 +494,7 @@
     }
 
     _ensureKleinGl() {
-      if (this._kleinGl && !this._kleinGl.destroyed && !this._kleinGl.lost) {
+      if (this._kleinGl && !this._kleinGl.destroyed) {
         return this._kleinGl;
       }
       if (this._kleinGlFailed || !this.canvas) return null;
@@ -961,9 +961,12 @@
 
     _renderKleinGlFrame(dt, time, fp) {
       const glEngine = this._ensureKleinGl();
-      if (!glEngine || glEngine.lost) {
+      if (!glEngine) {
         this._syncCanvasLayerVisibility(false);
         this._renderOceanFrame(dt, time, fp, { forceCross: this.mode === 'klein_dual' });
+        return;
+      }
+      if (glEngine.lost || (typeof glEngine.gl?.isContextLost === 'function' && glEngine.gl.isContextLost())) {
         return;
       }
 

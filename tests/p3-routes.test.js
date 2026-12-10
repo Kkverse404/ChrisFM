@@ -2226,6 +2226,144 @@ async function run() {
       );
     });
 
+    // M2B (#8, #10, #27, #29): HTTP route coverage for preserveUpcoming, tune-station stale seq, sleep-timer public pause, and 20s listener grace window
+    await test('M2B (#8, #10, #27, #29): /api/chat preserveUpcoming, concurrent tune-station guard, public sleep-timer pause & 20s grace', async () => {
+      const prevPub = process.env.CHRISFM_PUBLIC_MODE;
+      const origRetune = brain.retuneByMood;
+      const origFetchWeather = radioEngine.fetchWeatherSafe;
+      const origResolve = radioEngine.resolvePlayableTracksSafe;
+      const origGetLyric = netease.getSongLyric;
+      const origEmitEvent = radioEngine.emitEvent;
+      const prevSongs = state.getSongs();
+      const prevCur = broadcast.defaultBroadcast.currentTrack;
+      const prevQueue = broadcast.defaultBroadcast.queue.slice();
+      const prevStatus = broadcast.defaultBroadcast.status;
+
+      process.env.CHRISFM_PUBLIC_MODE = '1';
+      state.setSongs([
+        { id: 7001, name: 'Route Song 1', artist: 'Artist R1', durationMs: 200000 },
+        { id: 7002, name: 'Route Song 2', artist: 'Artist R2', durationMs: 200000 },
+        { id: 7003, name: 'Route Song 3', artist: 'Artist R3', durationMs: 200000 },
+        { id: 7004, name: 'Route Song 4', artist: 'Artist R4', durationMs: 200000 },
+      ]);
+
+      try {
+        broadcast.defaultBroadcast.registerListener({ clientId: 'u-p3-m2b', role: 'listener', nickname: 'P3Listener' });
+        broadcast.defaultBroadcast.syncFromAdminAction({
+          tracks: [
+            { id: '7001', name: 'Route Song 1', artist: 'Artist R1', durationSec: 200 },
+            { id: '7002', name: 'Route Song 2', artist: 'Artist R2', durationSec: 200 },
+            { id: '7003', name: 'Route Song 3', artist: 'Artist R3', durationSec: 200 },
+          ],
+          replaceCurrent: true,
+        });
+
+        // #8: Single-track /api/chat play preserves existing upcoming tracks
+        radioEngine.fetchWeatherSafe = async () => null;
+        radioEngine.resolvePlayableTracksSafe = async (raw) =>
+          (Array.isArray(raw) && raw.length ? raw : [{ id: 7004, name: 'Route Song 4', artist: 'Artist R4' }]).map((t, i) => ({
+            id: String(t.id || 7004 + i),
+            name: t.name || 'Route Song 4',
+            artist: t.artist || 'Artist R4',
+            durationSec: 200,
+          }));
+        nextChatAiReply = {
+          reply: '好，这就为你切到这一首。',
+          say: '好，这就为你切到这一首。',
+          parts: ['好，这就为你切到这一首。'],
+          segmentTitle: '单曲插播',
+          segmentType: 'bridge',
+          segueStyle: 'intro',
+          action: 'play',
+          actions: [],
+          tracks: [{ id: 7004, name: 'Route Song 4', artist: 'Artist R4' }],
+        };
+        const chatRes = await httpRequest(port, 'POST', '/api/chat', { message: '来首 Route Song 4' });
+        assert.strictEqual(chatRes.status, 200, `Expected 200 from /api/chat, got ${chatRes.status}: ${JSON.stringify(chatRes.body)}`);
+        assert.strictEqual(broadcast.defaultBroadcast.currentTrack?.id, '7004');
+        assert.ok(
+          broadcast.defaultBroadcast.queue.some((t) => String(t.id) === '7002') &&
+            broadcast.defaultBroadcast.queue.some((t) => String(t.id) === '7003'),
+          '#8: single-track /api/chat must preserve existing upcoming tracks in live queue'
+        );
+
+        // #29: track 7001 just left currentTrack -> public listener gets 200 within 20s grace window while off-queue 99998 gets 403
+        netease.getSongLyric = async (id) => ({ id: Number(id), instrumental: false, lines: [{ t: 1, text: 'ok' }] });
+        const pubHeaders = { 'X-Forwarded-For': '203.0.113.77' };
+        const rGrace = await httpRequest(port, 'GET', '/api/music/lyric/7001', null, pubHeaders);
+        assert.strictEqual(rGrace.status, 200, '#29: recently aired track must be allowed for public listener within 20s grace');
+        const rDenied = await httpRequest(port, 'GET', '/api/music/lyric/99998', null, pubHeaders);
+        assert.strictEqual(rDenied.status, 403);
+
+        // #10: Concurrent /api/radio/tune-station aborts earlier stale tune cleanly
+        let releaseFirstTune = null;
+        let tuneCalls = 0;
+        brain.retuneByMood = async ({ station }) => {
+          tuneCalls += 1;
+          if (tuneCalls === 1) {
+            await new Promise((resolve) => {
+              releaseFirstTune = resolve;
+            });
+          }
+          return {
+            segmentTitle: station.name,
+            segmentType: 'bridge',
+            segueStyle: 'intro',
+            say: `切到${station.name}`,
+            parts: [`切到${station.name}`],
+            tracks: [{ id: 7002, name: 'Route Song 2', artist: 'Artist R2' }],
+          };
+        };
+        const firstPromise = httpRequest(port, 'POST', '/api/radio/tune-station', {
+          stationId: 's1',
+          mode: 'now',
+          clientSeq: 101,
+        });
+        while (!releaseFirstTune) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        const secondRes = await httpRequest(port, 'POST', '/api/radio/tune-station', {
+          stationId: 's2',
+          mode: 'now',
+          clientSeq: 102,
+        });
+        assert.strictEqual(secondRes.status, 200);
+        assert.strictEqual(secondRes.body.stationId, 's2');
+        releaseFirstTune();
+        const firstRes = await firstPromise;
+        assert.strictEqual(firstRes.status, 200);
+        assert.strictEqual(firstRes.body.stale, true, '#10: older concurrent tune-station must return stale:true');
+        assert.strictEqual(firstRes.body.ignored, true, '#10: older concurrent tune-station must return ignored:true');
+        assert.strictEqual(state.getSettings().activeStationId, 's2', '#10: newer stationId must not be overwritten by stale tune');
+
+        // #27: POST /api/radio/sleep-timer with stopped:true pauses public broadcast and emits sleep-timer-updated
+        const sleepEvents = [];
+        radioEngine.emitEvent = (type, data, opts) => {
+          if (type === 'sleep-timer-updated') sleepEvents.push({ type, data, opts });
+          return origEmitEvent(type, data, opts);
+        };
+        const sleepRes = await httpRequest(port, 'POST', '/api/radio/sleep-timer', { stopped: true, active: false });
+        assert.strictEqual(sleepRes.status, 200);
+        assert.strictEqual(sleepRes.body.sleepStopped, true);
+        assert.strictEqual(broadcast.defaultBroadcast.status, 'paused_admin', '#27: sleep-timer stopped:true must pause public broadcast');
+        assert.ok(sleepEvents.length >= 1, '#27: sleep-timer route must emit sleep-timer-updated');
+        radioEngine.setSleepTimerState({ active: false, stopped: false, mode: null, deadlineTs: null, songsLeft: null });
+      } finally {
+        brain.retuneByMood = origRetune;
+        radioEngine.fetchWeatherSafe = origFetchWeather;
+        radioEngine.resolvePlayableTracksSafe = origResolve;
+        netease.getSongLyric = origGetLyric;
+        radioEngine.emitEvent = origEmitEvent;
+        state.setSongs(prevSongs);
+        broadcast.defaultBroadcast.listeners.clear();
+        broadcast.defaultBroadcast.currentTrack = prevCur;
+        broadcast.defaultBroadcast.queue = prevQueue;
+        broadcast.defaultBroadcast.status = prevStatus;
+        if (prevPub === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+        else process.env.CHRISFM_PUBLIC_MODE = prevPub;
+      }
+    });
+
     console.log(`\nAll ${passed} Phase 3 route integration tests passed.`);
   } finally {
     if (server) {

@@ -401,6 +401,54 @@ async function run() {
     assert.strictEqual(segCross.trigger.atRemainingSec, 4);
   });
 
+  // M2C #9: Rapid skip cancellation via transitionController.cancel() prevents superseded fade-out callback from firing
+  await test('M2C #9: transitionController.cancel() aborts pending fadeOutThen switch during rapid skip', () => {
+    const events = [];
+    const scheduled = new Map();
+    let nextTimerId = 1;
+    const fakeTimers = {
+      setTimeout(fn, ms) {
+        const id = nextTimerId++;
+        scheduled.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id) {
+        scheduled.delete(id);
+      },
+    };
+    const fakeGraph = {
+      setMusicFade(v) {
+        events.push(`setFade:${v}`);
+      },
+      rampMusicFade(v, sec) {
+        events.push(`rampFade:${v}@${sec}`);
+      },
+    };
+    const ctrl = director.createTransitionController({ graphApi: fakeGraph, timers: fakeTimers });
+    ctrl.fadeOutThen(() => events.push('stale-switch'), { fadeOutSec: 0.65 });
+    assert.strictEqual(scheduled.size, 1);
+    const seqAfterCancel = ctrl.cancel();
+    assert.strictEqual(scheduled.size, 0, 'cancel() must clear pending fade-out timer');
+    assert.ok(seqAfterCancel > 1);
+    assert.strictEqual(events.includes('stale-switch'), false);
+  });
+
+  // M3B #32: TransitionController fade envelope stays independent from ducking recovery
+  await test('M3B #32: transitionController fadeIn reaches full targetFade cleanly even if voice ducking recovers', () => {
+    const ops = [];
+    const fakeGraph = {
+      setMusicFade(v) {
+        ops.push(`setFade:${v}`);
+      },
+      rampMusicFade(v, sec) {
+        ops.push(`rampFade:${v}@${sec}`);
+      },
+    };
+    const ctrl = director.createTransitionController({ graphApi: fakeGraph });
+    ctrl.fadeIn({ startFade: 0, targetFade: 1, fadeInSec: 0.4 });
+    assert.deepStrictEqual(ops, ['setFade:0', 'rampFade:1@0.4']);
+  });
+
   console.log(`\nAll ${passed} playback-director tests passed!`);
 }
 

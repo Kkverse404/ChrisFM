@@ -783,7 +783,7 @@ function validateAndNormalizeParts(parts, bucket, { requireAudio = true } = {}) 
       totalBytes += health.bytes;
       audioCount += 1;
     } else {
-      const health = rawUrl && candidateRef ? checkAssetFileHealth(candidateRef, bucket) : { ok: false };
+      const health = candidateRef ? checkAssetFileHealth(candidateRef, bucket) : { ok: false };
       if (health.ok) {
         normalized.push({
           text,
@@ -802,6 +802,19 @@ function validateAndNormalizeParts(parts, bucket, { requireAudio = true } = {}) 
         });
       }
     }
+  }
+
+  if (!requireAudio && audioCount > 0 && audioCount < normalized.length) {
+    for (let i = 0; i < normalized.length; i++) {
+      normalized[i] = {
+        text: normalized[i].text,
+        file: '',
+        ttsUrl: '',
+        bytes: 0,
+      };
+    }
+    totalBytes = 0;
+    audioCount = 0;
   }
 
   return {

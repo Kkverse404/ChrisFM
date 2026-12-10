@@ -38,7 +38,11 @@ function nextSessionId(kind) {
 }
 
 function normTitle(s) {
-  return String(s || '')
+  let str = String(s || '');
+  if (str && /[^\x00-\x7f]/.test(str)) {
+    str = artistBio.toSimplifiedZh(str);
+  }
+  return str
     .toLowerCase()
     .replace(/[《》「」『』""''()（）\[\]【】\s·•.,，。!！?？:：\-—–]+/g, '')
     .trim();
@@ -61,8 +65,8 @@ function yearFromTs(ts) {
 // =========================================================================
 // Deterministic Chapter Builders (Code-owned, never left to LLM)
 // =========================================================================
-function buildAlbumChapters(playableSongs = [], { blocklist = null } = {}) {
-  const bl = blocklist || memory.getBlocklist(state);
+function buildAlbumChapters(playableSongs = [], { blocklist = null, stateApi = state } = {}) {
+  const bl = blocklist || resolveEffectiveBlocklist({ stateApi });
   const valid = memory
     .filterBlockedTracks(Array.isArray(playableSongs) ? playableSongs : [], bl)
     .slice(0, MAX_ALBUM_TRACKS);
@@ -96,25 +100,81 @@ function buildAlbumChapters(playableSongs = [], { blocklist = null } = {}) {
 async function buildArtistChapters({
   albums = [],
   topSongs = [],
+  localSongs = [],
+  artistName = '',
+  searchSongsFn = null,
   getAlbumFn = netease.getAlbum,
   isPlayableFn = audioCache.isTrackPlayable,
   blocklist = null,
+  stateApi = state,
 } = {}) {
-  const bl = blocklist || memory.getBlocklist(state);
-  const unblockedTopSongs = memory.filterBlockedTracks(topSongs || [], bl);
+  const bl = blocklist || resolveEffectiveBlocklist({ stateApi });
+  const effectiveArtist = String(artistName || '').trim();
+  const isCleanTrack = (s) =>
+    Boolean(s && s.id) &&
+    !memory.isTrackBlocked(s, bl) &&
+    !stations.isNonMusicSong(s) &&
+    !artistBio.isSpamTrackTitle(s.name, s.album, s.artist);
+
+  const localArtistSongs = memory
+    .filterBlockedTracks(localSongs || [], bl)
+    .filter(
+      (s) =>
+        isCleanTrack(s) &&
+        (!effectiveArtist || audioCache.artistsOverlap(s.artist, effectiveArtist))
+    )
+    .sort(
+      (a, b) =>
+        Number(Boolean(b.isLiked)) - Number(Boolean(a.isLiked)) ||
+        (Number(b.pop) || 0) - (Number(a.pop) || 0)
+    );
+  const unblockedTopSongs = memory
+    .filterBlockedTracks(topSongs || [], bl)
+    .filter(isCleanTrack);
+
   const datedAlbums = (Array.isArray(albums) ? albums : [])
     .filter((al) => al && al.id)
     .slice()
     .sort((a, b) => (Number(a.publishTime) || 0) - (Number(b.publishTime) || 0));
 
+  const usedSongIds = new Set();
+
   if (!datedAlbums.length) {
-    // Fallback to playable topSongs if album list empty
-    const picked = [];
-    for (const song of unblockedTopSongs.slice(0, 12)) {
-      if (picked.length >= 4) break;
-      if (memory.isTrackBlocked(song, bl)) continue;
-      if (await isPlayableFn(song)) picked.push(song);
+    // Prioritize local library tracks first, then supplement from topSongs & searchSongsFn
+    const candidates = [];
+    const seen = new Set();
+    for (const song of [...localArtistSongs, ...unblockedTopSongs]) {
+      if (!song?.id || seen.has(String(song.id))) continue;
+      seen.add(String(song.id));
+      candidates.push(song);
     }
+
+    const picked = [];
+    for (const song of candidates.slice(0, 16)) {
+      if (picked.length >= 4) break;
+      if (await isPlayableFn(song)) {
+        usedSongIds.add(String(song.id));
+        picked.push(song);
+      }
+    }
+
+    if (picked.length < 2 && typeof searchSongsFn === 'function' && effectiveArtist) {
+      try {
+        const searched = await searchSongsFn(effectiveArtist, 12);
+        for (const cand of Array.isArray(searched) ? searched : []) {
+          if (picked.length >= 4) break;
+          if (!isCleanTrack(cand) || usedSongIds.has(String(cand.id))) continue;
+          if (!audioCache.artistsOverlap(cand.artist, effectiveArtist)) continue;
+          if (await isPlayableFn(cand)) {
+            usedSongIds.add(String(cand.id));
+            picked.push(cand);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
     return picked.map((t, i) => ({
       index: i,
       title: `篇章 ${i + 1} · ${t.name}`,
@@ -133,7 +193,6 @@ async function buildArtistChapters({
     buckets.push(datedAlbums.slice(start, end));
   }
 
-  const usedSongIds = new Set();
   const chapters = [];
 
   for (let i = 0; i < buckets.length; i++) {
@@ -141,27 +200,39 @@ async function buildArtistChapters({
     const eraAlbumIds = new Set(eraAlbums.map((al) => String(al.id)));
     const eraAlbumNames = new Set(eraAlbums.map((al) => normTitle(al.name)).filter(Boolean));
 
-    // Prefer highest-popularity playable track from topSongs belonging to an album in this era
-    const matchingTop = unblockedTopSongs
-      .filter((s) => {
-        if (!s || !s.id || usedSongIds.has(String(s.id))) return false;
-        if (memory.isTrackBlocked(s, bl)) return false;
-        if (stations.isNonMusicSong(s) || artistBio.isSpamTrackTitle(s.name, s.album, s.artist)) return false;
-        if (s.albumId && eraAlbumIds.has(String(s.albumId))) return true;
-        if (s.album && eraAlbumNames.has(normTitle(s.album))) return true;
-        return false;
-      })
-      .sort((a, b) => (Number(b.pop) || 0) - (Number(a.pop) || 0));
+    const matchesEra = (s) => {
+      if (!s || !s.id || usedSongIds.has(String(s.id))) return false;
+      if (!isCleanTrack(s)) return false;
+      if (s.albumId && eraAlbumIds.has(String(s.albumId))) return true;
+      if (s.album && eraAlbumNames.has(normTitle(s.album))) return true;
+      return false;
+    };
 
+    // 1. Prioritize local library tracks belonging to this era
+    const matchingLocal = localArtistSongs.filter(matchesEra);
     let chosen = null;
-    for (const cand of matchingTop) {
+    for (const cand of matchingLocal) {
       if (await isPlayableFn(cand)) {
         chosen = cand;
         break;
       }
     }
 
-    // Fallback: pull tracks from the representative album in this era
+    // 2. Supplement from topSongs belonging to an album in this era
+    if (!chosen) {
+      const matchingTop = unblockedTopSongs
+        .filter(matchesEra)
+        .sort((a, b) => (Number(b.pop) || 0) - (Number(a.pop) || 0));
+
+      for (const cand of matchingTop) {
+        if (await isPlayableFn(cand)) {
+          chosen = cand;
+          break;
+        }
+      }
+    }
+
+    // 3. Fallback: pull tracks from the representative album in this era
     let chosenAlbum = eraAlbums[0];
     if (!chosen && typeof getAlbumFn === 'function') {
       for (const al of eraAlbums.slice(0, 2)) {
@@ -169,8 +240,7 @@ async function buildArtistChapters({
           const detail = await getAlbumFn(al.id);
           for (const tr of detail?.songs || []) {
             if (!tr || !tr.id || usedSongIds.has(String(tr.id))) continue;
-            if (memory.isTrackBlocked(tr, bl)) continue;
-            if (stations.isNonMusicSong(tr) || artistBio.isSpamTrackTitle(tr.name, tr.album, tr.artist)) continue;
+            if (!isCleanTrack(tr)) continue;
             if (await isPlayableFn(tr)) {
               chosen = tr;
               chosenAlbum = al;
@@ -202,6 +272,68 @@ async function buildArtistChapters({
         tracks: [chosen],
         status: 'pending',
       });
+    }
+  }
+
+  // #13: Never return a broken 1-track artist feature if >= 2 playable tracks can be backfilled
+  let totalTracks = chapters.reduce((sum, ch) => sum + (ch.tracks?.length || 0), 0);
+  if (totalTracks < 2) {
+    const appendChapterTrack = (tr, albumObj = null) => {
+      usedSongIds.add(String(tr.id));
+      const yr = yearFromTs(tr.publishTime || albumObj?.publishTime);
+      const eraLabel = yr ? `${yr}` : `篇章 ${chapters.length + 1}`;
+      chapters.push({
+        index: chapters.length,
+        title: `${eraLabel} · ${tr.name}`,
+        eraLabel,
+        album: albumObj,
+        tracks: [tr],
+        status: 'pending',
+      });
+      totalTracks += 1;
+    };
+
+    const backfillCandidates = [...localArtistSongs, ...unblockedTopSongs];
+    for (const cand of backfillCandidates) {
+      if (totalTracks >= 2) break;
+      if (!cand?.id || usedSongIds.has(String(cand.id)) || !isCleanTrack(cand)) continue;
+      if (await isPlayableFn(cand)) {
+        appendChapterTrack(cand);
+      }
+    }
+
+    if (totalTracks < 2 && typeof getAlbumFn === 'function') {
+      for (const al of datedAlbums.slice(0, 6)) {
+        if (totalTracks >= 2) break;
+        try {
+          const detail = await getAlbumFn(al.id);
+          for (const tr of detail?.songs || []) {
+            if (totalTracks >= 2) break;
+            if (!tr?.id || usedSongIds.has(String(tr.id)) || !isCleanTrack(tr)) continue;
+            if (await isPlayableFn(tr)) {
+              appendChapterTrack(tr, al);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (totalTracks < 2 && typeof searchSongsFn === 'function' && effectiveArtist) {
+      try {
+        const searched = await searchSongsFn(effectiveArtist, 12);
+        for (const cand of Array.isArray(searched) ? searched : []) {
+          if (totalTracks >= 2) break;
+          if (!isCleanTrack(cand) || usedSongIds.has(String(cand.id))) continue;
+          if (!audioCache.artistsOverlap(cand.artist, effectiveArtist)) continue;
+          if (await isPlayableFn(cand)) {
+            appendChapterTrack(cand);
+          }
+        }
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -776,13 +908,21 @@ function resolveEffectiveBlocklist({ stateApi = state, baseBlocklist = null, dep
   if (deps.blocklist) return deps.blocklist;
   const base = baseBlocklist || memory.getBlocklist(stateApi);
   const acctMod = deps.accountSignalsMod || accountSignals;
+  const signalsArg = deps.signals !== undefined ? deps.signals : deps.accountSignals;
   if (!acctMod) return base;
   try {
     if (typeof acctMod.getEffectiveBlocklist === 'function') {
-      return acctMod.getEffectiveBlocklist({ stateApi, baseBlocklist: base, signals: deps.accountSignals });
+      return acctMod.getEffectiveBlocklist({
+        stateApi,
+        baseBlocklist: base,
+        ...(signalsArg !== undefined ? { signals: signalsArg } : {}),
+      });
     }
     if (typeof acctMod.getDislikedTrackIds === 'function') {
-      const rawDisliked = acctMod.getDislikedTrackIds({ stateApi, signals: deps.accountSignals });
+      const rawDisliked = acctMod.getDislikedTrackIds({
+        stateApi,
+        ...(signalsArg !== undefined ? { signals: signalsArg } : {}),
+      });
       const dislikedArr =
         rawDisliked instanceof Set
           ? Array.from(rawDisliked)
@@ -1384,6 +1524,11 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
         }
       }
 
+      if (!canContinue()) {
+        abortAssetCacheRun(session, narration?.createdFiles);
+        return;
+      }
+
       const key = `${prevLast.id}->${currFirst.id}`;
       const bridge = {
         key,
@@ -1402,6 +1547,10 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
         featureId: session.id,
         createdAt: Date.now(),
       };
+      if (!canContinue()) {
+        abortAssetCacheRun(session);
+        return;
+      }
       radioEngine.storeBridge(key, bridge);
       currChapter.status = 'ready';
 
@@ -1409,6 +1558,10 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
         audioCache.preloadTracks(currChapter.tracks, 2);
       }
 
+      if (!canContinue()) {
+        abortAssetCacheRun(session);
+        return;
+      }
       radioEngine.emitEvent('feature-chapter-ready', {
         featureId: session.id,
         chapterIndex: i,
@@ -1481,6 +1634,10 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
         }
       }
 
+      if (!canContinue()) {
+        abortAssetCacheRun(session);
+        return;
+      }
       if (lastTrack?.id && firstDaily?.id) {
         const key = `${lastTrack.id}->${firstDaily.id}`;
         const bridge = {
@@ -1500,6 +1657,10 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
           featureId: session.id,
           createdAt: Date.now(),
         };
+        if (!canContinue()) {
+          abortAssetCacheRun(session);
+          return;
+        }
         radioEngine.storeBridge(key, bridge);
         session.status = 'closing';
         session.returnTracks = dailyTracks;
@@ -1688,7 +1849,7 @@ async function planThemeSetTracks({
   searchSongsFn = netease.searchSongs,
   isPlayableFn = audioCache.isTrackPlayable,
 }) {
-  const bl = blocklist || memory.getBlocklist(stateApi);
+  const bl = blocklist || resolveEffectiveBlocklist({ stateApi });
   const unblockedSongs = memory.filterBlockedTracks(songs || [], bl);
   const weather = radioEngine.getCachedWeather(settings);
 
@@ -1966,8 +2127,8 @@ function scheduleThemeWaypoints(
 function pickBestSearchMatch(results = [], query = '', { kind = 'artist' } = {}) {
   const qNorm = normTitle(query);
   if (!results.length || !qNorm) return null;
-  const qTokens = String(query || '')
-    .toLowerCase()
+  const qSimplified = artistBio.toSimplifiedZh(String(query || '')).toLowerCase();
+  const qTokens = qSimplified
     .split(/[^a-z0-9\u4e00-\u9fff]+/)
     .filter((t) => t.length >= 2);
 
@@ -1978,16 +2139,17 @@ function pickBestSearchMatch(results = [], query = '', { kind = 'artist' } = {})
     const n = normTitle(item.name);
     if (!n) continue;
     let score = 0;
+    const minLen = Math.min(n.length, qNorm.length);
     if (n === qNorm) score += 100;
-    else if (n.length >= 2 && (n.includes(qNorm) || qNorm.includes(n))) {
-      // Avoid short 2-char partial collisions against long multi-word queries
-      const ratio = Math.min(n.length, qNorm.length) / Math.max(n.length, qNorm.length);
+    else if (minLen >= 3 && (n.includes(qNorm) || qNorm.includes(n))) {
+      const ratio = minLen / Math.max(n.length, qNorm.length);
       if (ratio >= 0.45) score += 60;
     } else if (qTokens.length >= 2) {
-      const nameLower = String(item.name || '').toLowerCase();
-      if (qTokens.every((tok) => nameLower.includes(tok))) score += 45;
+      const nameLower = artistBio.toSimplifiedZh(String(item.name || '')).toLowerCase();
+      if (qTokens.every((tok) => nameLower.includes(tok) || n.includes(tok))) score += 45;
     }
-    if (item.artist && qNorm.includes(normTitle(item.artist)) && normTitle(item.artist).length >= 2) {
+    const artistNorm = normTitle(item.artist);
+    if (artistNorm && artistNorm.length >= 2 && (qNorm === artistNorm || (artistNorm.length >= 3 && qNorm.includes(artistNorm)))) {
       score += 20;
     }
     if (score > 0) {
@@ -1999,7 +2161,7 @@ function pickBestSearchMatch(results = [], query = '', { kind = 'artist' } = {})
 }
 
 async function pickRandomSpecialTarget({ songs = [], stateApi = state, blocklist = null } = {}) {
-  const bl = blocklist || memory.getBlocklist(stateApi);
+  const bl = blocklist || resolveEffectiveBlocklist({ stateApi });
   const preloaded = artistBio
     .listPreloadedArtists({ stateApi })
     .filter(
@@ -2353,6 +2515,7 @@ async function runPersistentFeatureSession({
     assetFilePrefix: voiceAssets.buildFeatureFilePrefix(voiceSig, featureKey, 0),
     assetBucketDir,
     assetUrlPrefix,
+    shouldContinue: () => Boolean(!session.aborted && activeSession?.id === session.id),
     callModel,
   });
   if (session.aborted || activeSession !== session) {
@@ -2456,8 +2619,9 @@ async function buildTimeMachineChapters({
   signals = null,
   isPlayableFn = audioCache.isTrackPlayable,
   blocklist = null,
+  stateApi = state,
 } = {}) {
-  const bl = blocklist || memory.getBlocklist(state);
+  const bl = blocklist || resolveEffectiveBlocklist({ stateApi, deps: { signals } });
   const cleanAll = memory
     .filterBlockedTracks(Array.isArray(songs) ? songs : [], bl)
     .filter((s) => s && s.id && !stations.isNonMusicSong(s) && !artistBio.isSpamTrackTitle(s.name, s.album, s.artist));
@@ -2587,7 +2751,7 @@ async function buildLineageChapters({
   stateApi = state,
   allowNetwork = false,
 } = {}) {
-  const bl = blocklist || memory.getBlocklist(stateApi);
+  const bl = blocklist || resolveEffectiveBlocklist({ stateApi });
   const cleanLib = memory
     .filterBlockedTracks(Array.isArray(songs) ? songs : [], bl)
     .filter((s) => s && s.id && !stations.isNonMusicSong(s) && !artistBio.isSpamTrackTitle(s.name, s.album, s.artist));
@@ -2735,8 +2899,8 @@ async function buildLineageChapters({
 
   if (!chapters.length && cleanLib.length) {
     const fallbackPicked = [];
-    for (const cand of cleanLib.slice(0, 6)) {
-      if (fallbackPicked.length >= 2) break;
+    for (const cand of cleanLib.slice(0, 12)) {
+      if (fallbackPicked.length >= 4) break;
       if (await isPlayableFn(cand)) fallbackPicked.push(selection.normalizeOutputTrack(cand));
     }
     if (fallbackPicked.length) {
@@ -2843,6 +3007,7 @@ async function runDynamicChapteredFeatureSession({
     chapterIndex: 0,
     isOpening: true,
     evergreen: false,
+    shouldContinue: () => Boolean(!session.aborted && activeSession?.id === session.id),
     callModel,
   });
   if (session.aborted || activeSession !== session) {
@@ -3224,8 +3389,17 @@ async function startFeature(
   if (!artistObj?.id) {
     return { notFound: true, message: '缺少艺人信息' };
   }
-  if (artistObj.name && memory.isTrackBlocked({ artist: artistObj.name }, blocklist)) {
-    return { notFound: true, blocked: true, message: `艺人「${artistObj.name}」已在永久拉黑名单中` };
+  if (
+    (artistObj.name || artistObj.id) &&
+    memory.isTrackBlocked(
+      {
+        artist: artistObj.name || '',
+        artistIds: artistObj.id ? [String(artistObj.id)] : [],
+      },
+      blocklist
+    )
+  ) {
+    return { notFound: true, blocked: true, message: `艺人「${artistObj.name || artistObj.id}」已在永久拉黑名单中` };
   }
 
   const [desc, albums, topSongs] = await Promise.all([
@@ -3249,12 +3423,23 @@ async function startFeature(
   const chapters = await buildArtistChapters({
     albums,
     topSongs,
+    localSongs: songs,
+    artistName: String(artistObj.name || ''),
+    searchSongsFn: neteaseApi.searchSongs,
     getAlbumFn: neteaseApi.getAlbum,
     isPlayableFn,
     blocklist,
   });
-  if (!chapters.length) {
-    return { notFound: true, message: `艺人「${artistObj.name}」暂无完整可播代表作` };
+  const totalArtistTracks = chapters.reduce(
+    (sum, ch) => sum + (Array.isArray(ch.tracks) ? ch.tracks.length : 0),
+    0
+  );
+  if (!chapters.length || (!deps.allowSingleTrack && totalArtistTracks < 2)) {
+    return {
+      notFound: true,
+      error: 'playable_tracks_insufficient',
+      message: `艺人「${artistObj.name}」暂无足够完整可播代表作`,
+    };
   }
 
   return runPersistentFeatureSession({

@@ -11,6 +11,14 @@ const netease = require('./netease');
 const stations = require('./stations');
 const memory = require('./memory');
 const artistBio = require('./artist-bio');
+const accountSignals = require('./account-signals');
+
+function resolveDefaultBlocklist() {
+  if (typeof accountSignals.getEffectiveBlocklist === 'function') {
+    return accountSignals.getEffectiveBlocklist({ stateApi: state });
+  }
+  return memory.getBlocklist();
+}
 
 const DEFAULT_LIBRARY_LIMIT = 70;
 const STATION_MATCH_RATIO = 0.82;
@@ -347,7 +355,7 @@ function buildCandidateSet({
   }
   const trackTagsMap = unwrapTrackTagsMap(trackTags);
   const effectiveBlocklist =
-    blocklist && typeof blocklist === 'object' ? blocklist : memory.getBlocklist();
+    blocklist && typeof blocklist === 'object' ? blocklist : resolveDefaultBlocklist();
 
   const rawStationId = station?.id || activeStationId || 'now';
   const effectiveStationId = stations.isValidStationId(rawStationId) ? rawStationId.trim() : 'now';
