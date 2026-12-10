@@ -754,7 +754,7 @@ class LiveBroadcastController {
   }
 
   _resumeInternal() {
-    if (!this.currentTrack) return;
+    if (!this.currentTrack || this.status === 'playing') return;
     const now = this._now();
     const idleDurationMs = this.idlePausedAtMs > 0 ? Math.max(0, now - this.idlePausedAtMs) : 0;
     const currentSlotId = this._currentSlotId(now);
@@ -1790,6 +1790,11 @@ class LiveBroadcastController {
         }
         if (this.currentTrack) {
           if (this.listeners.size > 0) {
+            if (this.status === 'playing') {
+              // Already playing: never reset trackStartedAtMs to stale pausedOffsetSec or disrupt other listeners
+              this._ensureTickLoop();
+              return this.getSnapshot();
+            }
             this.status = 'playing';
             this.idlePausedAtMs = 0;
             this.idlePausedSlotId = '';

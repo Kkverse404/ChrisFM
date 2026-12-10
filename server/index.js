@@ -1545,10 +1545,14 @@ function serveLocalAudioWithRange(req, res, filePath) {
   const etag = `W/"${total}-${Math.floor(stat.mtimeMs)}"`;
   res.setHeader('Content-Type', 'audio/mpeg');
   res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader(
-    'Cache-Control',
-    access.isPublicModeEnabled() ? 'private, no-store' : 'public, max-age=86400'
-  );
+  if (access.isPublicModeEnabled()) {
+    // Allow each listener's own browser to cache Range chunks locally while strictly forbidding shared CDN/proxy caching
+    res.setHeader('Cache-Control', 'private, max-age=1800');
+    res.setHeader('CDN-Cache-Control', 'no-store');
+    res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+  } else {
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+  }
   res.setHeader('ETag', etag);
   res.setHeader('X-ChrisFM-Cache', 'HIT');
 
@@ -3542,10 +3546,13 @@ app.get('/api/music/stream/:id', async (req, res) => {
     res.status(upstream.status);
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader(
-      'Cache-Control',
-      access.isPublicModeEnabled() ? 'private, no-store' : 'public, max-age=3600'
-    );
+    if (access.isPublicModeEnabled()) {
+      res.setHeader('Cache-Control', 'private, max-age=1800');
+      res.setHeader('CDN-Cache-Control', 'no-store');
+      res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+    }
     res.setHeader('X-ChrisFM-Cache', 'MISS');
     const len = upstream.headers.get('content-length');
     if (len) res.setHeader('Content-Length', len);

@@ -2218,6 +2218,40 @@ async function runEgmGuards() {
     }
   });
 
+  // LIVE-UNLOCK-PREFETCH-01: Autoplay unlock recovery/ticker restore, admin local play unlock (no clock reset) & next-track private prefetch
+  await test('LIVE-UNLOCK-PREFETCH-01: Autoplay unlock ticker restore & timeout valve, admin local play unlock, non-destructive stall recovery & next-track prefetch', () => {
+    const disarmBody = extractFnBody(appJs, 'disarmAutoplayUnlock');
+    assert.ok(/restoreTickerAfterUnlock\s*\(/.test(disarmBody), 'disarmAutoplayUnlock must restore ticker text after unlocking');
+
+    const unlockBody = extractFnBody(appJs, 'armAutoplayUnlock');
+    assert.ok(/unlockInFlightTimer/.test(unlockBody), 'armAutoplayUnlock must guard unlockInFlight with a safety release timeout');
+    assert.ok(/musicAudio\.error/.test(unlockBody), 'armAutoplayUnlock must recover errored/empty musicAudio.src before play()');
+
+    // Admin play button must unlock locally when live is already playing without sending server resume
+    assert.ok(
+      /localNeedsUnlock\s*=[\s\S]{0,220}appState\.live\?\.status\s*===\s*['"]playing['"][\s\S]{0,420}applyLiveSnapshot\(\s*appState\.live\s*,\s*\{\s*forceAudioSync\s*:\s*true\s*\}\s*\)/.test(appJs),
+      'Admin #playPauseBtn must unlock locally without calling sendAdminLiveControl("resume") when live broadcast is already playing'
+    );
+
+    const applyLiveBody = extractFnBody(appJs, 'applyLiveSnapshot');
+    assert.ok(
+      /forceAudioSync\s*&&\s*absDrift\s*>\s*1\.5/.test(applyLiveBody),
+      'applyLiveSnapshot must avoid redundant hard-seek when drift is <=1.5s'
+    );
+    assert.ok(
+      /Boolean\(musicAudio\.error\)/.test(applyLiveBody),
+      'applyLiveSnapshot needsLoad must detect errored musicAudio and cleanly reload'
+    );
+
+    const prefetchBody = extractFnBody(appJs, 'maybePrefetchNextLiveTrack');
+    assert.ok(/nextLivePreloadAudio\.crossOrigin\s*=\s*['"]anonymous['"]/.test(appJs), 'nextLivePreloadAudio must match musicAudio crossOrigin="anonymous" for HTTP cache hits');
+    assert.ok(/appState\.listenerMuted/.test(prefetchBody), 'maybePrefetchNextLiveTrack must skip & clear prefetch when listenerMuted');
+    assert.ok(/\/api\/music\/stream\//.test(prefetchBody), 'maybePrefetchNextLiveTrack must warm upcoming track stream URL');
+
+    const stallBody = extractFnBody(appJs, 'scheduleMusicStallRecovery');
+    assert.ok(/getBufferedAheadSec/.test(stallBody), 'scheduleMusicStallRecovery must check buffered progress before destroying active audio buffer');
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }

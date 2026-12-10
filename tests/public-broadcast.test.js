@@ -1923,6 +1923,59 @@ async function runTests() {
     ctrl.destroy();
   });
 
+  // B24: Multi-listener clock isolation: play/resume while already playing must NEVER rewind trackStartedAtMs to stale pausedOffsetSec
+  await test('B24: adminControl(play/resume) and _resumeInternal while already playing never rewind live clock for other listeners', async () => {
+    let fakeNow = 1_700_000_000_000;
+    let stateBroadcasts = 0;
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      state: { recordPlay() {} },
+      radioEngine: {
+        getSettings: () => ({ host: 'hean', talkFrequency: 'normal', ttsEnabled: false }),
+        getHostName: () => '何安',
+        getNowPlaying: () => null,
+        setNowPlaying() {},
+        getNextRadioTrack: async () => null,
+        getAudioCacheModule: () => ({ isTrackPlayable: async () => true }),
+        emitEvent(type) {
+          if (type === 'live-state') stateBroadcasts += 1;
+        },
+      },
+      tts: { synthesizeParts: async () => [] },
+    });
+    ctrl.currentTrack = { id: '6001', name: 'Live Track', artist: 'Band', durationSec: 240, origin: 'station' };
+    ctrl.status = 'playing';
+    ctrl.pausedOffsetSec = 0;
+    ctrl.trackStartedAtMs = fakeNow - 115_000; // Already 115s into track
+    ctrl.registerListener({ clientId: 'u1', role: 'listener', ip: '203.0.113.1', connToken: 't1' });
+    ctrl.registerListener({ clientId: 'u2', role: 'admin', ip: '127.0.0.1', connToken: 't2' });
+
+    const beforeBroadcasts = stateBroadcasts;
+    const snap1 = await ctrl.adminControl('resume');
+    assert.strictEqual(Math.round(snap1.positionSec), 115, 'resume while playing must keep position at 115s, not rewind to 0s');
+    assert.strictEqual(stateBroadcasts, beforeBroadcasts, 'no-op resume while playing must not emit disruptive live-state broadcast');
+
+    const snap2 = await ctrl.adminControl('play');
+    assert.strictEqual(Math.round(snap2.positionSec), 115, 'play while playing must keep position at 115s');
+
+    ctrl._resumeInternal();
+    assert.strictEqual(Math.round(ctrl.getCurrentPositionSec(fakeNow)), 115, '_resumeInternal while playing must not rewind clock');
+
+    // Genuine pause at 115s -> advance wall clock 20s -> resume starts cleanly at 115s -> 30s later another resume stays at 145s
+    await ctrl.adminControl('pause');
+    assert.strictEqual(ctrl.status, 'paused_admin');
+    fakeNow += 20_000;
+    const resumed = await ctrl.adminControl('resume');
+    assert.strictEqual(resumed.status, 'playing');
+    assert.strictEqual(Math.round(resumed.positionSec), 115, 'resume from paused_admin must continue from 115s');
+
+    fakeNow += 30_000;
+    const noopAgain = await ctrl.adminControl('resume');
+    assert.strictEqual(Math.round(noopAgain.positionSec), 145, 'second resume 30s later must stay at 145s, never jump back to stale 115s');
+
+    ctrl.destroy();
+  });
+
   console.log(`\nAll ${passed} public-broadcast tests passed!`);
 }
 

@@ -1692,7 +1692,21 @@ async function run() {
 
         const streamOk = await httpJson(port, 'GET', '/api/music/stream/23001');
         assert.strictEqual(streamOk.status, 200, '403 retry to fresh non-trial URL must succeed with 200');
-        assert.strictEqual(streamOk.headers['cache-control'], 'private, no-store', 'Public stream must send Cache-Control: private, no-store');
+        assert.strictEqual(
+          streamOk.headers['cache-control'],
+          'private, max-age=1800',
+          'Public stream must allow private browser Range caching (private, max-age=1800)'
+        );
+        assert.strictEqual(
+          streamOk.headers['cdn-cache-control'],
+          'no-store',
+          'Public stream must forbid shared CDN caching via CDN-Cache-Control: no-store'
+        );
+        assert.strictEqual(
+          streamOk.headers['cloudflare-cdn-cache-control'],
+          'no-store',
+          'Public stream must forbid Cloudflare edge caching via Cloudflare-CDN-Cache-Control: no-store'
+        );
 
         trialMode = true;
         const streamTrial = await httpJson(port, 'GET', '/api/music/stream/23001');
