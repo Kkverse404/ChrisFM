@@ -108,11 +108,20 @@ function needsLanguageDetector(text, language = 'zh') {
   return false;
 }
 
-function buildDoubaoAdditions({ cleanText, stylePrompt, language = 'zh' }) {
+function resolveDeliveryProfile(params = {}) {
+  return hosts.resolveDeliveryProfile(params);
+}
+
+function buildDoubaoAdditions({ cleanText, stylePrompt, prevContextText = '', language = 'zh' }) {
   const useDetector = needsLanguageDetector(cleanText, language);
+  const contextTexts = [];
+  const cleanStyle = String(stylePrompt || '').trim();
+  const cleanPrev = String(prevContextText || '').trim().slice(-240);
+  if (cleanStyle) contextTexts.push(cleanStyle);
+  if (cleanPrev) contextTexts.push(cleanPrev);
   return {
     disable_markdown_filter: true,
-    context_texts: [stylePrompt],
+    context_texts: contextTexts,
     ...(useDetector ? { enable_language_detector: true } : { explicit_language: 'zh-cn' }),
   };
 }
@@ -493,6 +502,7 @@ async function synthesizeCore({
   speaker,
   speechRate,
   stylePrompt,
+  prevContextText = '',
   language,
   voiceLabel,
   personaId,
@@ -505,12 +515,14 @@ async function synthesizeCore({
 }) {
   if (!cleanText) return null;
 
+  const cleanPrevContext = String(prevContextText || '').trim().slice(-240);
   const useLangDetector = needsLanguageDetector(cleanText, language);
+  const hashInput = cleanPrevContext
+    ? `${cachePrefix}:${speaker}:${speechRate}:${useLangDetector ? 'auto' : 'zh'}:${stylePrompt}:ctx=${cleanPrevContext}:${cleanText}`
+    : `${cachePrefix}:${speaker}:${speechRate}:${useLangDetector ? 'auto' : 'zh'}:${stylePrompt}:${cleanText}`;
   const hash = crypto
     .createHash('md5')
-    .update(
-      `${cachePrefix}:${speaker}:${speechRate}:${useLangDetector ? 'auto' : 'zh'}:${stylePrompt}:${cleanText}`
-    )
+    .update(hashInput)
     .digest('hex')
     .slice(0, 16);
 
@@ -563,7 +575,12 @@ async function synthesizeCore({
   const effectiveTimeoutMs = Math.max(3000, Math.min(30000, Number(timeoutMs) || DEFAULT_SINGLE_TIMEOUT_MS));
 
   const work = (async () => {
-    const additions = buildDoubaoAdditions({ cleanText, stylePrompt, language });
+    const additions = buildDoubaoAdditions({
+      cleanText,
+      stylePrompt,
+      prevContextText: cleanPrevContext,
+      language,
+    });
 
     const primaryResource =
       resourceId || (speaker.startsWith('S_') ? 'seed-icl-2.0' : 'seed-tts-2.0');
@@ -666,15 +683,29 @@ async function synthesize(text, personaId = 'hean', options = {}) {
   if (!cleanText) return null;
 
   const preset = getPreset(personaId);
+  const deliveryProfile =
+    options.delivery && typeof options.delivery === 'object'
+      ? resolveDeliveryProfile({ host: preset, ...options.delivery })
+      : null;
+
   const customSpeaker = typeof options.customSpeaker === 'string' ? options.customSpeaker.trim() : '';
   const effectiveSpeaker = customSpeaker || preset.speaker;
-  const effectiveSpeechRate = Number.isFinite(Number(options.speechRate))
+  const hasExplicitRate =
+    options.speechRate !== undefined &&
+    options.speechRate !== null &&
+    options.speechRate !== '' &&
+    Number.isFinite(Number(options.speechRate));
+  const effectiveSpeechRate = hasExplicitRate
     ? Number(options.speechRate)
-    : preset.speechRate;
+    : deliveryProfile
+      ? deliveryProfile.speechRate
+      : preset.speechRate;
   const effectiveStyle =
     typeof options.stylePrompt === 'string' && options.stylePrompt.trim()
       ? options.stylePrompt.trim()
-      : preset.stylePrompt;
+      : deliveryProfile
+        ? deliveryProfile.stylePrompt
+        : preset.stylePrompt;
 
   const voiceLabel = customSpeaker ? `${preset.shortLabel} · 自定义音色` : preset.label;
 
@@ -684,6 +715,7 @@ async function synthesize(text, personaId = 'hean', options = {}) {
     speaker: effectiveSpeaker,
     speechRate: effectiveSpeechRate,
     stylePrompt: effectiveStyle,
+    prevContextText: typeof options.prevContextText === 'string' ? options.prevContextText : '',
     language: preset.language,
     voiceLabel,
     personaId: preset.id,
@@ -733,6 +765,29 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
   );
   const deadline = Date.now() + totalBudgetMs;
 
+  const deliveryProfile =
+    opts.delivery && typeof opts.delivery === 'object'
+      ? resolveDeliveryProfile({ host, ...opts.delivery })
+      : null;
+  const hasExplicitRate =
+    opts.speechRate !== undefined &&
+    opts.speechRate !== null &&
+    opts.speechRate !== '' &&
+    Number.isFinite(Number(opts.speechRate));
+  const resolvedSpeechRate = hasExplicitRate
+    ? Number(opts.speechRate)
+    : deliveryProfile
+      ? deliveryProfile.speechRate
+      : undefined;
+  const resolvedStylePrompt =
+    typeof opts.stylePrompt === 'string' && opts.stylePrompt.trim()
+      ? opts.stylePrompt.trim()
+      : deliveryProfile
+        ? deliveryProfile.stylePrompt
+        : undefined;
+  const useContextualParts = opts.contextualParts !== false && partTexts.length > 1;
+  const initialPrevContext = typeof opts.prevContextText === 'string' ? opts.prevContextText.trim() : '';
+
   const results = new Array(partTexts.length);
   let cursor = 0;
 
@@ -741,6 +796,7 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
       const idx = cursor++;
       const text = partTexts[idx];
       const partPrefix = safeBasePrefix ? `${safeBasePrefix}_p${idx}` : '';
+      const partPrevContext = useContextualParts && idx > 0 ? partTexts[idx - 1] : idx === 0 ? initialPrevContext : '';
       let synth = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         const remaining = deadline - Date.now();
@@ -751,6 +807,10 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
         try {
           synth = await synthesize(text, host.id, {
             ...opts,
+            delivery: undefined,
+            ...(resolvedSpeechRate !== undefined ? { speechRate: resolvedSpeechRate } : {}),
+            ...(resolvedStylePrompt !== undefined ? { stylePrompt: resolvedStylePrompt } : {}),
+            prevContextText: partPrevContext,
             fileNamePrefix: partPrefix,
             timeoutMs: Math.min(perPartTimeoutMs, remaining),
           });
@@ -825,6 +885,7 @@ module.exports = {
   getPreset,
   listVoicePresets,
   clearEnvCache,
+  resolveDeliveryProfile,
   needsLanguageDetector,
   buildDoubaoAdditions,
   cleanupTtsCache,

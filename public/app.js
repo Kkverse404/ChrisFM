@@ -5757,12 +5757,45 @@ async function playTrackAt(
         b.segmentType === 'silence' ||
         (!(b.parts && b.parts.length) && !String(b.say || '').trim()) ||
         !isHostMatchingCurrentSettings(b.hostId);
-      reportBridgeAired(b, matchedIntro.key, { silent: isSilence });
-      if (!isSilence) {
+      const targetElapsedSec = Number.isFinite(Number(matchedIntro.atElapsedSec))
+        ? Math.max(0.6, Number(matchedIntro.atElapsedSec))
+        : 0.6;
+      if (isSilence) {
+        reportBridgeAired(b, matchedIntro.key, { silent: true });
+      } else if (targetElapsedSec <= 0.6) {
+        reportBridgeAired(b, matchedIntro.key, { silent: false });
         setTimeout(() => {
           if (mySeq !== playSeq || appState.sleepStopped || isFrontendQuietActive() || isAnyVoicePlaying()) return;
           playDjFromObj(b);
         }, 600);
+      } else {
+        // Talk-to-the-Post: wait until playback reaches planned intro elapsed time, honoring pause/seek/playSeq cancellation
+        function cleanupIntroPost() {
+          musicAudio.removeEventListener('timeupdate', onIntroPostTimeUpdate);
+          musicAudio.removeEventListener('ended', cleanupIntroPost);
+          musicAudio.removeEventListener('emptied', cleanupIntroPost);
+        }
+        function onIntroPostTimeUpdate() {
+          if (mySeq !== playSeq || appState.sleepStopped || musicAudio.ended) {
+            cleanupIntroPost();
+            return;
+          }
+          if (musicAudio.paused) return;
+          const elapsed = Number(musicAudio.currentTime) || 0;
+          if (elapsed > targetElapsedSec + 3.0) {
+            cleanupIntroPost();
+            return;
+          }
+          if (elapsed >= targetElapsedSec - 0.15) {
+            cleanupIntroPost();
+            if (isFrontendQuietActive() || isAnyVoicePlaying()) return;
+            reportBridgeAired(b, matchedIntro.key, { silent: false });
+            playDjFromObj(b);
+          }
+        }
+        musicAudio.addEventListener('timeupdate', onIntroPostTimeUpdate);
+        musicAudio.addEventListener('ended', cleanupIntroPost);
+        musicAudio.addEventListener('emptied', cleanupIntroPost);
       }
     }
 
@@ -6178,8 +6211,17 @@ musicAudio.addEventListener('timeupdate', () => {
     const bridge = appState.bridges[key];
     if (bridge && !appState.triggeredSegues.has(key)) {
       const nextLyr = appState.lyrics.cache.get(String(nextTrack.id));
-      const nextIntroSec = nextLyr && nextLyr.lines && nextLyr.lines.length ? nextLyr.lines[0].t : 0;
-      const nextInstrumental = Boolean(nextLyr && nextLyr.instrumental);
+      const lyricFirstVocalSec = nextLyr && nextLyr.lines && nextLyr.lines.length ? Number(nextLyr.lines[0].t) : 0;
+      const hintVocalSec =
+        Number.isFinite(Number(bridge.firstVocalSec)) && Number(bridge.firstVocalSec) > 0
+          ? Number(bridge.firstVocalSec)
+          : Number.isFinite(Number(nextTrack.firstVocalSec)) && Number(nextTrack.firstVocalSec) > 0
+            ? Number(nextTrack.firstVocalSec)
+            : 0;
+      const nextIntroSec = lyricFirstVocalSec > 0 ? lyricFirstVocalSec : hintVocalSec;
+      const nextInstrumental = nextLyr
+        ? Boolean(nextLyr.instrumental)
+        : Boolean(bridge.nextInstrumental ?? nextTrack.instrumental);
       const speechSec = playbackDirector
         ? playbackDirector.estimateSpeechDurationSec(bridge.parts && bridge.parts.length ? bridge.parts : bridge.say)
         : 8;
@@ -6194,7 +6236,10 @@ musicAudio.addEventListener('timeupdate', () => {
         : { style: 'cross', trigger: { track: 'prev', atRemainingSec: 10 }, nextStartFade: 0.3 };
 
       if (plan.trigger.track === 'next') {
-        appState.pendingIntroBridge = { key, trackId: String(nextTrack.id), bridge };
+        const atElapsedSec = Number.isFinite(Number(plan.trigger.atElapsedSec))
+          ? Math.max(0.6, Number(plan.trigger.atElapsedSec))
+          : 0.6;
+        appState.pendingIntroBridge = { key, trackId: String(nextTrack.id), bridge, atElapsedSec };
       } else if (remaining <= plan.trigger.atRemainingSec) {
         appState.triggeredSegues.add(key);
         appState.seguePlayedForTrackId = String(curTrack.id);

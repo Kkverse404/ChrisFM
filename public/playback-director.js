@@ -37,9 +37,11 @@
   }
 
   /**
-   * Pure decision & degradation rules for natural track-to-track segues (D1):
+   * Pure decision & degradation rules for natural track-to-track segues (D1 + Talk to the Post):
    * - 'intro': valid when next track is instrumental OR nextIntroSec >= speechSec * 0.6;
-   *            otherwise degrades to 'cross'.
+   *            when !nextInstrumental and nextIntroSec >= speechSec + 1.5, schedules atElapsedSec
+   *            so speech finishes ~1.2s before vocals enter ("Talk to the Post");
+   *            otherwise keeps atElapsedSec: 0.6 (or degrades to 'cross' if intro is too short).
    * - 'tail':  valid when prevRemainingSec >= speechSec + 1.5;
    *            otherwise degrades to 'cross'.
    * - 'cross': fires on 'prev' at remaining <= min(speechSec * 0.5, 12),
@@ -75,9 +77,13 @@
     }
 
     if (effective === 'intro') {
+      const atElapsedSec =
+        !isInstr && introSec >= sSec + 1.5
+          ? Number(clamp(introSec - sSec - 1.2, 0.6, Math.max(0.6, introSec - 2.0)).toFixed(2))
+          : 0.6;
       return {
         style: 'intro',
-        trigger: { track: 'next', atElapsedSec: 0.6 },
+        trigger: { track: 'next', atElapsedSec },
         nextStartFade: 1,
       };
     }
