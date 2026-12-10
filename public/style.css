@@ -67,9 +67,9 @@
   --tr-gutter-ink: #8e8e8e;
   --ghost: #4a4a4a;
 
-  /* Default Signal Accent: Signal Vermilion (#ff3b1d) */
-  --sig: #ff3b1d;
-  --sig-rgb: 255, 59, 29;
+  /* Default Signal Accent: Yves Klein Blue (#3b7cff) */
+  --sig: #3b7cff;
+  --sig-rgb: 59, 124, 255;
   --sig-soft: rgba(var(--sig-rgb), 0.12);
   --sig-border: rgba(var(--sig-rgb), 0.46);
 

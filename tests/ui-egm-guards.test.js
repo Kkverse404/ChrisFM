@@ -323,27 +323,27 @@ async function runEgmGuards() {
       assert.strictEqual(defaults.exitOnClose, false);
       assert.strictEqual(defaults.closeToTrayTipShown, false);
       assert.strictEqual(defaults.fontFamily, 'fusion');
-      assert.strictEqual(defaults.accentColor, 'vermilion');
+      assert.strictEqual(defaults.accentColor, 'cobalt');
       assert.strictEqual(defaults.activeStationId, 'now');
 
       const updated = state1.updateSettings({
         exitOnClose: true,
         closeToTrayTipShown: true,
         fontFamily: 'maple',
-        accentColor: 'cobalt',
+        accentColor: 'vermilion',
         activeStationId: 's3',
       });
       assert.strictEqual(updated.exitOnClose, true);
       assert.strictEqual(updated.closeToTrayTipShown, true);
       assert.strictEqual(updated.fontFamily, 'maple');
-      assert.strictEqual(updated.accentColor, 'cobalt');
+      assert.strictEqual(updated.accentColor, 'vermilion');
       assert.strictEqual(updated.activeStationId, 's3');
 
       const diskRaw = JSON.parse(fs.readFileSync(path.join(tempDir, 'settings.json'), 'utf8'));
       assert.strictEqual(diskRaw.exitOnClose, true);
       assert.strictEqual(diskRaw.closeToTrayTipShown, true);
       assert.strictEqual(diskRaw.fontFamily, 'maple');
-      assert.strictEqual(diskRaw.accentColor, 'cobalt');
+      assert.strictEqual(diskRaw.accentColor, 'vermilion');
       assert.strictEqual(diskRaw.activeStationId, 's3');
 
       // Fresh reload from disk verifies persistence across restarts
@@ -353,7 +353,7 @@ async function runEgmGuards() {
       assert.strictEqual(reloaded.exitOnClose, true);
       assert.strictEqual(reloaded.closeToTrayTipShown, true);
       assert.strictEqual(reloaded.fontFamily, 'maple');
-      assert.strictEqual(reloaded.accentColor, 'cobalt');
+      assert.strictEqual(reloaded.accentColor, 'vermilion');
       assert.strictEqual(reloaded.activeStationId, 's3');
 
       // Partial toggle preserves previous settings
@@ -361,7 +361,7 @@ async function runEgmGuards() {
       assert.strictEqual(partial.exitOnClose, false);
       assert.strictEqual(partial.closeToTrayTipShown, true);
       assert.strictEqual(partial.fontFamily, 'maple');
-      assert.strictEqual(partial.accentColor, 'cobalt');
+      assert.strictEqual(partial.accentColor, 'vermilion');
     } finally {
       delete require.cache[stateModulePath];
       if (prevDataDir === undefined) delete process.env.CHRISFM_DATA_DIR;
@@ -510,10 +510,12 @@ async function runEgmGuards() {
       );
     }
 
-    // Unified single signal accent (--sig / --sig-rgb) with 3 selectable palettes
-    assert.ok(/--sig\s*:\s*#ff3b1d/i.test(cleanCss), 'Default vermilion --sig (#ff3b1d) must be declared in public/style.css');
+    // Unified single signal accent (--sig / --sig-rgb) with 3 selectable palettes (default: cobalt #3b7cff)
+    assert.ok(/:root\s*\{[\s\S]*?--sig\s*:\s*#3b7cff/i.test(cleanCss), 'Default cobalt --sig (#3b7cff) must be declared in :root in public/style.css');
+    assert.ok(/\[data-accent=["']vermilion["']\][\s\S]*?--sig\s*:\s*#ff3b1d/i.test(cleanCss), 'Vermilion --sig (#ff3b1d) must be declared in public/style.css');
     assert.ok(/\[data-accent=["']cobalt["']\][\s\S]*?--sig\s*:\s*#3b7cff/i.test(cleanCss), 'Cobalt --sig (#3b7cff) must be declared in public/style.css');
     assert.ok(/\[data-accent=["']titanium["']\][\s\S]*?--sig\s*:\s*#d9ba73/i.test(cleanCss), 'Titanium --sig (#d9ba73) must be declared in public/style.css');
+    assert.ok(/<html\b[^>]*data-accent="cobalt"/.test(indexHtml), 'public/index.html must default data-accent to cobalt');
 
     // Zero legacy green, amber, or teal tokens anywhere in style.css
     const legacyTokens = [

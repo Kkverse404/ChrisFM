@@ -166,7 +166,7 @@
         if (fromCss) return fromCss;
       }
     }
-    return SIGNAL_PRESETS.vermilion;
+    return SIGNAL_PRESETS.cobalt;
   }
 
   function resolveActiveFontPreset() {

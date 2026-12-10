@@ -105,7 +105,7 @@ const DEFAULT_SETTINGS = {
   customSpeaker: '',
   theme: 'dark',
   activeStationId: 'now',
-  accentColor: 'vermilion',
+  accentColor: 'cobalt',
   fontFamily: 'fusion',
   talkFrequency: 'normal',
   discoveryMode: 'balanced',

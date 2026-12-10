@@ -311,7 +311,7 @@ async function runTests() {
       assert.strictEqual(d.customSpeaker, '');
       assert.strictEqual(d.theme, 'dark');
       assert.strictEqual(d.activeStationId, 'now');
-      assert.strictEqual(d.accentColor, 'vermilion');
+      assert.strictEqual(d.accentColor, 'cobalt');
       assert.strictEqual(d.fontFamily, 'fusion');
       assert.strictEqual(d.talkFrequency, 'normal');
       assert.strictEqual('moodCoord' in freshState.DEFAULT_SETTINGS, false);

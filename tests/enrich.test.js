@@ -113,7 +113,7 @@ async function run() {
   await test('state.js DEFAULT_SETTINGS & normalizeSettings add 1D station/theme/font/talk fields and drop legacy moodCoord', () => {
     withIsolatedState((st) => {
       assert.strictEqual(st.DEFAULT_SETTINGS.activeStationId, 'now');
-      assert.strictEqual(st.DEFAULT_SETTINGS.accentColor, 'vermilion');
+      assert.strictEqual(st.DEFAULT_SETTINGS.accentColor, 'cobalt');
       assert.strictEqual(st.DEFAULT_SETTINGS.fontFamily, 'fusion');
       assert.strictEqual(st.DEFAULT_SETTINGS.talkFrequency, 'normal');
       assert.strictEqual('moodCoord' in st.DEFAULT_SETTINGS, false, 'Legacy moodCoord must be removed from DEFAULT_SETTINGS');
@@ -123,7 +123,7 @@ async function run() {
         st.FILES.settings,
         JSON.stringify({
           moodCoord: { x: 0.9, y: -0.5 },
-          accentColor: 'COBALT',
+          accentColor: 'VERMILION',
           fontFamily: 'maple',
           talkFrequency: 'less',
           activeStationId: 's3',
@@ -133,7 +133,7 @@ async function run() {
       const loaded = st.getSettings();
       assert.strictEqual('moodCoord' in loaded, false, 'Stale moodCoord should not be emitted');
       assert.strictEqual(loaded.activeStationId, 's3');
-      assert.strictEqual(loaded.accentColor, 'cobalt');
+      assert.strictEqual(loaded.accentColor, 'vermilion');
       assert.strictEqual(loaded.fontFamily, 'maple');
       assert.strictEqual(loaded.talkFrequency, 'less');
 
@@ -146,7 +146,7 @@ async function run() {
         moodCoord: { x: 1, y: 1 },
       });
       assert.strictEqual(sanitized.activeStationId, 'now');
-      assert.strictEqual(sanitized.accentColor, 'vermilion');
+      assert.strictEqual(sanitized.accentColor, 'cobalt');
       assert.strictEqual(sanitized.fontFamily, 'fusion');
       assert.strictEqual(sanitized.talkFrequency, 'normal');
       assert.strictEqual('moodCoord' in sanitized, false);

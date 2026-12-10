@@ -68,8 +68,8 @@ const DJ_AVATAR_URI =
       <circle cx="55" cy="53" r="2.4" fill="#17171b"/>
       <path d="M45 59 Q48 62 51 59" stroke="#17171b" stroke-width="2" fill="none" stroke-linecap="round"/>
       <path d="M23 52 A25 25 0 0 1 73 52" fill="none" stroke="#f3f4f6" stroke-width="4.5" stroke-linecap="round"/>
-      <rect x="18" y="45" width="9" height="18" rx="4.5" fill="#ff3b1d"/>
-      <rect x="69" y="45" width="9" height="18" rx="4.5" fill="#ff3b1d"/>
+      <rect x="18" y="45" width="9" height="18" rx="4.5" fill="#3b7cff"/>
+      <rect x="69" y="45" width="9" height="18" rx="4.5" fill="#3b7cff"/>
     </svg>`
   );
 
@@ -288,7 +288,7 @@ const appState = {
     theme: 'dark',
     activeStationId: 'now',
     fontFamily: 'fusion',
-    accentColor: 'vermilion',
+    accentColor: 'cobalt',
     talkFrequency: 'normal',
     exitOnClose: false,
   },
@@ -533,7 +533,7 @@ setTyperStatic(slimbarTyper, $('slimbarTicker'), '调频待机中 · 双击展�
 const waveformScrubber =
   typeof window !== 'undefined' && window.ChrisHardware?.WaveformScrubber && $('waveformCanvas')
     ? new window.ChrisHardware.WaveformScrubber($('waveformCanvas'), {
-        accentColor: appState.settings.accentColor || 'vermilion',
+        accentColor: appState.settings.accentColor || 'cobalt',
         onScrubPreview: (sec) => {
           if (Number.isFinite(sec) && $('curTime')) $('curTime').textContent = fmtTimePad(sec);
         },
@@ -561,7 +561,7 @@ const fmTuner =
         activeStationId: appState.activeStationId,
         prevBtn: $('tunerPrevBtn'),
         nextBtn: $('tunerNextBtn'),
-        accentColor: appState.settings.accentColor || 'vermilion',
+        accentColor: appState.settings.accentColor || 'cobalt',
         onPreview: (station, info) => handleStationPreview(station, info),
         onCommit: (station, info) => handleStationCommit(station, info),
         onLockChange: (locked, station) => renderTunerLockPill(locked, station),
@@ -600,7 +600,7 @@ function normalizeFontFamilyKey(key) {
 
 function normalizeAccentColorKey(key) {
   const clean = String(key || '').trim().toLowerCase();
-  return VALID_ACCENT_COLORS.has(clean) ? clean : 'vermilion';
+  return VALID_ACCENT_COLORS.has(clean) ? clean : 'cobalt';
 }
 
 function applyFontFamily(fontKey, { persist = false } = {}) {
@@ -663,7 +663,7 @@ function syncWaveformUI() {
     duration: Number.isFinite(musicAudio.duration) ? musicAudio.duration : 0,
     playing: musicPlaying,
     speaking: isAnyVoicePlaying(),
-    accentColor: appState.settings.accentColor || 'vermilion',
+    accentColor: appState.settings.accentColor || 'cobalt',
   });
 }
 
@@ -8319,7 +8319,7 @@ function openProfileModal(defaultTab = 'profile', { focusId = '' } = {}) {
   renderConsoleLanguageAndHosts();
   renderWeatherStrip();
   applyFontFamily(appState.settings.fontFamily || 'fusion', { persist: false });
-  applyAccentColor(appState.settings.accentColor || 'vermilion', { persist: false });
+  applyAccentColor(appState.settings.accentColor || 'cobalt', { persist: false });
   applyTalkFrequencyUI(appState.settings.talkFrequency || 'normal', { persist: false });
   renderEnrichStatusUI();
   loadMemoryList();
@@ -9050,7 +9050,7 @@ $('saveSettingsBtn')?.addEventListener('click', async () => {
     autoDriftEnabled: appState.settings.autoDriftEnabled !== false,
     heroLayout: appState.settings.heroLayout === 'center' ? 'center' : 'split',
     fontFamily: normalizeFontFamilyKey(appState.settings.fontFamily || 'fusion'),
-    accentColor: normalizeAccentColorKey(appState.settings.accentColor || 'vermilion'),
+    accentColor: normalizeAccentColorKey(appState.settings.accentColor || 'cobalt'),
     talkFrequency: normalizeTalkFrequency(appState.settings.talkFrequency),
     activeStationId: appState.activeStationId || 'now',
     exitOnClose,
@@ -9542,7 +9542,7 @@ async function loadState({ bootAutoStart = true } = {}) {
 
     document.documentElement.setAttribute('data-theme', 'dark');
     applyFontFamily(effectiveFontFamily, { persist: false });
-    applyAccentColor(appState.settings.accentColor || 'vermilion', { persist: false });
+    applyAccentColor(appState.settings.accentColor || 'cobalt', { persist: false });
     applyTalkFrequencyUI(appState.settings.talkFrequency || 'normal', { persist: false });
     applyHeroLayout(effectiveHeroLayout, { persist: false });
     applyMusicVolume(effectiveMusicVol, { persist: false });
@@ -9749,7 +9749,7 @@ initDesktopBridge();
 initAvatars();
 syncMediaSessionHandlers();
 applyFontFamily(appState.settings.fontFamily || 'fusion', { persist: false });
-applyAccentColor(appState.settings.accentColor || 'vermilion', { persist: false });
+applyAccentColor(appState.settings.accentColor || 'cobalt', { persist: false });
 applyStationsUI(DEFAULT_STATIONS, appState.activeStationId);
 applyHeroLayout('split', { persist: false });
 renderAutoDriftBtn();
