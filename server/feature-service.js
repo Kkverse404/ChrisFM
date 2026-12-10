@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 server/netease.js、server/artist-bio.js、server/audio-cache.js、server/brain.js、server/tts.js、server/radio-engine.js、server/selection.js、server/voice-assets.js
- * [OUTPUT]: 提供 buildAlbumChapters / buildArtistChapters / factGuard / sanitizeWithFactGuard / generateChapterNarration / startFeature / exitFeature / endActive / getActiveSnapshot / getThemeAnchor / refillThemeSet / nudgeThemeSet / onTrackPlayed / prepareRemainingChaptersInBackground
- * [POS]: 统一承载三类深度专场（artist 艺人时间线 / album 专辑精听 / theme_set 主题场景长专场）的状态机、事实校验、防穿帮持久化缓存复用与后台章节预备
+ * [INPUT]: 依赖 server/netease.js、server/artist-bio.js、server/audio-cache.js、server/brain.js、server/tts.js、server/radio-engine.js、server/selection.js、server/voice-assets.js、server/sequencer.js、server/musicology.js、server/account-signals.js
+ * [OUTPUT]: 提供 buildAlbumChapters / buildArtistChapters / buildTimeMachineChapters / buildLineageChapters / planShowBible / scheduleThemeWaypoints / sampleThemeRelevantLibrary / factGuard / sanitizeWithFactGuard / generateChapterNarration / startFeature / exitFeature / endActive / getActiveSnapshot / getThemeAnchor / refillThemeSet / nudgeThemeSet / onTrackPlayed / prepareRemainingChaptersInBackground
+ * [POS]: 统一承载六类深度专场（artist 艺人时间线 / album 专辑精听 / album_vinyl 增强整专精听 / theme_set 主题场景长专场 / time_machine 红心时光机 / lineage 音乐血脉对照）的状态机、两阶段 Show Bible、事实校验、防穿帮持久化缓存复用与后台章节预备
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -19,6 +19,9 @@ const stations = require('./stations');
 const router = require('./router');
 const memory = require('./memory');
 const voiceAssets = require('./voice-assets');
+const sequencer = require('./sequencer');
+const musicology = require('./musicology');
+const accountSignals = require('./account-signals');
 
 const MAX_ALBUM_CHAPTERS = 6;
 const MAX_ALBUM_TRACKS = 11;
@@ -429,7 +432,7 @@ function storeIntraChapterSilentBridges(chapters, featureId, host) {
   return created;
 }
 
-function buildFactSheet({ kind, albumDetail, artistInfo, bioRecord, chapters }) {
+function buildFactSheet({ kind, albumDetail, artistInfo, bioRecord, musicologyCard = null, chapters, extraTitles = [] }) {
   const years = new Set([new Date().getFullYear()]);
   const titles = new Set();
 
@@ -459,6 +462,22 @@ function buildFactSheet({ kind, albumDetail, artistInfo, bioRecord, chapters }) 
     const quoted = String(bioRecord.summary || '').match(/《([^》]+)》/g) || [];
     for (const q of quoted) titles.add(q.replace(/[《》]/g, ''));
   }
+  if (musicologyCard && typeof musicologyCard === 'object') {
+    if (Number.isFinite(Number(musicologyCard.beginYear))) years.add(Number(musicologyCard.beginYear));
+    if (Number.isFinite(Number(musicologyCard.year))) years.add(Number(musicologyCard.year));
+    for (const y of musicologyCard.years || []) {
+      if (Number.isFinite(Number(y))) years.add(Number(y));
+    }
+    for (const txt of [musicologyCard.neteaseStory, musicologyCard.wikiBio, musicologyCard.albumNote]) {
+      if (!txt) continue;
+      for (const y of artistBio.extractYears(txt)) years.add(y);
+      const quoted = String(txt).match(/《([^》]+)》/g) || [];
+      for (const q of quoted) titles.add(q.replace(/[《》]/g, ''));
+    }
+  }
+  for (const t of Array.isArray(extraTitles) ? extraTitles : []) {
+    if (t) titles.add(String(t));
+  }
   for (const ch of chapters || []) {
     if (ch.album?.name) titles.add(ch.album.name);
     for (const t of ch.tracks || []) {
@@ -472,8 +491,206 @@ function buildFactSheet({ kind, albumDetail, artistInfo, bioRecord, chapters }) 
   return { kind, years: Array.from(years), titles: Array.from(titles) };
 }
 
-function formatFactsForPrompt({ kind, title, albumDetail, artistInfo, bioRecord, chapter, chapterIndex, totalChapters }) {
-  const lines = [`专题类型：${kind === 'album' ? '专辑精听' : '艺人人物志'}`, `标题：${title}`];
+function formatPersonalHistoryLine(personalHistory, artistName = '', isEn = false) {
+  if (!personalHistory || typeof personalHistory !== 'object') return '';
+  const bits = [];
+  if (Number(personalHistory.likedCount) > 0) {
+    bits.push(isEn ? `${personalHistory.likedCount} liked tracks` : `红心收藏 ${personalHistory.likedCount} 首`);
+  }
+  if (Number.isFinite(Number(personalHistory.earliestLikedRank)) && Number(personalHistory.earliestLikedRank) > 0) {
+    bits.push(
+      isEn
+        ? `earliest liked rank #${personalHistory.earliestLikedRank}`
+        : `最早红心序位 #${personalHistory.earliestLikedRank}`
+    );
+  }
+  if (Number.isFinite(Number(personalHistory.topRecordRank)) && Number(personalHistory.topRecordRank) > 0) {
+    bits.push(
+      isEn
+        ? `all-time Top 100 peak #${personalHistory.topRecordRank}`
+        : `历史总榜最高 #${personalHistory.topRecordRank}`
+    );
+  }
+  if (Number(personalHistory.recentPlayCount) > 0) {
+    bits.push(isEn ? `${personalHistory.recentPlayCount} recent plays` : `近期播放 ${personalHistory.recentPlayCount} 次`);
+  }
+  if (personalHistory.isFollowed) {
+    bits.push(isEn ? 'followed artist' : '已关注音乐人');
+  }
+  if (!bits.length) return '';
+  return isEn
+    ? `Listener history with ${artistName || 'this artist'}: ${bits.join(', ')}`
+    : `听众与${artistName || '该艺人'}的真实听歌记忆：${bits.join('，')}`;
+}
+
+function formatShowBibleForChapter(showBible, { chapterIndex = 0, isClosing = false, isEn = false } = {}) {
+  if (!showBible || typeof showBible !== 'object') return '';
+  const lines = [];
+  if (showBible.episodeTheme) {
+    lines.push(isEn ? `Episode Theme: ${showBible.episodeTheme}` : `整期主线：${showBible.episodeTheme}`);
+  }
+  if (isClosing) {
+    if (showBible.closingNote) {
+      lines.push(isEn ? `Closing Angle: ${showBible.closingNote}` : `收束余韵方向：${showBible.closingNote}`);
+    }
+  } else if (Array.isArray(showBible.chapters)) {
+    const beat = showBible.chapters.find((c) => Number(c?.index) === Number(chapterIndex)) || showBible.chapters[chapterIndex];
+    if (beat) {
+      if (beat.angle) {
+        lines.push(isEn ? `Chapter Exclusive Angle: ${beat.angle}` : `本章独家叙事角度：${beat.angle}`);
+      }
+      if (Array.isArray(beat.keyPoints) && beat.keyPoints.length) {
+        lines.push(
+          isEn
+            ? `Key Beats: ${beat.keyPoints.slice(0, 3).join('; ')}`
+            : `本章要点：${beat.keyPoints.slice(0, 3).join('；')}`
+        );
+      }
+      if (Array.isArray(beat.forbiddenRepeats) && beat.forbiddenRepeats.length) {
+        lines.push(
+          isEn
+            ? `Do NOT repeat (reserved for other chapters): ${beat.forbiddenRepeats.slice(0, 4).join('; ')}`
+            : `本章禁止重复（留给其他章节或已讲过）：${beat.forbiddenRepeats.slice(0, 4).join('；')}`
+        );
+      }
+    }
+  }
+  if (!lines.length) return '';
+  return isEn
+    ? `\n## Episode Show Bible (Follow this chapter's assigned arc & avoid repeats)\n${lines.join('\n')}\n`
+    : `\n## 本期节目总纲 (Show Bible · 严格按本章分工推进，零重复)\n${lines.join('\n')}\n`;
+}
+
+async function planShowBible({
+  kind = 'artist',
+  title = '',
+  artistName = '',
+  chapters = [],
+  albumDetail = null,
+  artistInfo = null,
+  bioRecord = null,
+  musicologyCard = null,
+  personalHistory = null,
+  lineageContext = '',
+  host = null,
+  callModel = brain.callAgy,
+} = {}) {
+  if (!Array.isArray(chapters) || !chapters.length) return null;
+  const isEn = host?.language === 'en';
+  const factLines = formatFactsForPrompt({
+    kind,
+    title,
+    albumDetail,
+    artistInfo,
+    bioRecord,
+    musicologyCard,
+    personalHistory,
+    lineageContext,
+    chapter: null,
+    chapterIndex: 0,
+    totalChapters: chapters.length,
+  });
+  const chapterPlanList = chapters
+    .map((ch, idx) => {
+      const trNames = (ch.tracks || []).map((t) => `《${t.name}》${t.artist ? `-${t.artist}` : ''}`).join('、');
+      return `${idx}. ${ch.title} [${trNames}]`;
+    })
+    .join('\n');
+
+  const prompt = isEn
+    ? `You are the showrunner planning a cohesive ${chapters.length}-chapter music radio special ("${title}").
+Produce a compact Show Bible assigning each chapter ONE distinct narrative angle so there is zero repetition across chapters. Every factual detail must stay strictly grounded in the verified materials below.
+
+## Verified Materials
+${factLines}
+
+## Chapters
+${chapterPlanList}
+
+Output strict JSON only:
+{
+  "episodeTheme": "1 sentence overarching arc",
+  "chapters": [
+    { "index": 0, "angle": "unique angle for this chapter", "keyPoints": ["point 1", "point 2"], "forbiddenRepeats": ["topic reserved elsewhere"] }
+  ],
+  "closingNote": "1 concise closing reflection angle"
+}`
+    : `你是资深音乐电台编导，正在为一场共 ${chapters.length} 章的深度特辑「${title}」撰写精炼《节目总纲 (Show Bible)》。
+请基于下方真实资料与听众个人听歌记忆，为每一章分配**互不重叠的独家叙事切入角度**与禁用重复点，确保整场节目起承转合、绝不反复嚼同一段背景。严禁编造资料外年份或曲名。
+
+## 真实资料与听众记忆
+${factLines}
+
+## 章节曲目结构
+${chapterPlanList}
+
+只输出严格合法的 JSON，不要输出额外文字：
+{
+  "episodeTheme": "一句话概括整期节目的叙事主线",
+  "chapters": [
+    { "index": 0, "angle": "本章独家叙事角度", "keyPoints": ["要点1", "要点2"], "forbiddenRepeats": ["本章不要重复的点"] }
+  ],
+  "closingNote": "收束余韵的一句话方向"
+}`;
+
+  try {
+    const raw = await brain.invokeModel(callModel, prompt, {
+      tier: 'strong',
+      effort: 'medium',
+      priority: 'interactive',
+      jsonMode: true,
+    });
+    const parsed = brain.extractJson(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const episodeTheme = brain.cleanSpokenText(parsed.episodeTheme || '').slice(0, 140);
+    const closingNote = brain.cleanSpokenText(parsed.closingNote || '').slice(0, 120);
+    const rawChs = Array.isArray(parsed.chapters) ? parsed.chapters : [];
+    const normChapters = chapters.map((ch, idx) => {
+      const hit = rawChs.find((c) => Number(c?.index) === idx) || rawChs[idx] || {};
+      return {
+        index: idx,
+        angle: brain.cleanSpokenText(hit.angle || ch.title || '').slice(0, 100),
+        keyPoints: Array.isArray(hit.keyPoints)
+          ? hit.keyPoints.map((k) => brain.cleanSpokenText(k).slice(0, 80)).filter(Boolean).slice(0, 3)
+          : [],
+        forbiddenRepeats: Array.isArray(hit.forbiddenRepeats)
+          ? hit.forbiddenRepeats.map((f) => brain.cleanSpokenText(f).slice(0, 60)).filter(Boolean).slice(0, 4)
+          : [],
+      };
+    });
+    if (!episodeTheme && !normChapters.some((c) => c.angle)) return null;
+    return {
+      episodeTheme,
+      chapters: normChapters,
+      closingNote,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function formatFactsForPrompt({
+  kind,
+  title,
+  albumDetail,
+  artistInfo,
+  bioRecord,
+  musicologyCard = null,
+  personalHistory = null,
+  lineageContext = '',
+  chapter,
+  chapterIndex,
+  totalChapters,
+  isEn = false,
+}) {
+  const kindLabelMap = {
+    album: '专辑精听',
+    album_vinyl: '黑胶整专精听',
+    artist: '艺人人物志',
+    time_machine: '红心时光机',
+    lineage: '音乐血脉对照',
+  };
+  const lines = [`专题类型：${kindLabelMap[kind] || '深度特辑'}`, `标题：${title}`];
   if (albumDetail?.album) {
     const al = albumDetail.album;
     const y = yearFromTs(al.publishTime);
@@ -492,13 +709,32 @@ function formatFactsForPrompt({ kind, title, albumDetail, artistInfo, bioRecord,
       .map((a) => `${yearFromTs(a.publishTime) || '未知年'}《${a.name}》`)
       .join('、');
     if (timeline) lines.push(`专辑年表：${timeline}`);
-    if (!artistInfo.desc?.briefDesc && !bioRecord?.summary) {
+    if (!artistInfo.desc?.briefDesc && !bioRecord?.summary && !musicologyCard) {
       lines.push('【资料稀缺提醒】仅讲述声音质感、编曲与听感，严禁编造生平年代细节。');
     }
   }
+  if (musicologyCard) {
+    const mcText =
+      typeof musicologyCard === 'string'
+        ? musicologyCard.slice(0, 320)
+        : musicology.formatCardForPrompt(musicologyCard, { maxChars: 320, isEn });
+    if (mcText) lines.push(`结构化乐评资料：${mcText}`);
+  }
+  if (personalHistory) {
+    const histLine = formatPersonalHistoryLine(
+      personalHistory,
+      artistInfo?.artist?.name || albumDetail?.album?.artist || '',
+      isEn
+    );
+    if (histLine) lines.push(histLine);
+  }
+  if (lineageContext) {
+    lines.push(`音乐脉络线索：${String(lineageContext).slice(0, 420)}`);
+  }
   if (chapter) {
-    const trackNames = (chapter.tracks || []).map((t) => `《${t.name}》`).join('、');
-    lines.push(`当前章节（${chapterIndex + 1}/${totalChapters}）：${chapter.title}；曲目：${trackNames}`);
+    const trackNames = (chapter.tracks || []).map((t) => `《${t.name}》${t.artist ? `(${t.artist})` : ''}`).join('、');
+    const noteSuffix = chapter.chapterNote ? `；章节备注：${chapter.chapterNote}` : '';
+    lines.push(`当前章节（${chapterIndex + 1}/${totalChapters}）：${chapter.title}；曲目：${trackNames}${noteSuffix}`);
   }
   return lines.join('\n');
 }
@@ -631,10 +867,15 @@ async function generateChapterNarration({
     albumDetail: session.albumDetail,
     artistInfo: session.artistInfo,
     bioRecord: session.bioRecord,
+    musicologyCard: session.musicologyCard || null,
+    personalHistory: evergreen ? null : session.personalHistory || null,
+    lineageContext: session.lineageContext || '',
     chapter,
     chapterIndex,
     totalChapters: session.chapters.length,
+    isEn,
   });
+  const showBibleBlock = formatShowBibleForChapter(session.showBible, { chapterIndex, isClosing, isEn });
   const continuityBlock = formatStoryContinuityForPrompt(session.storyBeats);
 
   const trackListZh = chapter.tracks.map((t) => `《${t.name}》`).join('、');
@@ -671,7 +912,7 @@ Keep all time-of-day references strictly accurate to this live clock (never say 
 ${clockOrEvergreenBlockEn}
 
 ## Verified Fact Sheet (Sole Factual Source — never invent years or track/album titles)
-${factBlock}${continuityBlock}
+${factBlock}${showBibleBlock}${continuityBlock}
 
 ## Spoken Task
 ${taskTextEn}
@@ -712,7 +953,7 @@ ${time.dateStr} ${time.dayOfWeek} ${time.timeStr} · 时段：${time.slot}（${t
 ${clockOrEvergreenBlockZh}
 
 ## 真实资料表（唯一事实来源，严禁编造表外年份或曲名/专辑名）
-${factBlock}${continuityBlock}
+${factBlock}${showBibleBlock}${continuityBlock}
 
 ## 本次口播任务
 ${taskText}
@@ -725,7 +966,7 @@ ${taskText}
 }`;
   }
 
-  const raw = await callModel(prompt, { effort: 'low' });
+  const raw = await brain.invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority: isOpening ? 'interactive' : 'background' });
   const parsed = brain.extractJson(raw);
   const rawSay = brain.cleanSpokenText(parsed.say || (Array.isArray(parsed.parts) ? parsed.parts.join(' ') : ''));
 
@@ -822,6 +1063,12 @@ ${taskText}
   const synthParts = await tts.synthesizeParts(partsText, host.id, {
     ttsEnabled: settings.ttsEnabled,
     customSpeaker: settings.customSpeaker,
+    delivery: {
+      trackEnergy: radioEngine.getTrackEnergy ? radioEngine.getTrackEnergy(chapter?.tracks?.[0]) : null,
+      segmentType: isOpening ? 'cold_open' : 'bridge',
+      slotId: time?.slotId || brain.getTimeContext().slotId,
+      liveScene: typeof radioEngine.getActiveUserScene === 'function' ? radioEngine.getActiveUserScene()?.text || '' : '',
+    },
     ...(useAssetTarget
       ? {
           targetDir: assetBucketDir,
@@ -928,7 +1175,9 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
 
   const chapters = session.chapters || [];
   const run = session.assetCacheRun || null;
-  const isEvergreenFeature = Boolean(run && (session.kind === 'album' || session.kind === 'artist'));
+  const isEvergreenFeature = Boolean(
+    run && (session.kind === 'album' || session.kind === 'album_vinyl' || session.kind === 'artist')
+  );
   const stateApi = session.stateApi || state;
   const blocklist = session.blocklist || memory.getBlocklist(stateApi);
 
@@ -1180,6 +1429,8 @@ function sampleThemeRelevantLibrary(unblockedSongs = [], query = '', stateApi = 
   const wantElectronic = /电音|电子|夜店|舞曲|edm|house|techno|disco|funk/i.test(qLower);
   const wantJazz = /爵士|jazz|微醺|小酌|喝酒|酒吧|r&b|rnb|soul|灵魂/i.test(qLower);
   const wantRock = /摇滚|rock|朋克|punk|乐队|独立|indie/i.test(qLower);
+  const wantHighEnergy = /夜店|蹦迪|开趴|派对|跑步|健身|运动|快歌|嗨曲|炸|狂欢|club|party|workout|hype/i.test(qLower);
+  const wantLowEnergy = /助眠|睡前|安静|慢歌|深夜|发呆|放松|专注|学习|写代码|治愈|慵懒|sleep|calm|chill|focus|ambient/i.test(qLower);
 
   const scored = cleanSongs.map((s) => {
     const tag = trackTags[String(s.id)] || {};
@@ -1189,7 +1440,10 @@ function sampleThemeRelevantLibrary(unblockedSongs = [], query = '', stateApi = 
       s.album,
       s.fromPlaylist,
       ...(Array.isArray(tag.genres) ? tag.genres : []),
+      ...(Array.isArray(tag.sceneTags) ? tag.sceneTags : []),
       ...(Array.isArray(tag.moods) ? tag.moods : []),
+      ...(Array.isArray(tag.simiArtists) ? tag.simiArtists : []),
+      tag.artistBrief || '',
       tag.scene || '',
       tag.language || '',
     ]
@@ -1199,6 +1453,25 @@ function sampleThemeRelevantLibrary(unblockedSongs = [], query = '', stateApi = 
     let score = Math.random() * 1.5;
     for (const tok of tokens) {
       if (hay.includes(tok)) score += 3;
+    }
+    if (Array.isArray(tag.sceneTags)) {
+      for (const st of tag.sceneTags) {
+        const stLower = String(st || '').toLowerCase();
+        if (stLower && (qLower.includes(stLower) || tokens.some((tok) => stLower.includes(tok)))) {
+          score += 4.5;
+        }
+      }
+    }
+    const energy = Number(tag.energy);
+    const bpm = Number(tag.bpm);
+    if (wantHighEnergy) {
+      if (Number.isFinite(energy) && energy >= 0.65) score += 3.5;
+      else if (Number.isFinite(energy) && energy <= 0.35) score -= 2.0;
+      if (Number.isFinite(bpm) && bpm >= 112) score += 2.0;
+    } else if (wantLowEnergy) {
+      if (Number.isFinite(energy) && energy <= 0.48) score += 3.5;
+      else if (Number.isFinite(energy) && energy >= 0.78) score -= 2.0;
+      if (Number.isFinite(bpm) && bpm >= 40 && bpm <= 98) score += 2.0;
     }
     if (wantHipHop && /hip[\s-]?hop|rap|trap|说唱|嘻哈|r&b|funk|club/.test(hay)) score += 5;
     if (wantElectronic && /electronic|edm|house|techno|disco|dance|synth|电音|电子|舞曲/.test(hay)) score += 4;
@@ -1302,7 +1575,7 @@ ${arcHint ? `建议弧线：${arcHint}` : ''}
   ]
 }`;
 
-  const raw = await callModel(prompt, { effort: 'low' });
+  const raw = await brain.invokeModel(callModel, prompt, { tier: 'strong', effort: 'low', priority: 'interactive' });
   const parsed = brain.extractJson(raw);
   const rawTracks = Array.isArray(parsed.tracks) ? parsed.tracks : [];
   const title = brain.cleanSpokenText(parsed.title || titleHint || query).slice(0, 24) || '主题长专场';
@@ -1360,10 +1633,16 @@ ${arcHint ? `建议弧线：${arcHint}` : ''}
     return out;
   };
 
+  const trackTagsMap =
+    (typeof stateApi?.getTrackTags === 'function' ? stateApi.getTrackTags()?.tracks : null) || {};
   const usedSet = new Set((excludeIds || []).map(String));
   const fastItems = rawTracks.slice(0, Math.max(fastCount, 6));
   const restItems = rawTracks.slice(fastItems.length);
-  const initialTracks = await resolveSlice(fastItems, usedSet);
+  const rawInitial = await resolveSlice(fastItems, usedSet);
+  const initialTracks =
+    rawInitial.length >= 3
+      ? sequencer.sequenceThemeArc(rawInitial, { arc: 'warmup_peak_glide', trackTagsMap })
+      : rawInitial;
 
   return {
     title,
@@ -1373,8 +1652,91 @@ ${arcHint ? `建议弧线：${arcHint}` : ''}
     initialTracks,
     restItems,
     usedSet,
-    resolveRemaining: async () => resolveSlice(restItems, usedSet),
+    resolveRemaining: async () => {
+      const more = await resolveSlice(restItems, usedSet);
+      return more.length >= 3
+        ? sequencer.sequenceThemeArc(more, { arc: 'warmup_peak_glide', trackTagsMap })
+        : more;
+    },
   };
+}
+
+function scheduleThemeWaypoints(session, orderedTracks = [], { host = null } = {}) {
+  const list = Array.isArray(orderedTracks) ? orderedTracks.filter((t) => t && t.id) : [];
+  if (!session || list.length < 4) return [];
+  const activeHost = host || session.host || hosts.HOSTS.hean;
+  const isEn = activeHost.language === 'en';
+  const total = list.length;
+
+  const wp1Idx = Math.max(1, Math.min(total - 2, Math.floor(total * 0.34)));
+  const wp2Idx = Math.max(wp1Idx + 1, Math.min(total - 1, Math.floor(total * 0.68)));
+  const defs = [
+    {
+      id: 'warmup_to_peak',
+      fromPhase: 'warmup',
+      toPhase: 'peak',
+      label: isEn ? 'Warmup -> Peak' : '暖场 → 推高',
+      idx: wp1Idx,
+      buildSay: (prev, next) =>
+        isEn
+          ? `Now that ${session.title} has warmed the room after "${prev.name}", let's lift the pulse with "${next.name}" by ${next.artist || 'the next cut'}.`
+          : `刚才用《${prev.name}》把「${session.title}」的氛围铺开了，接下来把节奏往上推一档，切进${next.artist ? `${next.artist} 的` : ''}《${next.name}》。`,
+    },
+    {
+      id: 'peak_to_glide',
+      fromPhase: 'peak',
+      toPhase: 'glide',
+      label: isEn ? 'Peak -> Glide' : '推高 → 回落',
+      idx: wp2Idx,
+      buildSay: (prev, next) =>
+        isEn
+          ? `Coming down gently from the peak of "${prev.name}", we ease into the glide-out stretch with "${next.name}".`
+          : `刚刚那段高能段落收得漂亮，顺着余温慢慢把心跳放缓，接下来用《${next.name}》走进后半程的松弛滑行。`,
+    },
+  ];
+
+  const waypoints = [];
+  for (const def of defs) {
+    const prev = list[def.idx - 1];
+    const next = list[def.idx];
+    if (!prev?.id || !next?.id || String(prev.id) === String(next.id)) continue;
+    const key = `${prev.id}->${next.id}`;
+    const say = def.buildSay(prev, next);
+    const bridge = {
+      key,
+      prevId: prev.id,
+      nextId: next.id,
+      hostId: activeHost.id,
+      hostName: activeHost.name,
+      segmentType: 'bridge',
+      segmentTitle: `${session.title} · ${def.label}`,
+      parts: [{ text: say, ttsUrl: '', file: '', bytes: 0, voice: activeHost.label, hostId: activeHost.id, hostName: activeHost.name }],
+      say,
+      ttsUrl: '',
+      voice: activeHost.label,
+      segueStyle: 'cross',
+      kind: 'theme_waypoint',
+      waypointPhase: def.id,
+      featureId: session.id,
+      createdAt: Date.now(),
+    };
+    radioEngine.storeBridge(key, bridge);
+    waypoints.push({
+      id: def.id,
+      fromPhase: def.fromPhase,
+      toPhase: def.toPhase,
+      label: def.label,
+      seamIndex: def.idx,
+      prevTrackId: prev.id,
+      nextTrackId: next.id,
+      bridgeKey: key,
+    });
+  }
+
+  if (session.themeAnchor) {
+    session.themeAnchor.waypoints = waypoints;
+  }
+  return waypoints;
 }
 
 // =========================================================================
@@ -1450,6 +1812,10 @@ async function runPersistentFeatureSession({
   albumDetail = null,
   artistInfo = null,
   bioRecord = null,
+  musicologyCard = null,
+  personalHistory = null,
+  enableShowBible = undefined,
+  allowMusicologyNetwork = false,
   settings,
   time,
   blocklist,
@@ -1460,6 +1826,33 @@ async function runPersistentFeatureSession({
 }) {
   const factFingerprint = voiceAssets.buildFeatureFactFingerprint(rawChapters);
   const requireAudio = Boolean(settings.ttsEnabled && tts.hasApiKey());
+
+  let resolvedMusicology = musicologyCard;
+  if (!resolvedMusicology && artistName && typeof musicology.getArtistMusicology === 'function') {
+    try {
+      resolvedMusicology = await musicology.getArtistMusicology(artistName, {
+        stateApi,
+        allowNetwork: Boolean(allowMusicologyNetwork),
+        timeoutMs: 3000,
+      });
+    } catch {
+      resolvedMusicology = null;
+    }
+  }
+
+  let resolvedPersonalHistory = personalHistory;
+  if (!resolvedPersonalHistory && artistName && typeof accountSignals.getArtistPersonalHistory === 'function') {
+    try {
+      const cachedSignals = accountSignals.getCachedSignals({ stateApi });
+      resolvedPersonalHistory = accountSignals.getArtistPersonalHistory(artistName, {
+        signals: cachedSignals,
+        songs: typeof stateApi.getSongs === 'function' ? stateApi.getSongs() : [],
+        plays: typeof stateApi.getPlays === 'function' ? stateApi.getPlays() : [],
+      });
+    } catch {
+      resolvedPersonalHistory = null;
+    }
+  }
 
   let host = null;
   if (!String(settings.pinnedHost || '').trim()) {
@@ -1507,6 +1900,9 @@ async function runPersistentFeatureSession({
     ...(albumDetail ? { albumDetail } : {}),
     ...(artistInfo ? { artistInfo } : {}),
     ...(bioRecord !== undefined && bioRecord !== null ? { bioRecord } : {}),
+    ...(resolvedMusicology ? { musicologyCard: resolvedMusicology } : {}),
+    ...(resolvedPersonalHistory ? { personalHistory: resolvedPersonalHistory } : {}),
+    showBible: null,
     storyBeats: [],
     chapters: [],
   };
@@ -1519,6 +1915,7 @@ async function runPersistentFeatureSession({
     albumDetail,
     artistInfo,
     bioRecord,
+    musicologyCard: resolvedMusicology,
     chapters: session.chapters,
   });
   activeSession = session;
@@ -1678,7 +2075,28 @@ async function runPersistentFeatureSession({
     };
   }
 
-  // --- Cache Miss: generate evergreen Chapter 0 & stage full run for atomic persistence ---
+  // --- Cache Miss: optional Two-Stage Show Bible + evergreen Chapter 0 & atomic persistence staging ---
+  const shouldPlanShowBible =
+    enableShowBible !== undefined ? Boolean(enableShowBible) : callModel === brain.callAgy;
+  if (shouldPlanShowBible && session.chapters.length >= 2) {
+    session.showBible = await planShowBible({
+      kind,
+      title,
+      artistName,
+      chapters: session.chapters,
+      albumDetail,
+      artistInfo,
+      bioRecord,
+      musicologyCard: resolvedMusicology,
+      personalHistory: resolvedPersonalHistory,
+      host,
+      callModel,
+    });
+    if (session.aborted || activeSession !== session) {
+      return { aborted: true, tracks: [], feature: null };
+    }
+  }
+
   const startEpoch = voiceAssets.getEpoch('features');
   const assetBucketDir = voiceAssets.getBucketDir('features');
   const assetUrlPrefix = voiceAssets.getBucketUrlPrefix('features');
@@ -1794,6 +2212,440 @@ async function runPersistentFeatureSession({
     readyBridges: intraBridges,
     returnTracks: [],
     cachedFeature: false,
+    ...(session.showBible ? { showBible: session.showBible } : {}),
+  };
+}
+
+// =========================================================================
+// Personal Feature Format Builders: time_machine & lineage
+// =========================================================================
+
+async function buildTimeMachineChapters({
+  songs = [],
+  playlists = [],
+  user = null,
+  signals = null,
+  isPlayableFn = audioCache.isTrackPlayable,
+  blocklist = null,
+} = {}) {
+  const bl = blocklist || memory.getBlocklist(state);
+  const cleanAll = memory
+    .filterBlockedTracks(Array.isArray(songs) ? songs : [], bl)
+    .filter((s) => s && s.id && !stations.isNonMusicSong(s) && !artistBio.isSpamTrackTitle(s.name, s.album, s.artist));
+
+  const likedNewestFirst = stations
+    .getLikedSongs(cleanAll, playlists, user)
+    .filter((s) => !stations.isCloudLongMix(s));
+  const sourcePool = likedNewestFirst.length >= 4 ? likedNewestFirst : cleanAll;
+  if (!sourcePool.length) return [];
+
+  // Reverse so index 0 is earliest liked, last index is newest liked
+  const chronological = sourcePool.slice().reverse();
+  const n = chronological.length;
+  const usedIds = new Set();
+
+  const pickPlayableFromSlice = async (slice, limit = 2) => {
+    const out = [];
+    for (const cand of slice) {
+      if (out.length >= limit) break;
+      if (!cand?.id || usedIds.has(String(cand.id))) continue;
+      if (memory.isTrackBlocked(cand, bl)) continue;
+      if (await isPlayableFn(cand)) {
+        usedIds.add(String(cand.id));
+        out.push(selection.normalizeOutputTrack(cand));
+      }
+    }
+    return out;
+  };
+
+  const earlySlice = chronological.slice(0, Math.max(4, Math.floor(n * 0.28)));
+  const midStart = Math.floor(n * 0.32);
+  const midEnd = Math.max(midStart + 4, Math.floor(n * 0.66));
+  const midSlice = chronological.slice(midStart, midEnd);
+  const newestSlice = chronological.slice(Math.max(0, n - Math.max(6, Math.floor(n * 0.25)))).reverse();
+
+  // Top 100 all-time anchors from accountSignals
+  const topCandidates = [];
+  const songById = new Map(cleanAll.map((s) => [String(s.id), s]));
+  for (const entry of Array.isArray(signals?.allTimeTop) ? signals.allTimeTop : []) {
+    const rawSong = entry?.song || entry;
+    if (!rawSong?.id) continue;
+    const matched = songById.get(String(rawSong.id)) || rawSong;
+    if (!stations.isNonMusicSong(matched) && !artistBio.isSpamTrackTitle(matched.name, matched.album, matched.artist)) {
+      topCandidates.push(matched);
+    }
+  }
+
+  const ch0Tracks = await pickPlayableFromSlice(earlySlice, 1);
+  const ch1Tracks = await pickPlayableFromSlice(midSlice, 2);
+  const ch2Tracks = topCandidates.length
+    ? await pickPlayableFromSlice(topCandidates, 2)
+    : await pickPlayableFromSlice(chronological.slice(Math.floor(n * 0.55), Math.floor(n * 0.8)), 2);
+  const ch3Tracks = await pickPlayableFromSlice(newestSlice, 2);
+
+  const rawDefs = [
+    {
+      title: '序章 · 最早的红心印记',
+      chapterNote: '这是你红心时间轴最早期收藏下来的原点声音。',
+      tracks: ch0Tracks,
+    },
+    {
+      title: '第二章 · 一路听过来的中段坐标',
+      chapterNote: '听歌口味逐渐展开的中段时期，审美版图开始变得更宽。',
+      tracks: ch1Tracks,
+    },
+    {
+      title: '第三章 · 总榜常青循环',
+      chapterNote: topCandidates.length
+        ? '来自你网易云历史总榜 Top 100 里反复单曲循环的常青锚点。'
+        : '那些在不同阶段被反复点开的常青红心。',
+      tracks: ch2Tracks,
+    },
+    {
+      title: '终章 · 最近点亮的红心',
+      chapterNote: '时间轴走回当下，听听你最近刚刚放进红心里的新声音。',
+      tracks: ch3Tracks,
+    },
+  ].filter((ch) => ch.tracks.length > 0);
+
+  return rawDefs.map((ch, idx) => ({
+    index: idx,
+    title: ch.title,
+    chapterNote: ch.chapterNote,
+    tracks: ch.tracks,
+    status: 'pending',
+  }));
+}
+
+function parseLineageAnchors(query = '') {
+  const clean = String(query || '').trim();
+  if (!clean) return [];
+
+  const fromTo = /从\s*[《「]?([^《》「」，。！？\n]{1,24}?)[》」]?\s*到\s*[《「]?([^《》「」，。！？\n]{1,24}?)[》」]?(?:的(?:音乐)?脉络|血脉|对照|特辑|专场|$)/.exec(clean);
+  if (fromTo && fromTo[1] && fromTo[2]) {
+    return [fromTo[1].trim(), fromTo[2].trim()].filter(Boolean);
+  }
+
+  const pairMatch = /([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff .&'-]{0,20}?)\s*(?:和|与|跟|vs\.?|VS\.?|到|->|→)\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff .&'-]{0,20}?)(?:的)?(?:音乐)?(?:血脉|对照|脉络|特辑|专场)/.exec(clean);
+  if (pairMatch && pairMatch[1] && pairMatch[2]) {
+    const a = pairMatch[1].replace(/^(?:来一期|做一期|听一期|帮我做|关于|聊聊)\s*/, '').trim();
+    const b = pairMatch[2].trim();
+    if (a && b) return [a, b];
+  }
+
+  const stripped = clean
+    .replace(/^(?:来一期|做一期|听一期|开一期|聊聊|听听|放一期)\s*/, '')
+    .replace(/(?:的)?(?:音乐)?(?:血脉对照|血脉特辑|血脉专场|血脉|对照特辑|脉络特辑|脉络).*$/, '')
+    .trim();
+  return stripped ? [stripped] : [];
+}
+
+async function buildLineageChapters({
+  query = '',
+  songs = [],
+  trackTagsMap = {},
+  neteaseApi = netease,
+  isPlayableFn = audioCache.isTrackPlayable,
+  blocklist = null,
+  stateApi = state,
+  allowNetwork = false,
+} = {}) {
+  const bl = blocklist || memory.getBlocklist(stateApi);
+  const cleanLib = memory
+    .filterBlockedTracks(Array.isArray(songs) ? songs : [], bl)
+    .filter((s) => s && s.id && !stations.isNonMusicSong(s) && !artistBio.isSpamTrackTitle(s.name, s.album, s.artist));
+
+  const anchors = parseLineageAnchors(query);
+  const tagsMap = trackTagsMap && trackTagsMap.tracks ? trackTagsMap.tracks : trackTagsMap || {};
+  const usedIds = new Set();
+
+  const findTracksForTerm = async (term, limit = 2) => {
+    const tLow = String(term || '').trim().toLowerCase();
+    if (!tLow) return [];
+    const matchedLocal = cleanLib.filter((s) => {
+      if (usedIds.has(String(s.id))) return false;
+      const tag = tagsMap[String(s.id)] || {};
+      const hay = [
+        s.artist,
+        s.name,
+        ...(Array.isArray(tag.genres) ? tag.genres : []),
+        ...(Array.isArray(tag.sceneTags) ? tag.sceneTags : []),
+        ...(Array.isArray(tag.simiArtists) ? tag.simiArtists : []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(tLow);
+    });
+
+    const picked = [];
+    for (const cand of matchedLocal) {
+      if (picked.length >= limit) break;
+      if (await isPlayableFn(cand)) {
+        usedIds.add(String(cand.id));
+        picked.push(selection.normalizeOutputTrack(cand));
+      }
+    }
+    if (picked.length < limit && typeof neteaseApi?.searchSongs === 'function') {
+      try {
+        const found = await neteaseApi.searchSongs(term, 6);
+        for (const cand of found || []) {
+          if (picked.length >= limit) break;
+          if (!cand?.id || usedIds.has(String(cand.id))) continue;
+          if (memory.isTrackBlocked(cand, bl)) continue;
+          if (stations.isNonMusicSong(cand) || artistBio.isSpamTrackTitle(cand.name, cand.album, cand.artist)) continue;
+          if (await isPlayableFn(cand)) {
+            usedIds.add(String(cand.id));
+            picked.push(selection.normalizeOutputTrack(cand, { isDiscovery: true, discoverySource: 'search' }));
+          }
+        }
+      } catch {
+        // ignore offline search failure
+      }
+    }
+    return picked;
+  };
+
+  const seedTerm = anchors[0] || '';
+  const targetTerm = anchors[1] || '';
+  const neighborScores = new Map();
+  const addNeighbor = (name, weight = 1) => {
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    const low = clean.toLowerCase();
+    if (seedTerm && low === seedTerm.toLowerCase()) return;
+    if (targetTerm && low === targetTerm.toLowerCase()) return;
+    neighborScores.set(clean, (neighborScores.get(clean) || 0) + weight);
+  };
+
+  for (const s of cleanLib) {
+    const tag = tagsMap[String(s.id)];
+    if (!tag) continue;
+    const artistLower = String(s.artist || '').toLowerCase();
+    const matchesSeed =
+      (seedTerm && artistLower.includes(seedTerm.toLowerCase())) ||
+      (targetTerm && artistLower.includes(targetTerm.toLowerCase())) ||
+      (!seedTerm && Array.isArray(tag.simiArtists) && tag.simiArtists.length > 0);
+    if (matchesSeed && Array.isArray(tag.simiArtists)) {
+      for (const sim of tag.simiArtists) addNeighbor(sim, 3);
+    }
+  }
+
+  const cardSummaries = [];
+  for (const anchor of anchors.slice(0, 2)) {
+    if (typeof musicology.getArtistMusicology === 'function') {
+      try {
+        const mc = await musicology.getArtistMusicology(anchor, { stateApi, allowNetwork, timeoutMs: 2500 });
+        if (mc) {
+          for (const rel of mc.relatedArtists || []) addNeighbor(rel, 4);
+          const formatted = musicology.formatCardForPrompt(mc, { maxChars: 160 });
+          if (formatted) cardSummaries.push(formatted);
+        }
+      } catch {
+        // offline safe
+      }
+    }
+  }
+
+  const topNeighbors = Array.from(neighborScores.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([name]) => name);
+
+  const stages = [];
+  if (seedTerm && targetTerm) {
+    stages.push({ label: `源头坐标 · ${seedTerm}`, term: seedTerm, note: `从 ${seedTerm} 出发，锚定这段血脉的声响起点。` });
+    if (topNeighbors[0]) {
+      stages.push({ label: `血脉桥梁 · ${topNeighbors[0]}`, term: topNeighbors[0], note: `通过关联艺人 ${topNeighbors[0]} 串起两端的听感过渡。` });
+    }
+    stages.push({ label: `回响对照 · ${targetTerm}`, term: targetTerm, note: `落到 ${targetTerm}，对照两代声音在编曲与情绪上的遥相呼应。` });
+  } else if (seedTerm) {
+    stages.push({ label: `核心坐标 · ${seedTerm}`, term: seedTerm, note: `以 ${seedTerm} 为中心坐标展开音乐血脉图谱。` });
+    for (const nb of topNeighbors.slice(0, 2)) {
+      stages.push({ label: `同源延展 · ${nb}`, term: nb, note: `沿 simiArtists / 乐评脉络延展到 ${nb}。` });
+    }
+  } else {
+    const artistCounts = new Map();
+    for (const s of cleanLib) {
+      const ar = String(s.artist || '').split(/[/、,&]/)[0].trim();
+      if (ar && tagsMap[String(s.id)]?.simiArtists?.length) {
+        artistCounts.set(ar, (artistCounts.get(ar) || 0) + 1);
+      }
+    }
+    const autoSeed = Array.from(artistCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || cleanLib[0]?.artist || '';
+    if (autoSeed) {
+      stages.push({ label: `核心坐标 · ${autoSeed}`, term: autoSeed, note: `从曲库代表坐标 ${autoSeed} 切入血脉对照。` });
+      for (const nb of topNeighbors.slice(0, 2)) {
+        stages.push({ label: `同源延展 · ${nb}`, term: nb, note: `顺着关联艺人 ${nb} 听见风格的共振。` });
+      }
+    }
+  }
+
+  const chapters = [];
+  for (const st of stages) {
+    const picked = await findTracksForTerm(st.term, chapters.length === 0 ? 1 : 2);
+    if (picked.length) {
+      chapters.push({
+        index: chapters.length,
+        title: st.label,
+        chapterNote: st.note,
+        tracks: picked,
+        status: 'pending',
+      });
+    }
+  }
+
+  if (!chapters.length && cleanLib.length) {
+    const fallbackPicked = [];
+    for (const cand of cleanLib.slice(0, 6)) {
+      if (fallbackPicked.length >= 2) break;
+      if (await isPlayableFn(cand)) fallbackPicked.push(selection.normalizeOutputTrack(cand));
+    }
+    if (fallbackPicked.length) {
+      chapters.push({
+        index: 0,
+        title: `血脉对照 · ${seedTerm || fallbackPicked[0].artist || '精选'}`,
+        chapterNote: '聚焦相近气质与编曲血脉的对照聆听。',
+        tracks: fallbackPicked,
+        status: 'pending',
+      });
+    }
+  }
+
+  const lineageContext = [
+    anchors.length ? `对照坐标：${anchors.join(' → ')}` : '',
+    topNeighbors.length ? `关联脉络艺人：${topNeighbors.slice(0, 5).join(' / ')}` : '',
+    ...cardSummaries,
+  ]
+    .filter(Boolean)
+    .join('；');
+
+  return {
+    title:
+      anchors.length >= 2
+        ? `音乐血脉对照 · ${anchors[0]} → ${anchors[1]}`
+        : anchors.length === 1
+          ? `音乐血脉对照 · ${anchors[0]}`
+          : '音乐血脉对照',
+    chapters,
+    lineageContext,
+    anchors,
+    neighbors: topNeighbors.slice(0, 5),
+  };
+}
+
+async function runDynamicChapteredFeatureSession({
+  kind,
+  title,
+  rawChapters = [],
+  lineageContext = '',
+  personalHistory = null,
+  enableShowBible = undefined,
+  settings,
+  time,
+  blocklist,
+  stateApi = state,
+  planService = null,
+  callModel = brain.callAgy,
+  runBackground = true,
+}) {
+  const host = radioEngine.selectNextHost(settings, time.slotId);
+  const session = {
+    id: nextSessionId(kind),
+    kind,
+    title,
+    status: 'preparing',
+    aborted: false,
+    host,
+    settings,
+    stateApi,
+    blocklist,
+    ...(lineageContext ? { lineageContext } : {}),
+    ...(personalHistory ? { personalHistory } : {}),
+    showBible: null,
+    storyBeats: [],
+    chapters: [],
+  };
+  session.chapters = rawChapters.map((ch) => ({
+    ...ch,
+    tracks: tagTracksForFeature(ch.tracks, session.id, ch.index),
+  }));
+  session.facts = buildFactSheet({
+    kind,
+    chapters: session.chapters,
+  });
+  activeSession = session;
+
+  const intraBridges = storeIntraChapterSilentBridges(session.chapters, session.id, host);
+  const allTracks = session.chapters.flatMap((ch) => ch.tracks);
+
+  const shouldPlanShowBible =
+    enableShowBible !== undefined ? Boolean(enableShowBible) : callModel === brain.callAgy;
+  if (shouldPlanShowBible && session.chapters.length >= 2) {
+    session.showBible = await planShowBible({
+      kind,
+      title,
+      chapters: session.chapters,
+      lineageContext,
+      personalHistory,
+      host,
+      callModel,
+    });
+    if (session.aborted || activeSession !== session) {
+      return { aborted: true, tracks: [], feature: null };
+    }
+  }
+
+  const opening = await generateChapterNarration({
+    session,
+    chapterIndex: 0,
+    isOpening: true,
+    evergreen: false,
+    callModel,
+  });
+  if (session.aborted || activeSession !== session) {
+    return { aborted: true, tracks: [], feature: null };
+  }
+
+  session.chapters[0].status = 'ready';
+  session.status = 'playing';
+
+  if (audioCache && typeof audioCache.preloadTracks === 'function') {
+    audioCache.preloadTracks(allTracks.slice(0, 3), 2);
+  }
+
+  if (runBackground && session.chapters.length > 1) {
+    prepareRemainingChaptersInBackground(session, { callModel, planService }).catch(() => {});
+  }
+
+  const djMsg = {
+    role: 'dj',
+    kind: 'feature_start',
+    featureId: session.id,
+    segmentTitle: opening.segmentTitle,
+    segmentType: 'cold_open',
+    segueStyle: 'intro',
+    hostId: host.id,
+    hostName: host.name,
+    persona: host.id,
+    text: opening.say,
+    say: opening.say,
+    parts: opening.parts,
+    action: 'play',
+    tracks: allTracks,
+    ttsUrl: opening.parts[0]?.ttsUrl || '',
+    voice: opening.parts[0]?.voice || host.label,
+    cachedFeature: false,
+  };
+
+  return {
+    feature: buildPublicSnapshot(session),
+    tracks: allTracks,
+    dj: djMsg,
+    host: hosts.toPublicHost(host),
+    readyBridges: intraBridges,
+    returnTracks: [],
+    cachedFeature: false,
+    ...(session.showBible ? { showBible: session.showBible } : {}),
   };
 }
 
@@ -1896,10 +2748,17 @@ async function startFeature(
       { index: 0, title: planned.title, tracks: taggedTracks, status: 'ready' },
     ];
     session.status = 'playing';
+    const initialWaypoints = scheduleThemeWaypoints(session, taggedTracks, { host });
 
     const synthParts = await tts.synthesizeParts(planned.partsText, host.id, {
       ttsEnabled: settings.ttsEnabled,
       customSpeaker: settings.customSpeaker,
+      delivery: {
+        trackEnergy: radioEngine.getTrackEnergy ? radioEngine.getTrackEnergy(taggedTracks[0]) : null,
+        segmentType: 'cold_open',
+        slotId: time.slotId,
+        liveScene: typeof radioEngine.getActiveUserScene === 'function' ? radioEngine.getActiveUserScene()?.text || '' : '',
+      },
     });
 
     const djMsg = {
@@ -1928,11 +2787,13 @@ async function startFeature(
           if (activeSession !== session || session.aborted) return;
           const taggedMore = tagTracksForFeature(more, session.id, 1);
           session.pendingPool.push(...taggedMore);
+          scheduleThemeWaypoints(session, [...taggedTracks, ...taggedMore], { host });
           radioEngine.emitEvent('feature-chapter-ready', {
             featureId: session.id,
             chapterIndex: 1,
             chapterTitle: `${session.title} · 后续曲目`,
             tracks: taggedMore,
+            waypoints: session.themeAnchor.waypoints || [],
           });
         })
         .catch(() => {});
@@ -1943,17 +2804,113 @@ async function startFeature(
       tracks: taggedTracks,
       dj: djMsg,
       host: hosts.toPublicHost(host),
+      waypoints: initialWaypoints,
     };
   }
 
-  // --- Kind 2: Album Feature (evergreen + persistent voice_assets reuse) ---
-  if (effectiveKind === 'album') {
+  // --- Kind 1B: Time Machine (《红心时光机》) ---
+  if (effectiveKind === 'time_machine') {
+    const cachedSignals =
+      deps.accountSignals ||
+      (typeof accountSignals.getCachedSignals === 'function' ? accountSignals.getCachedSignals({ stateApi }) : null);
+    const tmChapters = await buildTimeMachineChapters({
+      songs,
+      playlists: typeof stateApi.getPlaylists === 'function' ? stateApi.getPlaylists() : [],
+      user: typeof stateApi.getUser === 'function' ? stateApi.getUser() : null,
+      signals: cachedSignals,
+      isPlayableFn,
+      blocklist,
+    });
+    if (!tmChapters.length) {
+      return { notFound: true, message: '红心曲库暂无足够可播曲目来开启红心时光机' };
+    }
+    return runDynamicChapteredFeatureSession({
+      kind: 'time_machine',
+      title: '红心时光机',
+      rawChapters: tmChapters,
+      enableShowBible: deps.enableShowBible,
+      settings,
+      time,
+      blocklist,
+      stateApi,
+      planService,
+      callModel,
+      runBackground,
+    });
+  }
+
+  // --- Kind 1C: Lineage (《音乐血脉对照》) ---
+  if (effectiveKind === 'lineage') {
+    const trackTagsMap =
+      (typeof stateApi.getTrackTags === 'function' ? stateApi.getTrackTags()?.tracks : null) || {};
+    const built = await buildLineageChapters({
+      query: effectiveQuery,
+      songs,
+      trackTagsMap,
+      neteaseApi,
+      isPlayableFn,
+      blocklist,
+      stateApi,
+      allowNetwork: Boolean(deps.allowMusicologyNetwork),
+    });
+    if (!built.chapters.length) {
+      return { notFound: true, message: `暂未找到与「${effectiveQuery || '该风格'}」匹配的可播血脉对照曲目` };
+    }
+    return runDynamicChapteredFeatureSession({
+      kind: 'lineage',
+      title: built.title,
+      rawChapters: built.chapters,
+      lineageContext: built.lineageContext,
+      enableShowBible: deps.enableShowBible,
+      settings,
+      time,
+      blocklist,
+      stateApi,
+      planService,
+      callModel,
+      runBackground,
+    });
+  }
+
+  // --- Kind 2: Album / Album Vinyl Feature (evergreen + persistent voice_assets reuse + Show Bible) ---
+  if (effectiveKind === 'album' || effectiveKind === 'album_vinyl') {
     let albumId = effectiveId;
-    if (!albumId && effectiveQuery) {
-      const results = await neteaseApi.searchAlbums(effectiveQuery, 6);
-      const best = pickBestSearchMatch(results, effectiveQuery, { kind: 'album' });
-      if (!best) return { notFound: true, message: `未找到专辑「${effectiveQuery}」` };
+    let resolvedQuery = effectiveQuery;
+    if (!albumId && !resolvedQuery && effectiveKind === 'album_vinyl') {
+      const cachedSignals =
+        deps.accountSignals ||
+        (typeof accountSignals.getCachedSignals === 'function' ? accountSignals.getCachedSignals({ stateApi }) : null);
+      const recentAlbums = Array.isArray(cachedSignals?.recentAlbums) ? cachedSignals.recentAlbums : [];
+      const pickedRecent = recentAlbums.find(
+        (al) => al && (al.id || al.name) && !memory.isTrackBlocked({ artist: al.artist || '' }, blocklist)
+      );
+      if (pickedRecent) {
+        if (pickedRecent.id) albumId = pickedRecent.id;
+        if (pickedRecent.name) resolvedQuery = String(pickedRecent.name).trim();
+      } else {
+        const albumCounts = new Map();
+        for (const s of songs) {
+          if (!s?.album) continue;
+          const k = String(s.albumId || s.album);
+          const cur = albumCounts.get(k) || { id: s.albumId || null, name: s.album, count: 0 };
+          cur.count += 1;
+          albumCounts.set(k, cur);
+        }
+        const topAlbum = Array.from(albumCounts.values()).sort((a, b) => b.count - a.count)[0];
+        if (topAlbum) {
+          if (topAlbum.id) albumId = topAlbum.id;
+          resolvedQuery = topAlbum.name;
+        }
+      }
+    }
+    if (!albumId && resolvedQuery) {
+      const results = await neteaseApi.searchAlbums(resolvedQuery, 6);
+      const best = pickBestSearchMatch(results, resolvedQuery, { kind: 'album' });
+      if (!best) return { notFound: true, message: `未找到专辑「${resolvedQuery}」` };
       albumId = best.id;
+    }
+    if (!albumId) {
+      return { notFound: true, message: '缺少要精听的专辑信息' };
     }
     const albumDetail = await neteaseApi.getAlbum(albumId);
     const playable = [];
@@ -1964,18 +2921,20 @@ async function startFeature(
       if (await isPlayableFn(tr)) playable.push(tr);
     }
     if (!playable.length) {
-      return { notFound: true, message: `专辑《${albumDetail?.album?.name || effectiveQuery}》暂无完整可播曲目` };
+      return { notFound: true, message: `专辑《${albumDetail?.album?.name || resolvedQuery}》暂无完整可播曲目` };
     }
 
     const chapters = buildAlbumChapters(playable, { blocklist });
     const resolvedAlbumId = albumDetail?.album?.id ?? albumId;
     return runPersistentFeatureSession({
-      kind: 'album',
+      kind: effectiveKind,
       featureKey: `album:${resolvedAlbumId}`,
-      title: `《${albumDetail.album.name}》精听`,
+      title: `《${albumDetail.album.name}》${effectiveKind === 'album_vinyl' ? '黑胶精听' : '精听'}`,
       artistName: String(albumDetail.album.artist || ''),
       rawChapters: chapters,
       albumDetail,
+      enableShowBible: deps.enableShowBible,
+      allowMusicologyNetwork: Boolean(deps.allowMusicologyNetwork),
       settings,
       time,
       blocklist,
@@ -2050,6 +3009,8 @@ async function startFeature(
     rawChapters: chapters,
     artistInfo: { artist: artistObj, desc, albums, topSongs },
     bioRecord,
+    enableShowBible: deps.enableShowBible,
+    allowMusicologyNetwork: Boolean(deps.allowMusicologyNetwork),
     settings,
     time,
     blocklist,
@@ -2156,6 +3117,11 @@ async function exitFeature({ queueIds = [], planService = null } = {}) {
 module.exports = {
   buildAlbumChapters,
   buildArtistChapters,
+  buildTimeMachineChapters,
+  buildLineageChapters,
+  planShowBible,
+  scheduleThemeWaypoints,
+  sampleThemeRelevantLibrary,
   factGuard,
   sanitizeWithFactGuard,
   generateChapterNarration,

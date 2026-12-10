@@ -18,6 +18,8 @@ const memory = require('./memory');
 const artistBio = require('./artist-bio');
 const access = require('./access');
 const voiceAssets = require('./voice-assets');
+const musicology = require('./musicology');
+const agentMemory = require('./agent-memory');
 
 const PREWARM_TTL_MS = 25 * 60 * 1000;
 const WEATHER_MEM_TTL_MS = 35 * 60 * 1000;
@@ -122,6 +124,14 @@ function getStationsModule() {
 function getDiscoveryModule() {
   try {
     return require('./discovery');
+  } catch {
+    return null;
+  }
+}
+
+function getHostAgentModule() {
+  try {
+    return require('./host-agent');
   } catch {
     return null;
   }
@@ -290,6 +300,13 @@ function recordUserScene(message, now = Date.now()) {
     updatedAt: nowTs,
     expiresAt: nowTs + USER_SCENE_TTL_MS,
   };
+  if (typeof agentMemory.setActiveScene === 'function') {
+    try {
+      agentMemory.setActiveScene(activeUserScene.text, { now: nowTs });
+    } catch {
+      // non-fatal notebook sync
+    }
+  }
   return { ...activeUserScene };
 }
 
@@ -348,6 +365,70 @@ function recordManualSkip(entry) {
     recentSkips = recentSkips.slice(-MAX_RECENT_SKIPS);
   }
   return recentSkips.map((s) => ({ ...s }));
+}
+
+function recordAiredBroadcast(entry = {}) {
+  if (typeof agentMemory.recordAiredBroadcast !== 'function') return null;
+  try {
+    return agentMemory.recordAiredBroadcast(entry);
+  } catch {
+    return null;
+  }
+}
+
+function recordFavoriteSignal(entry = {}) {
+  if (typeof agentMemory.recordFavoriteSignal !== 'function') return null;
+  try {
+    return agentMemory.recordFavoriteSignal(entry);
+  } catch {
+    return null;
+  }
+}
+
+function handleSkipFeedbackWithRebalance({
+  skipEntry = null,
+  currentQueue = [],
+  settings = null,
+  trackTagsMap = null,
+} = {}) {
+  const recentSkipsList = recordManualSkip(skipEntry);
+  const hostAgentMod = getHostAgentModule();
+  const s = settings || state.getSettings();
+  const tags = trackTagsMap || (typeof state.getTrackTags === 'function' ? state.getTrackTags() : {});
+  let rebalance = {
+    shouldRebalance: false,
+    targetDirection: null,
+    avoidCluster: '',
+    reason: '',
+    silent: isQuietActive(s),
+    streakCount: 0,
+    avgSkippedEnergy: null,
+    targetEnergyRange: null,
+    reorderedQueue: Array.isArray(currentQueue) ? currentQueue.slice() : [],
+  };
+  if (hostAgentMod && typeof hostAgentMod.evaluateReactiveSkip === 'function') {
+    try {
+      rebalance = hostAgentMod.evaluateReactiveSkip({
+        skipEntry,
+        currentQueue,
+        trackTagsMap: tags,
+        isQuiet: isQuietActive(s),
+        recordSignal: true,
+      });
+    } catch {
+      // non-fatal reactive skip evaluation
+    }
+  } else if (skipEntry && typeof agentMemory.recordSkipSignal === 'function') {
+    try {
+      agentMemory.recordSkipSignal(skipEntry);
+    } catch {
+      // ignore
+    }
+  }
+  return {
+    recentSkips: recentSkipsList,
+    rebalance,
+  };
 }
 
 function setTimedTalkMode(frequency, minutes, now = Date.now()) {
@@ -529,6 +610,13 @@ function resetShortTermState() {
     songsLeft: null,
     stopped: false,
   };
+  if (typeof agentMemory.resetNotebook === 'function') {
+    try {
+      agentMemory.resetNotebook();
+    } catch {
+      // non-fatal
+    }
+  }
 }
 
 function invalidateForBlocklist() {
@@ -1282,6 +1370,125 @@ function getTrackEnergy(track) {
   }
 }
 
+function buildDeliveryMeta({ track = null, segmentType = 'bridge', slotId = '', liveScene = '' } = {}) {
+  let resolvedSlot = String(slotId || '').trim();
+  if (!resolvedSlot) {
+    try {
+      resolvedSlot = brain.getTimeContext().slotId || '';
+    } catch {
+      resolvedSlot = '';
+    }
+  }
+  return {
+    trackEnergy: getTrackEnergy(track),
+    segmentType: String(segmentType || 'bridge').trim(),
+    slotId: resolvedSlot,
+    liveScene: String(liveScene || getActiveUserScene()?.text || '').trim(),
+  };
+}
+
+/**
+ * Micro-Set Format Clock:
+ * Groups consecutive daily tracks into cohesive 2-3 track micro-sets so intra-set tracks flow
+ * silently without interruption and set boundaries deliver rich spoken bridges.
+ */
+function planMicroSetClock(tracks = [], { trackTagsMap = null, targetSetSize = 2 } = {}) {
+  const list = Array.isArray(tracks) ? tracks : [];
+  if (list.length < 2) return [];
+  const rawTags =
+    trackTagsMap ||
+    (typeof state.getTrackTags === 'function' ? state.getTrackTags() : null) ||
+    {};
+  const tagsMap = rawTags && rawTags.tracks && typeof rawTags.tracks === 'object' ? rawTags.tracks : rawTags;
+  const maxSetSize = Math.max(2, Math.min(3, Math.floor(Number(targetSetSize) || 2) + 1));
+  const minSetSize = Math.max(2, Math.min(3, Math.floor(Number(targetSetSize) || 2)));
+
+  const getTag = (t) => (t && t.id != null ? tagsMap[String(t.id)] || tagsMap[t.id] || null : null);
+  const getEnergyVal = (t) => {
+    const rec = getTag(t);
+    const val = rec?.energy !== undefined ? Number(rec.energy) : Number(t?.energy);
+    return Number.isFinite(val) && val >= 0 && val <= 1 ? val : null;
+  };
+  const sharesGenre = (a, b) => {
+    const ga = Array.isArray(getTag(a)?.genres) ? getTag(a).genres : [];
+    const gb = Array.isArray(getTag(b)?.genres) ? getTag(b).genres : [];
+    if (!ga.length || !gb.length) return false;
+    const setA = new Set(ga.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
+    return gb.some((x) => setA.has(String(x || '').trim().toLowerCase()));
+  };
+
+  const seams = [];
+  let setIndex = 0;
+  let currentSetCount = 1;
+
+  for (let i = 0; i < list.length - 1; i++) {
+    const prev = list[i];
+    const next = list[i + 1];
+    if (!prev?.id || !next?.id) continue;
+
+    if (prev.featureId || next.featureId) {
+      seams.push({
+        index: i,
+        prevTrack: prev,
+        nextTrack: next,
+        role: 'feature_owned',
+        setIndex,
+        currentSetCount,
+        energyDelta: null,
+      });
+      setIndex += 1;
+      currentSetCount = 1;
+      continue;
+    }
+
+    const ePrev = getEnergyVal(prev);
+    const eNext = getEnergyVal(next);
+    const energyDelta = ePrev !== null && eNext !== null ? Number(Math.abs(ePrev - eNext).toFixed(2)) : null;
+    const sharpShift = energyDelta !== null && energyDelta >= 0.35;
+    const cohesive =
+      !next.isDiscovery &&
+      !sharpShift &&
+      (energyDelta === null || energyDelta <= 0.25);
+    const canExtendToThree =
+      currentSetCount === 2 &&
+      maxSetSize >= 3 &&
+      cohesive &&
+      energyDelta !== null &&
+      energyDelta <= 0.22 &&
+      sharesGenre(prev, next);
+
+    const stayInSet =
+      cohesive && (currentSetCount < minSetSize || canExtendToThree);
+
+    if (stayInSet) {
+      currentSetCount += 1;
+      seams.push({
+        index: i,
+        prevTrack: prev,
+        nextTrack: next,
+        role: 'intra_set',
+        setIndex,
+        currentSetCount,
+        energyDelta,
+      });
+    } else {
+      seams.push({
+        index: i,
+        prevTrack: prev,
+        nextTrack: next,
+        role: 'set_boundary',
+        setIndex,
+        currentSetCount,
+        energyDelta,
+      });
+      setIndex += 1;
+      currentSetCount = 1;
+    }
+  }
+
+  return seams;
+}
+
 function getVoiceLabelForHost(host, settings = {}) {
   const customSpeaker = String(settings?.customSpeaker || '').trim();
   return customSpeaker ? `${host.shortLabel} · 自定义音色` : host.label;
@@ -1384,6 +1591,7 @@ function decideTransitionStrategy({
   draftContext = null,
   featureContext = null,
   modularStreak = undefined,
+  microSetRole = null,
   weather = undefined,
   time = null,
   now = Date.now(),
@@ -1406,8 +1614,24 @@ function decideTransitionStrategy({
       ? state.getMessages()
       : [];
   const pacingInfo = brain.analyzeRecentPacing(msgs, effectivePacing, s);
-  if (pacingInfo.quietMode || pacingInfo.forceSilence) {
+  if (pacingInfo.quietMode || (pacingInfo.forceSilence && microSetRole !== 'set_boundary')) {
     return { mode: 'silence', segueStyle: 'tail', attachStinger: false, reason: 'pacing_silence', pacingInfo };
+  }
+
+  // Micro-Set Format Clock: cohesive intra-set seams flow smoothly in silence without breaking immersion
+  if (
+    microSetRole === 'intra_set' &&
+    !nextTrack?.isDiscovery &&
+    !effectivePacing?.forceSpeak &&
+    (effectivePacing?.consecutiveSilentTracks ?? 0) < 2
+  ) {
+    return {
+      mode: 'silence',
+      segueStyle: 'tail',
+      attachStinger: false,
+      reason: 'micro_set_intra',
+      pacingInfo,
+    };
   }
 
   const effectiveStreak = Number.isFinite(Number(modularStreak))
@@ -1608,6 +1832,11 @@ async function getOrCreateStinger({
     const fileNamePrefix = voiceAssets.buildStingerFilePrefix(voiceSig, bucketKey, variantIdx);
     const persistToBucket = !liveSceneText || !hitConflictsScene;
     let synth = null;
+    const stingerDelivery = buildDeliveryMeta({
+      segmentType: contextKind === 'hourly' ? 'station_id' : contextKind === 'opening' ? 'cold_open' : 'quick_touch',
+      slotId: timeCtx.slotId,
+      liveScene: liveSceneText,
+    });
     try {
       synth = await tts.synthesize(
         cleanText,
@@ -1615,6 +1844,7 @@ async function getOrCreateStinger({
         persistToBucket
           ? {
               customSpeaker: s.customSpeaker,
+              delivery: stingerDelivery,
               targetDir: voiceAssets.getBucketDir('stingers'),
               urlPrefix: voiceAssets.getBucketUrlPrefix('stingers'),
               fileNamePrefix,
@@ -1622,6 +1852,7 @@ async function getOrCreateStinger({
             }
           : {
               customSpeaker: s.customSpeaker,
+              delivery: stingerDelivery,
             }
       );
     } catch {
@@ -1792,6 +2023,7 @@ async function getOrCreateTrackLiner({
       const synthParts = await tts.synthesizeParts(partTexts, resolvedHost.id, {
         ttsEnabled: true,
         customSpeaker: s.customSpeaker,
+        delivery: buildDeliveryMeta({ track, segmentType: targetHit.segmentType || 'track_story' }),
         targetDir: voiceAssets.getBucketDir('tracks'),
         urlPrefix: voiceAssets.getBucketUrlPrefix('tracks'),
         fileNamePrefix,
@@ -1894,6 +2126,15 @@ async function getOrCreateTrackLiner({
       }
     }
 
+    let musicologyCard = null;
+    if (typeof musicology.getMusicologyCard === 'function') {
+      try {
+        musicologyCard = await musicology.getMusicologyCard(track, { allowNetwork: false, timeoutMs: 1200 });
+      } catch {
+        musicologyCard = null;
+      }
+    }
+
     const trackTag =
       typeof state.getTrackTags === 'function'
         ? state.getTrackTags()?.tracks?.[String(track.id)] || null
@@ -1907,6 +2148,7 @@ async function getOrCreateTrackLiner({
         host: resolvedHost,
         artistBioSummary,
         trackTag,
+        musicologyCard,
         settings: s,
         priority,
         ...(typeof callModel === 'function' ? { callModel } : {}),
@@ -1973,6 +2215,7 @@ async function getOrCreateTrackLiner({
       const tempParts = await tts.synthesizeParts(finalPartsText, resolvedHost.id, {
         ttsEnabled: s.ttsEnabled,
         customSpeaker: s.customSpeaker,
+        delivery: buildDeliveryMeta({ track, segmentType }),
       });
       return {
         key: voiceAssets.makeTrackKey(voiceSig, track.id),
@@ -2037,6 +2280,7 @@ async function getOrCreateTrackLiner({
     const synthParts = await tts.synthesizeParts(finalPartsText, resolvedHost.id, {
       ttsEnabled: true,
       customSpeaker: s.customSpeaker,
+      delivery: buildDeliveryMeta({ track, segmentType }),
       targetDir: voiceAssets.getBucketDir('tracks'),
       urlPrefix: voiceAssets.getBucketUrlPrefix('tracks'),
       fileNamePrefix,
@@ -2237,6 +2481,7 @@ async function composeOpeningBroadcast({
       try {
         introSynth = await tts.synthesize(introText, resolvedHost.id, {
           customSpeaker: s.customSpeaker,
+          delivery: buildDeliveryMeta({ track, segmentType: 'cold_open', slotId: timeCtx.slotId }),
         });
       } catch {
         introSynth = null;
@@ -2321,6 +2566,7 @@ async function generateAndStoreSingleBridge({
   featureContext = null,
   forceLore = undefined,
   modularStreak = undefined,
+  microSetRole = null,
   priority = 'background',
   callModel = undefined,
 }) {
@@ -2413,6 +2659,7 @@ async function generateAndStoreSingleBridge({
       draftContext: mergedDraftContext,
       featureContext,
       modularStreak,
+      microSetRole,
       weather: liveWeather,
       time,
     });
@@ -2582,6 +2829,30 @@ async function generateAndStoreSingleBridge({
       activeThemeAnchor = null;
     }
 
+    let prevCard = null;
+    let nextCard = null;
+    let bridgeConnectionHint = '';
+    if (typeof musicology.getMusicologyCard === 'function') {
+      try {
+        [prevCard, nextCard] = await Promise.all([
+          prevTrack ? musicology.getMusicologyCard(prevTrack, { allowNetwork: false, timeoutMs: 1000 }).catch(() => null) : null,
+          nextTrack ? musicology.getMusicologyCard(nextTrack, { allowNetwork: false, timeoutMs: 1000 }).catch(() => null) : null,
+        ]);
+        if (prevCard && nextCard && typeof musicology.buildBridgeConnectionHint === 'function') {
+          bridgeConnectionHint = musicology.buildBridgeConnectionHint(prevCard, nextCard, {
+            isEn: host.language === 'en',
+          });
+        }
+      } catch {
+        bridgeConnectionHint = '';
+      }
+    }
+
+    const notebookContext =
+      typeof agentMemory.formatNotebookForPrompt === 'function'
+        ? agentMemory.formatNotebookForPrompt(null, { isEn: host.language === 'en' })
+        : '';
+
     const ai = await brain.generateBridge({
       prevTrack,
       nextTrack,
@@ -2597,6 +2868,9 @@ async function generateAndStoreSingleBridge({
       themeAnchor: activeThemeAnchor,
       featureContext,
       artistBioSummary,
+      musicologyCard: nextCard || prevCard,
+      bridgeConnectionHint,
+      notebookContext,
       forceLore,
       draftContext: mergedDraftContext,
       ...(typeof callModel === 'function' ? { callModel } : {}),
@@ -2615,6 +2889,11 @@ async function generateAndStoreSingleBridge({
         {
           ttsEnabled: s.ttsEnabled,
           customSpeaker: s.customSpeaker,
+          delivery: buildDeliveryMeta({
+            track: nextTrack || prevTrack,
+            segmentType: ai.segmentType || 'bridge',
+            slotId: time.slotId,
+          }),
         }
       );
     }
@@ -2704,6 +2983,7 @@ async function generateBridgeBatch({
         seedHostId: chainHostId,
         pacing: effectivePairPacing,
         modularStreak: batchModularStreak,
+        microSetRole: pair.microSetRole || null,
         draftContext: {
           suppressWeather: batchSuppressWeather,
           recentTopics: batchTopics.slice(-MAX_RECENT_TOPICS),
@@ -2782,6 +3062,8 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
   const end = Math.min(tracks.length - 2, start + 2); // Prepare up to 3 upcoming seams
   let simPacing = getPacingState();
   const isLess = getEffectiveTalkFrequency(s) === 'less';
+  const microSeams = planMicroSetClock(tracks.slice(start, end + 2));
+  const seamRoleByOffset = new Map(microSeams.map((sm) => [sm.index, sm.role]));
 
   for (let i = start; i <= end; i++) {
     const prevTrack = tracks[i];
@@ -2794,16 +3076,23 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
       if (bridgeCache.has(fKey)) ready[fKey] = bridgeCache.get(fKey);
       continue;
     }
+    const microSetRole = seamRoleByOffset.get(i - start) || null;
     const key = bridgeKey(prevTrack.id, nextTrack.id);
     if (bridgeCache.has(key)) {
       const cached = bridgeCache.get(key);
       const cachedSilent =
         cached.segmentType === 'silence' ||
         (!(cached.parts && cached.parts.length) && !String(cached.say || '').trim());
-      if (cachedSilent && simPacing.consecutiveSilentTracks >= 1 && !isLess) {
+      if (cachedSilent && simPacing.consecutiveSilentTracks >= 1 && !isLess && microSetRole !== 'intra_set') {
         bridgeCache.delete(key);
         if (s.autoDj !== false) {
-          pendingPairs.push({ key, prevTrack, nextTrack, pacing: { ...simPacing, forceSpeak: true } });
+          pendingPairs.push({
+            key,
+            prevTrack,
+            nextTrack,
+            microSetRole: 'set_boundary',
+            pacing: { ...simPacing, forceSpeak: true },
+          });
           simPacing = {
             ...simPacing,
             consecutiveSilentTracks: 0,
@@ -2817,7 +3106,13 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
           : { ...simPacing, consecutiveSilentTracks: 0, consecutiveSpokenTracks: simPacing.consecutiveSpokenTracks + 1 };
       }
     } else if (s.autoDj !== false) {
-      pendingPairs.push({ key, prevTrack, nextTrack });
+      pendingPairs.push({
+        key,
+        prevTrack,
+        nextTrack,
+        microSetRole,
+        ...(microSetRole === 'set_boundary' ? { pacing: { ...simPacing, forceSpeak: true } } : {}),
+      });
     }
   }
 
@@ -2932,6 +3227,11 @@ async function runHourlyCheck({ force = false } = {}) {
         recordWeatherMention(weather || djMsg.say);
       }
       recordTopic(djMsg.segmentTitle || djMsg.say.slice(0, 48));
+      recordAiredBroadcast({
+        text: djMsg.say,
+        segmentTitle: djMsg.segmentTitle,
+        segmentType,
+      });
     }
 
     const payload = {
@@ -3091,6 +3391,9 @@ module.exports = {
   recordPacingOutcome,
   resetPacingState,
   resetModularPacingForTests,
+  getTrackEnergy,
+  buildDeliveryMeta,
+  planMicroSetClock,
   decideTransitionStrategy,
   getOrCreateStinger,
   getOrCreateTrackLiner,
@@ -3102,6 +3405,9 @@ module.exports = {
   hydrateWeatherMentionFromMessages,
   recordTopic,
   recordManualSkip,
+  recordAiredBroadcast,
+  recordFavoriteSignal,
+  handleSkipFeedbackWithRebalance,
   recordUserScene,
   getActiveUserScene,
   clearUserScene,

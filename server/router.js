@@ -49,6 +49,17 @@ const ALBUM_FEATURE_RE =
   /(?:放|来|听)(?:一?张)?[《「]?([^《》「」\s，。！？?!]+?)[》」]?(?:这张)?专辑.*?(?:细讲|幕后|精听|聊聊|讲讲)/;
 const ALBUM_FEATURE_ALT_RE =
   /(?:细讲|精听|聊聊|讲讲)(?:一下)?[《「]?([^《》「」\s，。！？?!]+?)[》」]?(?:这张)?专辑/;
+const ALBUM_VINYL_GENERIC_RE =
+  /(?:黑胶整专|整专精听|黑胶精听|听(?:一?张)?(?:最近常听|近期常听)的专辑)/i;
+
+const TIME_MACHINE_FEATURE_RE =
+  /(?:红心时光机|听歌编年史|回顾(?:一下)?(?:我的)?红心|红心编年史|我的听歌时光机)/i;
+
+const LINEAGE_FEATURE_RE =
+  /(?:(?:音乐)?血脉(?:对照|特辑|专场)?|对照特辑|从\s*[^，。！？\s]{1,24}\s*到\s*[^，。！？\s]{1,24}\s*的(?:音乐)?脉络)/i;
+
+const LONG_MIX_INTENT_RE =
+  /(?:长混音|dj\s*set|live\s*set|full\s*set|串烧合集|不间断混音)/i;
 
 const ARTIST_FEATURE_RE =
   /(?:来|做|开|听)一?期\s*(.+?)\s*(?:的)?(艺人|歌手|乐队)?(?:特辑|专题|(人物志))/;
@@ -539,14 +550,20 @@ function route(message, context = null) {
   // Extract deterministic composite control clauses (sleep timer, playlist, ban, talk frequency, host lang)
   const composite = extractCompositeActions(msg, context || {});
   const evalText = composite.hasActions ? composite.remainingText : msg;
-  const attachActions = (res) =>
-    composite.hasActions
+  const allowLongMix = LONG_MIX_INTENT_RE.test(msg);
+  const attachActions = (res) => {
+    let out = composite.hasActions
       ? {
           ...res,
           actions: composite.actions,
           remainingMessage: composite.remainingText,
         }
       : res;
+    if (allowLongMix) {
+      out = { ...out, allowLongMix: true };
+    }
+    return out;
+  };
 
   if (evalText) {
     // Natural station-tune commands ("切回此刻", "换到微醺", "切到 108.0")
@@ -565,10 +582,22 @@ function route(message, context = null) {
       }
     }
 
+    if (TIME_MACHINE_FEATURE_RE.test(evalText)) {
+      return attachActions({ action: 'feature', kind: 'time_machine', query: evalText, message: msg });
+    }
+
+    if (LINEAGE_FEATURE_RE.test(evalText)) {
+      return attachActions({ action: 'feature', kind: 'lineage', query: evalText, message: msg });
+    }
+
     const albumMatch = ALBUM_FEATURE_RE.exec(evalText) || ALBUM_FEATURE_ALT_RE.exec(evalText);
     if (albumMatch && albumMatch[1]) {
       const query = cleanExtractedQuery(albumMatch[1]);
       if (query) return attachActions({ action: 'feature', kind: 'album', query, message: msg });
+    }
+
+    if (ALBUM_VINYL_GENERIC_RE.test(evalText)) {
+      return attachActions({ action: 'feature', kind: 'album_vinyl', query: '', message: msg });
     }
 
     const artistMatch = ARTIST_FEATURE_RE.exec(evalText);

@@ -1193,6 +1193,7 @@ function formatCardForPrompt(card, { maxChars = 320, isEn = false } = {}) {
   const hasContent = Boolean(
     card.wikiBio ||
       card.neteaseStory ||
+      card.summary ||
       card.albumNote ||
       card.lyricSnippet ||
       card.origin ||
@@ -1239,8 +1240,8 @@ function formatCardForPrompt(card, { maxChars = 320, isEn = false } = {}) {
 
   // 2. Concise biography / formation story (prefer NetEase story for zh, Wiki for en, or whichever is richer)
   const primaryStory = isEn
-    ? card.wikiBio || card.neteaseStory
-    : card.neteaseStory || card.wikiBio;
+    ? card.wikiBio || card.neteaseStory || card.summary
+    : card.neteaseStory || card.wikiBio || card.summary;
   const secondaryStory = isEn
     ? card.wikiBio ? card.neteaseStory : ''
     : card.neteaseStory ? card.wikiBio : '';

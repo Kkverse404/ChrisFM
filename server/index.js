@@ -27,6 +27,10 @@ const planService = require('./plan-service');
 const access = require('./access');
 const broadcast = require('./broadcast');
 const voiceAssets = require('./voice-assets');
+const accountSignals = require('./account-signals');
+const musicology = require('./musicology');
+const agentMemory = require('./agent-memory');
+const hostAgent = require('./host-agent');
 const { createFeatureRouter } = require('./routes/feature');
 const { createPlanRouter } = require('./routes/plan');
 
@@ -125,7 +129,39 @@ function getTrackTagsSafe() {
 }
 
 function getBlocklistSafe() {
-  return memory.getBlocklist();
+  const base = memory.getBlocklist();
+  let dislikedList = [];
+  try {
+    const rawDisliked = accountSignals.getDislikedTrackIds({ stateApi: state });
+    if (rawDisliked instanceof Set) {
+      dislikedList = Array.from(rawDisliked);
+    } else if (Array.isArray(rawDisliked)) {
+      dislikedList = rawDisliked;
+    }
+  } catch {
+    dislikedList = [];
+  }
+  if (!dislikedList.length) return base;
+  const mergedTrackIds = Array.from(
+    new Set([...(Array.isArray(base.trackIds) ? base.trackIds : []), ...dislikedList.map(String)])
+  );
+  return {
+    ...base,
+    trackIds: mergedTrackIds,
+  };
+}
+
+function triggerAccountSignalsRefresh({ force = false, allowIdle = false } = {}) {
+  if (process.env.CHRISFM_DISABLE_BACKGROUND === '1' || process.env.NODE_ENV === 'test') {
+    return;
+  }
+  if (!state.getCookie()) return;
+  if (!allowIdle && radioEngine.isPublicModeIdle()) return;
+  try {
+    Promise.resolve(accountSignals.refreshAccountSignals({ force, stateApi: state })).catch(() => {});
+  } catch {
+    // non-fatal background signals refresh
+  }
 }
 
 function recordSpokenOutcome(djMsg, weather = null) {
@@ -137,6 +173,13 @@ function recordSpokenOutcome(djMsg, weather = null) {
   const topic = String(djMsg?.segmentTitle || spoken.slice(0, 60)).trim();
   if (topic) {
     radioEngine.recordTopic(topic);
+  }
+  if (typeof radioEngine.recordAiredBroadcast === 'function') {
+    radioEngine.recordAiredBroadcast({
+      text: spoken,
+      segmentTitle: topic,
+      segmentType: djMsg?.segmentType || 'bridge',
+    });
   }
 }
 
@@ -866,6 +909,9 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle 
           const finishAfterStations = async () => {
             let tasteUpdated = false;
             if (!String(state.getTaste() || '').trim()) {
+              const signalsText = accountSignals.formatSignalsForDistill(
+                accountSignals.getCachedSignals({ stateApi: state })
+              );
               const res = await distill.distillDeepTaste({
                 user: latestUser,
                 playlists: latestPlaylists,
@@ -873,6 +919,7 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle 
                 trackTags: latestTags,
                 callAgy: brain.callAgy,
                 likedOnly: true,
+                accountSignals: signalsText,
               });
               if (res.taste) {
                 state.setTaste(res.taste);
@@ -938,12 +985,26 @@ async function prepareSelectionContext({
   const stationId = stations.isValidStationId(rawStationId) ? rawStationId : 'now';
   const activeStation = station || stations.findStationById(effStationsData, stationId);
 
+  const likedSongs = stations.getLikedSongs(songs, playlists, state.getUser());
+  const likedIds = likedSongs.map((item) => item.id);
+  let accountAffinityMap = null;
+  try {
+    const cachedSignals = accountSignals.getCachedSignals({ stateApi: state });
+    if (cachedSignals) {
+      accountAffinityMap = accountSignals.buildTrackAffinityMap(cachedSignals);
+    }
+  } catch {
+    accountAffinityMap = null;
+  }
+
   const rotationCtx = rotation.buildRotationContext({
     plays,
     stats,
     queueIds,
     queueTracks,
     librarySize: songs.length,
+    likedIds,
+    accountAffinityMap,
   });
 
   let discoveryPool = [];
@@ -1010,6 +1071,7 @@ async function resolveTracksUnified({
   blocklist = null,
   targetCount = 4,
   explicitText = '',
+  allowLongMix = false,
 } = {}) {
   const audioCache = radioEngine.getAudioCacheModule();
   // Honor test stubs injected on radioEngine.resolvePlayableTracksSafe if mocked without real selection
@@ -1035,8 +1097,10 @@ async function resolveTracksUnified({
     discoveryMode,
     discoveryPool,
     blocklist: blocklist || getBlocklistSafe(),
+    trackTags: getTrackTagsSafe(),
     targetCount,
     explicitText,
+    allowLongMix: Boolean(allowLongMix),
     isPlayableFn,
   });
 }
@@ -1046,6 +1110,91 @@ const PORT = Number(process.env.PORT) || 3790;
 const coverCache = new Map();
 const MAX_COVER_CACHE = 48;
 const recentAiredBridgeKeys = new Map();
+const firstVocalCache = new Map();
+const MAX_FIRST_VOCAL_CACHE = 200;
+const FIRST_VOCAL_CACHE_TTL_MS = 30 * 60 * 1000;
+
+async function resolveFirstVocalMeta(trackId, { timeoutMs = 600 } = {}) {
+  const key = String(trackId ?? '').trim();
+  if (!key) return null;
+  const cached = firstVocalCache.get(key);
+  if (cached && Date.now() - cached.ts < FIRST_VOCAL_CACHE_TTL_MS) {
+    firstVocalCache.delete(key);
+    firstVocalCache.set(key, cached);
+    return cached.data;
+  }
+
+  const lyricFn = netease.getSongLyric;
+  if (typeof lyricFn !== 'function') return null;
+  const isStubbedLyric = lyricFn.name !== 'getSongLyric';
+  if (!isStubbedLyric && (process.env.NODE_ENV === 'test' || process.env.CHRISFM_DISABLE_BACKGROUND === '1')) {
+    return null;
+  }
+
+  let timer = null;
+  try {
+    const lyric = await Promise.race([
+      Promise.resolve().then(() => lyricFn(trackId)),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('lyric_timeout')), timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+    if (!lyric || typeof lyric !== 'object') return null;
+    const isInstr = Boolean(lyric.instrumental || !Array.isArray(lyric.lines) || !lyric.lines.length);
+    const firstSec = !isInstr && Number.isFinite(Number(lyric.lines[0]?.t)) ? Number(lyric.lines[0].t) : 0;
+    const data = {
+      firstVocalSec: firstSec > 0 ? Number(firstSec.toFixed(2)) : 0,
+      nextInstrumental: isInstr,
+    };
+    firstVocalCache.set(key, { ts: Date.now(), data });
+    while (firstVocalCache.size > MAX_FIRST_VOCAL_CACHE) {
+      const oldest = firstVocalCache.keys().next().value;
+      firstVocalCache.delete(oldest);
+    }
+    return data;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function enrichBridgesWithFirstVocal(readyMap = {}, { timeoutMs = 600 } = {}) {
+  if (!readyMap || typeof readyMap !== 'object') return {};
+  const entries = Object.entries(readyMap);
+  if (!entries.length) return {};
+
+  const out = {};
+  await Promise.all(
+    entries.map(async ([key, bridge]) => {
+      if (!bridge || typeof bridge !== 'object') {
+        out[key] = bridge;
+        return;
+      }
+      if (
+        Number.isFinite(Number(bridge.firstVocalSec)) &&
+        bridge.nextInstrumental !== undefined
+      ) {
+        out[key] = bridge;
+        return;
+      }
+      const nextId = bridge.nextId ?? String(key).split('->')[1];
+      const meta = nextId ? await resolveFirstVocalMeta(nextId, { timeoutMs }) : null;
+      if (meta) {
+        const enriched = {
+          ...bridge,
+          firstVocalSec: meta.firstVocalSec,
+          nextInstrumental: meta.nextInstrumental,
+        };
+        out[key] = enriched;
+      } else {
+        out[key] = bridge;
+      }
+    })
+  );
+  return out;
+}
 
 const ALLOWED_COVER_HOST_RE = /^p\d+\.music\.126\.net$/i;
 
@@ -1401,6 +1550,20 @@ function triggerPreloadSafe(tracks) {
       // Non-fatal background preload error
     }
   }
+  if (
+    Array.isArray(tracks) &&
+    tracks.length &&
+    process.env.CHRISFM_DISABLE_BACKGROUND !== '1' &&
+    process.env.NODE_ENV !== 'test' &&
+    !radioEngine.isPublicModeIdle() &&
+    typeof musicology.preloadCardsInBackground === 'function'
+  ) {
+    try {
+      Promise.resolve(musicology.preloadCardsInBackground(tracks.slice(0, 4), { limit: 4 })).catch(() => {});
+    } catch {
+      // Non-fatal background musicology preload
+    }
+  }
 }
 
 // --- Live SSE Event Stream ---
@@ -1476,6 +1639,7 @@ app.get('/api/events', (req, res) => {
     if (pendingEnrichmentOnWake) {
       triggerEnrichmentAndDistillation({ allowIdle: true });
     }
+    triggerAccountSignalsRefresh({ allowIdle: true });
 
     try {
       res.write(`event: live-session\ndata: ${JSON.stringify({ clientId, connToken })}\n\n`);
@@ -2099,8 +2263,38 @@ app.get('/api/favorites', (_req, res) => {
 });
 
 app.post('/api/favorites', access.requireAdmin, (req, res) => {
+  const prevFavs = state.getFavorites();
+  const prevIds = new Set(
+    (Array.isArray(prevFavs) ? prevFavs : []).map((f) => String(f?.id ?? f?.trackId ?? '')).filter(Boolean)
+  );
   const list = Array.isArray(req.body?.favorites) ? req.body.favorites : [];
   const saved = state.saveFavorites(list);
+  try {
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const idStr = String(item.id ?? item.trackId ?? '').trim();
+      if (idStr && !prevIds.has(idStr)) {
+        agentMemory.recordFavoriteSignal({
+          trackId: idStr,
+          name: item.name || '',
+          artist: item.artist || '',
+          album: item.album || '',
+          kind: 'favorite',
+        });
+      }
+    }
+    if (req.body?.albumCompleted && typeof req.body.albumCompleted === 'object') {
+      const ac = req.body.albumCompleted;
+      agentMemory.recordFavoriteSignal({
+        name: ac.name || ac.album || '',
+        album: ac.album || ac.name || '',
+        artist: ac.artist || '',
+        kind: 'album_completed',
+      });
+    }
+  } catch {
+    // non-fatal favorite signal recording
+  }
   res.json({ ok: true, favorites: saved });
 });
 
@@ -2186,13 +2380,29 @@ app.post('/api/radio/sleep-timer', (req, res) => {
 app.post('/api/radio/skip-feedback', (req, res) => {
   try {
     const body = req.body || {};
-    const recentSkips = radioEngine.recordManualSkip({
+    const currentQueue = Array.isArray(body.currentQueue)
+      ? body.currentQueue
+      : Array.isArray(broadcast.defaultBroadcast?.queue)
+        ? broadcast.defaultBroadcast.queue
+        : [];
+    const skipEntry = {
       trackId: body.trackId ?? body.id ?? '',
       name: body.name || '',
       artist: body.artist || '',
       elapsedSec: body.elapsedSec ?? 0,
+    };
+    const { recentSkips, rebalance } = radioEngine.handleSkipFeedbackWithRebalance({
+      skipEntry,
+      currentQueue,
+      settings: state.getSettings(),
+      trackTagsMap: getTrackTagsSafe(),
     });
-    res.json({ ok: true, recentSkips });
+    res.json({
+      ok: true,
+      recentSkips,
+      rebalance,
+      ...(rebalance && rebalance.shouldRebalance ? { rebalancedTracks: rebalance.reorderedQueue } : {}),
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2743,20 +2953,43 @@ app.post('/api/library/sync', async (req, res) => {
     const result = await netease.syncUserLibrary();
     const songs = state.getSongs();
     const playlists = state.getPlaylists();
-    const stationsData = await stations.distillLikedStations({
-      songs,
-      playlists,
-      trackTags: getTrackTagsSafe(),
-      user: result.user || state.getUser(),
-      callModel: null,
-      stateApi: state,
-      emitEvent: radioEngine.emitEvent,
-    });
-    triggerEnrichmentAndDistillation({ allowIdle: true });
+    const user = result.user || state.getUser();
+    const trackTags = getTrackTagsSafe();
+    const prevSaved = typeof state.getStations === 'function' ? state.getStations() : null;
+    const hasFinalizedStations = Boolean(
+      prevSaved &&
+        !prevSaved.isProvisional &&
+        Array.isArray(prevSaved.stations) &&
+        prevSaved.stations.length === 7
+    );
+    const { pool } = stations.getDistillationPool(songs, playlists, user);
+    const tagsMap = trackTags?.tracks || {};
+    const untaggedCuratedCount = pool.filter((s) => s && s.id != null && !tagsMap[String(s.id)]).length;
+
+    let stationsData;
+    if (hasFinalizedStations) {
+      // P0 fix: never clobber existing finalized LLM station names via callModel: null on sync!
+      stationsData = prevSaved;
+    } else {
+      stationsData = await stations.distillLikedStations({
+        songs,
+        playlists,
+        trackTags,
+        user,
+        callModel: null,
+        stateApi: state,
+        emitEvent: radioEngine.emitEvent,
+      });
+    }
+    if (!hasFinalizedStations || untaggedCuratedCount > 0) {
+      triggerEnrichmentAndDistillation({ allowIdle: true });
+    }
+    triggerAccountSignalsRefresh({ force: true, allowIdle: true });
     radioEngine.invalidatePrewarm();
     res.json({
       ...result,
       stations: stationsData.stations,
+      stationsPreserved: hasFinalizedStations,
       enrichStatus: getEnrichStatusSafe(),
     });
   } catch (err) {
@@ -2776,6 +3009,9 @@ app.post('/api/library/distill', async (req, res) => {
       user = synced.user || state.getUser();
     }
     const trackTags = getTrackTagsSafe();
+    const signalsForDistill = accountSignals.formatSignalsForDistill(
+      accountSignals.getCachedSignals({ stateApi: state })
+    );
     const result = await distill.distillDeepTaste({
       user,
       playlists,
@@ -2783,6 +3019,7 @@ app.post('/api/library/distill', async (req, res) => {
       trackTags,
       callAgy: brain.callAgy,
       likedOnly: true,
+      accountSignals: signalsForDistill,
     });
     if (result.taste) state.setTaste(result.taste);
     if (result.routines) state.setRoutines(result.routines);
@@ -3270,7 +3507,7 @@ app.post('/api/radio/start', async (req, res) => {
 });
 
 // --- Background Bridge Pre-Synthesis Trigger ---
-app.post('/api/radio/bridges', (req, res) => {
+app.post('/api/radio/bridges', async (req, res) => {
   try {
     const tracks = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
     const startIndex = Number(req.body?.startIndex) || 0;
@@ -3282,10 +3519,11 @@ app.post('/api/radio/bridges', (req, res) => {
       settings,
       weather,
     });
+    const enrichedReady = await enrichBridgesWithFirstVocal(result.ready || {});
     res.json({
       ok: true,
-      ready: result.ready,
-      bridges: result.ready,
+      ready: enrichedReady,
+      bridges: enrichedReady,
       pending: result.pending,
     });
   } catch (err) {
@@ -4635,44 +4873,81 @@ app.post('/api/chat', async (req, res) => {
         });
 
     const speechHostBeforeFallback = host;
+    const allowChatActions = !isPublicListenerCtx(req);
+    const isChatStubbed = Boolean(brain.chatWithDJ && brain.chatWithDJ.name !== 'chatWithDJ');
+    const shouldUseHostAgent =
+      !isChatStubbed &&
+      typeof hostAgent.runHostTurn === 'function' &&
+      !routed.suggestSeries &&
+      !detExec.playlistTracks &&
+      !isPureControlOnly;
 
-    const ai = await brain.chatWithDJ({
-      message,
-      host,
-      weather,
-      station,
-      taste: state.getTaste(),
-      routines: state.getRoutines(),
-      moodRules: state.getMoodRules(),
-      songs,
-      playlists,
-      settings,
-      nowPlaying,
-      recentMessages: state.getMessages(),
-      recentPlays: plays,
-      mode: routed.mode,
-      suggestSeries: Boolean(routed.suggestSeries),
-      themeAnchor: activeTheme,
-      candidateText: candidateSet?.text || '',
-      discoveryPool,
-      deterministicActions: detExec.actionResults,
-      actionResults: detExec.actionResults,
-      shortTermContext: radioEngine.getShortTermContext(weather, settings),
-    });
-
-    // Execute only genuinely NEW LLM-emitted fallback actions (never double-execute deterministic actions)
-    const handledDetKeys = new Set(validatedDetActions.map(getActionKeyForDedup).filter(Boolean));
-    const llmValidatedActions = actions
-      .validateActions(Array.isArray(ai.actions) ? ai.actions : [], {
-        playlists,
-        currentTrack: nowPlaying,
-        userMessage: message,
-        hosts: hosts.HOSTS,
-      })
-      .filter((act) => {
-        const key = getActionKeyForDedup(act);
-        return !key || !handledDetKeys.has(key);
+    let ai;
+    if (shouldUseHostAgent) {
+      ai = await hostAgent.runHostTurn({
+        message,
+        mode: routed.mode,
+        nowPlaying,
+        host,
+        station,
+        weather,
+        settings,
+        recentMessages: state.getMessages(),
+        deterministicActions: allowChatActions ? detExec.actionResults : [],
+        allowActions: allowChatActions,
+        deps: {
+          stateApi: state,
+          songs,
+          playlists,
+          recentPlays: plays,
+          trackTags: getTrackTagsSafe(),
+          trackTagsMap: getTrackTagsSafe().tracks || {},
+          blocklist: initialBlocklist,
+          allowLongMix: Boolean(routed.allowLongMix),
+        },
       });
+    } else {
+      ai = await brain.chatWithDJ({
+        message,
+        host,
+        weather,
+        station,
+        taste: state.getTaste(),
+        routines: state.getRoutines(),
+        moodRules: state.getMoodRules(),
+        songs,
+        playlists,
+        settings,
+        nowPlaying,
+        recentMessages: state.getMessages(),
+        recentPlays: plays,
+        mode: routed.mode,
+        suggestSeries: Boolean(routed.suggestSeries),
+        themeAnchor: activeTheme,
+        candidateText: candidateSet?.text || '',
+        discoveryPool,
+        deterministicActions: allowChatActions ? detExec.actionResults : [],
+        actionResults: allowChatActions ? detExec.actionResults : [],
+        allowActions: allowChatActions,
+        shortTermContext: radioEngine.getShortTermContext(weather, settings),
+      });
+    }
+
+    // Execute only genuinely NEW LLM-emitted fallback actions (never double-execute deterministic actions; strictly blocked for public listeners)
+    const handledDetKeys = new Set(validatedDetActions.map(getActionKeyForDedup).filter(Boolean));
+    const llmValidatedActions = allowChatActions
+      ? actions
+          .validateActions(Array.isArray(ai.actions) ? ai.actions : [], {
+            playlists,
+            currentTrack: nowPlaying,
+            userMessage: message,
+            hosts: hosts.HOSTS,
+          })
+          .filter((act) => {
+            const key = getActionKeyForDedup(act);
+            return !key || !handledDetKeys.has(key);
+          })
+      : [];
 
     const fallbackExec = llmValidatedActions.length
       ? await executeChatActions(llmValidatedActions, {
@@ -4734,22 +5009,34 @@ app.post('/api/chat', async (req, res) => {
       ai.action === 'play' &&
       (ai.tracks || []).length
     ) {
-      const sel = await resolveTracksUnified({
-        rawTracks: ai.tracks || [],
-        candidateSet,
-        songs,
-        plays,
-        activeStationId: stationId,
-        station,
-        rotationCtx,
-        discoveryMode: settings.discoveryMode || 'balanced',
-        discoveryPool,
-        blocklist: effectiveBlocklist,
-        targetCount: Math.max(3, Math.min(4, (ai.tracks || []).length)),
-        explicitText: message,
-      });
-      tracks = sel.tracks;
-      discoveryMeta = sel.discovery;
+      const agentLockedVerified =
+        shouldUseHostAgent &&
+        Array.isArray(ai.tracks) &&
+        ai.tracks.length > 0 &&
+        ai.tracks.every((t) => t && t.id !== undefined && t.id !== null);
+      if (agentLockedVerified) {
+        tracks = memory
+          .filterBlockedTracks(ai.tracks, effectiveBlocklist)
+          .map((t) => selection.normalizeOutputTrack(t, { isDiscovery: Boolean(t.isDiscovery) }));
+      } else {
+        const sel = await resolveTracksUnified({
+          rawTracks: ai.tracks || [],
+          candidateSet,
+          songs,
+          plays,
+          activeStationId: stationId,
+          station,
+          rotationCtx,
+          discoveryMode: settings.discoveryMode || 'balanced',
+          discoveryPool,
+          blocklist: effectiveBlocklist,
+          targetCount: Math.max(3, Math.min(4, (ai.tracks || []).length)),
+          explicitText: message,
+          allowLongMix: Boolean(routed.allowLongMix),
+        });
+        tracks = sel.tracks;
+        discoveryMeta = sel.discovery;
+      }
       if (tracks.length > 0) {
         clearPlaylistSession('chat_music_preempted');
       }
@@ -4773,6 +5060,11 @@ app.post('/api/chat', async (req, res) => {
     const parts = await tts.synthesizeParts(spokenInputForTts, ttsHost.id, {
       ttsEnabled: settings.ttsEnabled,
       customSpeaker: settings.customSpeaker,
+      delivery: radioEngine.buildDeliveryMeta({
+        track: tracks[0] || nowPlaying,
+        segmentType: ai.segmentType || (routed.mode === 'speech-only' ? 'quick_touch' : 'bridge'),
+        slotId: time.slotId,
+      }),
     });
 
     const activeLang = hosts.normalizeLanguage(settings.djLanguage);
@@ -4860,6 +5152,7 @@ app.post('/api/chat', async (req, res) => {
 app.post('/api/chat/clear', (req, res) => {
   state.clearMessages();
   radioEngine.resetPacingState();
+  agentMemory.resetNotebook();
   res.json({ ok: true });
 });
 
@@ -4977,12 +5270,13 @@ function resetRuntimeLimitsForTests() {
   sseTotalCount = 0;
   listenerRenameBuckets.clear();
   coverCache.clear();
+  firstVocalCache.clear();
   pendingEnrichmentOnWake = false;
 }
 
 function startServer(port = PORT, host = HOST) {
   voiceAssets.setProtectedFilesProvider(collectProtectedVoiceAssetFiles);
-radioEngine.setPlaylistActiveProvider(() => Boolean(activePlaylistSession && activePlaylistSession.active));
+  radioEngine.setPlaylistActiveProvider(() => Boolean(activePlaylistSession && activePlaylistSession.active));
   const bindHost = String(host || process.env.CHRISFM_HOST || HOST || '127.0.0.1').trim();
   const server = app.listen(port, bindHost, () => {
     const addr = server.address();
@@ -4992,6 +5286,7 @@ radioEngine.setPlaylistActiveProvider(() => Boolean(activePlaylistSession && act
   radioEngine.startBackgroundLoops();
   if (!radioEngine.isPublicModeIdle()) {
     triggerEnrichmentAndDistillation();
+    triggerAccountSignalsRefresh();
   } else {
     pendingEnrichmentOnWake = true;
   }
@@ -5072,5 +5367,7 @@ module.exports = {
   resolveBanTrackId,
   detectSpokenTextLanguage,
   isTrackAllowedForPublicListener,
+  getBlocklistSafe,
+  enrichBridgesWithFirstVocal,
   resetRuntimeLimitsForTests,
 };

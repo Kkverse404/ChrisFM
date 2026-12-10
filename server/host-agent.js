@@ -497,7 +497,7 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
       const energyMin = Number.isFinite(Number(args.energyMin)) ? Number(args.energyMin) : null;
       const energyMax = Number.isFinite(Number(args.energyMax)) ? Number(args.energyMax) : null;
       const limit = Math.max(1, Math.min(15, Math.floor(Number(args.limit) || 8)));
-      const allowLongMix = LONG_MIX_EXPLICIT_RE.test(query);
+      const allowLongMix = Boolean(deps.allowLongMix) || LONG_MIX_EXPLICIT_RE.test(query);
 
       const recentPlayIds = new Set(
         (runtime.recentPlays || []).slice(-12).map((p) => String(p?.id ?? ''))
@@ -589,7 +589,7 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
         return { ok: false, error: 'missing_query', tracks: [] };
       }
       const limit = Math.max(1, Math.min(8, Math.floor(Number(args.limit) || 5)));
-      const allowLongMix = LONG_MIX_EXPLICIT_RE.test(query);
+      const allowLongMix = Boolean(deps.allowLongMix) || LONG_MIX_EXPLICIT_RE.test(query);
 
       const searchSongsFn =
         typeof deps.searchSongsFn === 'function' ? deps.searchSongsFn : getNeteaseSafe()?.searchSongs;
@@ -727,9 +727,9 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
       }
 
       const formatted =
-        musicologyMod && typeof musicologyMod.formatCardForPrompt === 'function'
+        (musicologyMod && typeof musicologyMod.formatCardForPrompt === 'function'
           ? musicologyMod.formatCardForPrompt(card, { maxChars: 320, isEn: runtime.isEn })
-          : formatMusicologyCardCompact(card, 320);
+          : '') || formatMusicologyCardCompact(card, 320);
 
       const cardKey = trackId || `${artist}::${name}`;
       runtime.collectedCards?.set(cardKey, { ...card, formatted });
@@ -1171,7 +1171,7 @@ async function runDirector({
       }
     }
 
-    const allowLongMix = LONG_MIX_EXPLICIT_RE.test(message);
+    const allowLongMix = Boolean(deps.allowLongMix) || LONG_MIX_EXPLICIT_RE.test(message);
     const seenIds = new Set();
     const seenKeys = new Set();
     const seenPrimaryArtists = new Set();

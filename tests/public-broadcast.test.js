@@ -3,6 +3,11 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+// Isolate CHRISFM_DATA_DIR BEFORE requiring server/broadcast (which loads server/state) so B6 never pollutes data/plays.json
+const suiteTmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-pub-suite-'));
+process.env.CHRISFM_DATA_DIR = suiteTmpDataDir;
+process.env.NODE_ENV = 'test';
+
 const access = require('../server/access');
 const {
   LiveBroadcastController,
@@ -1490,7 +1495,15 @@ async function runTests() {
   console.log(`\nAll ${passed} public-broadcast tests passed!`);
 }
 
-runTests().catch((err) => {
-  console.error('\n[FAIL]', err);
-  process.exit(1);
-});
+runTests()
+  .catch((err) => {
+    console.error('\n[FAIL]', err);
+    process.exitCode = 1;
+  })
+  .finally(() => {
+    try {
+      fs.rmSync(suiteTmpDataDir, { recursive: true, force: true });
+    } catch {
+      // best-effort temp cleanup
+    }
+  });

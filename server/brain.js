@@ -27,6 +27,22 @@ function getStationsSafe() {
   }
 }
 
+function getLlmTransportSafe() {
+  try {
+    return require('./llm-transport');
+  } catch {
+    return null;
+  }
+}
+
+function getMusicologySafe() {
+  try {
+    return require('./musicology');
+  } catch {
+    return null;
+  }
+}
+
 const PERSONA_DOC_PATH = path.join(__dirname, '..', 'prompts', 'dj-persona.md');
 const MAX_ARGV_PROMPT_CHARS = 28000;
 const AGY_MAX_CONCURRENCY = Math.max(1, Number(process.env.CHRISFM_AGY_CONCURRENCY) || 2);
@@ -342,6 +358,103 @@ async function callAgy(
     }
   }
   throw lastErr || new Error('调用 agy CLI 失败');
+}
+
+async function invokeModel(
+  callModel,
+  prompt,
+  {
+    tier = 'fast',
+    effort = 'low',
+    priority = 'background',
+    jsonMode = true,
+    timeoutMs = undefined,
+    systemBlocks = null,
+  } = {}
+) {
+  const runner = typeof callModel === 'function' ? callModel : callAgy;
+  if (runner === callAgy) {
+    const transport = getLlmTransportSafe();
+    if (transport && typeof transport.isDirectGatewayConfigured === 'function' && transport.isDirectGatewayConfigured()) {
+      const res = await transport.complete({
+        systemBlocks: Array.isArray(systemBlocks) ? systemBlocks : [],
+        messages: [{ role: 'user', content: String(prompt || '') }],
+        tier: tier === 'strong' ? 'strong' : 'fast',
+        jsonMode,
+        priority,
+        ...(Number.isFinite(Number(timeoutMs)) ? { timeoutMs: Number(timeoutMs) } : {}),
+        callAgyFn: callAgy,
+      });
+      return String(res?.text || '');
+    }
+  }
+  const opts = { effort, priority };
+  if (Number.isFinite(Number(timeoutMs))) opts.timeoutMs = Number(timeoutMs);
+  return await runner(prompt, opts);
+}
+
+function formatMusicologyInput(card, { maxChars = 320, isEn = false } = {}) {
+  if (!card) return '';
+  if (typeof card === 'string') return card.replace(/\s+/g, ' ').trim().slice(0, maxChars);
+  if (typeof card === 'object') {
+    const musicologyMod = getMusicologySafe();
+    if (musicologyMod && typeof musicologyMod.formatCardForPrompt === 'function') {
+      const formatted = musicologyMod.formatCardForPrompt(card, { maxChars, isEn });
+      if (formatted) return formatted;
+    }
+    const summary = String(card.summary || card.neteaseStory || card.wikiBio || '').replace(/\s+/g, ' ').trim();
+    return summary ? summary.slice(0, maxChars) : '';
+  }
+  return '';
+}
+
+function buildExtraAgentContextSections({
+  musicologyCard = null,
+  bridgeConnectionHint = '',
+  episodicContext = '',
+  notebookContext = '',
+  isEn = false,
+} = {}) {
+  const sections = [];
+  const cardText = formatMusicologyInput(musicologyCard, { maxChars: 320, isEn });
+  const connText = String(bridgeConnectionHint || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (cardText || connText) {
+    const lines = [];
+    if (cardText) lines.push(cardText);
+    if (connText) {
+      lines.push(isEn ? `Musical Connection Hint: ${connText}` : `曲间关联线索：${connText}`);
+    }
+    sections.push({
+      key: 'musicology',
+      text: isEn
+        ? `## Verified Musicology Notes\n${lines.join('\n')}`
+        : `## 乐评与音乐史资料卡（仅作真实依据，勿背词条）\n${lines.join('\n')}`,
+      pinned: false,
+      trimOrder: 58,
+      minChars: 120,
+    });
+  }
+  const epStr = String(episodicContext || '').trim();
+  if (epStr) {
+    sections.push({
+      key: 'episodic',
+      text: epStr.startsWith('#') ? epStr : isEn ? `## Episodic Memory\n${epStr}` : `## 近期情景记忆\n${epStr}`,
+      pinned: false,
+      trimOrder: 52,
+      minChars: 100,
+    });
+  }
+  const nbStr = String(notebookContext || '').trim();
+  if (nbStr) {
+    sections.push({
+      key: 'notebook',
+      text: nbStr.startsWith('#') ? nbStr : isEn ? `## Live Show Notebook\n${nbStr}` : `## 当班电台笔记本\n${nbStr}`,
+      pinned: false,
+      trimOrder: 62,
+      minChars: 120,
+    });
+  }
+  return sections;
 }
 
 function repairJsonText(str) {
@@ -1419,7 +1532,7 @@ ${songSample}
 ## 代表曲目锚点
 （挑出 5~8 首最能代表他品味坐标的歌名 - 歌手，并各用一句话说明定位）`;
 
-  return await callAgy(prompt, { effort: 'medium' });
+  return await invokeModel(callAgy, prompt, { tier: 'strong', effort: 'medium', priority: 'background', jsonMode: false });
 }
 
 const CANDIDATE_SELECTION_RULE =
@@ -1469,6 +1582,10 @@ async function openStation({
   shortTermContext = null,
   suppressWeather = undefined,
   memoryText = undefined,
+  musicologyCard = null,
+  bridgeConnectionHint = '',
+  episodicContext = '',
+  notebookContext = '',
   callModel = callAgy,
 }) {
   const { contextSections, hasStation, time, activeHost, isEn } = buildSharedContext({
@@ -1522,9 +1639,18 @@ ${lengthRule}
   ]
 }`;
 
+  const extraAgentSections = buildExtraAgentContextSections({
+    musicologyCard,
+    bridgeConnectionHint,
+    episodicContext,
+    notebookContext,
+    isEn,
+  });
+
   const prompt = assembleBudgetedPrompt({
     sections: [
       ...contextSections,
+      ...extraAgentSections,
       mood.promptBlock ? { key: 'mood', text: mood.promptBlock, pinned: false, trimOrder: 68, minChars: 120 } : null,
       {
         key: 'candidates',
@@ -1538,7 +1664,7 @@ ${lengthRule}
     ],
   });
 
-  const raw = await callModel(prompt, { effort: 'low', priority: 'interactive' });
+  const raw = await invokeModel(callModel, prompt, { tier: 'strong', effort: 'low', priority: 'interactive' });
   const parsed = extractJson(raw);
   const segmentType = normalizeSegmentType(parsed.segmentType, 'cold_open');
   const rawSay = cleanSpokenText(parsed.say || parsed.reply || '');
@@ -1655,7 +1781,7 @@ Output strictly valid JSON only:
     ],
   });
 
-  const raw = await callModel(prompt, { effort: 'low', priority: 'background' });
+  const raw = await invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority: 'background' });
   const parsed = extractJson(raw);
   return {
     title: cleanSpokenText(parsed.title || '') || (isEn ? slotDef.titleEn || slotDef.title : slotDef.title),
@@ -1848,6 +1974,10 @@ async function chatWithDJ({
   shortTermContext = null,
   suppressWeather = undefined,
   memoryText = undefined,
+  musicologyCard = null,
+  bridgeConnectionHint = '',
+  episodicContext = '',
+  notebookContext = '',
   callModel = callAgy,
 }) {
   const effectiveMessage = String(message ?? userMessage ?? '').trim();
@@ -1971,9 +2101,18 @@ ${actionsRule}
   "actions": []
 }`;
 
+  const extraAgentSections = buildExtraAgentContextSections({
+    musicologyCard,
+    bridgeConnectionHint,
+    episodicContext,
+    notebookContext,
+    isEn,
+  });
+
   const prompt = assembleBudgetedPrompt({
     sections: [
       ...contextSections,
+      ...extraAgentSections,
       !isSpeechOnly && !hasPlaylistTakeover && mood.promptBlock
         ? { key: 'mood', text: mood.promptBlock, pinned: false, trimOrder: 68, minChars: 120 }
         : null,
@@ -1986,7 +2125,7 @@ ${actionsRule}
     ],
   });
 
-  const raw = await callModel(prompt, { effort: 'low', priority: 'interactive' });
+  const raw = await invokeModel(callModel, prompt, { tier: 'strong', effort: 'low', priority: 'interactive' });
   const parsed = extractJson(raw);
   const seriesOptions = normalizeSeriesOptions(parsed.seriesOptions);
   const validatedLlmActions = allowActions
@@ -2141,6 +2280,10 @@ async function generateBridge({
   suppressWeather = undefined,
   draftContext = null,
   memoryText = undefined,
+  musicologyCard = null,
+  bridgeConnectionHint = '',
+  episodicContext = '',
+  notebookContext = '',
   callModel = callAgy,
 }) {
   const { contextSections, time, activeHost, isEn, quietActive } = buildSharedContext({
@@ -2252,15 +2395,24 @@ ${lengthRule}
   "say": "完整串场词，或 silence 时为空字符串"
 }`;
 
+  const extraAgentSections = buildExtraAgentContextSections({
+    musicologyCard,
+    bridgeConnectionHint,
+    episodicContext,
+    notebookContext,
+    isEn,
+  });
+
   const prompt = assembleBudgetedPrompt({
     sections: [
       ...contextSections,
+      ...extraAgentSections,
       featureBlock ? { key: 'feature', text: featureBlock, pinned: true } : null,
       { key: 'task', text: taskTail, pinned: true },
     ],
   });
 
-  const raw = await callModel(prompt, { effort: 'low', priority: 'background' });
+  const raw = await invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority: 'background' });
   const parsed = extractJson(raw);
   let rawType = normalizeSegmentType(parsed.segmentType, 'bridge');
   let rawSay = rawType === 'silence' ? '' : cleanSpokenText(parsed.say || '');
@@ -2439,7 +2591,7 @@ ${lengthRule}
     ],
   });
 
-  const raw = await callModel(prompt, { effort: 'low', priority: 'background' });
+  const raw = await invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority: 'background' });
   const parsed = extractJson(raw);
   const nextTracks = needMoreTracks && Array.isArray(parsed.nextTracks) ? parsed.nextTracks : [];
 
@@ -2606,7 +2758,7 @@ ${lengthRule}
     ],
   });
 
-  const raw = await callModel(prompt, { effort: 'low', priority: 'interactive' });
+  const raw = await invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority: 'interactive' });
   const parsed = extractJson(raw);
   if (quietActive) {
     return {
@@ -2734,7 +2886,7 @@ ${CANDIDATE_SELECTION_RULE}
     ],
   });
 
-  const raw = await callModel(prompt, { effort: 'low', priority: 'background' });
+  const raw = await invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority: 'background' });
   const parsed = extractJson(raw);
   const tracks = Array.isArray(parsed.tracks) ? parsed.tracks.slice(0, 4) : [];
   return {
@@ -2817,7 +2969,7 @@ ${lengthRule}
     sections: [...contextSections, { key: 'task', text: taskTail, pinned: true }],
   });
 
-  const raw = await callModel(prompt, { effort: 'low', priority: 'background' });
+  const raw = await invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority: 'background' });
   const parsed = extractJson(raw);
   const allowedHourly = new Set(['station_id', 'bridge', 'silence']);
   const candidateType = normalizeSegmentType(parsed.segmentType, 'station_id');
@@ -2869,6 +3021,17 @@ function formatTrackTagCompact(trackTag) {
   if (Array.isArray(trackTag.genres) && trackTag.genres.length) {
     bits.push(`流派:${trackTag.genres.slice(0, 3).join('/')}`);
   }
+  const bpm = Number(trackTag.bpm);
+  if (Number.isFinite(bpm) && bpm >= 35 && bpm <= 240) {
+    bits.push(`BPM:${Math.round(bpm)}`);
+  }
+  const energy = Number(trackTag.energy);
+  if (Number.isFinite(energy)) {
+    bits.push(`能量:${energy.toFixed(2)}`);
+  }
+  if (Array.isArray(trackTag.sceneTags) && trackTag.sceneTags.length) {
+    bits.push(`场景:${trackTag.sceneTags.slice(0, 3).join('/')}`);
+  }
   if (trackTag.mood) bits.push(`氛围:${trackTag.mood}`);
   if (Array.isArray(trackTag.moods) && trackTag.moods.length) {
     bits.push(`氛围:${trackTag.moods.slice(0, 3).join('/')}`);
@@ -2876,9 +3039,12 @@ function formatTrackTagCompact(trackTag) {
   if (Array.isArray(trackTag.tags) && trackTag.tags.length) {
     bits.push(`标签:${trackTag.tags.slice(0, 4).join('/')}`);
   }
-  const energy = Number(trackTag.energy);
-  if (Number.isFinite(energy)) {
-    bits.push(`能量:${energy.toFixed(2)}`);
+  if (Array.isArray(trackTag.simiArtists) && trackTag.simiArtists.length) {
+    bits.push(`关联艺人:${trackTag.simiArtists.slice(0, 3).join('/')}`);
+  }
+  const brief = String(trackTag.artistBrief || '').replace(/\s+/g, ' ').trim();
+  if (brief) {
+    bits.push(`艺人速写:${brief.slice(0, 64)}`);
   }
   return bits.join(' · ');
 }
@@ -2958,6 +3124,7 @@ async function generateEvergreenTrackLiner({
   host,
   artistBioSummary = '',
   trackTag = null,
+  musicologyCard = null,
   settings = {},
   priority = 'background',
   callModel = callAgy,
@@ -2979,6 +3146,7 @@ async function generateEvergreenTrackLiner({
   const validYear = pubYear && pubYear >= 1920 && pubYear <= 2035 ? String(pubYear) : '';
   const tagLine = formatTrackTagCompact(trackTag);
   const bioSnippet = String(artistBioSummary || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+  const musicologySnippet = formatMusicologyInput(musicologyCard, { maxChars: 240, isEn });
 
   const angleSpecZh = {
     arrangement:
@@ -3004,7 +3172,8 @@ async function generateEvergreenTrackLiner({
     validYear ? `发行年份：${validYear}` : '',
     track?.isDiscovery ? '属性：曲库外新发现（可自然一笔带过，严禁说「为您推荐」）' : '',
     tagLine ? `声音特征：${tagLine}` : '',
-    bioSnippet ? `艺人参考档案（仅作事实依据，勿照搬）：${bioSnippet}` : '',
+    musicologySnippet ? `乐评资料卡（仅作事实依据，勿照搬）：${musicologySnippet}` : '',
+    bioSnippet && !musicologySnippet ? `艺人参考档案（仅作事实依据，勿照搬）：${bioSnippet}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -3049,7 +3218,7 @@ ${trackLines}
   "say": "完整口播词"
 }`;
 
-  const raw = await callModel(prompt, { effort: 'low', priority });
+  const raw = await invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority });
   const parsed = extractJson(raw);
   const rawSay = cleanSpokenText(parsed.say || parsed.text || '');
   let parts = [];
@@ -3187,7 +3356,7 @@ ${kindGuideZh[safeKind]}
   "text": "严格一句以句号结尾的简短引子。"
 }`;
 
-  const raw = await callModel(prompt, { effort: 'low', priority });
+  const raw = await invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority });
   const parsed = extractJson(raw);
   const rawText = cleanSpokenText(
     parsed.text || parsed.say || (Array.isArray(parsed.parts) ? parsed.parts[0] : '') || ''
@@ -3268,7 +3437,7 @@ ${trackLine ? `曲目：${trackLine}\n` : ''}原稿：${draftStr}
   "say": "清洗后的完整口播词。"
 }`;
 
-  const raw = await callModel(prompt, { effort: 'low', priority });
+  const raw = await invokeModel(callModel, prompt, { tier: 'fast', effort: 'low', priority });
   const parsed = extractJson(raw);
   const rawSay = cleanSpokenText(parsed.say || parsed.text || '');
   let parts = [];
@@ -3295,6 +3464,7 @@ module.exports = {
   MAX_ARGV_PROMPT_CHARS,
   MAX_AGY_OUTPUT_BYTES,
   callAgy,
+  invokeModel,
   shutdownAgy,
   setAgyMaxConcurrency,
   getAgyConcurrencyState,
@@ -3341,4 +3511,5 @@ module.exports = {
   generateEvergreenTrackLiner,
   generateTimeWeatherStinger,
   rewriteEvergreenLiner,
+  formatTrackTagCompact,
 };
