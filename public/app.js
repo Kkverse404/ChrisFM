@@ -2303,6 +2303,7 @@ function renderVoiceAssetsStats(stats) {
 
   const badgeEl = $('voiceAssetsSizeBadge');
   const summaryEl = $('voiceAssetsSummary');
+  const syncBtn = $('syncVoiceAssetsBtn');
   const clearStingersBtn = $('clearStingersBtn');
   const clearAllBtn = $('clearVoiceAssetsBtn');
 
@@ -2313,6 +2314,11 @@ function renderVoiceAssetsStats(stats) {
 
   const knownStats = Boolean(data && typeof data === 'object');
   const hasAny = trackCount > 0 || trackVersionCount > 0 || featureCount > 0 || stingerCount > 0 || totalBytes > 0;
+  if (syncBtn) {
+    const syncReady = Boolean(data?.syncConfigured) && !isPublicListener();
+    syncBtn.classList.toggle('hidden', !syncReady);
+    syncBtn.disabled = appState.voiceAssetsBusy || !syncReady;
+  }
   if (clearStingersBtn) clearStingersBtn.disabled = appState.voiceAssetsBusy || (knownStats && stingerCount === 0);
   if (clearAllBtn) {
     clearAllBtn.disabled = appState.voiceAssetsBusy || (knownStats && !hasAny);
@@ -2381,6 +2387,63 @@ async function clearVoiceAssets(scope = 'all') {
     renderVoiceAssetsStats(appState.voiceAssetsStats);
   }
 }
+
+async function syncVoiceAssetsWithCloud() {
+  if (isPublicListener() || appState.voiceAssetsBusy) return false;
+  const seq = ++voiceAssetsReqSeq;
+  appState.voiceAssetsBusy = true;
+  renderVoiceAssetsStats(appState.voiceAssetsStats);
+  setVoiceAssetsNote('正在与云端无损双向合并…');
+  try {
+    const res = await fetch('/api/voice-assets/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction: 'both' }),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    if (!res.ok || !data || data.ok === false) {
+      const errText = data?.error ? `同步未完成：${data.error}` : '云端暂不可达，请稍后重试';
+      setVoiceAssetsNote(errText, { signal: true });
+      return false;
+    }
+    if (seq === voiceAssetsReqSeq && data.stats && typeof data.stats === 'object') {
+      appState.voiceAssetsStats = {
+        ...data.stats,
+        syncConfigured: data.syncConfigured !== false,
+        lastSync: data.lastSync || null,
+      };
+      renderVoiceAssetsStats(appState.voiceAssetsStats);
+    } else {
+      await loadVoiceAssetsStats();
+    }
+    const pulled = (Number(data.pulledTracks) || 0) + (Number(data.pulledVersions) || 0) + (Number(data.pulledFeatures) || 0);
+    const pushed = (Number(data.pushedTracks) || 0) + (Number(data.pushedVersions) || 0) + (Number(data.pushedFeatures) || 0);
+    const msg =
+      pulled === 0 && pushed === 0
+        ? '本机与云端永久语音库已完全一致'
+        : `同步完成 · 拉回 ${Number(data.pulledVersions) || 0} 版/${Number(data.pulledFeatures) || 0} 场，推送 ${Number(data.pushedVersions) || 0} 版/${Number(data.pushedFeatures) || 0} 场`;
+    setVoiceAssetsNote(msg);
+    setStatus(msg);
+    return true;
+  } catch {
+    setVoiceAssetsNote('网络异常，云端同步未完成', { signal: true });
+    return false;
+  } finally {
+    appState.voiceAssetsBusy = false;
+    renderVoiceAssetsStats(appState.voiceAssetsStats);
+  }
+}
+
+$('syncVoiceAssetsBtn')?.addEventListener('click', () => {
+  if (isPublicListener() || appState.voiceAssetsBusy) return;
+  resetClearVoiceAssetsArm();
+  syncVoiceAssetsWithCloud();
+});
 
 $('clearStingersBtn')?.addEventListener('click', () => {
   if (isPublicListener() || appState.voiceAssetsBusy) return;

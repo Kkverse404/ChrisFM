@@ -2,7 +2,8 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawn } = require('child_process');
+const net = require('net');
 
 const ROOT = path.join(__dirname, '..');
 
@@ -34,6 +35,7 @@ async function runTests() {
     'server/memory.js',
     'server/tts.js',
     'server/voice-assets.js',
+    'server/voice-assets-sync.js',
   ].map((rel) => require.resolve(path.join(ROOT, rel)));
 
   try {
@@ -45,12 +47,14 @@ async function runTests() {
     const hosts = require('../server/hosts');
     const tts = require('../server/tts');
     const voiceAssets = require('../server/voice-assets');
+    const voiceAssetsSync = require('../server/voice-assets-sync');
 
     await test('Syntax check & P10 zero hardcoded personal artist names guard', () => {
       const owned = [
         'server/state.js',
         'server/tts.js',
         'server/voice-assets.js',
+        'server/voice-assets-sync.js',
         'tests/voice-assets.test.js',
       ];
       for (const rel of owned) {
@@ -1128,6 +1132,406 @@ async function runTests() {
 
       resolveFirst({ stale: true });
       await firstPromise;
+    });
+
+    await test('VA-11: Lossless sync primitives validate files, protect mid-sync uploads from orphan GC, exclude stingers & converge deterministically', async () => {
+      voiceAssets.clearAssets('all');
+      const sig = voiceAssets.buildVoiceSig('hean', {});
+
+      // 1) writeSyncedAssetFile validation
+      assert.strictEqual(voiceAssets.writeSyncedAssetFile('stingers', 'ok_file.mp3', Buffer.alloc(1600, 0x33)).ok, false);
+      assert.strictEqual(voiceAssets.writeSyncedAssetFile('tracks', '../escape.mp3', Buffer.alloc(1600, 0x33)).ok, false);
+      assert.strictEqual(voiceAssets.writeSyncedAssetFile('tracks', 'bad.wav', Buffer.alloc(1600, 0x33)).ok, false);
+      assert.strictEqual(voiceAssets.writeSyncedAssetFile('tracks', 'tiny.mp3', Buffer.alloc(200, 0x33)).ok, false);
+
+      const syncFileName = `${sig.hash}_9101_lore_sync01.mp3`;
+      const firstWrite = voiceAssets.writeSyncedAssetFile('tracks', syncFileName, Buffer.alloc(1800, 0x55));
+      assert.strictEqual(firstWrite.ok, true);
+      assert.strictEqual(firstWrite.existed, false);
+
+      // Re-writing existing healthy file is idempotent
+      const secondWrite = voiceAssets.writeSyncedAssetFile('tracks', syncFileName, Buffer.alloc(1800, 0x55));
+      assert.strictEqual(secondWrite.ok, true);
+      assert.strictEqual(secondWrite.existed, true);
+
+      // Stage-2 orphan GC must NOT delete a freshly synced file before mergeSyncedAssets runs
+      const absSynced = voiceAssets.resolveAssetAbsPath(`tracks/${syncFileName}`);
+      const oldMtime = new Date(Date.now() - 10 * 60 * 1000);
+      fs.utimesSync(absSynced, oldMtime, oldMtime);
+      voiceAssets.evictIfNeeded({ now: Date.now() });
+      assert.strictEqual(fs.existsSync(absSynced), true, 'syncProtectedFiles must protect mid-sync uploaded files from orphan GC');
+
+      // 2) Create a local text-only version for track 9101 + an ephemeral stinger
+      const trackMeta = { id: '9101', name: 'Sync Song', artist: 'Sync Artist', album: 'Sync Album' };
+      voiceAssets.saveTrackLiner({
+        track: trackMeta,
+        voiceSig: sig,
+        angle: 'lore',
+        say: '这是无音频的文本占位版本，等待同步补全语音。',
+        parts: [{ text: '这是无音频的文本占位版本，等待同步补全语音。', ttsUrl: '' }],
+      });
+      const stingerFile = writeMp3(voiceAssets.getBucketDir('stingers'), `${sig.hash}_stinger_ephemeral.mp3`, 1500, 0x22);
+      voiceAssets.saveStinger({
+        voiceSig: sig,
+        bucketKey: 'shanghai:night:clear_night:none:21',
+        say: '九点整的上海夜空很干净。',
+        parts: [{ text: '九点整的上海夜空很干净。', ttsUrl: `/api/tts/assets/stingers/${path.basename(stingerFile)}` }],
+      });
+
+      const manifestBefore = voiceAssets.exportSyncManifest();
+      assert.strictEqual(Object.keys(manifestBefore.tracks).length, 0, 'Text-only track must not be exported in sync manifest');
+      assert.strictEqual('stingers' in manifestBefore, false, 'Ephemeral stingers must never be exported in sync manifest');
+
+      // 3) mergeSyncedAssets hydrates text-only version & skips missing audio entries
+      const trackKey = voiceAssets.makeTrackKey(sig.hash, '9101');
+      const missingKey = voiceAssets.makeTrackKey(sig.hash, '9102');
+      const merged = voiceAssets.mergeSyncedAssets({
+        tracks: {
+          [trackKey]: {
+            key: trackKey,
+            trackId: '9101',
+            trackName: 'Sync Song',
+            artist: 'Sync Artist',
+            album: 'Sync Album',
+            voiceSigHash: sig.hash,
+            hostId: 'hean',
+            language: 'zh',
+            speaker: sig.speaker,
+            versions: [
+              {
+                angle: 'lore',
+                say: '这是从云端合并回来的有声版本。',
+                parts: [{ text: '这是从云端合并回来的有声版本。', file: `tracks/${syncFileName}` }],
+                hasAudio: true,
+                playCount: 3,
+                createdAt: Date.now() - 10000,
+                lastUsedAt: Date.now() - 5000,
+              },
+            ],
+          },
+          [missingKey]: {
+            key: missingKey,
+            trackId: '9102',
+            trackName: 'Missing Audio Song',
+            artist: 'Ghost',
+            voiceSigHash: sig.hash,
+            versions: [
+              {
+                angle: 'lore',
+                say: '缺少本地磁盘音频文件的条目必须跳过。',
+                parts: [{ text: '缺少本地磁盘音频文件的条目必须跳过。', file: `tracks/${sig.hash}_9102_missing.mp3` }],
+                hasAudio: true,
+              },
+            ],
+          },
+        },
+      });
+      assert.strictEqual(merged.ok, true);
+      assert.strictEqual(merged.mergedVersions, 1);
+      assert.strictEqual(merged.skippedMissingFiles, 1);
+
+      const hydrated = voiceAssets.getTrackEntry('9101', sig);
+      assert.ok(hydrated && hydrated.versions.length === 1 && hydrated.versions[0].hasAudio === true);
+      assert.strictEqual(hydrated.versions[0].playCount, 3);
+      assert.strictEqual(voiceAssets.getTrackEntry('9102', sig), null, 'Entry with missing audio file must not enter index');
+
+      // 4) Strict total order on feature tie-breaking (antisymmetric, never ping-pongs)
+      const featA = { factFingerprint: 'aaa', chapters: [{}, {}, {}], createdAt: 1000 };
+      const featB = { factFingerprint: 'bbb', chapters: [{}, {}], createdAt: 2000 };
+      assert.strictEqual(voiceAssets.isFeatureCandidateBetter(featA, featB), true, 'More chapters must win even if older');
+      assert.strictEqual(voiceAssets.isFeatureCandidateBetter(featB, featA), false, 'Comparator must be strictly antisymmetric');
+      const featC = { factFingerprint: 'ccc', chapters: [{}, {}], createdAt: 2000 };
+      assert.strictEqual(voiceAssets.isFeatureCandidateBetter(featC, featB), true, 'Deterministic fingerprint tie-break');
+      assert.strictEqual(voiceAssets.isFeatureCandidateBetter(featB, featC), false, 'Deterministic fingerprint tie-break antisymmetric');
+    });
+
+    await test('VA-12: Full HTTP bidirectional sync merges local & live peer union idempotently and blocks public listeners with 403', async () => {
+      voiceAssets.clearAssets('all');
+      voiceAssetsSync.resetForTests();
+
+      const peerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-sync-peer-'));
+      const sig = voiceAssets.buildVoiceSig('hean', {});
+
+      // Seed LOCAL with Track 7001 (angle: arrangement) + Track 7002 (angle: quick_touch)
+      const localT1File = `${sig.hash}_7001_arrangement_loc1.mp3`;
+      const localT2File = `${sig.hash}_7002_quick_touch_loc2.mp3`;
+      writeMp3(voiceAssets.getBucketDir('tracks'), localT1File, 2048, 0x61);
+      writeMp3(voiceAssets.getBucketDir('tracks'), localT2File, 2048, 0x62);
+      voiceAssets.saveTrackLiner({
+        track: { id: '7001', name: 'Shared Track', artist: 'Band X', album: 'Album X' },
+        voiceSig: sig,
+        angle: 'arrangement',
+        say: '本机录制的编曲视角导语，带出电吉他和鼓点层次。',
+        parts: [{ text: '本机录制的编曲视角导语，带出电吉他和鼓点层次。', ttsUrl: `/api/tts/assets/tracks/${localT1File}` }],
+      });
+      voiceAssets.saveTrackLiner({
+        track: { id: '7002', name: 'Local Only Track', artist: 'Artist L', album: 'Album L' },
+        voiceSig: sig,
+        angle: 'quick_touch',
+        say: '本机独有的轻触氛围导语，留给云端共享复用。',
+        parts: [{ text: '本机独有的轻触氛围导语，留给云端共享复用。', ttsUrl: `/api/tts/assets/tracks/${localT2File}` }],
+      });
+
+      // Seed PEER directory directly via an ephemeral peer server helper data layout
+      const peerTracksDir = path.join(peerDir, 'voice_assets', 'tracks');
+      const peerFeaturesDir = path.join(peerDir, 'voice_assets', 'features');
+      const peerT1AltFile = `${sig.hash}_7001_lore_peer1.mp3`;
+      const peerT3File = `${sig.hash}_7003_arrangement_peer3.mp3`;
+      const peerFeatCh0File = `${sig.hash}_feat77_ch0_p0.mp3`;
+      const peerFeatEndFile = `${sig.hash}_feat77_chend_p0.mp3`;
+      writeMp3(peerTracksDir, peerT1AltFile, 2200, 0x71);
+      writeMp3(peerTracksDir, peerT3File, 2300, 0x73);
+      writeMp3(peerFeaturesDir, peerFeatCh0File, 2400, 0x74);
+      writeMp3(peerFeaturesDir, peerFeatEndFile, 2500, 0x75);
+
+      const peerIndex = {
+        version: 1,
+        updatedAt: Date.now(),
+        tracks: {
+          [voiceAssets.makeTrackKey(sig.hash, '7001')]: {
+            key: voiceAssets.makeTrackKey(sig.hash, '7001'),
+            trackId: '7001',
+            trackName: 'Shared Track',
+            artist: 'Band X',
+            album: 'Album X',
+            isDiscovery: false,
+            voiceSigHash: sig.hash,
+            hostId: 'hean',
+            language: 'zh',
+            speaker: sig.speaker,
+            createdAt: Date.now() - 20000,
+            updatedAt: Date.now() - 20000,
+            versions: [
+              {
+                angle: 'lore',
+                segmentType: 'track_story',
+                segmentTitle: 'Shared Track',
+                say: '云端录制的创作背景故事版本，与本机视角互补。',
+                parts: [{ text: '云端录制的创作背景故事版本，与本机视角互补。', file: `tracks/${peerT1AltFile}` }],
+                hasAudio: true,
+                totalBytes: 2200,
+                playCount: 2,
+                createdAt: Date.now() - 20000,
+                lastUsedAt: Date.now() - 10000,
+              },
+            ],
+          },
+          [voiceAssets.makeTrackKey(sig.hash, '7003')]: {
+            key: voiceAssets.makeTrackKey(sig.hash, '7003'),
+            trackId: '7003',
+            trackName: 'Cloud Only Track',
+            artist: 'Artist C',
+            album: 'Album C',
+            isDiscovery: false,
+            voiceSigHash: sig.hash,
+            hostId: 'hean',
+            language: 'zh',
+            speaker: sig.speaker,
+            createdAt: Date.now() - 15000,
+            updatedAt: Date.now() - 15000,
+            versions: [
+              {
+                angle: 'arrangement',
+                segmentType: 'track_story',
+                segmentTitle: 'Cloud Only Track',
+                say: '云端独有的编曲视角导语，等待同步回本机。',
+                parts: [{ text: '云端独有的编曲视角导语，等待同步回本机。', file: `tracks/${peerT3File}` }],
+                hasAudio: true,
+                totalBytes: 2300,
+                playCount: 1,
+                createdAt: Date.now() - 15000,
+                lastUsedAt: Date.now() - 9000,
+              },
+            ],
+          },
+        },
+        features: {
+          [voiceAssets.makeFeatureIndexKey(sig.hash, 'album:77')]: {
+            key: voiceAssets.makeFeatureIndexKey(sig.hash, 'album:77'),
+            featureKey: 'album:77',
+            kind: 'album',
+            title: 'Cloud Vinyl Special',
+            artist: 'Band C',
+            artists: ['Band C'],
+            trackIds: ['7003'],
+            voiceSigHash: sig.hash,
+            hostId: 'hean',
+            language: 'zh',
+            speaker: sig.speaker,
+            factFingerprint: 'fp_cloud_77',
+            complete: true,
+            chapters: [
+              {
+                index: 0,
+                title: 'Side A',
+                segmentType: 'feature_intro',
+                segmentTitle: 'Side A',
+                say: '翻开这张黑胶特辑的第一面，听见最纯粹的模拟底噪。',
+                parts: [{ text: '翻开这张黑胶特辑的第一面，听见最纯粹的模拟底噪。', file: `features/${peerFeatCh0File}` }],
+                trackIds: ['7003'],
+              },
+            ],
+            closing: {
+              segmentType: 'feature_outro',
+              segmentTitle: 'Side B Outro',
+              say: '整张专辑到这里缓缓落针，我们回到常规频道。',
+              parts: [{ text: '整张专辑到这里缓缓落针，我们回到常规频道。', file: `features/${peerFeatEndFile}` }],
+            },
+            totalBytes: 4900,
+            playCount: 1,
+            createdAt: Date.now() - 12000,
+            lastUsedAt: Date.now() - 8000,
+          },
+        },
+        stingers: {},
+      };
+      fs.writeFileSync(path.join(peerDir, 'voice-assets-index.json'), JSON.stringify(peerIndex, null, 2), 'utf8');
+
+      // Find an ephemeral free TCP port
+      const peerPort = await new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', () => {
+          const { port } = srv.address();
+          srv.close(() => resolve(port));
+        });
+      });
+
+      const peerChild = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          CHRISFM_DATA_DIR: peerDir,
+          CHRISFM_HOST: '127.0.0.1',
+          PORT: String(peerPort),
+          CHRISFM_PUBLIC_MODE: '1',
+          CHRISFM_ADMIN_IPS: '127.0.0.1',
+          CHRISFM_DISABLE_BACKGROUND: '1',
+          CHRISFM_VOICE_SYNC_ENABLED: '0',
+          NODE_ENV: 'test',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const peerUrl = `http://127.0.0.1:${peerPort}`;
+      try {
+        // Wait for peer /api/health
+        const deadline = Date.now() + 10000;
+        let ready = false;
+        while (Date.now() < deadline) {
+          try {
+            const hRes = await fetch(`${peerUrl}/api/health`);
+            if (hRes.ok) {
+              ready = true;
+              break;
+            }
+          } catch {
+            // retry
+          }
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        assert.strictEqual(ready, true, 'Peer ChrisFM server did not become ready in time');
+
+        // 1) Public listener isolation: forged public X-Forwarded-For must receive 403 on ALL sync routes
+        const pubHeaders = { 'x-forwarded-for': '203.0.113.99' };
+        const pubManifest = await fetch(`${peerUrl}/api/voice-assets/sync/manifest`, { headers: pubHeaders });
+        assert.strictEqual(pubManifest.status, 403, 'Public listener must be blocked from GET /api/voice-assets/sync/manifest');
+        const pubFileGet = await fetch(`${peerUrl}/api/voice-assets/sync/file/tracks/${peerT3File}`, { headers: pubHeaders });
+        assert.strictEqual(pubFileGet.status, 403, 'Public listener must be blocked from GET /api/voice-assets/sync/file');
+        const pubFilePut = await fetch(`${peerUrl}/api/voice-assets/sync/file/tracks/hack.mp3`, {
+          method: 'PUT',
+          headers: { ...pubHeaders, 'Content-Type': 'application/octet-stream' },
+          body: Buffer.alloc(1500, 0x11),
+        });
+        assert.strictEqual(pubFilePut.status, 403, 'Public listener must be blocked from PUT /api/voice-assets/sync/file');
+        const pubMerge = await fetch(`${peerUrl}/api/voice-assets/sync/merge`, {
+          method: 'POST',
+          headers: { ...pubHeaders, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tracks: {}, features: {} }),
+        });
+        assert.strictEqual(pubMerge.status, 403, 'Public listener must be blocked from POST /api/voice-assets/sync/merge');
+        const pubSync = await fetch(`${peerUrl}/api/voice-assets/sync`, {
+          method: 'POST',
+          headers: { ...pubHeaders, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ direction: 'both' }),
+        });
+        assert.strictEqual(pubSync.status, 403, 'Public listener must be blocked from POST /api/voice-assets/sync');
+
+        // 2) First bidirectional sync: local <-> peer lossless union
+        const sync1 = await voiceAssetsSync.syncWithPeer({ peerUrl, direction: 'both' });
+        assert.strictEqual(sync1.ok, true, `First sync failed: ${sync1.error || 'unknown'}`);
+        assert.strictEqual(sync1.pulledTracks, 1, 'Local must pull 1 new track (7003)');
+        assert.strictEqual(sync1.pulledVersions, 2, 'Local must pull 2 versions (7001 story + 7003 lyrics)');
+        assert.strictEqual(sync1.pulledFeatures, 1, 'Local must pull 1 feature (album:77)');
+        assert.strictEqual(sync1.pulledFiles, 4, 'Local must pull 4 mp3 files');
+        assert.strictEqual(sync1.pushedTracks, 1, 'Peer must receive 1 new track (7002)');
+        assert.strictEqual(sync1.pushedVersions, 2, 'Peer must receive 2 versions (7001 arrangement + 7002 mood)');
+        assert.strictEqual(sync1.pushedFiles, 2, 'Peer must receive 2 mp3 files');
+
+        // Verify local has complete union: 3 tracks (4 versions total: 7001 has 2 angles) + 1 feature
+        const localStats = voiceAssets.getAssetStats();
+        assert.strictEqual(localStats.trackCount, 3);
+        assert.strictEqual(localStats.trackVersionCount, 4);
+        assert.strictEqual(localStats.featureCount, 1);
+        const local7001 = voiceAssets.getTrackEntry('7001', sig);
+        assert.strictEqual(local7001.versions.length, 2);
+        assert.deepStrictEqual(
+          local7001.versions.map((v) => v.angle).sort(),
+          ['arrangement', 'lore']
+        );
+        assert.ok(voiceAssets.getFeatureAsset('album:77', sig), 'Pulled feature must be queryable locally');
+
+        // Verify remote peer also has identical complete union
+        const peerStatsRes = await fetch(`${peerUrl}/api/voice-assets/stats`);
+        assert.strictEqual(peerStatsRes.status, 200);
+        const peerStats = await peerStatsRes.json();
+        assert.strictEqual(peerStats.trackCount, 3);
+        assert.strictEqual(peerStats.trackVersionCount, 4);
+        assert.strictEqual(peerStats.featureCount, 1);
+        assert.strictEqual(peerStats.syncConfigured, false);
+
+        // 3) Second bidirectional sync must be completely idempotent (0 files transferred, 0 mutations)
+        const sync2 = await voiceAssetsSync.syncWithPeer({ peerUrl, direction: 'both' });
+        assert.strictEqual(sync2.ok, true);
+        assert.strictEqual(sync2.pulledFiles, 0);
+        assert.strictEqual(sync2.pushedFiles, 0);
+        assert.strictEqual(sync2.pulledVersions, 0);
+        assert.strictEqual(sync2.pushedVersions, 0);
+        assert.strictEqual(sync2.pulledFeatures, 0);
+        assert.strictEqual(sync2.pushedFeatures, 0);
+
+        // 4) Loopback self-sync detection rejects matching instanceId
+        const loopRes = await voiceAssetsSync.syncWithPeer({
+          peerUrl: 'http://127.0.0.1:9999',
+          fetchFn: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, instanceId: voiceAssetsSync.getInstanceId(), tracks: {}, features: {} }),
+          }),
+        });
+        assert.strictEqual(loopRes.ok, false);
+        assert.ok(/回环/.test(loopRes.error), 'Self-sync must be rejected with loop error');
+      } finally {
+        voiceAssetsSync.resetForTests();
+        if (!peerChild.killed) {
+          peerChild.kill('SIGTERM');
+          await new Promise((r) => {
+            const t = setTimeout(() => {
+              try {
+                peerChild.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+              r();
+            }, 2500);
+            peerChild.once('exit', () => {
+              clearTimeout(t);
+              r();
+            });
+          });
+        }
+        fs.rmSync(peerDir, { recursive: true, force: true });
+      }
     });
 
     console.log(`\nAll ${passed} Slice 1 voice-assets tests passed!`);

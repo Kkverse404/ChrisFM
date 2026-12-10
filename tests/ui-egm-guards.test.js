@@ -1580,6 +1580,24 @@ async function runEgmGuards() {
     assert.ok(/body\.is-listener\s+#voiceAssetsPanel\b/.test(cleanCss), 'public/style.css must hide #voiceAssetsPanel for body.is-listener');
   });
 
+  // VOICE-ASSETS-SYNC-UI-01: Private cloud sync button DOM, syncConfigured gating & !isPublicListener() guard
+  await test('VOICE-ASSETS-SYNC-UI-01: #syncVoiceAssetsBtn DOM presence, syncConfigured visibility gate & POST /api/voice-assets/sync wiring', () => {
+    assert.ok(/id\s*=\s*["']syncVoiceAssetsBtn["']/.test(indexHtml), 'Expected #syncVoiceAssetsBtn in public/index.html');
+    const renderStatsBody = extractFnBody(appJs, 'renderVoiceAssetsStats');
+    assert.ok(/syncVoiceAssetsBtn/.test(renderStatsBody), 'renderVoiceAssetsStats must update #syncVoiceAssetsBtn');
+    assert.ok(/syncConfigured/.test(renderStatsBody), 'renderVoiceAssetsStats must gate #syncVoiceAssetsBtn on data.syncConfigured');
+
+    const syncFnBody = extractFnBody(appJs, 'syncVoiceAssetsWithCloud');
+    assert.ok(/isPublicListener\(\)/.test(syncFnBody), 'syncVoiceAssetsWithCloud must guard isPublicListener()');
+    assert.ok(/\/api\/voice-assets\/sync/.test(syncFnBody), 'syncVoiceAssetsWithCloud must call POST /api/voice-assets/sync');
+    assert.ok(/method\s*:\s*['"]POST['"]/.test(syncFnBody), 'syncVoiceAssetsWithCloud must use HTTP POST');
+
+    assert.ok(
+      /\$\(['"]syncVoiceAssetsBtn['"]\)\?\.addEventListener\(\s*['"]click['"][\s\S]{0,240}syncVoiceAssetsWithCloud\s*\(/.test(appJs),
+      '#syncVoiceAssetsBtn click listener must call syncVoiceAssetsWithCloud()'
+    );
+  });
+
   // BATCH1-UI-GUARDS-01 (#2, #5, #10, #11, #13, #14, #15): Client-side Batch 1 regression & isolation guards
   await test('BATCH1-UI-GUARDS-01 (#2, #5, #10, #11, #13, #14, #15): anchored bridges, toFiniteOrNull, SSE listener guards, clientId/connToken, caller deadlock fix, trackActionEpoch & single live playback', () => {
     // #2: requestBridges sends anchored { tracks: list, startIndex: mappedStart }

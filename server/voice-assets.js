@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 server/state.js (VOICE_ASSETS_DIR/VOICE_ASSETS_INDEX_FILE/ensureVoiceAssetDir/writeJsonAtomic/readJson)、server/hosts.js、server/memory.js (splitTrackArtists/normalizeArtistName/isTrackBlocked)、server/tts.js (MIN_TTS_AUDIO_BYTES/sanitizeFileNamePrefix)
- * [OUTPUT]: 提供永久语音资产单例索引状态机、clearEpoch 并发防回写、buildVoiceSig/buildWeatherBucket/buildStingerBucketKey、validateEvergreenText 防穿帮质检、单曲/特辑/引子读写与纯文本补合成、runSingleFlight 单飞并发合并、protectedFiles 保护注入、500MB LRU 淘汰、拉黑清理及管理统计接口
- * [POS]: 永久与短效语音资产 (tracks / features / stingers) 唯一所有者，服务 radio-engine / feature-service / index 管理路由
+ * [OUTPUT]: 提供永久语音资产单例索引状态机、clearEpoch 并发防回写、buildVoiceSig/buildWeatherBucket/buildStingerBucketKey、validateEvergreenText 防穿帮质检、单曲/特辑/引子读写与纯文本补合成、runSingleFlight 单飞并发合并、protectedFiles 保护注入、500MB LRU 淘汰、拉黑清理、管理统计及无损双向同步合并原语
+ * [POS]: 永久与短效语音资产 (tracks / features / stingers) 唯一所有者，服务 radio-engine / feature-service / voice-assets-sync / index 管理路由
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
@@ -95,6 +95,10 @@ let loadedIndexPath = '';
 let dirty = false;
 let flushTimer = null;
 let protectedFilesProvider = null;
+let onAssetSavedHook = null;
+const syncProtectedFiles = new Map();
+const SYNC_PROTECT_TTL_MS = 10 * 60 * 1000;
+const MAX_SYNC_FILE_BYTES = 5 * 1024 * 1024;
 
 const clearEpochs = {
   all: 0,
@@ -326,7 +330,9 @@ function resetForTests({ clearEpochsToo = true } = {}) {
   dirty = false;
   inFlight.clear();
   inFlightScopes.clear();
+  syncProtectedFiles.clear();
   protectedFilesProvider = null;
+  onAssetSavedHook = null;
   if (clearEpochsToo) {
     clearEpochs.all = 0;
     clearEpochs.tracks = 0;
@@ -384,6 +390,26 @@ async function runSingleFlight(key, fn, opts = {}) {
 
 function setProtectedFilesProvider(fn) {
   protectedFilesProvider = typeof fn === 'function' ? fn : null;
+}
+
+function setOnAssetSavedHook(fn) {
+  onAssetSavedHook = typeof fn === 'function' ? fn : null;
+}
+
+function notifyAssetSaved(meta) {
+  if (typeof onAssetSavedHook !== 'function') return;
+  try {
+    onAssetSavedHook(meta);
+  } catch {
+    // non-fatal sync hook error
+  }
+}
+
+function markSyncProtectedFile(relPath, ttlMs = SYNC_PROTECT_TTL_MS) {
+  const rel = normalizeRelAssetFile(relPath);
+  if (!rel) return '';
+  syncProtectedFiles.set(rel, Date.now() + Math.max(30 * 1000, Number(ttlMs) || SYNC_PROTECT_TTL_MS));
+  return rel;
 }
 
 // =========================================================================
@@ -741,7 +767,7 @@ function validateAndNormalizeParts(parts, bucket, { requireAudio = true } = {}) 
     const candidateRef = rawFile || rawUrl;
 
     if (requireAudio) {
-      if (!rawUrl) {
+      if (!candidateRef) {
         return { ok: false, reason: 'incomplete_audio', parts: [], hasAudio: false, totalBytes: 0 };
       }
       const health = checkAssetFileHealth(candidateRef, bucket);
@@ -1234,6 +1260,9 @@ function saveTrackLiner({
     evictIfNeeded({ now, protectedFiles: validated.parts });
   }
   flushNow();
+  if (savedVersion.hasAudio) {
+    notifyAssetSaved({ bucket: 'tracks', key });
+  }
 
   return {
     saved: true,
@@ -1291,6 +1320,7 @@ function hydrateTrackVersionAudio({
     evictIfNeeded({ now, protectedFiles: validated.parts });
   }
   flushNow();
+  notifyAssetSaved({ bucket: 'tracks', key: resolvedKey });
 
   return {
     saved: true,
@@ -1641,6 +1671,7 @@ function saveFeatureAsset({
     evictIfNeeded({ now, protectedFiles: newFeatureFiles });
   }
   flushNow();
+  notifyAssetSaved({ bucket: 'features', key });
 
   return {
     saved: true,
@@ -1938,6 +1969,11 @@ function collectProtectedRelFiles(explicitProtected) {
     }
   };
   add(explicitProtected);
+  const now = Date.now();
+  for (const [rel, exp] of syncProtectedFiles.entries()) {
+    if (exp > now) out.add(rel);
+    else syncProtectedFiles.delete(rel);
+  }
   if (typeof protectedFilesProvider === 'function') {
     try {
       add(protectedFilesProvider());
@@ -2322,6 +2358,369 @@ function clearAssets(scope = 'all') {
   };
 }
 
+// =========================================================================
+// Lossless Bidirectional Sync Primitives (Permanent Tracks & Features Only)
+// =========================================================================
+
+const SAFE_SYNC_FILENAME_RE = /^[A-Za-z0-9_-]+\.mp3$/;
+
+function isFeatureCandidateBetter(candidate, existing) {
+  if (!candidate || typeof candidate !== 'object') return false;
+  if (!existing || typeof existing !== 'object') return true;
+  if (candidate.factFingerprint && existing.factFingerprint && candidate.factFingerprint === existing.factFingerprint) {
+    return false;
+  }
+  const candCh = Array.isArray(candidate.chapters) ? candidate.chapters.length : 0;
+  const existCh = Array.isArray(existing.chapters) ? existing.chapters.length : 0;
+  if (candCh !== existCh) return candCh > existCh;
+  const candCreated = Number(candidate.createdAt) || 0;
+  const existCreated = Number(existing.createdAt) || 0;
+  if (candCreated !== existCreated) return candCreated > existCreated;
+  return String(candidate.factFingerprint || '') > String(existing.factFingerprint || '');
+}
+
+function writeSyncedAssetFile(bucket, filename, buffer) {
+  const b = String(bucket || '').trim();
+  const f = String(filename || '').trim();
+  if (b !== 'tracks' && b !== 'features') {
+    return { ok: false, reason: 'invalid_bucket' };
+  }
+  if (!SAFE_SYNC_FILENAME_RE.test(f)) {
+    return { ok: false, reason: 'invalid_filename' };
+  }
+  if (!Buffer.isBuffer(buffer) || buffer.length < MIN_ASSET_AUDIO_BYTES) {
+    return { ok: false, reason: 'audio_too_small' };
+  }
+  if (buffer.length > MAX_SYNC_FILE_BYTES) {
+    return { ok: false, reason: 'audio_too_large' };
+  }
+  const rel = `${b}/${f}`;
+  const absPath = resolveAssetAbsPath(rel);
+  if (!absPath) {
+    return { ok: false, reason: 'invalid_path' };
+  }
+  getBucketDir(b);
+  try {
+    if (fs.existsSync(absPath)) {
+      const st = fs.statSync(absPath);
+      if (st.isFile() && st.size >= MIN_ASSET_AUDIO_BYTES) {
+        markSyncProtectedFile(rel);
+        return { ok: true, existed: true, rel, bytes: st.size };
+      }
+    }
+  } catch {
+    // fall through to atomic write
+  }
+  const tmpPath = `${absPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, buffer);
+    fs.renameSync(tmpPath, absPath);
+    markSyncProtectedFile(rel);
+    return { ok: true, existed: false, rel, bytes: buffer.length };
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    return { ok: false, reason: err?.message || 'write_failed' };
+  }
+}
+
+function exportSyncManifest() {
+  const idx = ensureLoaded();
+  const tracks = {};
+  for (const [key, entry] of Object.entries(idx.tracks || {})) {
+    if (!entry || !Array.isArray(entry.versions)) continue;
+    const healthyVersions = [];
+    for (const v of entry.versions) {
+      if (!v || !v.hasAudio || !Array.isArray(v.parts) || !v.parts.length) continue;
+      const validated = validateAndNormalizeParts(v.parts, 'tracks', { requireAudio: true });
+      if (!validated.ok) continue;
+      healthyVersions.push({
+        ...v,
+        parts: validated.parts,
+        hasAudio: true,
+        totalBytes: validated.totalBytes,
+      });
+    }
+    if (!healthyVersions.length) continue;
+    tracks[key] = {
+      ...entry,
+      versions: healthyVersions,
+    };
+  }
+
+  const features = {};
+  for (const [key, entry] of Object.entries(idx.features || {})) {
+    if (!entry || entry.complete !== true) continue;
+    if (entry.kind !== 'album' && entry.kind !== 'album_vinyl' && entry.kind !== 'artist') continue;
+    if (!Array.isArray(entry.chapters) || !entry.chapters.length || !entry.closing) continue;
+    const cloned = cloneFeatureEntry(entry);
+    let ok = true;
+    let totalBytes = 0;
+    for (const ch of cloned.chapters) {
+      const validated = validateAndNormalizeParts(ch.parts, 'features', { requireAudio: true });
+      if (!validated.ok) {
+        ok = false;
+        break;
+      }
+      ch.parts = validated.parts;
+      totalBytes += validated.totalBytes;
+    }
+    if (!ok) continue;
+    const closingVal = validateAndNormalizeParts(cloned.closing.parts, 'features', { requireAudio: true });
+    if (!closingVal.ok) continue;
+    cloned.closing.parts = closingVal.parts;
+    totalBytes += closingVal.totalBytes;
+    cloned.totalBytes = totalBytes;
+    features[key] = cloned;
+  }
+
+  return {
+    version: 1,
+    updatedAt: idx.updatedAt || Date.now(),
+    tracks,
+    features,
+    stats: getAssetStats(),
+  };
+}
+
+function mergeSyncedAssets({ tracks = {}, features = {} } = {}, { now = Date.now() } = {}) {
+  const idx = ensureLoaded();
+  let mergedTracks = 0;
+  let mergedVersions = 0;
+  let mergedFeatures = 0;
+  let skippedMissingFiles = 0;
+  let mutated = false;
+  const newlyProtected = [];
+
+  if (tracks && typeof tracks === 'object') {
+    for (const [rawKey, remote] of Object.entries(tracks)) {
+      if (!remote || typeof remote !== 'object') continue;
+      const trackId = String(remote.trackId ?? '').trim();
+      const voiceSigHash = String(remote.voiceSigHash || '').trim();
+      const key = makeTrackKey(voiceSigHash, trackId);
+      if (!key || (rawKey && rawKey !== key)) continue;
+
+      const remoteVersions = Array.isArray(remote.versions) ? remote.versions : [];
+      const validatedVersions = [];
+      for (const rv of remoteVersions) {
+        const angle = String(rv?.angle || '').trim();
+        if (!TRACK_ANGLES.includes(angle)) continue;
+        const validated = validateAndNormalizeParts(rv.parts, 'tracks', { requireAudio: true });
+        if (!validated.ok) {
+          skippedMissingFiles += 1;
+          continue;
+        }
+        const createdAt = state.toFiniteOrNull(rv.createdAt) ?? now;
+        const lastUsedAt = state.toFiniteOrNull(rv.lastUsedAt) ?? createdAt;
+        const playCount = Math.max(0, Math.floor(state.toFiniteOrNull(rv.playCount) ?? 0));
+        validatedVersions.push({
+          angle,
+          segmentType: String(rv.segmentType || 'track_story'),
+          segmentTitle: String(rv.segmentTitle || '').trim(),
+          say: String(rv.say || '').trim() || validated.parts.map((p) => p.text).join(' '),
+          parts: validated.parts,
+          hasAudio: true,
+          totalBytes: validated.totalBytes,
+          playCount,
+          createdAt,
+          lastUsedAt,
+        });
+      }
+      if (!validatedVersions.length) continue;
+
+      const existing = idx.tracks[key];
+      const maxVersions = remote.isDiscovery ? MAX_DISCOVERY_VERSIONS : MAX_TRACK_VERSIONS;
+      if (!existing) {
+        const kept = validatedVersions.slice(0, maxVersions);
+        const createdAt = state.toFiniteOrNull(remote.createdAt) ?? now;
+        idx.tracks[key] = {
+          key,
+          trackId,
+          trackName: String(remote.trackName || '').trim(),
+          artist: String(remote.artist || '').trim(),
+          album: String(remote.album || '').trim(),
+          isDiscovery: Boolean(remote.isDiscovery),
+          voiceSigHash,
+          hostId: String(remote.hostId || '').trim(),
+          language: String(remote.language || '').trim(),
+          speaker: String(remote.speaker || '').trim(),
+          createdAt,
+          updatedAt: now,
+          versions: kept,
+        };
+        for (const v of kept) {
+          for (const p of v.parts) newlyProtected.push(p.file);
+        }
+        mergedTracks += 1;
+        mergedVersions += kept.length;
+        mutated = true;
+      } else {
+        if (!Array.isArray(existing.versions)) existing.versions = [];
+        let entryChanged = false;
+        for (const rv of validatedVersions) {
+          const localVer = existing.versions.find((v) => v.angle === rv.angle);
+          if (localVer) {
+            if (!localVer.hasAudio) {
+              localVer.parts = rv.parts;
+              localVer.hasAudio = true;
+              localVer.totalBytes = rv.totalBytes;
+              localVer.say = rv.say || localVer.say;
+              localVer.segmentTitle = rv.segmentTitle || localVer.segmentTitle;
+              localVer.playCount = Math.max(Number(localVer.playCount) || 0, rv.playCount);
+              localVer.lastUsedAt = Math.max(Number(localVer.lastUsedAt) || 0, rv.lastUsedAt);
+              for (const p of rv.parts) newlyProtected.push(p.file);
+              mergedVersions += 1;
+              entryChanged = true;
+            } else {
+              const nextPlays = Math.max(Number(localVer.playCount) || 0, rv.playCount);
+              const nextUsed = Math.max(Number(localVer.lastUsedAt) || 0, rv.lastUsedAt);
+              if (nextPlays !== localVer.playCount || nextUsed !== localVer.lastUsedAt) {
+                localVer.playCount = nextPlays;
+                localVer.lastUsedAt = nextUsed;
+                entryChanged = true;
+              }
+            }
+          } else if (existing.versions.length < maxVersions) {
+            existing.versions.push(rv);
+            for (const p of rv.parts) newlyProtected.push(p.file);
+            mergedVersions += 1;
+            entryChanged = true;
+          }
+        }
+        if (entryChanged) {
+          existing.updatedAt = now;
+          mutated = true;
+        }
+      }
+    }
+  }
+
+  if (features && typeof features === 'object') {
+    for (const [rawKey, remote] of Object.entries(features)) {
+      if (!remote || typeof remote !== 'object' || remote.complete !== true) continue;
+      if (remote.kind !== 'album' && remote.kind !== 'album_vinyl' && remote.kind !== 'artist') continue;
+      const featureKey = String(remote.featureKey || '').trim();
+      const voiceSigHash = String(remote.voiceSigHash || '').trim();
+      const key = makeFeatureIndexKey(voiceSigHash, featureKey);
+      if (!key || (rawKey && rawKey !== key)) continue;
+      if (!Array.isArray(remote.chapters) || !remote.chapters.length || !remote.closing) continue;
+
+      const normalizedChapters = [];
+      let totalBytes = 0;
+      let valid = true;
+      for (let i = 0; i < remote.chapters.length; i++) {
+        const ch = remote.chapters[i];
+        const validated = validateAndNormalizeParts(ch?.parts, 'features', { requireAudio: true });
+        if (!validated.ok) {
+          valid = false;
+          skippedMissingFiles += 1;
+          break;
+        }
+        const chIndex = state.toFiniteOrNull(ch?.index);
+        normalizedChapters.push({
+          index: chIndex !== null ? chIndex : i,
+          title: String(ch?.title || '').trim(),
+          segmentType: String(ch?.segmentType || (i === 0 ? 'feature_intro' : 'feature_chapter')),
+          segmentTitle: String(ch?.segmentTitle || ch?.title || '').trim(),
+          say: String(ch?.say || '').trim() || validated.parts.map((p) => p.text).join(' '),
+          parts: validated.parts,
+          trackIds: Array.isArray(ch?.trackIds) ? ch.trackIds.map((t) => String(t).trim()).filter(Boolean) : [],
+        });
+        totalBytes += validated.totalBytes;
+      }
+      if (!valid) continue;
+
+      const closingVal = validateAndNormalizeParts(remote.closing.parts, 'features', { requireAudio: true });
+      if (!closingVal.ok) {
+        skippedMissingFiles += 1;
+        continue;
+      }
+      totalBytes += closingVal.totalBytes;
+
+      const createdAt = state.toFiniteOrNull(remote.createdAt) ?? now;
+      const lastUsedAt = state.toFiniteOrNull(remote.lastUsedAt) ?? createdAt;
+      const playCount = Math.max(0, Math.floor(state.toFiniteOrNull(remote.playCount) ?? 0));
+      const factFingerprint =
+        String(remote.factFingerprint || '').trim() || buildFeatureFactFingerprint(normalizedChapters);
+
+      const candidate = {
+        key,
+        featureKey,
+        kind: remote.kind,
+        title: String(remote.title || '').trim(),
+        artist: String(remote.artist || '').trim(),
+        artists: Array.isArray(remote.artists) ? remote.artists.map((a) => String(a).trim()).filter(Boolean) : [],
+        trackIds: Array.isArray(remote.trackIds) ? remote.trackIds.map((t) => String(t).trim()).filter(Boolean) : [],
+        voiceSigHash,
+        hostId: String(remote.hostId || '').trim(),
+        language: String(remote.language || '').trim(),
+        speaker: String(remote.speaker || '').trim(),
+        factFingerprint,
+        complete: true,
+        chapters: normalizedChapters,
+        closing: {
+          segmentType: String(remote.closing.segmentType || 'feature_outro'),
+          segmentTitle: String(remote.closing.segmentTitle || '').trim(),
+          say: String(remote.closing.say || '').trim() || closingVal.parts.map((p) => p.text).join(' '),
+          parts: closingVal.parts,
+        },
+        totalBytes,
+        playCount,
+        createdAt,
+        lastUsedAt,
+      };
+
+      const existing = idx.features[key];
+      if (!existing) {
+        idx.features[key] = candidate;
+        for (const f of collectFeatureAssetFiles(candidate.chapters, candidate.closing)) {
+          newlyProtected.push(f);
+        }
+        mergedFeatures += 1;
+        mutated = true;
+      } else if (existing.factFingerprint === candidate.factFingerprint) {
+        const nextPlays = Math.max(Number(existing.playCount) || 0, candidate.playCount);
+        const nextUsed = Math.max(Number(existing.lastUsedAt) || 0, candidate.lastUsedAt);
+        if (nextPlays !== existing.playCount || nextUsed !== existing.lastUsedAt) {
+          existing.playCount = nextPlays;
+          existing.lastUsedAt = nextUsed;
+          mutated = true;
+        }
+      } else if (isFeatureCandidateBetter(candidate, existing)) {
+        const oldFiles = collectFeatureAssetFiles(existing.chapters, existing.closing);
+        candidate.playCount = Math.max(Number(existing.playCount) || 0, candidate.playCount);
+        candidate.lastUsedAt = Math.max(Number(existing.lastUsedAt) || 0, candidate.lastUsedAt);
+        idx.features[key] = candidate;
+        if (oldFiles.length) unlinkFilesNotReferenced(oldFiles, idx);
+        for (const f of collectFeatureAssetFiles(candidate.chapters, candidate.closing)) {
+          newlyProtected.push(f);
+        }
+        mergedFeatures += 1;
+        mutated = true;
+      }
+    }
+  }
+
+  if (mutated) {
+    if (computeTotalIndexedBytes(idx) > getMaxVoiceAssetsBytes()) {
+      evictIfNeeded({ now, protectedFiles: newlyProtected });
+    }
+    flushNow();
+  }
+
+  return {
+    ok: true,
+    mergedTracks,
+    mergedVersions,
+    mergedFeatures,
+    skippedMissingFiles,
+    stats: getAssetStats(),
+  };
+}
+
 module.exports = {
   // Constants
   DEFAULT_MAX_VOICE_ASSETS_BYTES,
@@ -2367,7 +2766,13 @@ module.exports = {
   resetForTests,
   runSingleFlight,
   setProtectedFilesProvider,
+  setOnAssetSavedHook,
+  markSyncProtectedFile,
   evictIfNeeded,
+  isFeatureCandidateBetter,
+  writeSyncedAssetFile,
+  exportSyncManifest,
+  mergeSyncedAssets,
 
   // Track Assets
   makeTrackKey,

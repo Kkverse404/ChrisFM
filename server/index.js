@@ -27,6 +27,7 @@ const planService = require('./plan-service');
 const access = require('./access');
 const broadcast = require('./broadcast');
 const voiceAssets = require('./voice-assets');
+const voiceAssetsSync = require('./voice-assets-sync');
 const accountSignals = require('./account-signals');
 const musicology = require('./musicology');
 const agentMemory = require('./agent-memory');
@@ -40,6 +41,8 @@ const VALID_FONT_FAMILIES = new Set(['fusion', 'unifont', 'maple']);
 const VALID_TALK_FREQUENCIES = new Set(['normal', 'less', 'silent']);
 const VALID_VOICE_ASSET_SCOPES = new Set(['all', 'tracks', 'features', 'stingers']);
 const SAFE_VOICE_ASSET_PATH_RE = /^\/(tracks|features|stingers)\/[A-Za-z0-9_-]+\.mp3$/;
+const SAFE_VOICE_SYNC_FILENAME_RE = /^[A-Za-z0-9_-]+\.mp3$/;
+const VALID_VOICE_SYNC_DIRECTIONS = new Set(['both', 'pull', 'push']);
 
 const HOST = process.env.CHRISFM_HOST || '127.0.0.1';
 const MAX_SSE_PER_IP = 5;
@@ -2380,9 +2383,132 @@ app.post('/api/favorites', access.requireAdmin, (req, res) => {
 
 app.get('/api/voice-assets/stats', access.requireAdmin, (_req, res) => {
   try {
-    res.json({ ok: true, ...voiceAssets.getAssetStats() });
+    const syncStatus = voiceAssetsSync.getSyncStatus();
+    res.json({
+      ok: true,
+      ...voiceAssets.getAssetStats(),
+      syncConfigured: syncStatus.configured,
+      lastSync: syncStatus.lastSync,
+    });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/voice-assets/sync/manifest', access.requireAdmin, (_req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      instanceId: voiceAssetsSync.getInstanceId(),
+      ...voiceAssets.exportSyncManifest(),
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/voice-assets/sync/file/:bucket/:filename', access.requireAdmin, (req, res) => {
+  try {
+    const bucket = String(req.params.bucket || '').trim();
+    const filename = String(req.params.filename || '').trim();
+    if ((bucket !== 'tracks' && bucket !== 'features') || !SAFE_VOICE_SYNC_FILENAME_RE.test(filename)) {
+      return res.status(400).json({ ok: false, error: '无效语音资产路径' });
+    }
+    const absPath = voiceAssets.resolveAssetAbsPath(`${bucket}/${filename}`);
+    if (!absPath || !fs.existsSync(absPath)) {
+      return res.status(404).json({ ok: false, error: '语音资产文件不存在' });
+    }
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile()) {
+      return res.status(404).json({ ok: false, error: '语音资产文件不存在' });
+    }
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.sendFile(path.basename(absPath), {
+      root: path.dirname(absPath),
+      dotfiles: 'deny',
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.put(
+  '/api/voice-assets/sync/file/:bucket/:filename',
+  access.requireAdmin,
+  express.raw({ type: ['application/octet-stream', 'audio/mpeg'], limit: '5mb' }),
+  (req, res) => {
+    try {
+      const bucket = String(req.params.bucket || '').trim();
+      const filename = String(req.params.filename || '').trim();
+      if (!Buffer.isBuffer(req.body)) {
+        return res.status(400).json({ ok: false, error: '缺少二进制音频内容' });
+      }
+      const saved = voiceAssets.writeSyncedAssetFile(bucket, filename, req.body);
+      if (!saved.ok) {
+        const status =
+          saved.reason === 'invalid_bucket' ||
+          saved.reason === 'invalid_filename' ||
+          saved.reason === 'audio_too_small' ||
+          saved.reason === 'audio_too_large' ||
+          saved.reason === 'invalid_path'
+            ? 400
+            : 500;
+        return res.status(status).json({ ok: false, error: saved.reason });
+      }
+      return res.json(saved);
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  }
+);
+
+app.post('/api/voice-assets/sync/merge', access.requireAdmin, (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const tracks = body.tracks && typeof body.tracks === 'object' && !Array.isArray(body.tracks) ? body.tracks : {};
+    const features =
+      body.features && typeof body.features === 'object' && !Array.isArray(body.features) ? body.features : {};
+    const merged = voiceAssets.mergeSyncedAssets({ tracks, features });
+    return res.json({
+      ...merged,
+      syncConfigured: Boolean(voiceAssetsSync.getSyncPeerUrl()),
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/voice-assets/sync', access.requireAdmin, async (req, res) => {
+  try {
+    const rawDir = req.body && req.body.direction !== undefined ? String(req.body.direction).trim().toLowerCase() : 'both';
+    if (!VALID_VOICE_SYNC_DIRECTIONS.has(rawDir)) {
+      return res.status(400).json({ ok: false, error: '无效同步方向（仅支持 both / pull / push）' });
+    }
+    const result = await voiceAssetsSync.syncWithPeer({ direction: rawDir });
+    const syncStatus = voiceAssetsSync.getSyncStatus();
+    if (!result.configured) {
+      return res.status(400).json({
+        ...result,
+        syncConfigured: false,
+        lastSync: syncStatus.lastSync,
+      });
+    }
+    if (!result.ok) {
+      return res.status(502).json({
+        ...result,
+        syncConfigured: true,
+        lastSync: syncStatus.lastSync,
+      });
+    }
+    return res.json({
+      ...result,
+      syncConfigured: true,
+      lastSync: syncStatus.lastSync,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
   }
 });
 
@@ -2405,10 +2531,13 @@ app.delete('/api/voice-assets', access.requireAdmin, (req, res) => {
     if (scope === 'all' || scope === 'tracks' || scope === 'stingers') {
       clearAllPendingSpeech();
     }
+    const syncStatus = voiceAssetsSync.getSyncStatus();
     return res.json({
       ok: true,
       scope,
       ...voiceAssets.getAssetStats(),
+      syncConfigured: syncStatus.configured,
+      lastSync: syncStatus.lastSync,
     });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
@@ -5646,6 +5775,7 @@ function startServer(port = PORT, host = HOST) {
     console.log(`[ChrisFM] 已启动: http://${displayHost}:${addr && typeof addr === 'object' ? addr.port : port}`);
   });
   radioEngine.startBackgroundLoops();
+  voiceAssetsSync.initAutoSync();
   if (!radioEngine.isPublicModeIdle()) {
     triggerEnrichmentAndDistillation();
     triggerAccountSignalsRefresh();
@@ -5662,6 +5792,7 @@ function startServer(port = PORT, host = HOST) {
     process.removeListener('SIGTERM', onSigTerm);
     broadcast.defaultBroadcast.destroy();
     radioEngine.stopBackgroundLoops();
+    voiceAssetsSync.stopAutoSync();
     try {
       voiceAssets.flushIndex();
     } catch {

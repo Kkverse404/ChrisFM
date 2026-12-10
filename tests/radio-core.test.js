@@ -51,6 +51,7 @@ async function runTests() {
       'server/brain.js',
       'server/state.js',
       'server/voice-assets.js',
+      'server/voice-assets-sync.js',
       'server/netease.js',
       'server/enrich.js',
       'server/stations.js',
