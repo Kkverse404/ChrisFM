@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 server/netease.js 只读行为采集接口、server/state.js 原子持久化 (DATA_DIR/readJson/writeJsonAtomic/getUser) 与 server/memory.js 艺人名归一/拆分/防注入校验
- * [OUTPUT]: 提供 REFRESH_TTL_MS / AFFINITY_MIN / AFFINITY_MAX / getCachedSignals / refreshAccountSignals / getDislikedTrackIds / getDislikedArtistIds / buildTrackAffinityMap / getArtistPersonalHistory / formatSignalsForDistill / formatSignalsForAgent
+ * [OUTPUT]: 提供 REFRESH_TTL_MS / AFFINITY_MIN / AFFINITY_MAX / hasReportData / getCachedSignals / refreshAccountSignals / getDislikedTrackIds / getDislikedArtistIds / getEffectiveBlocklist / buildTrackAffinityMap / getArtistPersonalHistory / formatSignalsForDistill / formatSignalsForAgent
  * [POS]: Phase 3 网易云实时行为信号单一数据源（6h TTL、单飞去重、部分失败容错、亲和度加权、个人听歌史与画像/智能体摘要）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -136,6 +136,19 @@ function normalizeDisliked(raw) {
     trackIds: normalizeStringIdArray(raw.trackIds ?? raw.songIdList),
     artistIds: normalizeStringIdArray(raw.artistIds ?? raw.artistIdList),
   };
+}
+
+function hasReportData(rep) {
+  if (!rep || typeof rep !== 'object') return false;
+  if ((Number(rep.listenDays) || 0) > 0) return true;
+  if ((Number(rep.totalHours) || 0) > 0) return true;
+  if ((Number(rep.avgDailyHours) || 0) > 0) return true;
+  if ((Number(rep.playCount) || 0) > 0) return true;
+  if (Array.isArray(rep.timeSlots) && rep.timeSlots.length > 0) return true;
+  if (Array.isArray(rep.topGenres) && rep.topGenres.length > 0) return true;
+  if (Array.isArray(rep.topLanguages) && rep.topLanguages.length > 0) return true;
+  if (rep.topSong && typeof rep.topSong === 'object' && String(rep.topSong.name || '').trim()) return true;
+  return false;
 }
 
 function createEmptySnapshot(uid = null, now = 0) {
@@ -364,10 +377,16 @@ async function refreshAccountSignals({
       stylePreference: Array.isArray(byKey.stylePreference)
         ? byKey.stylePreference.slice(0, MAX_STYLE_PREF)
         : prev.stylePreference,
-      monthReport:
-        byKey.monthReport && typeof byKey.monthReport === 'object' ? byKey.monthReport : prev.monthReport,
-      weekReport:
-        byKey.weekReport && typeof byKey.weekReport === 'object' ? byKey.weekReport : prev.weekReport,
+      monthReport: hasReportData(byKey.monthReport)
+        ? byKey.monthReport
+        : hasReportData(prev.monthReport)
+          ? prev.monthReport
+          : null,
+      weekReport: hasReportData(byKey.weekReport)
+        ? byKey.weekReport
+        : hasReportData(prev.weekReport)
+          ? prev.weekReport
+          : null,
       followedArtists: Array.isArray(byKey.followedArtists)
         ? byKey.followedArtists.slice(0, MAX_FOLLOWED_ARTISTS)
         : prev.followedArtists,
@@ -407,6 +426,32 @@ function getDislikedArtistIds({ stateApi, signals } = {}) {
     return new Set();
   }
   return new Set(normalizeStringIdArray(snap.disliked.artistIds));
+}
+
+function getEffectiveBlocklist({ stateApi, baseBlocklist, signals } = {}) {
+  const base =
+    baseBlocklist && typeof baseBlocklist === 'object'
+      ? {
+          version: Number(baseBlocklist.version) || 1,
+          trackIds: normalizeStringIdArray(baseBlocklist.trackIds),
+          artists: Array.isArray(baseBlocklist.artists) ? baseBlocklist.artists.slice() : [],
+        }
+      : memory.getBlocklist(stateApi);
+
+  const dislikedIds = getDislikedTrackIds({ stateApi, signals });
+  if (!dislikedIds || dislikedIds.size === 0) {
+    return base;
+  }
+
+  return {
+    ...base,
+    version: Number(base.version) || 1,
+    trackIds: normalizeStringIdArray([
+      ...(Array.isArray(base.trackIds) ? base.trackIds : []),
+      ...dislikedIds,
+    ]),
+    artists: Array.isArray(base.artists) ? base.artists.slice() : [],
+  };
 }
 
 function buildTrackAffinityMap(signals) {
@@ -855,7 +900,7 @@ function formatSignalsForDistill(signals) {
       .filter(Boolean);
     if (topTracks.length) recentParts.push(`周榜前列：${topTracks.join('、')}`);
   }
-  if (snap.weekReport) {
+  if (hasReportData(snap.weekReport)) {
     const wkGenres = formatNamedRatiosCompact(snap.weekReport.topGenres, 3);
     const wkLangs = formatNamedRatiosCompact(snap.weekReport.topLanguages, 3);
     if (wkGenres) recentParts.push(`近一周曲风：${wkGenres}`);
@@ -872,7 +917,11 @@ function formatSignalsForDistill(signals) {
   }
 
   // 4. Real Listening Clock & Report (prefer monthReport, fallback to weekReport)
-  const report = snap.monthReport || snap.weekReport;
+  const report = hasReportData(snap.monthReport)
+    ? snap.monthReport
+    : hasReportData(snap.weekReport)
+      ? snap.weekReport
+      : null;
   if (report) {
     const clockParts = [];
     const scopeLabel = report.type === 'week' ? '近一周' : '月度';
@@ -940,10 +989,15 @@ function formatSignalsForAgent(signals) {
   const lines = [];
 
   // Line 1: Dynamic style preference + recent language shift
+  const validWeekReport = hasReportData(snap.weekReport) ? snap.weekReport : null;
+  const validMonthReport = hasReportData(snap.monthReport) ? snap.monthReport : null;
   const styleCompact =
     formatStylePreferenceCompact(snap.stylePreference, { maxItems: 4, withSubTags: false }) ||
-    formatNamedRatiosCompact((snap.weekReport || snap.monthReport)?.topGenres, 4);
-  const langCompact = formatNamedRatiosCompact((snap.weekReport || snap.monthReport)?.topLanguages, 3);
+    formatNamedRatiosCompact(validWeekReport?.topGenres, 4) ||
+    formatNamedRatiosCompact(validMonthReport?.topGenres, 4);
+  const langCompact =
+    formatNamedRatiosCompact(validWeekReport?.topLanguages, 3) ||
+    formatNamedRatiosCompact(validMonthReport?.topLanguages, 3);
   if (styleCompact || langCompact) {
     const parts = [];
     if (styleCompact) parts.push(`曲风 ${styleCompact}`);
@@ -968,7 +1022,7 @@ function formatSignalsForAgent(signals) {
   }
 
   // Line 4: Real listening clock
-  const report = snap.monthReport || snap.weekReport;
+  const report = validMonthReport || validWeekReport;
   if (report) {
     const clockParts = [];
     if (report.avgDailyHours > 0) clockParts.push(`日均 ${report.avgDailyHours}h`);
@@ -1004,10 +1058,12 @@ module.exports = {
   REFRESH_TTL_MS,
   AFFINITY_MIN,
   AFFINITY_MAX,
+  hasReportData,
   getCachedSignals,
   refreshAccountSignals,
   getDislikedTrackIds,
   getDislikedArtistIds,
+  getEffectiveBlocklist,
   buildTrackAffinityMap,
   getArtistPersonalHistory,
   formatSignalsForDistill,

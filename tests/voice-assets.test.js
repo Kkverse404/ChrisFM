@@ -972,6 +972,164 @@ async function runTests() {
       assert.strictEqual(d.run, 2);
     });
 
+    await test('VA-09 (#1): album_vinyl cache key separation & protected active audio skips cleanupTempAssetFiles / evictIfNeeded', () => {
+      voiceAssets.clearAssets('all');
+      const featuresDir = voiceAssets.getBucketDir('features');
+      const sig = voiceAssets.buildVoiceSig(hosts.HOSTS.hean, {});
+
+      // 1. album_vinyl accepted by saveFeatureAsset and isolated from album:<id>
+      const fAlbum = 'va09_album_ch0_p0_11111111.mp3';
+      const fAlbumEnd = 'va09_album_end_p0_22222222.mp3';
+      const fVinyl = 'va09_vinyl_ch0_p0_33333333.mp3';
+      const fVinylEnd = 'va09_vinyl_end_p0_44444444.mp3';
+      writeMp3(featuresDir, fAlbum, 1600);
+      writeMp3(featuresDir, fAlbumEnd, 1600);
+      writeMp3(featuresDir, fVinyl, 1600);
+      writeMp3(featuresDir, fVinylEnd, 1600);
+
+      const resAlbum = voiceAssets.saveFeatureAsset({
+        featureKey: 'album:5150',
+        kind: 'album',
+        title: '《Signal》精听',
+        artist: 'Mono Trio',
+        voiceSig: sig,
+        chapters: [{ index: 0, tracks: [{ id: 51501 }], parts: [{ text: '普通精听。', file: fAlbum, ttsUrl: `/api/tts/assets/features/${fAlbum}` }] }],
+        closing: { parts: [{ text: '普通收尾。', file: fAlbumEnd, ttsUrl: `/api/tts/assets/features/${fAlbumEnd}` }] },
+        requireAudio: true,
+      });
+      const resVinyl = voiceAssets.saveFeatureAsset({
+        featureKey: 'album_vinyl:5150',
+        kind: 'album_vinyl',
+        title: '《Signal》黑胶精听',
+        artist: 'Mono Trio',
+        voiceSig: sig,
+        chapters: [{ index: 0, tracks: [{ id: 51501 }], parts: [{ text: '黑胶精听。', file: fVinyl, ttsUrl: `/api/tts/assets/features/${fVinyl}` }] }],
+        closing: { parts: [{ text: '黑胶收尾。', file: fVinylEnd, ttsUrl: `/api/tts/assets/features/${fVinylEnd}` }] },
+        requireAudio: true,
+      });
+      assert.strictEqual(resAlbum.saved, true);
+      assert.strictEqual(resVinyl.saved, true);
+
+      const gotAlbum = voiceAssets.getFeatureAsset('album:5150', sig, { requireAudio: true });
+      const gotVinyl = voiceAssets.getFeatureAsset('album_vinyl:5150', sig, { requireAudio: true });
+      assert.ok(gotAlbum && gotAlbum.kind === 'album' && gotAlbum.chapters[0].parts[0].text === '普通精听。');
+      assert.ok(gotVinyl && gotVinyl.kind === 'album_vinyl' && gotVinyl.chapters[0].parts[0].text === '黑胶精听。');
+
+      // 2. Protected active unindexed feature MP3 (>5m old) survives cleanupTempAssetFiles, cleanupUncommittedFiles, and evictIfNeeded 5m orphan sweep
+      const fActiveTmp = 'va09_active_unindexed_55555555.mp3';
+      const fDeadTmp = 'va09_dead_unindexed_66666666.mp3';
+      const activeTmpAbs = writeMp3(featuresDir, fActiveTmp, 1800);
+      const deadTmpAbs = writeMp3(featuresDir, fDeadTmp, 1800);
+      const staleTenMin = new Date(Date.now() - 10 * 60 * 1000);
+      fs.utimesSync(activeTmpAbs, staleTenMin, staleTenMin);
+      fs.utimesSync(deadTmpAbs, staleTenMin, staleTenMin);
+
+      voiceAssets.setProtectedFilesProvider(() => [`/api/tts/assets/features/${fActiveTmp}`]);
+      try {
+        const tempRemoved = voiceAssets.cleanupTempAssetFiles([fActiveTmp, fDeadTmp], 'features');
+        assert.strictEqual(tempRemoved, 1, 'cleanupTempAssetFiles must delete only unprotected temp file');
+        assert.strictEqual(fs.existsSync(activeTmpAbs), true, 'cleanupTempAssetFiles must skip protected file');
+        assert.strictEqual(fs.existsSync(deadTmpAbs), false);
+
+        // Recreate dead orphan (>5m) and run evictIfNeeded -> protected unindexed file must survive >5m orphan sweep
+        const deadOrphanAbs = writeMp3(featuresDir, fDeadTmp, 1800);
+        fs.utimesSync(deadOrphanAbs, staleTenMin, staleTenMin);
+        const ev = voiceAssets.evictIfNeeded({ maxBytes: 500 * 1024 * 1024, now: Date.now() });
+        assert.strictEqual(ev.removedOrphans, 1, 'evictIfNeeded must sweep unprotected >5m orphan');
+        assert.strictEqual(fs.existsSync(deadOrphanAbs), false);
+        assert.strictEqual(fs.existsSync(activeTmpAbs), true, 'evictIfNeeded 5m orphan sweep must skip protected active feature file');
+
+        // Also verify incomplete saveFeatureAsset (cleanupUncommittedFiles / unlinkFilesNotReferenced) skips protected active file
+        const fUncommitted = 'va09_uncommitted_prot_77777777.mp3';
+        const fUncommittedDead = 'va09_uncommitted_dead_88888888.mp3';
+        const uncommittedAbs = writeMp3(featuresDir, fUncommitted, 1600);
+        const uncommittedDeadAbs = writeMp3(featuresDir, fUncommittedDead, 1600);
+        voiceAssets.setProtectedFilesProvider(() => [`/api/tts/assets/features/${fUncommitted}`]);
+        const rejectedIncomplete = voiceAssets.saveFeatureAsset({
+          featureKey: 'album:5151',
+          kind: 'album',
+          title: 'Incomplete Protected',
+          voiceSig: sig,
+          chapters: [
+            { index: 0, tracks: [{ id: 51511 }], parts: [{ text: '保护中', file: fUncommitted, ttsUrl: `/api/tts/assets/features/${fUncommitted}` }] },
+            { index: 1, tracks: [{ id: 51512 }], parts: [{ text: '未保护', file: fUncommittedDead, ttsUrl: `/api/tts/assets/features/${fUncommittedDead}` }] },
+          ],
+          closing: null,
+          complete: false,
+          requireAudio: true,
+        });
+        assert.strictEqual(rejectedIncomplete.saved, false);
+        assert.strictEqual(fs.existsSync(uncommittedAbs), true, 'cleanupUncommittedFiles must skip protected active file');
+        assert.strictEqual(fs.existsSync(uncommittedDeadAbs), false, 'cleanupUncommittedFiles must still delete unprotected uncommitted file');
+      } finally {
+        voiceAssets.setProtectedFilesProvider(null);
+      }
+    });
+
+    await test('VA-10 (#31): clearAssets(scope) invalidates matching inFlight entries so immediate re-request does not return stale task or hit stale_epoch', async () => {
+      voiceAssets.clearAssets('all');
+      let resolveFirst = null;
+      const firstStarted = new Promise((r) => {
+        // immediate sync start check
+        setTimeout(r, 5);
+      });
+      const firstPromise = voiceAssets.runSingleFlight(
+        'album_vinyl:3131:hean',
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+        { scope: 'features' }
+      );
+      await firstStarted;
+
+      const epochBefore = voiceAssets.getEpoch('features');
+      voiceAssets.clearAssets('features');
+      assert.strictEqual(voiceAssets.getEpoch('features'), epochBefore + 1);
+
+      let secondRuns = 0;
+      const secondRes = await voiceAssets.runSingleFlight(
+        'album_vinyl:3131:hean',
+        async () => {
+          secondRuns += 1;
+          return { fresh: true, epoch: voiceAssets.getEpoch('features') };
+        },
+        { scope: 'features' }
+      );
+      assert.strictEqual(secondRuns, 1, 'Immediate post-clear request must run a fresh task instead of joining pre-clear inFlight');
+      assert.strictEqual(secondRes.fresh, true);
+      assert.strictEqual(secondRes.epoch, epochBefore + 1);
+
+      // Unrelated tracks inFlight must NOT be cleared by clearAssets('features')
+      let resolveTrack = null;
+      const trackP1 = voiceAssets.runSingleFlight(
+        'tracks:777:hean',
+        () =>
+          new Promise((resolve) => {
+            resolveTrack = resolve;
+          }),
+        { scope: 'tracks' }
+      );
+      voiceAssets.clearAssets('features');
+      let trackSecondCalls = 0;
+      const trackP2 = voiceAssets.runSingleFlight(
+        'tracks:777:hean',
+        async () => {
+          trackSecondCalls += 1;
+          return { joined: false };
+        },
+        { scope: 'tracks' }
+      );
+      resolveTrack({ joined: true });
+      const [t1, t2] = await Promise.all([trackP1, trackP2]);
+      assert.strictEqual(trackSecondCalls, 0, 'clearAssets(features) must preserve tracks inFlight single-flight');
+      assert.strictEqual(t1.joined, true);
+      assert.strictEqual(t2.joined, true);
+
+      resolveFirst({ stale: true });
+      await firstPromise;
+    });
+
     console.log(`\nAll ${passed} Slice 1 voice-assets tests passed!`);
   } finally {
     try {

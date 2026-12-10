@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 server/state.js 持久化、server/radio-engine.js SSE 广播、server/rotation.js 艺人分词、曲库 songs/playlists 与单曲档案 track-tags.json
- * [OUTPUT]: 提供 DEFAULT_STATIONS / PERSONAL_STATION_IDS / PERSONAL_FREQS / ALL_STATION_IDS / MAX_ROUTINE_DURATION_MS / TRASH_DJ_PLAYLIST_RE / isValidStationId / isValidStationName / isNonMusicSong / isCloudLongMix / normTitleArtistKey / getLikedSongs / getUserCuratedPool / getDistillationPool / pickColdStartTracks / distillLikedStations / normalizeStationsData / getEffectiveStations / findStationById / describeStationForPrompt
+ * [OUTPUT]: 提供 DEFAULT_STATIONS / PERSONAL_STATION_IDS / PERSONAL_FREQS / ALL_STATION_IDS / MAX_ROUTINE_DURATION_MS / TRASH_DJ_PLAYLIST_RE / isValidStationId / isValidStationName / isNonMusicSong / isCloudLongMix / normTitleArtistKey / getLikedSongs / getUserCuratedPool / getDistillationPool / pickColdStartTracks / distillLikedStations / slimStation / normalizeStationsData / getEffectiveStations / findStationById / describeStationForPrompt
  * [POS]: 1D 七站红心频点蒸馏与冷启动选曲唯一引擎（88.5 此刻 + 5 个纯红心 2 字低到高能量站 + 108.0 新声）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -341,7 +341,7 @@ function isNonMusicSong(song) {
 
 function isCloudLongMix(song) {
   if (!song) return false;
-  const dur = Number(song.durationMs) || 0;
+  const dur = state.toFiniteOrNull(song.durationMs) ?? 0;
   if (dur > MAX_ROUTINE_DURATION_MS) return true;
   if (dur > UNKNOWN_ARTIST_MAX_DURATION_MS && !splitPrimaryArtist(song.artist)) return true;
   return false;
@@ -392,21 +392,22 @@ function splitPrimaryArtist(artistStr) {
 
 function resolveOwnLikedPlaylistName(playlists = [], user = null) {
   const list = Array.isArray(playlists) ? playlists : [];
-  let ownerUid = user?.uid != null ? Number(user.uid) : null;
+  let ownerUid = state.toFiniteOrNull(user?.uid);
 
   if (ownerUid === null) {
-    const explicitOwn = list.find((p) => p && p.isUserCreated === true && p.creatorUid != null);
-    if (explicitOwn) ownerUid = Number(explicitOwn.creatorUid);
+    const explicitOwn = list.find((p) => p && p.isUserCreated === true && state.toFiniteOrNull(p.creatorUid) !== null);
+    if (explicitOwn) ownerUid = state.toFiniteOrNull(explicitOwn.creatorUid);
     else {
-      const firstLiked = list.find((p) => p && p.isLiked && p.creatorUid != null);
-      if (firstLiked) ownerUid = Number(firstLiked.creatorUid);
+      const firstLiked = list.find((p) => p && p.isLiked && state.toFiniteOrNull(p.creatorUid) !== null);
+      if (firstLiked) ownerUid = state.toFiniteOrNull(firstLiked.creatorUid);
     }
   }
 
   const ownLiked = list.find((p) => {
     if (!p || !p.isLiked) return false;
     if (typeof p.isUserCreated === 'boolean') return p.isUserCreated;
-    if (ownerUid !== null && p.creatorUid != null) return Number(p.creatorUid) === ownerUid;
+    const creatorUid = state.toFiniteOrNull(p.creatorUid);
+    if (ownerUid !== null && creatorUid !== null) return creatorUid === ownerUid;
     return true;
   });
   if (ownLiked?.name) return { likedName: ownLiked.name, ownerUid };
@@ -417,7 +418,8 @@ function resolveOwnLikedPlaylistName(playlists = [], user = null) {
   const byName = list.find((p) => {
     if (!p?.name || !LIKED_PLAYLIST_NAME_RE.test(p.name)) return false;
     if (typeof p.isUserCreated === 'boolean') return p.isUserCreated;
-    if (ownerUid !== null && p.creatorUid != null) return Number(p.creatorUid) === ownerUid;
+    const creatorUid = state.toFiniteOrNull(p.creatorUid);
+    if (ownerUid !== null && creatorUid !== null) return creatorUid === ownerUid;
     return true;
   });
   return { likedName: byName?.name || '', ownerUid };
@@ -472,11 +474,12 @@ function getUserCuratedPool(songs = [], playlists = [], user = null) {
     if (!pl?.name) continue;
     if (pl.isLiked || (likedName && pl.name === likedName)) continue;
     if (isNonMusicPlaylistName(pl.name)) continue;
+    const creatorUid = state.toFiniteOrNull(pl.creatorUid);
     const isOwn =
       typeof pl.isUserCreated === 'boolean'
         ? pl.isUserCreated
-        : ownerUid !== null && pl.creatorUid != null
-          ? Number(pl.creatorUid) === ownerUid
+        : ownerUid !== null && creatorUid !== null
+          ? creatorUid === ownerUid
           : false;
     if (isOwn) {
       ownMusicPlaylistNames.add(pl.name);
@@ -582,7 +585,8 @@ function pickColdStartTracks(
   songs = [],
   { playlists = [], count = 6, excludeIds = [], blocklist = null, user = null } = {}
 ) {
-  const target = Math.max(1, Math.floor(Number(count) || 6));
+  const parsedCount = state.toFiniteOrNull(count);
+  const target = Math.max(1, Math.floor(parsedCount !== null && parsedCount > 0 ? parsedCount : 6));
   const excluded = new Set((excludeIds || []).map(String));
   const unique = dedupeSongsById(songs).filter(
     (s) => s.name && !excluded.has(String(s.id)) && !isNonMusicSong(s) && !isBlocklistedTrack(s, blocklist)
@@ -594,8 +598,9 @@ function pickColdStartTracks(
   const primaryPool = liked.length >= target ? liked : unique;
 
   const scoreTrack = (s) => {
-    const pop = Number.isFinite(Number(s.pop)) ? clamp(Number(s.pop), 0, 100) : 45;
-    const dur = Number(s.durationMs) || 0;
+    const popVal = state.toFiniteOrNull(s.pop);
+    const pop = popVal !== null ? clamp(popVal, 0, 100) : 45;
+    const dur = state.toFiniteOrNull(s.durationMs) ?? 0;
     const shortPenalty = dur > 0 && dur < 90000 ? -25 : 0;
     const unknownArtistPenalty = splitPrimaryArtist(s.artist) ? 0 : -15;
     const likedBonus = likedIdSet.has(String(s.id)) ? 12 : 0;
@@ -604,7 +609,7 @@ function pickColdStartTracks(
 
   const ranked = primaryPool
     .map((song, idx) => ({ song, score: scoreTrack(song), idx }))
-    .sort((a, b) => b.score - a.score || (Number(b.song.pop) || 0) - (Number(a.song.pop) || 0) || a.idx - b.idx);
+    .sort((a, b) => b.score - a.score || (state.toFiniteOrNull(b.song.pop) ?? 0) - (state.toFiniteOrNull(a.song.pop) ?? 0) || a.idx - b.idx);
 
   const picked = [];
   const pickedIds = new Set();
@@ -679,8 +684,8 @@ function extractTrackFeature(song, tag) {
   let energyPriorWeight = 0;
 
   const hintInfo = CLUSTER_HINT_MAP[clusterHint];
-  const tagEnergyRaw = Number(tag?.energy);
-  const hasTagEnergy = Number.isFinite(tagEnergyRaw) && tagEnergyRaw >= 0 && tagEnergyRaw <= 1;
+  const tagEnergyRaw = state.toFiniteOrNull(tag?.energy);
+  const hasTagEnergy = tagEnergyRaw !== null && tagEnergyRaw >= 0 && tagEnergyRaw <= 1;
   const hasStructuredTag = Boolean(hintInfo && hasTagEnergy);
   const hasStrongMeta = Boolean(hintInfo || genres.length > 0 || hasTagEnergy);
 
@@ -725,8 +730,8 @@ function extractTrackFeature(song, tag) {
   // 3. Determine track energy (0..1)
   let energy;
   const tagEnergy = tagEnergyRaw;
-  const bpm = Number(tag?.bpm);
-  const bpmEnergy = Number.isFinite(bpm) && bpm > 30 && bpm < 240 ? clamp((bpm - 58) / 112, 0.10, 0.96) : null;
+  const bpm = state.toFiniteOrNull(tag?.bpm);
+  const bpmEnergy = bpm !== null && bpm > 30 && bpm < 240 ? clamp((bpm - 58) / 112, 0.10, 0.96) : null;
 
   if (hasTagEnergy) {
     energy = bpmEnergy !== null ? tagEnergy * 0.85 + bpmEnergy * 0.15 : tagEnergy;
@@ -737,7 +742,8 @@ function extractTrackFeature(song, tag) {
     energy = bpmEnergy;
   } else {
     // Deterministic acoustic proxy when untagged (pop + era + title cues)
-    const pop = Number.isFinite(Number(song?.pop)) ? clamp(Number(song.pop), 0, 100) / 100 : 0.5;
+    const songPop = state.toFiniteOrNull(song?.pop);
+    const pop = songPop !== null ? clamp(songPop, 0, 100) / 100 : 0.5;
     let base = 0.42 + (pop - 0.5) * 0.24;
     if (/remix|club|dance|live|现场|摇滚|燃/i.test(songText)) base += 0.22;
     if (/piano|acoustic|night|rain|moon|slow|nocturne|夜|雨|眠|静|慢/i.test(songText)) base -= 0.18;
@@ -775,7 +781,7 @@ function extractTrackFeature(song, tag) {
     clusterHint,
     lang,
     vec,
-    hasRealTag: Boolean(tag && (genres.length || Number.isFinite(tagEnergy) || clusterHint)),
+    hasRealTag: Boolean(tag && (genres.length || tagEnergyRaw !== null || clusterHint)),
   };
 }
 
@@ -1504,6 +1510,30 @@ async function distillLikedStations({
   return result;
 }
 
+function slimStation(st) {
+  if (!st || typeof st !== 'object') return st;
+  const trackCountVal = state.toFiniteOrNull(st.trackCount);
+  const trackCount =
+    Array.isArray(st.trackIds) && st.trackIds.length > 0
+      ? st.trackIds.length
+      : trackCountVal !== null && trackCountVal >= 0
+        ? Math.floor(trackCountVal)
+        : 0;
+  const strengthVal = state.toFiniteOrNull(st.strength);
+  const strength =
+    strengthVal !== null
+      ? strengthVal
+      : trackCount > 0
+        ? Math.max(0.74, Math.min(0.96, 0.74 + Math.min(1, trackCount / 120) * 0.22))
+        : 0.85;
+  const { trackIds: _trackIds, ...rest } = st;
+  return {
+    ...rest,
+    trackCount,
+    strength,
+  };
+}
+
 function normalizeStationsData(raw) {
   if (!raw || !Array.isArray(raw.stations) || raw.stations.length !== 7) {
     return {
@@ -1530,34 +1560,42 @@ function normalizeStationsData(raw) {
     if (!hit) {
       return { ...def, trackIds: [...def.trackIds], topArtists: [...def.topArtists], genres: [...(def.genres || [])] };
     }
+    const hitEnergy = state.toFiniteOrNull(hit.energy);
+    const hitStrength = state.toFiniteOrNull(hit.strength);
+    const hitTrackCount = state.toFiniteOrNull(hit.trackCount);
     return {
       id: def.id,
       freq: String(hit.freq || def.freq),
       name: String(hit.name || def.name),
       kind: def.kind,
-      energy: Number.isFinite(Number(hit.energy)) ? round2(clamp(Number(hit.energy), 0, 1)) : def.energy,
-      strength: Number.isFinite(Number(hit.strength)) ? round2(clamp(Number(hit.strength), 0.5, 1)) : def.strength,
+      energy: hitEnergy !== null ? round2(clamp(hitEnergy, 0, 1)) : def.energy,
+      strength: hitStrength !== null ? round2(clamp(hitStrength, 0.5, 1)) : def.strength,
       clusterStyle: String(hit.clusterStyle || def.clusterStyle),
       trackIds: Array.isArray(hit.trackIds) ? hit.trackIds : [],
-      trackCount: Number.isFinite(Number(hit.trackCount))
-        ? Number(hit.trackCount)
-        : Array.isArray(hit.trackIds)
-          ? hit.trackIds.length
-          : 0,
+      trackCount:
+        hitTrackCount !== null && hitTrackCount >= 0
+          ? Math.floor(hitTrackCount)
+          : Array.isArray(hit.trackIds)
+            ? hit.trackIds.length
+            : 0,
       topArtists: Array.isArray(hit.topArtists) ? hit.topArtists.slice(0, 4) : [],
       genres: Array.isArray(hit.genres) ? hit.genres.slice(0, 4) : [],
       sourceDesc: String(hit.sourceDesc || def.sourceDesc),
     };
   });
 
+  const rawVer = state.toFiniteOrNull(raw.version);
+  const rawLiked = state.toFiniteOrNull(raw.likedCount);
+  const rawPool = state.toFiniteOrNull(raw.poolCount);
+  const rawTagged = state.toFiniteOrNull(raw.taggedCount);
   return {
-    version: Number(raw.version) || 1,
+    version: rawVer !== null && rawVer > 0 ? rawVer : 1,
     distilledAt: raw.distilledAt ?? null,
     sourceKind: String(raw.sourceKind || 'liked_only'),
     fallbackUsed: Boolean(raw.fallbackUsed),
-    likedCount: Number(raw.likedCount) || 0,
-    poolCount: Number(raw.poolCount) || 0,
-    taggedCount: Number(raw.taggedCount) || 0,
+    likedCount: rawLiked !== null && rawLiked >= 0 ? rawLiked : 0,
+    poolCount: rawPool !== null && rawPool >= 0 ? rawPool : 0,
+    taggedCount: rawTagged !== null && rawTagged >= 0 ? rawTagged : 0,
     isProvisional: Boolean(raw.isProvisional),
     stations: normalized,
   };
@@ -1620,6 +1658,7 @@ module.exports = {
   getDistillationPool,
   pickColdStartTracks,
   distillLikedStations,
+  slimStation,
   normalizeStationsData,
   getEffectiveStations,
   findStationById,

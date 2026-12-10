@@ -1492,6 +1492,437 @@ async function runTests() {
     ctrl.destroy();
   });
 
+  // B19 (#11): Colliding clientId disambiguation without kicking victim & 403 LISTENER_AUTH_MISMATCH on /api/live/listener-name + /api/hotline protection
+  await test('B19 (#11): colliding clientId disambiguates without kicking victim; /api/live/listener-name returns 403 LISTENER_AUTH_MISMATCH and /api/hotline blocks cross-listener rename', async () => {
+    const http = require('http');
+    const broadcastMod = require('../server/broadcast');
+    const { app, resetRuntimeLimitsForTests } = require('../server/index');
+
+    // 1) Unit: registerListener disambiguates colliding clientId across role/IP/connToken without evicting victim
+    const ctrl = new LiveBroadcastController({
+      autoStationDj: false,
+      state: {
+        getSettings: () => ({}),
+        getSongs: () => [],
+        getPlaylists: () => [],
+        recordPlay: () => {},
+        appendMessage: () => [],
+      },
+      radioEngine: {
+        emitEvent: () => {},
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => null,
+      },
+    });
+    const adminId = ctrl.registerListener({
+      clientId: 'shared_cid',
+      role: 'admin',
+      nickname: '房主',
+      ip: '127.0.0.1',
+      connToken: 'tok_admin',
+    });
+    assert.strictEqual(adminId, 'shared_cid');
+
+    const newcomerId = ctrl.registerListener({
+      clientId: 'shared_cid',
+      role: 'listener',
+      nickname: '访客',
+      ip: '203.0.113.10',
+      connToken: 'tok_guest',
+    });
+    assert.notStrictEqual(newcomerId, 'shared_cid', 'Colliding clientId must be disambiguated');
+    assert.ok(newcomerId.startsWith('shared_cid_'));
+    assert.strictEqual(ctrl.getListenerMeta('shared_cid').role, 'admin', 'Original admin session must stay intact');
+    assert.strictEqual(ctrl.getListenerMeta('shared_cid').connToken, 'tok_admin');
+    ctrl.unregisterListener(newcomerId, 'tok_guest');
+    assert.ok(ctrl.getListenerMeta('shared_cid'), 'Disconnecting disambiguated newcomer must NOT kick victim');
+    ctrl.destroy();
+
+    // 2) HTTP route integration on server/index.js under CHRISFM_PUBLIC_MODE=1
+    const prevPubMode = process.env.CHRISFM_PUBLIC_MODE;
+    const prevDisableBg = process.env.CHRISFM_DISABLE_BACKGROUND;
+    const prevDisableLlm = process.env.CHRISFM_DISABLE_HOTLINE_LLM;
+    process.env.CHRISFM_PUBLIC_MODE = '1';
+    process.env.CHRISFM_DISABLE_BACKGROUND = '1';
+    process.env.CHRISFM_DISABLE_HOTLINE_LLM = '1';
+    resetRuntimeLimitsForTests();
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = server.address().port;
+    const origDestroyed = broadcastMod.defaultBroadcast._destroyed;
+
+    const postJson = (reqPath, body, headers = {}) =>
+      new Promise((resolve, reject) => {
+        const raw = JSON.stringify(body);
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: reqPath,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(raw),
+              Connection: 'close',
+              ...headers,
+            },
+          },
+          (res) => {
+            let data = '';
+            res.on('data', (c) => (data += c.toString('utf8')));
+            res.on('end', () => resolve({ status: res.statusCode, json: data ? JSON.parse(data) : null }));
+          }
+        );
+        req.on('error', reject);
+        req.write(raw);
+        req.end();
+      });
+
+    try {
+      broadcastMod.defaultBroadcast._destroyed = false;
+      broadcastMod.defaultBroadcast.listeners.clear();
+      const defB = broadcastMod.defaultBroadcast;
+      defB.status = 'playing';
+      defB.currentTrack = { id: '900', name: 'Live Song', artist: 'Live Band', durationSec: 180, origin: 'station' };
+
+      const victimId = defB.registerListener({
+        clientId: 'victim_l1',
+        role: 'listener',
+        nickname: '原住民',
+        ip: '203.0.113.50',
+        connToken: 'tok_victim_1',
+      });
+      assert.strictEqual(victimId, 'victim_l1');
+
+      // Missing connToken on same NAT IP -> 403 LISTENER_AUTH_MISMATCH (no fake 200)
+      const noTokRes = await postJson(
+        '/api/live/listener-name',
+        { clientId: 'victim_l1', username: '冒名顶替' },
+        { 'x-forwarded-for': '203.0.113.50' }
+      );
+      assert.strictEqual(noTokRes.status, 403);
+      assert.strictEqual(noTokRes.json?.code, 'LISTENER_AUTH_MISMATCH');
+      assert.strictEqual(defB.getListenerMeta('victim_l1').nickname, '原住民');
+
+      // Wrong connToken -> 403 LISTENER_AUTH_MISMATCH
+      const badTokRes = await postJson(
+        '/api/live/listener-name',
+        { clientId: 'victim_l1', connToken: 'wrong_tok', username: '冒名顶替' },
+        { 'x-forwarded-for': '203.0.113.50' }
+      );
+      assert.strictEqual(badTokRes.status, 403);
+      assert.strictEqual(badTokRes.json?.code, 'LISTENER_AUTH_MISMATCH');
+
+      // Hotline from same IP without matching connToken must NOT rename victim_l1
+      const hlRes = await postJson(
+        '/api/hotline',
+        { clientId: 'victim_l1', username: '同IP他人', message: '帮我放一首轻音乐' },
+        { 'x-forwarded-for': '203.0.113.51' }
+      );
+      assert.strictEqual(hlRes.status, 202);
+      assert.strictEqual(defB.getListenerMeta('victim_l1').nickname, '原住民', '/api/hotline without valid connToken must not rename victim');
+
+      // Valid connToken -> 200 ok
+      const okRes = await postJson(
+        '/api/live/listener-name',
+        { clientId: 'victim_l1', connToken: 'tok_victim_1', username: '真听众' },
+        { 'x-forwarded-for': '203.0.113.50' }
+      );
+      assert.strictEqual(okRes.status, 200);
+      assert.strictEqual(defB.getListenerMeta('victim_l1').nickname, '真听众');
+    } finally {
+      broadcastMod.defaultBroadcast.listeners.clear();
+      broadcastMod.defaultBroadcast.destroy();
+      broadcastMod.defaultBroadcast._destroyed = origDestroyed;
+      if (prevPubMode === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+      else process.env.CHRISFM_PUBLIC_MODE = prevPubMode;
+      if (prevDisableBg === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+      else process.env.CHRISFM_DISABLE_BACKGROUND = prevDisableBg;
+      if (prevDisableLlm === undefined) delete process.env.CHRISFM_DISABLE_HOTLINE_LLM;
+      else process.env.CHRISFM_DISABLE_HOTLINE_LLM = prevDisableLlm;
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  // B20 (#12): _emitBroadcastSegment .text + recordAiredBroadcast, no double opening pacing,
+  // pendingSilence air-time pacing, head-of-queue guard & reorder invalidation, buildDeliveryMeta guard
+  await test('B20 (#12): _emitBroadcastSegment writes .text + recordAiredBroadcast, no double opening pacing, pendingSilence air-time pacing, head-of-queue guard, reorder invalidation & buildDeliveryMeta guard', async () => {
+    const fakeNow = 1_700_000_000_000;
+    const appendedMessages = [];
+    const pacingCalls = [];
+    const weatherMentionCalls = [];
+    const airedRecords = [];
+    let resolveDelayedBridge = null;
+
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      autoStationDj: true,
+      state: {
+        getSettings: () => ({ ttsEnabled: true, autoDj: true, djLanguage: 'zh' }),
+        getSongs: () => [],
+        getPlaylists: () => [],
+        getStations: () => null,
+        getTrackTags: () => ({ version: 1, tracks: {} }),
+        getPlays: () => [],
+        getCookie: () => '',
+        recordPlay: () => {},
+        appendMessage: (msg) => {
+          appendedMessages.push(msg);
+          return appendedMessages;
+        },
+      },
+      memory: {
+        getBlocklist: () => ({ trackIds: ['902'], artists: [] }),
+        isTrackBlocked: (t, bl) => Boolean(bl && bl.trackIds.includes(String(t?.id))),
+      },
+      agentMemory: {
+        recordAiredBroadcast: (entry) => airedRecords.push(entry),
+      },
+      tts: {
+        hasApiKey: () => true,
+        synthesizeParts: async (parts) => parts.map((p, idx) => ({ text: p, ttsUrl: `/api/tts/mock_${idx}.mp3` })),
+      },
+      radioEngine: {
+        // Deliberately omit buildDeliveryMeta to verify guard!
+        emitEvent: () => {},
+        getCachedWeather: () => ({ city: '杭州', skyconLabel: '小雨' }),
+        getActiveHost: () => ({ id: 'hean', name: '何安', label: '何安 · 温柔小何' }),
+        setLastHostId: () => {},
+        setNowPlaying: () => {},
+        getAudioCacheModule: () => null,
+        isQuietActive: () => false,
+        isSleepStopped: () => false,
+        recordPacingOutcome: (p) => pacingCalls.push(p),
+        recordWeatherMention: (w) => weatherMentionCalls.push(w),
+        composeOpeningBroadcast: async ({ track }) => ({
+          host: { id: 'hean', name: '何安', label: '何安 · 温柔小何' },
+          segmentTitle: '雨夜开播',
+          segmentType: 'cold_open',
+          segueStyle: 'intro',
+          say: `杭州下着小雨，第一首听《${track.name}》。`,
+          parts: [{ text: `杭州下着小雨，第一首听《${track.name}》。`, ttsUrl: '/api/tts/open.mp3' }],
+          mentionedWeather: true,
+        }),
+        generateAndStoreSingleBridge: async ({ nextTrack }) => {
+          if (String(nextTrack.id) === '2002') {
+            return { key: '2001->2002', segmentType: 'silence', parts: [], say: '' };
+          }
+          return await new Promise((resolve) => {
+            resolveDelayedBridge = resolve;
+          });
+        },
+      },
+      hosts: {
+        getHost: (id) => ({ id: id || 'hean', name: '何安', label: '何安' }),
+        toPublicHost: (h) => ({ id: h.id, name: h.name, label: h.label || h.name }),
+      },
+    });
+
+    ctrl.registerListener({ clientId: 'b20-u1', role: 'listener', nickname: 'B20听众' });
+    ctrl.currentTrack = { id: '2001', name: 'Rain Open', artist: 'Mist', durationSec: 200, origin: 'station' };
+    ctrl.queue = [
+      { id: '2002', name: 'Silent Next', artist: 'Echo', durationSec: 200, origin: 'station' },
+      { id: '2003', name: 'Third Song', artist: 'Wave', durationSec: 200, origin: 'station' },
+    ];
+    ctrl.status = 'playing';
+    ctrl.trackStartedAtMs = fakeNow;
+
+    // 1) _synthesizePartsSafe with missing re.buildDeliveryMeta must not throw
+    const synthRes = await ctrl._synthesizePartsSafe(['测试句子'], { id: 'hean', name: '何安' }, { ttsEnabled: true });
+    assert.deepStrictEqual(synthRes, ['/api/tts/mock_0.mp3']);
+
+    // 2) Opening broadcast records .text + recordAiredBroadcast + strictly 1 pacing & 1 weather mention (no double count!)
+    await ctrl._prepareOpeningBroadcast(ctrl.currentTrack, null);
+    assert.strictEqual(appendedMessages.length, 1);
+    assert.strictEqual(appendedMessages[0].text, appendedMessages[0].say);
+    assert.ok(appendedMessages[0].text.includes('Rain Open'), 'appendMessage must populate .text so refresh preserves history');
+    assert.strictEqual(airedRecords.length, 1, '_emitBroadcastSegment must call agentMemory.recordAiredBroadcast');
+    assert.strictEqual(pacingCalls.length, 1, 'Opening broadcast must record pacing strictly ONCE');
+    assert.strictEqual(weatherMentionCalls.length, 1, 'Opening broadcast must record weather mention strictly ONCE');
+
+    // 3) Silence bridge sets pendingSilence=true at prepare time without calling recordPacingOutcome({ spoke: false }) yet
+    await ctrl._prepareNextStationBridge();
+    assert.strictEqual(ctrl.queue[0].pendingSilence, true);
+    assert.strictEqual(pacingCalls.length, 1, 'Silence pacing must NOT be recorded at prepare time');
+    // Second prepare call must respect pendingSilence and skip
+    await ctrl._prepareNextStationBridge();
+    assert.strictEqual(pacingCalls.length, 1);
+
+    // Advance to 2002 -> air-time silence pacing recorded!
+    // Hold 2002->2003 delayed bridge in-flight and insert hotline at queue[0] to test head-of-queue guard
+    await ctrl.advanceToNextTrack({ reason: 'track_ended' });
+    assert.strictEqual(ctrl.currentTrack.id, '2002');
+    assert.strictEqual(pacingCalls.length, 2);
+    assert.strictEqual(pacingCalls[1].spoke, false, 'Silence pacing must record strictly when track airs');
+
+    // _prepareNextStationBridge for 2002->2003 is now in flight; insert hotline at index 0 before it resolves
+    assert.ok(typeof resolveDelayedBridge === 'function', '2002->2003 bridge should be in flight');
+    ctrl.queue.unshift({ id: '9999', name: 'Hotline Cut', artist: 'Caller', durationSec: 180, origin: 'hotline', hotlineId: 'hl_99' });
+    resolveDelayedBridge({
+      key: '2002->2003',
+      hostId: 'hean',
+      segmentTitle: '延迟串场',
+      segmentType: 'bridge',
+      segueStyle: 'intro',
+      say: '这句延迟串场绝不能挂到已后移的2003上。',
+      parts: [{ text: '这句延迟串场绝不能挂到已后移的2003上。', ttsUrl: '/api/tts/late.mp3' }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const shifted2003 = ctrl.queue.find((t) => String(t.id) === '2003');
+    assert.strictEqual(shifted2003.pendingIntro, undefined, 'Head-of-queue guard must prevent attaching bridge to track shifted off queue[0]');
+
+    // 4) Reorder / removeBlockedTracks invalidates stale pendingIntro on tracks whose predecessor changed
+    ctrl.currentTrack = { id: '901', name: 'Now', artist: 'A', durationSec: 180, origin: 'station' };
+    ctrl.queue = [
+      { id: '902', name: 'Blocked Track', artist: 'B', durationSec: 180, origin: 'station' },
+      { id: '903', name: 'After Blocked', artist: 'C', durationSec: 180, origin: 'station', pendingIntro: { text: '旧前奏', parts: ['旧前奏'], audioUrls: [] } },
+    ];
+    const rmRes = ctrl.removeBlockedTracks({ trackIds: ['902'], artists: [] });
+    assert.strictEqual(rmRes.removedCount, 1);
+    assert.strictEqual(ctrl.queue[0].id, '903');
+    assert.strictEqual(ctrl.queue[0].pendingIntro, null, 'Queue reorder/removal must clear stale pendingIntro when preceding track changed');
+
+    ctrl.destroy();
+  });
+
+  // B21: Batch 2 (#29 replaceCurrent=false excludes currentTrack.id; #7 natural ended resets skipStreak)
+  await test('B21: syncFromAdminAction({ replaceCurrent: false }) excludes currentTrack.id and natural track ended resets skipStreak', async () => {
+    let resetSkipCalls = 0;
+    const fakeState = {
+      recordPlay() {},
+    };
+    const ctrl = new LiveBroadcastController({
+      state: fakeState,
+      agentMemory: {
+        resetSkipStreak(st) {
+          assert.strictEqual(st, fakeState);
+          resetSkipCalls += 1;
+        },
+      },
+      radioEngine: {
+        getSettings: () => ({ host: 'hean', talkFrequency: 'normal', ttsEnabled: false }),
+        getHostName: () => '何安',
+        getNowPlaying: () => null,
+        setNowPlaying() {},
+        getNextRadioTrack: async () => null,
+        getAudioCacheModule: () => ({ isTrackPlayable: async () => true }),
+      },
+      tts: { synthesizeParts: async () => [] },
+    });
+
+    ctrl.currentTrack = { id: '3001', name: 'Current', artist: 'A', durationSec: 180, origin: 'station' };
+    ctrl.queue = [];
+
+    // #29: replaceCurrent: false must exclude this.currentTrack.id from regenerated tail
+    ctrl.syncFromAdminAction({
+      tracks: [
+        { id: '3001', name: 'Current', artist: 'A', durationSec: 180 },
+        { id: '3002', name: 'Next', artist: 'B', durationSec: 180 },
+      ],
+      replaceCurrent: false,
+    });
+    assert.strictEqual(ctrl.currentTrack.id, '3001');
+    assert.deepStrictEqual(
+      ctrl.queue.map((t) => String(t.id)),
+      ['3002'],
+      'syncFromAdminAction({ replaceCurrent: false }) must exclude currentTrack.id from queue'
+    );
+
+    // #7: Non-natural reason ('skip') must NOT reset skipStreak, natural 'ended' MUST reset skipStreak
+    await ctrl.advanceToNextTrack({ reason: 'skip' });
+    assert.strictEqual(resetSkipCalls, 0, 'Skip advance must not reset skipStreak');
+    assert.strictEqual(ctrl.currentTrack.id, '3002');
+
+    await ctrl.advanceToNextTrack({ reason: 'ended' });
+    assert.strictEqual(resetSkipCalls, 1, 'Natural track completion (reason: ended) must reset skipStreak');
+
+    ctrl.destroy();
+  });
+
+  // B22: Batch 3 (#26) — paused_admin / sleepStopped blocks SSE listener wake auto-resume & index.js wake triggers
+  await test('B22 (#26): SSE listener connect must NOT auto-wake playback or background enrichment while paused_admin or sleepStopped', async () => {
+    let wakeStartCalls = 0;
+    let pausedAdmin = true;
+    let sleepStopped = false;
+    const ctrl = new LiveBroadcastController({
+      state: { recordPlay() {} },
+      radioEngine: {
+        getSettings: () => ({ host: 'hean', talkFrequency: 'normal', ttsEnabled: false }),
+        getHostName: () => '何安',
+        getNowPlaying: () => null,
+        setNowPlaying() {},
+        isPublicPausedAdmin: () => pausedAdmin,
+        isSleepStopped: () => sleepStopped,
+        getNextRadioTrack: async () => {
+          wakeStartCalls += 1;
+          return { id: '2601', name: 'Wake Track', artist: 'Wake Artist', durationSec: 180 };
+        },
+        getAudioCacheModule: () => ({ isTrackPlayable: async () => true }),
+      },
+      tts: { synthesizeParts: async () => [] },
+    });
+    ctrl.status = 'paused_idle';
+    ctrl.currentTrack = { id: '2600', name: 'Paused Track', artist: 'A', durationSec: 180 };
+
+    // 1) paused_admin = true -> first listener joining must NOT resume from paused_idle
+    ctrl.registerListener({ clientId: 'pub_26_1', role: 'listener', ip: '203.0.113.10', connToken: 'tok1' });
+    assert.strictEqual(ctrl.status, 'paused_idle', 'paused_admin must block listener auto-resume');
+    assert.strictEqual(wakeStartCalls, 0);
+
+    // 2) sleepStopped = true -> first listener joining must NOT resume from paused_idle
+    ctrl.listeners.clear();
+    pausedAdmin = false;
+    sleepStopped = true;
+    ctrl.registerListener({ clientId: 'pub_26_2', role: 'listener', ip: '203.0.113.11', connToken: 'tok2' });
+    assert.strictEqual(ctrl.status, 'paused_idle', 'sleepStopped must block listener auto-resume');
+
+    // 3) Neither pausedAdmin nor sleepStopped -> first listener DOES resume
+    ctrl.listeners.clear();
+    sleepStopped = false;
+    ctrl.registerListener({ clientId: 'pub_26_3', role: 'listener', ip: '203.0.113.12', connToken: 'tok3' });
+    assert.strictEqual(ctrl.status, 'playing', 'Listener connect should resume when neither paused_admin nor sleepStopped');
+
+    // 4) server/index.js /api/events gates background wake triggers on !blockedWake (isPublicPausedAdmin || isSleepStopped)
+    const indexSrc = fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8');
+    assert.ok(
+      /blockedWake[\s\S]{0,200}isPublicPausedAdmin\(\)[\s\S]{0,160}isSleepStopped\(\)/.test(indexSrc) &&
+        /if\s*\(\s*!blockedWake\s*\)\s*\{[\s\S]{0,180}triggerEnrichmentAndDistillation[\s\S]{0,120}triggerAccountSignalsRefresh/.test(indexSrc),
+      'server/index.js /api/events must gate enrichment and accountSignals wake triggers on !blockedWake'
+    );
+
+    ctrl.destroy();
+  });
+
+  // B23: Gate 2 (#5): adminControl('jump', { index: null | '  ' }) must NOT coerce null/whitespace to index 0
+  await test('B23 (Gate 2 #5): adminControl("jump") rejects null and whitespace index without jumping to queue[0]', async () => {
+    const ctrl = new LiveBroadcastController({
+      state: { recordPlay() {} },
+      radioEngine: {
+        getSettings: () => ({ host: 'hean', talkFrequency: 'normal', ttsEnabled: false }),
+        getHostName: () => '何安',
+        getNowPlaying: () => null,
+        setNowPlaying() {},
+        getNextRadioTrack: async () => null,
+        getAudioCacheModule: () => ({ isTrackPlayable: async () => true }),
+      },
+      tts: { synthesizeParts: async () => [] },
+    });
+    ctrl.currentTrack = { id: '5001', name: 'Stay Current', artist: 'A', durationSec: 180, origin: 'station' };
+    ctrl.queue = [{ id: '5002', name: 'Do Not Jump Here', artist: 'B', durationSec: 180, origin: 'station' }];
+
+    await ctrl.adminControl('jump', { index: null });
+    assert.strictEqual(ctrl.currentTrack.id, '5001', 'jump with index: null must not jump to queue[0]');
+    assert.strictEqual(ctrl.queue.length, 1);
+
+    await ctrl.adminControl('jump', { index: '  ' });
+    assert.strictEqual(ctrl.currentTrack.id, '5001', 'jump with whitespace index must not jump to queue[0]');
+    assert.strictEqual(ctrl.queue.length, 1);
+
+    ctrl.destroy();
+  });
+
   console.log(`\nAll ${passed} public-broadcast tests passed!`);
 }
 

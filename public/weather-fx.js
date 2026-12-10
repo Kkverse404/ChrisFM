@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖页面 #fullWeatherCanvas、实况天气类型、当前频点能量与聚落形态 setStationEnergy(energy, clusterStyle)、ascii-chrome.js 边框坐标提供器 setBorderRectsProvider(fn) 及播放/挂起状态
- * [OUTPUT]: 提供 window.WeatherFxEngine 与 module.exports（含静态方法 normalizeKind、4 套单色雕塑 ASCII 地形 + 实况雨雪雷雾星轨，以及夜海潮汐/交汇碎浪两套克莱因蓝浪花点缀字符海浪）
- * [POS]: 暗曜石单画布字符场引擎，支持 4 套纯黑白银灰雕塑地形与实况天气，以及以 95% 银灰海面 + 5% 克莱因蓝浪尖碎沫呈现的 ocean_tide / ocean_cross 全屏字符海浪模式
+ * [INPUT]: 依赖页面 #fullWeatherCanvas、可选 window.KleinOceanGlRenderer、实况天气类型、当前频点能量与聚落形态 setStationEnergy(energy, clusterStyle)、ascii-chrome.js 边框坐标提供器 setBorderRectsProvider(fn) 及播放/挂起状态
+ * [OUTPUT]: 提供 window.WeatherFxEngine 与 module.exports（含静态方法 normalizeKind、4 套单色雕塑 ASCII 地形 + 实况雨雪雷雾星轨、2D 夜海潮汐/交汇碎浪，以及 3 套 WebGL2 克莱因蓝潮汐背景模式）
+ * [POS]: 暗曜石单画布字符场引擎，支持雕塑地形与实况天气、2D ocean_tide/ocean_cross，以及懒加载伴生 WebGL2 画布呈现的 klein_ascii / klein_silk / klein_dual 4 层破浪微结构背景（不支持 WebGL2 时平滑回退 2D 海浪）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 (function (globalScope) {
@@ -18,12 +18,16 @@
     'wind',
     'ocean_tide',
     'ocean_cross',
+    'klein_ascii',
+    'klein_silk',
+    'klein_dual',
     'off',
   ]);
 
   const GLYPHS = '  .:;-~=+*#%@';
   const OCEAN_BODY_GLYPHS = ' .,:;-~=+≈*';
   const FRAME_INTERVAL_MS = 50; // ~20fps calm cadence when active
+  const KLEIN_FRAME_INTERVAL_MS = 18; // ~55-60fps silky fluid cadence for WebGL2 Klein waves
   const PAUSED_FRAME_INTERVAL_MS = 250; // ~4fps ultra-low CPU cadence while paused/idle
 
   const FONT_PRESETS = {
@@ -56,6 +60,10 @@
 
   function isOceanMode(mode) {
     return mode === 'ocean_tide' || mode === 'ocean_cross';
+  }
+
+  function isKleinGlMode(mode) {
+    return mode === 'klein_ascii' || mode === 'klein_silk' || mode === 'klein_dual';
   }
 
   function oceanHash(c, r, step) {
@@ -229,7 +237,7 @@
   function resolveFieldWeatherMode(fxKind) {
     const k = String(fxKind || '').toLowerCase();
     if (k === 'off' || k === 'none') return 'off';
-    if (k === 'ocean_tide' || k === 'ocean_cross') return k;
+    if (k === 'ocean_tide' || k === 'ocean_cross' || isKleinGlMode(k)) return k;
     if (k === 'storm') return 'storm';
     if (k === 'rain' || k === 'drizzle') return 'rain';
     if (k === 'snow') return 'snow';
@@ -363,6 +371,12 @@
       this.ripples = [];
       this.sparks = [];
       this.oceanSprays = [];
+      this._glCanvas = null;
+      this._kleinGl = null;
+      this._kleinGlFailed = false;
+      this._kleinSimTime = 0;
+      this._kleinFrameCount = 0;
+      this._kleinPtr = { x: 0.5, y: 0.5, vx: 0, vy: 0, str: 0, active: false };
 
       // In-grid weather particle pools (delicate slanted drizzle, never tall vertical │ lines)
       this.rainStreaks = Array.from({ length: 34 }, () => ({
@@ -427,7 +441,11 @@
         this._ro = new ResizeObserver(() => {
           this.resize();
           this._pollBorderRects(true);
-          this._renderFrame(0);
+          if (this._shouldRun()) {
+            this._renderFrame(0);
+          } else if (!this.enabled || this.paused || this.mode === 'off') {
+            this._clearToObsidian();
+          }
           this._syncLoop();
         });
         this._ro.observe(this.canvas);
@@ -460,27 +478,114 @@
         this.canvas.width = Math.round(w * dpr);
         this.canvas.height = Math.round(h * dpr);
         this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (this._kleinGl && !this._kleinGl.destroyed) {
+          this._kleinGl.resize(w, h);
+        }
         return true;
       }
       return false;
     }
 
+    _resolveKleinGlCtor() {
+      if (globalScope && typeof globalScope.KleinOceanGlRenderer === 'function') {
+        return globalScope.KleinOceanGlRenderer;
+      }
+      return null;
+    }
+
+    _ensureKleinGl() {
+      if (this._kleinGl && !this._kleinGl.destroyed && !this._kleinGl.lost) {
+        return this._kleinGl;
+      }
+      if (this._kleinGlFailed || !this.canvas) return null;
+      const Ctor = this._resolveKleinGlCtor();
+      if (!Ctor || typeof document === 'undefined' || !this.canvas.parentNode) {
+        this._kleinGlFailed = true;
+        return null;
+      }
+      try {
+        if (!this._glCanvas) {
+          const glCanvas = document.createElement('canvas');
+          glCanvas.className = 'full-weather-canvas full-weather-gl-canvas';
+          glCanvas.setAttribute('aria-hidden', 'true');
+          glCanvas.style.display = 'none';
+          if (this.canvas.nextSibling) {
+            this.canvas.parentNode.insertBefore(glCanvas, this.canvas.nextSibling);
+          } else {
+            this.canvas.parentNode.appendChild(glCanvas);
+          }
+          this._glCanvas = glCanvas;
+        }
+        this._kleinGl = new Ctor(this._glCanvas, {
+          width: this.width || this.canvas.clientWidth || 520,
+          height: this.height || this.canvas.clientHeight || 700,
+          density: 1.0,
+        });
+        return this._kleinGl;
+      } catch {
+        this._kleinGlFailed = true;
+        if (this._glCanvas && this._glCanvas.parentNode) {
+          this._glCanvas.parentNode.removeChild(this._glCanvas);
+        }
+        this._glCanvas = null;
+        this._kleinGl = null;
+        return null;
+      }
+    }
+
+    _syncCanvasLayerVisibility(useKleinGl, pixelated = false) {
+      if (this._glCanvas) {
+        if (useKleinGl) {
+          if (!this._glCanvas.parentNode && this.canvas && this.canvas.parentNode) {
+            if (this.canvas.nextSibling) {
+              this.canvas.parentNode.insertBefore(this._glCanvas, this.canvas.nextSibling);
+            } else {
+              this.canvas.parentNode.appendChild(this._glCanvas);
+            }
+          }
+          this._glCanvas.style.display = '';
+          this._glCanvas.style.visibility = '';
+          this._glCanvas.style.imageRendering = pixelated ? 'pixelated' : 'auto';
+        } else {
+          if (this._kleinGl && !this._kleinGl.destroyed && !this._kleinGl.lost) {
+            this._kleinGl.clearToObsidian();
+          }
+          this._glCanvas.style.display = 'none';
+          this._glCanvas.style.visibility = 'hidden';
+          if (this._glCanvas.parentNode) {
+            this._glCanvas.parentNode.removeChild(this._glCanvas);
+          }
+        }
+      }
+      if (this.canvas && this.canvas.style) {
+        this.canvas.style.visibility = useKleinGl ? 'hidden' : '';
+      }
+    }
+
     setWeather(kindOrText) {
       const normalized = WeatherFxEngine.normalizeKind(kindOrText);
       const nextMode = resolveFieldWeatherMode(normalized);
+      const wasKlein = isKleinGlMode(this.mode);
       const changed = normalized !== this.kind || nextMode !== this.mode;
       this.kind = normalized;
       this.mode = nextMode;
-      if (isOceanMode(nextMode)) {
-        // Clear stale non-ocean transient effects so paused ocean cleanly drops to 4 FPS
+      if (isOceanMode(nextMode) || isKleinGlMode(nextMode)) {
+        // Clear stale non-ocean transient effects so paused ocean/klein cleanly drops to 4 FPS
         this.sparks.length = 0;
         this.flashEnergy = 0;
         this.flashPhaseTime = -1;
         this.boltTTL = 0;
         this.boltCells.clear();
         this.rainSplashes.clear();
+        if (isKleinGlMode(nextMode)) {
+          this.ripples.length = 0;
+          this.oceanSprays.length = 0;
+        }
       } else if (this.oceanSprays.length) {
         this.oceanSprays.length = 0;
+      }
+      if (!isKleinGlMode(nextMode)) {
+        this._syncCanvasLayerVisibility(false);
       }
       if (nextMode === 'storm' && changed && this.width > 0 && this.height > 0) {
         this._fireLightningBolt(
@@ -490,6 +595,9 @@
         this.boltCooldown = 2.8;
       }
       this._syncLoop();
+      if (changed && (wasKlein || isKleinGlMode(nextMode)) && this._shouldRun()) {
+        this._renderFrame(0);
+      }
     }
 
     setIntensity(level) {
@@ -585,9 +693,24 @@
       this.hover.x = Number(x) || -999;
       this.hover.y = Number(y) || -999;
       this.hover.active = Boolean(active);
+      if (active && this.width > 0 && this.height > 0) {
+        const nx = clamp(this.hover.x / this.width, 0, 1);
+        const ny = clamp(1 - this.hover.y / this.height, 0, 1);
+        if (this._kleinPtr.active) {
+          this._kleinPtr.vx = clamp((nx - this._kleinPtr.x) * 24, -1.8, 1.8);
+          this._kleinPtr.vy = clamp((ny - this._kleinPtr.y) * 24, -1.8, 1.8);
+        }
+        this._kleinPtr.x = nx;
+        this._kleinPtr.y = ny;
+        this._kleinPtr.active = true;
+        this._kleinPtr.str = 1.0;
+      } else {
+        this._kleinPtr.active = false;
+      }
     }
 
     triggerRipple(cxNorm = 0, cyNorm = 0, { strength = 0.9, speed = 0.55, local = false } = {}) {
+      if (isKleinGlMode(this.mode)) return;
       this.ripples.push({
         cxNorm: clamp(Number(cxNorm) || 0, -2, 2),
         cyNorm: clamp(Number(cyNorm) || 0, -2, 2),
@@ -600,6 +723,7 @@
     }
 
     triggerClickRipple(px, py, w = this.width, h = this.height) {
+      if (isKleinGlMode(this.mode)) return;
       if (!w || !h) return;
       const ns = Math.min(w, h) * 0.48;
       if (ns <= 0) return;
@@ -665,6 +789,17 @@
       this._stopLoop();
       this._borderRectsProvider = null;
       this._borderRects = [];
+      if (this._kleinGl) {
+        this._kleinGl.destroy();
+        this._kleinGl = null;
+      }
+      if (this._glCanvas && this._glCanvas.parentNode) {
+        this._glCanvas.parentNode.removeChild(this._glCanvas);
+      }
+      this._glCanvas = null;
+      if (this.canvas && this.canvas.style) {
+        this.canvas.style.visibility = '';
+      }
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', this._onVisibility);
       }
@@ -689,7 +824,7 @@
     _syncLoop() {
       if (!this._shouldRun()) {
         this._stopLoop();
-        if (!this.enabled || this.mode === 'off') this._clearToObsidian();
+        if (!this.enabled || this.paused || this.mode === 'off') this._clearToObsidian();
         return;
       }
       this.resize();
@@ -708,6 +843,10 @@
     }
 
     _clearToObsidian() {
+      this._syncCanvasLayerVisibility(false);
+      if (this._kleinGl && !this._kleinGl.destroyed && !this._kleinGl.lost) {
+        this._kleinGl.clearToObsidian();
+      }
       if (!this.ctx || !this.width || !this.height) return;
       this.ctx.fillStyle = '#0b0b0b';
       this.ctx.fillRect(0, 0, this.width, this.height);
@@ -794,6 +933,7 @@
 
     _isActiveCadence() {
       if (this.playing || this.speaking) return true;
+      if (isKleinGlMode(this.mode) && (this._kleinPtr.active || this._kleinPtr.str > 0.02)) return true;
       if (this.ripples.length > 0 || this.sparks.length > 0 || this.oceanSprays.length > 0 || this.hover.active) return true;
       if (Math.abs(this.stationEnergy - this.currentEnergy) > 0.006) return true;
       if (this.flashEnergy > 0.01 || this.boltTTL > 0) return true;
@@ -804,7 +944,10 @@
       this.rafId = null;
       if (!this._shouldRun()) return;
       const now = Number.isFinite(ts) ? ts : nowMs();
-      const targetInterval = this._isActiveCadence() ? FRAME_INTERVAL_MS : PAUSED_FRAME_INTERVAL_MS;
+      const activeInterval = isKleinGlMode(this.mode) && this._kleinGl && !this._kleinGl.lost
+        ? KLEIN_FRAME_INTERVAL_MS
+        : FRAME_INTERVAL_MS;
+      const targetInterval = this._isActiveCadence() ? activeInterval : PAUSED_FRAME_INTERVAL_MS;
       const elapsed = now - this.lastFrameTs;
       if (elapsed >= targetInterval - 2) {
         const dt = Math.min(0.12, Math.max(0.008, elapsed / 1000));
@@ -816,16 +959,90 @@
       }
     }
 
+    _renderKleinGlFrame(dt, time, fp) {
+      const glEngine = this._ensureKleinGl();
+      if (!glEngine || glEngine.lost) {
+        this._syncCanvasLayerVisibility(false);
+        this._renderOceanFrame(dt, time, fp, { forceCross: this.mode === 'klein_dual' });
+        return;
+      }
+
+      const Ctor = this._resolveKleinGlCtor();
+      const preset = Ctor && typeof Ctor.getPreset === 'function'
+        ? Ctor.getPreset(this.mode)
+        : {
+            schemeStyle: 0.0,
+            renderMode: 0,
+            waveMode: 0,
+            swell: 1.18,
+            foamAmt: 1.05,
+            kleinSat: 0.88,
+            quietStrength: 0.56,
+            lumaCap: 0.46,
+            exposure: { 1: 0.38, 2: 0.56, 3: 0.76 },
+            pixelated: true,
+          };
+
+      this._syncCanvasLayerVisibility(true, Boolean(preset.pixelated));
+      glEngine.resize(this.width, this.height);
+
+      const safeDt = dt > 0 ? Math.min(0.06, dt) : 0;
+      const speedMul = this.playing ? 0.76 + this.currentEnergy * 0.50 : 0.16;
+      if (safeDt > 0) {
+        this._kleinSimTime += safeDt * speedMul;
+        const decay = Math.pow(0.88, safeDt * 60);
+        this._kleinPtr.vx *= decay;
+        this._kleinPtr.vy *= decay;
+        if (!this._kleinPtr.active) {
+          this._kleinPtr.str *= Math.pow(0.84, safeDt * 60);
+          if (this._kleinPtr.str < 0.005) this._kleinPtr.str = 0;
+        }
+      }
+      this._kleinFrameCount += 1;
+
+      const loopPhase = (this._kleinSimTime / 12.0) % 1.0;
+      const beat = this.playing
+        ? Math.pow(0.5 + 0.5 * Math.sin(this._kleinSimTime * (3.0 + this.currentEnergy * 2.0)), 2.2) *
+          (0.35 + this.currentEnergy * 0.65)
+        : 0;
+      const exposure =
+        (preset.exposure && preset.exposure[this.intensity]) ||
+        (preset.exposure && preset.exposure[2]) ||
+        0.56;
+      const duck = this.speaking ? 0.62 : 1.0;
+
+      glEngine.render({
+        t: loopPhase,
+        swell: preset.swell,
+        foamAmt: preset.foamAmt,
+        kleinSat: preset.kleinSat,
+        ptrX: this._kleinPtr.x,
+        ptrY: this._kleinPtr.y,
+        ptrVx: this._kleinPtr.vx,
+        ptrVy: this._kleinPtr.vy,
+        ptrStr: this._kleinPtr.str,
+        beat,
+        schemeStyle: preset.schemeStyle,
+        waveMode: preset.waveMode,
+        renderMode: preset.renderMode,
+        exposure,
+        quietStrength: preset.quietStrength,
+        duck,
+        lumaCap: preset.lumaCap,
+        frame: this._kleinFrameCount,
+      });
+    }
+
     _renderFrame(dt) {
       if (!this.ctx || this.width <= 0 || this.height <= 0) return;
       const fCtx = this.ctx;
       const w = this.width;
       const h = this.height;
 
-      fCtx.fillStyle = '#0b0b0b';
-      fCtx.fillRect(0, 0, w, h);
-
-      if (!this.enabled || this.mode === 'off') return;
+      if (!this.enabled || this.mode === 'off') {
+        this._clearToObsidian();
+        return;
+      }
 
       // Smooth morph across the 4 sculptural terrains driven by 1D station energy + clusterStyle
       if (dt > 0) {
@@ -840,6 +1057,19 @@
 
       const time = this.simTime;
       const fp = resolveFontPreset(this.fontKey);
+
+      if (isKleinGlMode(this.mode)) {
+        if (!this._kleinGl || this._kleinGl.lost) {
+          fCtx.fillStyle = '#0b0b0b';
+          fCtx.fillRect(0, 0, w, h);
+        }
+        this._renderKleinGlFrame(dt, time, fp);
+        return;
+      }
+
+      this._syncCanvasLayerVisibility(false);
+      fCtx.fillStyle = '#0b0b0b';
+      fCtx.fillRect(0, 0, w, h);
 
       if (isOceanMode(this.mode)) {
         this._renderOceanFrame(dt, time, fp);
@@ -1252,13 +1482,13 @@
       };
     }
 
-    _renderOceanFrame(dt, time, fp) {
+    _renderOceanFrame(dt, time, fp, opts = {}) {
       const fCtx = this.ctx;
       const w = this.width;
       const h = this.height;
-      const modeTable = OCEAN_STRENGTH_MAP[this.mode] || OCEAN_STRENGTH_MAP.ocean_tide;
+      const isCross = Boolean(opts.forceCross) || this.mode === 'ocean_cross';
+      const modeTable = isCross ? OCEAN_STRENGTH_MAP.ocean_cross : OCEAN_STRENGTH_MAP.ocean_tide;
       const cfg = modeTable[this.intensity] || modeTable[2];
-      const isCross = this.mode === 'ocean_cross';
 
       // Subtle monochrome silver depth wash (matching existing Obsidian darkroom, zero muddy blue fill)
       const cx = w * 0.55;

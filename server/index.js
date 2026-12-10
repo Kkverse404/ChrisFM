@@ -128,8 +128,14 @@ function getTrackTagsSafe() {
   return typeof state.getTrackTags === 'function' ? state.getTrackTags() : { version: 1, tracks: {} };
 }
 
-function getBlocklistSafe() {
-  const base = memory.getBlocklist();
+function getBlocklistSafe(baseBlocklist = null) {
+  if (typeof accountSignals.getEffectiveBlocklist === 'function') {
+    return accountSignals.getEffectiveBlocklist({
+      stateApi: state,
+      ...(baseBlocklist ? { baseBlocklist } : {}),
+    });
+  }
+  const base = baseBlocklist || memory.getBlocklist();
   let dislikedList = [];
   try {
     const rawDisliked = accountSignals.getDislikedTrackIds({ stateApi: state });
@@ -185,7 +191,7 @@ function recordSpokenOutcome(djMsg, weather = null) {
 
 function getPlaylistSessionSnapshot() {
   if (!activePlaylistSession || !activePlaylistSession.active) return null;
-  const bl = memory.getBlocklist();
+  const bl = getBlocklistSafe();
   const skippedIds = activePlaylistSession.skippedIds || new Set();
   const remainingTracks = activePlaylistSession.tracks.filter(
     (t) =>
@@ -221,11 +227,15 @@ function clearPlaylistSession(reason = 'cleared') {
   }
   const prev = activePlaylistSession;
   activePlaylistSession = null;
-  radioEngine.emitEvent('playlist-session-ended', {
-    playlistId: prev.playlistId,
-    playlistName: prev.playlistName,
-    reason,
-  });
+  radioEngine.emitEvent(
+    'playlist-session-ended',
+    {
+      playlistId: prev.playlistId,
+      playlistName: prev.playlistName,
+      reason,
+    },
+    { adminOnly: true }
+  );
   return {
     ended: true,
     playlistId: prev.playlistId,
@@ -248,7 +258,7 @@ async function pullNextPlaylistBatch({ count = 4, excludeIds = [] } = {}) {
   if (!activePlaylistSession || !activePlaylistSession.active) {
     return { tracks: [], exhausted: true, session: null };
   }
-  const bl = memory.getBlocklist();
+  const bl = getBlocklistSafe();
   const excludeSet = new Set((excludeIds || []).map(String));
   if (!activePlaylistSession.skippedIds) activePlaylistSession.skippedIds = new Set();
   const candidatesList = [];
@@ -318,7 +328,8 @@ async function startPlaylistTakeover({ query = '', playlistId = null, count = 6 
 
   const localSongs = state.getSongs();
   const localMatched = getPlaylistSongMatches(matched.name, localSongs);
-  const minLocalNeeded = Math.min(Number(matched.trackCount) || 30, 30);
+  const matchedTrackCount = state.toFiniteOrNull(matched.trackCount);
+  const minLocalNeeded = Math.min(matchedTrackCount !== null && matchedTrackCount > 0 ? matchedTrackCount : 30, 30);
 
   let rawTracks = localMatched;
   let source = 'local';
@@ -348,7 +359,7 @@ async function startPlaylistTakeover({ query = '', playlistId = null, count = 6 
     seen.add(idStr);
     dedup.push(t);
   }
-  const unblocked = memory.filterBlockedTracks(dedup, memory.getBlocklist());
+  const unblocked = memory.filterBlockedTracks(dedup, getBlocklistSafe());
 
   const featureEnded = featureService.endActive('preempted');
   radioEngine.recordManualTune();
@@ -366,17 +377,22 @@ async function startPlaylistTakeover({ query = '', playlistId = null, count = 6 
     startedAt: Date.now(),
   };
 
+  const requestedCount = state.toFiniteOrNull(count);
   const batch = await pullNextPlaylistBatch({
-    count: Math.max(1, Math.min(20, Math.floor(Number(count) || 6))),
+    count: Math.max(1, Math.min(20, Math.floor(requestedCount !== null && requestedCount > 0 ? requestedCount : 6))),
   });
   if (batch.tracks.length) {
     triggerPreloadSafe(batch.tracks.slice(0, 3));
   }
 
-  radioEngine.emitEvent('playlist-session-started', {
-    playlistSession: batch.session,
-    trackCount: batch.tracks.length,
-  });
+  radioEngine.emitEvent(
+    'playlist-session-started',
+    {
+      playlistSession: batch.session,
+      trackCount: batch.tracks.length,
+    },
+    { adminOnly: true }
+  );
 
   return {
     ok: true,
@@ -432,15 +448,21 @@ function buildBroadcastFromDj(djMsg, hostObj, partsOverride = null) {
       ? rawParts.map((p) => (typeof p === 'object' ? String(p?.ttsUrl || '').trim() : ''))
       : [String(djMsg.ttsUrl || '').trim()];
   if (!bcParts.length) return null;
+  const hostPublic = hostObj ? hosts.toPublicHost(hosts.getHost(hostObj.id || hostObj)) : null;
+  const isEn = hostPublic?.language ? hostPublic.language === 'en' : undefined;
+  const durationSec =
+    typeof brain.estimateSpeechDurationSec === 'function'
+      ? brain.estimateSpeechDurationSec(bcParts.length ? bcParts : djMsg.say, { isEn, minSec: 5 })
+      : Math.max(5, Math.ceil(String(djMsg.say).length / 4.2));
   return {
     kind: 'intro',
-    host: hostObj ? hosts.toPublicHost(hosts.getHost(hostObj.id || hostObj)) : null,
+    host: hostPublic,
     segmentTitle: djMsg.segmentTitle || '',
     text: String(djMsg.say).trim(),
     parts: bcParts,
     audioUrls: bcUrls,
     skipAppendMessage: true,
-    durationSec: Math.max(5, Math.ceil(String(djMsg.say).length / 4.2)),
+    durationSec,
   };
 }
 
@@ -632,7 +654,7 @@ async function executeChatActions(
           stopped: false,
         });
       }
-      radioEngine.emitEvent('sleep-timer-updated', sleepTimer);
+      radioEngine.emitEvent('sleep-timer-updated', sleepTimer, { adminOnly: true });
       const execEntry = { ...act, sleepTimer };
       executedActions.push(execEntry);
       actionResults.push({ ...execEntry, status: 'executed' });
@@ -654,7 +676,7 @@ async function executeChatActions(
         blocklist = memory.addBlockedTrack(resolvedTrackId);
         radioEngine.invalidateForBlocklist();
         syncBlocklistToBroadcast(blocklist);
-        radioEngine.emitEvent('blocklist-updated', blocklist);
+        radioEngine.emitEvent('blocklist-updated', blocklist, { adminOnly: true });
         const skipCurrent = Boolean(nowPlaying && String(nowPlaying.id) === resolvedTrackId);
         const execEntry = { ...act, trackId: resolvedTrackId };
         executedActions.push(execEntry);
@@ -681,7 +703,7 @@ async function executeChatActions(
       blocklist = memory.addBlockedArtist(act.artist);
       radioEngine.invalidateForBlocklist();
       syncBlocklistToBroadcast(blocklist);
-      radioEngine.emitEvent('blocklist-updated', blocklist);
+      radioEngine.emitEvent('blocklist-updated', blocklist, { adminOnly: true });
       const skipCurrent = Boolean(nowPlaying && memory.isTrackBlocked(nowPlaying, blocklist));
       const execEntry = { ...act };
       executedActions.push(execEntry);
@@ -720,10 +742,10 @@ async function executeChatActions(
         const targetFreq = act.frequency === 'silent' ? 'silent' : 'less';
         if (typeof radioEngine.setTimedTalkMode === 'function') {
           const timed = radioEngine.setTimedTalkMode(targetFreq, act.quietMinutes);
-          quietUntilTs = Number(timed?.untilTs) || 0;
+          quietUntilTs = state.toFiniteOrNull(timed?.untilTs) ?? 0;
         } else if (typeof radioEngine.setTimedTalkFrequency === 'function') {
           const timed = radioEngine.setTimedTalkFrequency(targetFreq, act.quietMinutes);
-          quietUntilTs = Number(timed?.untilTs) || 0;
+          quietUntilTs = state.toFiniteOrNull(timed?.untilTs) ?? 0;
         } else {
           quietUntilTs = radioEngine.setQuietWindow(act.quietMinutes, targetFreq);
         }
@@ -853,10 +875,11 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle 
   try {
     Promise.resolve(
       enrichMod.startBackgroundEnrichment({
-        likedOnly: true,
+        distillationPool: true,
+        user: state.getUser(),
         callModel: brain.callAgy,
         onProgress(progress) {
-          const processed = Number(progress?.processedThisRun) || 0;
+          const processed = state.toFiniteOrNull(progress?.processedThisRun) ?? 0;
           if (processed <= 0 || progress?.status === 'done') return;
           const currentSaved = typeof state.getStations === 'function' ? state.getStations() : null;
           if (
@@ -868,7 +891,7 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle 
           ) {
             return;
           }
-          const done = Number(progress?.done) || 0;
+          const done = state.toFiniteOrNull(progress?.done) ?? 0;
           const shouldRefreshProvisional =
             (done >= 120 && lastMilestoneDone === 0) || done - lastMilestoneDone >= 240;
           if (shouldRefreshProvisional) {
@@ -892,9 +915,18 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle 
           const latestTags = getTrackTagsSafe();
           const latestUser = state.getUser();
           const currentSaved = typeof state.getStations === 'function' ? state.getStations() : null;
-          const processed = Number(summary?.processedThisRun) || 0;
-          const summaryTotal = Number(summary?.total) || 0;
-          const summaryDone = Number(summary?.done) || 0;
+          const processed = state.toFiniteOrNull(summary?.processedThisRun) ?? 0;
+          const summaryTotal = state.toFiniteOrNull(summary?.total) ?? 0;
+          const summaryDone = state.toFiniteOrNull(summary?.done) ?? 0;
+          const savedPoolCount = state.toFiniteOrNull(currentSaved?.poolCount);
+          const savedLikedCount = state.toFiniteOrNull(currentSaved?.likedCount);
+          const savedTaggedCount = state.toFiniteOrNull(currentSaved?.taggedCount) ?? 0;
+          const usePoolCount = summary?.distillationPool !== undefined ? Boolean(summary.distillationPool) : true;
+          const expectedSavedCount = usePoolCount
+            ? savedPoolCount !== null && savedPoolCount > 0
+              ? savedPoolCount
+              : savedLikedCount
+            : savedLikedCount;
           const alreadyFinalStations =
             !forceProvisional &&
             processed === 0 &&
@@ -903,8 +935,8 @@ function triggerEnrichmentAndDistillation({ forceProvisional = false, allowIdle 
             !currentSaved.isProvisional &&
             Array.isArray(currentSaved.stations) &&
             currentSaved.stations.length === 7 &&
-            Number(currentSaved.likedCount) === summaryTotal &&
-            Number(currentSaved.taggedCount) >= summaryDone;
+            expectedSavedCount === summaryTotal &&
+            savedTaggedCount >= summaryDone;
 
           const finishAfterStations = async () => {
             let tasteUpdated = false;
@@ -1108,7 +1140,8 @@ async function resolveTracksUnified({
 }
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3790;
+const envPortVal = state.toFiniteOrNull(process.env.PORT);
+const PORT = envPortVal !== null && envPortVal > 0 ? envPortVal : 3790;
 const coverCache = new Map();
 const MAX_COVER_CACHE = 48;
 const recentAiredBridgeKeys = new Map();
@@ -1143,8 +1176,10 @@ async function resolveFirstVocalMeta(trackId, { timeoutMs = 600 } = {}) {
       }),
     ]);
     if (!lyric || typeof lyric !== 'object') return null;
+    if (lyric.transientError) return null;
     const isInstr = Boolean(lyric.instrumental || !Array.isArray(lyric.lines) || !lyric.lines.length);
-    const firstSec = !isInstr && Number.isFinite(Number(lyric.lines[0]?.t)) ? Number(lyric.lines[0].t) : 0;
+    const rawFirstSec = !isInstr ? state.toFiniteOrNull(lyric.lines[0]?.t) : null;
+    const firstSec = rawFirstSec !== null && rawFirstSec > 0 ? rawFirstSec : 0;
     const data = {
       firstVocalSec: firstSec > 0 ? Number(firstSec.toFixed(2)) : 0,
       nextInstrumental: isInstr,
@@ -1163,36 +1198,37 @@ async function resolveFirstVocalMeta(trackId, { timeoutMs = 600 } = {}) {
 }
 
 async function enrichBridgesWithFirstVocal(readyMap = {}, { timeoutMs = 600 } = {}) {
-  if (!readyMap || typeof readyMap !== 'object') return {};
+  if (!readyMap || typeof readyMap !== 'object') return Array.isArray(readyMap) ? [] : {};
+  const enrichOne = async (bridge, keyHint = '') => {
+    if (!bridge || typeof bridge !== 'object') return bridge;
+    if (
+      state.toFiniteOrNull(bridge.firstVocalSec) !== null &&
+      bridge.nextInstrumental !== undefined
+    ) {
+      return bridge;
+    }
+    const nextId = bridge.nextId ?? String(bridge.key || keyHint).split('->')[1];
+    const meta = nextId ? await resolveFirstVocalMeta(nextId, { timeoutMs }) : null;
+    if (meta) {
+      return {
+        ...bridge,
+        firstVocalSec: meta.firstVocalSec,
+        nextInstrumental: meta.nextInstrumental,
+      };
+    }
+    return bridge;
+  };
+  if (Array.isArray(readyMap)) {
+    if (!readyMap.length) return [];
+    return await Promise.all(readyMap.map((bridge) => enrichOne(bridge, bridge?.key || '')));
+  }
   const entries = Object.entries(readyMap);
   if (!entries.length) return {};
 
   const out = {};
   await Promise.all(
     entries.map(async ([key, bridge]) => {
-      if (!bridge || typeof bridge !== 'object') {
-        out[key] = bridge;
-        return;
-      }
-      if (
-        Number.isFinite(Number(bridge.firstVocalSec)) &&
-        bridge.nextInstrumental !== undefined
-      ) {
-        out[key] = bridge;
-        return;
-      }
-      const nextId = bridge.nextId ?? String(key).split('->')[1];
-      const meta = nextId ? await resolveFirstVocalMeta(nextId, { timeoutMs }) : null;
-      if (meta) {
-        const enriched = {
-          ...bridge,
-          firstVocalSec: meta.firstVocalSec,
-          nextInstrumental: meta.nextInstrumental,
-        };
-        out[key] = enriched;
-      } else {
-        out[key] = bridge;
-      }
+      out[key] = await enrichOne(bridge, key);
     })
   );
   return out;
@@ -1295,6 +1331,7 @@ app.use(express.json({ limit: '2mb' }));
 // Default-deny public H5 access gate: when CHRISFM_PUBLIC_MODE=1, public listeners
 // may only read broadcast/media endpoints and submit rate-limited audience hotlines.
 const PUBLIC_LISTENER_GET_ALLOW = [
+  /^\/api\/health$/,
   /^\/api\/state$/,
   /^\/api\/live$/,
   /^\/api\/events$/,
@@ -1349,16 +1386,19 @@ function filterPublicMessages(messages) {
 
 function slimStationForListener(st) {
   if (!st || typeof st !== 'object') return st;
+  const rawTrackCount = state.toFiniteOrNull(st.trackCount);
   const trackCount = Array.isArray(st.trackIds)
     ? st.trackIds.length
-    : Number.isFinite(Number(st.trackCount))
-      ? Number(st.trackCount)
+    : rawTrackCount !== null && rawTrackCount >= 0
+      ? rawTrackCount
       : 0;
-  const strength = Number.isFinite(Number(st.strength))
-    ? Number(st.strength)
-    : trackCount > 0
-      ? Math.max(0.74, Math.min(0.96, 0.74 + Math.min(1, trackCount / 120) * 0.22))
-      : 0.85;
+  const rawStrength = state.toFiniteOrNull(st.strength);
+  const strength =
+    rawStrength !== null
+      ? rawStrength
+      : trackCount > 0
+        ? Math.max(0.74, Math.min(0.96, 0.74 + Math.min(1, trackCount / 120) * 0.22))
+        : 0.85;
   const { trackIds: _trackIds, ...rest } = st;
   return {
     ...rest,
@@ -1502,7 +1542,10 @@ function serveLocalAudioWithRange(req, res, filePath) {
   const etag = `W/"${total}-${Math.floor(stat.mtimeMs)}"`;
   res.setHeader('Content-Type', 'audio/mpeg');
   res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.setHeader(
+    'Cache-Control',
+    access.isPublicModeEnabled() ? 'private, no-store' : 'public, max-age=86400'
+  );
   res.setHeader('ETag', etag);
   res.setHeader('X-ChrisFM-Cache', 'HIT');
 
@@ -1568,6 +1611,19 @@ function triggerPreloadSafe(tracks) {
   }
 }
 
+// --- Fast Synchronous Health Probe (Zero external/disk I/O) ---
+app.get('/api/health', (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  const rawLocalPort = state.toFiniteOrNull(req.socket?.localPort);
+  const port = rawLocalPort !== null && rawLocalPort > 0 ? rawLocalPort : PORT;
+  res.status(200).json({
+    ok: true,
+    pid: process.pid,
+    port,
+    uptimeSec: Math.round(process.uptime()),
+  });
+});
+
 // --- Live SSE Event Stream ---
 app.get('/api/events', (req, res) => {
   const ctx = req.clientCtx || access.resolveClientContext(req);
@@ -1583,6 +1639,7 @@ app.get('/api/events', (req, res) => {
   const clientId =
     String(req.query.clientId || '').trim().slice(0, 64) ||
     `sse_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  let effectiveId = clientId;
   const nickname = access.sanitizeListenerName(req.query.name || '');
   const isPub = access.isPublicModeEnabled();
   const isListener = isPub && ctx.role !== 'admin';
@@ -1604,11 +1661,15 @@ app.get('/api/events', (req, res) => {
     }
     if (listenerRegistered) {
       listenerRegistered = false;
-      broadcast.defaultBroadcast.unregisterListener(clientId, connToken);
+      broadcast.defaultBroadcast.unregisterListener(effectiveId, connToken);
     }
   };
 
-  const sseRes = radioEngine.addSseClient(res, { onClose: onDisconnect, req });
+  const sseRes = radioEngine.addSseClient(res, {
+    onClose: onDisconnect,
+    req,
+    role: isListener ? 'listener' : 'admin',
+  });
   const sseOk =
     typeof sseRes === 'function'
       ? !res.destroyed && !res.writableEnded
@@ -1629,22 +1690,28 @@ app.get('/api/events', (req, res) => {
   sseCountsByIp.set(ipKey, currentIpCount + 1);
 
   if (isPub) {
-    broadcast.defaultBroadcast.registerListener({
-      clientId,
-      role: ctx.role,
-      nickname: nickname || (ctx.role === 'admin' ? state.getSettings().userCallName || '电台主理人' : '听众'),
-      ip: ctx.clientIp,
-      connToken,
-    });
+    const blockedWake =
+      (typeof radioEngine.isPublicPausedAdmin === 'function' && radioEngine.isPublicPausedAdmin()) ||
+      (typeof radioEngine.isSleepStopped === 'function' && radioEngine.isSleepStopped());
+    effectiveId =
+      broadcast.defaultBroadcast.registerListener({
+        clientId,
+        role: ctx.role,
+        nickname: nickname || (ctx.role === 'admin' ? state.getSettings().userCallName || '电台主理人' : '听众'),
+        ip: ctx.clientIp,
+        connToken,
+      }) || clientId;
     listenerRegistered = true;
 
-    if (pendingEnrichmentOnWake) {
-      triggerEnrichmentAndDistillation({ allowIdle: true });
+    if (!blockedWake) {
+      if (pendingEnrichmentOnWake) {
+        triggerEnrichmentAndDistillation({ allowIdle: true });
+      }
+      triggerAccountSignalsRefresh({ allowIdle: true });
     }
-    triggerAccountSignalsRefresh({ allowIdle: true });
 
     try {
-      res.write(`event: live-session\ndata: ${JSON.stringify({ clientId, connToken })}\n\n`);
+      res.write(`event: live-session\ndata: ${JSON.stringify({ clientId: effectiveId, connToken })}\n\n`);
       res.write(`event: live-state\ndata: ${JSON.stringify(getLiveSnapshotSafe(isListener))}\n\n`);
     } catch {
       cleanupSse();
@@ -1701,7 +1768,7 @@ app.post('/api/live/listener-name', (req, res) => {
     if (existing && isListener) {
       const tokenMatches = Boolean(connToken && existing.connToken && existing.connToken === connToken);
       const ipMatches = Boolean(existing.ip && ctx.clientIp && existing.ip === ctx.clientIp);
-      if (connToken ? !tokenMatches : !ipMatches) {
+      if (existing.connToken ? !tokenMatches : !ipMatches) {
         return res.status(403).json({
           error: '无权修改其他听众的昵称',
           code: 'LISTENER_AUTH_MISMATCH',
@@ -1709,11 +1776,17 @@ app.post('/api/live/listener-name', (req, res) => {
       }
     }
     if (existing) {
-      broadcast.defaultBroadcast.updateListenerNickname(clientId, nickname, {
+      const updated = broadcast.defaultBroadcast.updateListenerNickname(clientId, nickname, {
         ip: ctx.clientIp,
         connToken,
         requireMatch: isListener,
       });
+      if (!updated) {
+        return res.status(403).json({
+          error: '无权修改其他听众的昵称',
+          code: 'LISTENER_AUTH_MISMATCH',
+        });
+      }
     }
   }
 
@@ -1824,11 +1897,15 @@ app.post('/api/hotline', (req, res) => {
       const canRename =
         existing &&
         (!isListener ||
-          (connToken
-            ? existing.connToken && existing.connToken === connToken
-            : existing.ip && existing.ip === ctx.clientIp));
+          (existing.connToken
+            ? Boolean(connToken && existing.connToken === connToken)
+            : Boolean(existing.ip && ctx.clientIp && existing.ip === ctx.clientIp)));
       if (canRename) {
-        broadcast.defaultBroadcast.updateListenerNickname(clientId, username);
+        broadcast.defaultBroadcast.updateListenerNickname(clientId, username, {
+          ip: ctx.clientIp,
+          connToken,
+          requireMatch: isListener,
+        });
       }
     }
 
@@ -1865,7 +1942,8 @@ app.post('/api/hotline', (req, res) => {
     });
   } catch (err) {
     if (lease) lease.release();
-    const status = Number(err?.statusCode) || (err?.code === 'HOTLINE_QUEUE_FULL' ? 429 : 500);
+    const rawStatus = state.toFiniteOrNull(err?.statusCode);
+    const status = rawStatus !== null && rawStatus > 0 ? rawStatus : err?.code === 'HOTLINE_QUEUE_FULL' ? 429 : 500;
     return res.status(status).json({
       error: err.message,
       ...(err?.code ? { code: err.code } : {}),
@@ -1939,8 +2017,8 @@ app.get('/api/cover', async (req, res) => {
       return res.status(415).json({ error: `不支持的封面 MIME 类型: ${rawCt || 'unknown'}` });
     }
 
-    const declaredLen = Number(upstream.headers.get('content-length'));
-    if (Number.isFinite(declaredLen) && declaredLen > MAX_COVER_BYTES) {
+    const declaredLen = state.toFiniteOrNull(upstream.headers.get('content-length'));
+    if (declaredLen !== null && declaredLen > MAX_COVER_BYTES) {
       try {
         await upstream.body?.cancel?.();
       } catch {}
@@ -2231,7 +2309,7 @@ app.post('/api/blocklist', (req, res) => {
     }
     radioEngine.invalidateForBlocklist();
     syncBlocklistToBroadcast(bl);
-    radioEngine.emitEvent('blocklist-updated', bl);
+    radioEngine.emitEvent('blocklist-updated', bl, { adminOnly: true });
     res.json({ ok: true, ...bl, blocklist: bl });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2241,7 +2319,7 @@ app.post('/api/blocklist', (req, res) => {
 app.delete('/api/blocklist/track/:id', (req, res) => {
   try {
     const bl = memory.removeBlockedTrack(req.params.id);
-    radioEngine.emitEvent('blocklist-updated', bl);
+    radioEngine.emitEvent('blocklist-updated', bl, { adminOnly: true });
     res.json({ ok: true, ...bl, blocklist: bl });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2252,7 +2330,7 @@ app.delete('/api/blocklist/artist/:name', (req, res) => {
   try {
     const artistName = String(req.params.name || '');
     const bl = memory.removeBlockedArtist(artistName);
-    radioEngine.emitEvent('blocklist-updated', bl);
+    radioEngine.emitEvent('blocklist-updated', bl, { adminOnly: true });
     res.json({ ok: true, ...bl, blocklist: bl });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2347,19 +2425,27 @@ app.post('/api/radio/sleep-timer', (req, res) => {
     if (body.deadlineTs !== undefined) patch.deadlineTs = body.deadlineTs;
     if (body.songsLeft !== undefined) patch.songsLeft = body.songsLeft;
 
+    const minutesVal = state.toFiniteOrNull(body.minutes);
+    const songsVal = state.toFiniteOrNull(body.songs);
     if (
       (body.mode === 'duration' || body.mode === 'deadline') &&
-      Number.isFinite(Number(body.minutes)) &&
+      minutesVal !== null &&
+      minutesVal > 0 &&
       body.deadlineTs === undefined
     ) {
-      const mins = Math.max(1, Math.min(480, Math.round(Number(body.minutes))));
+      const mins = Math.max(1, Math.min(480, Math.round(minutesVal)));
       patch.active = true;
       patch.mode = 'deadline';
       patch.deadlineTs = Date.now() + mins * 60 * 1000;
       patch.songsLeft = null;
       patch.stopped = false;
-    } else if (body.mode === 'songs' && Number.isFinite(Number(body.songs)) && body.songsLeft === undefined) {
-      const songs = Math.max(1, Math.min(30, Math.round(Number(body.songs))));
+    } else if (
+      body.mode === 'songs' &&
+      songsVal !== null &&
+      songsVal > 0 &&
+      body.songsLeft === undefined
+    ) {
+      const songs = Math.max(1, Math.min(30, Math.round(songsVal)));
       patch.active = true;
       patch.mode = 'songs';
       patch.deadlineTs = null;
@@ -2368,7 +2454,7 @@ app.post('/api/radio/sleep-timer', (req, res) => {
     }
 
     const sleepTimer = radioEngine.setSleepTimerState(patch);
-    radioEngine.emitEvent('sleep-timer-updated', sleepTimer);
+    radioEngine.emitEvent('sleep-timer-updated', sleepTimer, { adminOnly: true });
     res.json({
       ok: true,
       sleepTimer,
@@ -2382,6 +2468,14 @@ app.post('/api/radio/sleep-timer', (req, res) => {
 app.post('/api/radio/skip-feedback', (req, res) => {
   try {
     const body = req.body || {};
+    if (body.completed === true) {
+      if (typeof agentMemory.recordTrackCompleted === 'function') {
+        agentMemory.recordTrackCompleted();
+      } else if (typeof agentMemory.resetSkipStreak === 'function') {
+        agentMemory.resetSkipStreak();
+      }
+      return res.json({ ok: true, reset: true });
+    }
     const settings = state.getSettings();
     const trackTagsMap = getTrackTagsSafe();
     const isPubBroadcast = access.isPublicModeEnabled();
@@ -2440,13 +2534,30 @@ app.post('/api/radio/skip-feedback', (req, res) => {
           (item, idx) => String(item?.id ?? '') !== String(liveQueue[idx]?.id ?? '')
         );
         if (changed) {
+          const prevQueue = liveQueue.slice();
           broadcast.defaultBroadcast.queue = nextLiveQueue;
+          if (typeof broadcast.defaultBroadcast.clearStalePendingBridges === 'function') {
+            broadcast.defaultBroadcast.clearStalePendingBridges(
+              prevQueue,
+              broadcast.defaultBroadcast.currentTrack
+            );
+          }
           broadcastRebalanced = true;
           if (typeof broadcast.defaultBroadcast._broadcastState === 'function') {
             broadcast.defaultBroadcast._broadcastState();
           }
         }
       }
+    }
+
+    const clientRebalanced = Boolean(
+      rebalance &&
+        rebalance.shouldRebalance &&
+        Array.isArray(rebalance.reorderedQueue) &&
+        rebalance.reorderedQueue.length > 1
+    );
+    if ((broadcastRebalanced || clientRebalanced) && typeof agentMemory.resetSkipStreak === 'function') {
+      agentMemory.resetSkipStreak();
     }
 
     res.json({
@@ -2490,6 +2601,7 @@ app.post('/api/playlist/play-by-name', async (req, res) => {
       tracks: result.tracks,
       exhausted: Boolean(result.exhausted),
       ...(result.featureEnded?.ended ? { featureEnded: result.featureEnded } : {}),
+      ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2544,13 +2656,28 @@ app.post('/api/playlist/exit', async (req, res) => {
             weather,
             station: ctx.station,
           });
-          readyBridges = prep.ready || {};
+          readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
         }
       }
     } catch {
       tracks = [];
     }
-    res.json({ ok: true, ...cleared, playlistSession: null, tracks, readyBridges });
+    if (access.isPublicModeEnabled() && tracks.length > 0) {
+      broadcast.defaultBroadcast.syncFromAdminAction({
+        tracks,
+        broadcast: null,
+        replaceCurrent: !broadcast.defaultBroadcast.currentTrack,
+        preserveHotlines: true,
+      });
+    }
+    res.json({
+      ok: true,
+      ...cleared,
+      playlistSession: null,
+      tracks,
+      readyBridges,
+      ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2628,8 +2755,8 @@ app.post('/api/settings', (req, res) => {
     patch.showLyricTranslation = Boolean(patch.showLyricTranslation);
   }
   if (patch.weatherIntensity !== undefined) {
-    const num = Number(patch.weatherIntensity);
-    if (Number.isFinite(num)) {
+    const num = state.toFiniteOrNull(patch.weatherIntensity);
+    if (num !== null) {
       patch.weatherIntensity = Math.max(1, Math.min(3, Math.round(num)));
     } else {
       delete patch.weatherIntensity;
@@ -2683,6 +2810,10 @@ app.post('/api/settings', (req, res) => {
     if (mappedPinned) {
       patch.pinnedHost = mappedPinned;
       patch.persona = mappedPinned;
+      const pinnedHostObj = hosts.getHost(mappedPinned);
+      if (pinnedHostObj?.language) {
+        patch.djLanguage = hosts.normalizeLanguage(pinnedHostObj.language);
+      }
       radioEngine.setLastHostId(mappedPinned);
     }
   } else if (languageChanged) {
@@ -2877,6 +3008,10 @@ app.post('/api/onboarding/complete', async (req, res) => {
       patch.pinnedHost = mapped;
       if (mapped) {
         patch.persona = mapped;
+        const pinnedHostObj = hosts.getHost(mapped);
+        if (pinnedHostObj?.language) {
+          patch.djLanguage = hosts.normalizeLanguage(pinnedHostObj.language);
+        }
         radioEngine.setLastHostId(mapped);
       }
     }
@@ -3146,10 +3281,31 @@ app.get('/api/music/lyric/:id', async (req, res) => {
       });
     }
     const data = await netease.getSongLyric(req.params.id);
+    if (data && data.transientError) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(503).json({
+        id: data.id ?? req.params.id,
+        instrumental: false,
+        hasTranslation: false,
+        lines: [],
+        transientError: true,
+        error: data.error || '歌词服务暂时不可用，请稍后重试',
+        ...(data.code !== undefined ? { code: data.code } : {}),
+      });
+    }
     res.json(data);
-  } catch {
-    const id = Number(req.params.id) || req.params.id;
-    res.json({ id, instrumental: true, hasTranslation: false, lines: [] });
+  } catch (err) {
+    res.setHeader('Cache-Control', 'no-store');
+    const parsedId = state.toFiniteOrNull(req.params.id);
+    const id = parsedId !== null ? parsedId : req.params.id;
+    res.status(503).json({
+      id,
+      instrumental: false,
+      hasTranslation: false,
+      lines: [],
+      transientError: true,
+      error: err?.message || '歌词服务暂时不可用，请稍后重试',
+    });
   }
 });
 
@@ -3183,14 +3339,14 @@ app.get('/api/music/stream/:id', async (req, res) => {
       }
       // Cache miss: warm into local SSD cache in background
       if (typeof audioCache.preloadTrack === 'function') {
-        const numericId = Number(trackId);
+        const numericId = state.toFiniteOrNull(trackId);
         const localSong =
           typeof state.findSongById === 'function'
             ? state.findSongById(trackId)
             : state.getSongs().find((s) => String(s.id) === String(trackId));
         Promise.resolve(
           audioCache.preloadTrack(
-            localSong || { id: Number.isFinite(numericId) ? numericId : trackId }
+            localSong || { id: numericId !== null ? numericId : trackId }
           )
         ).catch(() => {});
       }
@@ -3238,7 +3394,9 @@ app.get('/api/music/stream/:id', async (req, res) => {
         } catch {}
         data = await netease.getSongUrl(trackId, true);
         if (res.destroyed || res.writableEnded) return;
-        if (!data.url) return res.status(404).send('Track unavailable');
+        if (!data.url || netease.isTrialOrUnavailable(data, localSongForStream)) {
+          return res.status(404).send('Track unavailable or trial only');
+        }
         upstream = await fetch(data.url, { headers, signal: controller.signal });
       }
     } finally {
@@ -3255,7 +3413,10 @@ app.get('/api/music/stream/:id', async (req, res) => {
     res.status(upstream.status);
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'audio/mpeg');
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader(
+      'Cache-Control',
+      access.isPublicModeEnabled() ? 'private, no-store' : 'public, max-age=3600'
+    );
     res.setHeader('X-ChrisFM-Cache', 'MISS');
     const len = upstream.headers.get('content-length');
     if (len) res.setHeader('Content-Length', len);
@@ -3298,6 +3459,7 @@ app.get('/api/music/stream/:id', async (req, res) => {
 });
 
 app.post('/api/music/played', (req, res) => {
+  const beforeFeat = featureService.getActiveSnapshot();
   if (req.body?.id && req.body?.name) {
     state.recordPlay(req.body);
     radioEngine.setNowPlaying(req.body);
@@ -3307,9 +3469,22 @@ app.post('/api/music/played', (req, res) => {
       activePlaylistSession.playedIds.add(String(req.body.id));
     }
   }
+  const afterFeat = featureService.getActiveSnapshot();
+  const featureEnded =
+    beforeFeat && !afterFeat
+      ? {
+          ended: true,
+          featureId: beforeFeat.id,
+          kind: beforeFeat.kind,
+          title: beforeFeat.title,
+          artist: beforeFeat.artist || '',
+          reason: 'completed',
+        }
+      : null;
   res.json({
     ok: true,
-    feature: featureService.getActiveSnapshot(),
+    feature: afterFeat,
+    ...(featureEnded ? { featureEnded } : {}),
     playlistSession: getPlaylistSessionSnapshot(),
   });
 });
@@ -3519,23 +3694,29 @@ app.post('/api/radio/start', async (req, res) => {
         settings,
         weather,
       });
-      readyBridges = prep.ready || {};
+      readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
     }
 
     if (access.isPublicModeEnabled() && tracks.length) {
       const bcParts = Array.isArray(parts) && parts.length ? parts.map((p) => p.text).filter(Boolean) : [djMsg.say].filter(Boolean);
       const bcUrls = Array.isArray(parts) && parts.length ? parts.map((p) => p.ttsUrl || '') : [djMsg.ttsUrl || ''];
+      const hostPublic = hosts.toPublicHost(host);
+      const isEn = hostPublic?.language ? hostPublic.language === 'en' : undefined;
+      const durationSec =
+        typeof brain.estimateSpeechDurationSec === 'function'
+          ? brain.estimateSpeechDurationSec(djMsg.say, { isEn, minSec: 5 })
+          : Math.max(5, Math.ceil(String(djMsg.say).length / 4.2));
       broadcast.defaultBroadcast.syncFromAdminAction({
         tracks,
         broadcast: djMsg && djMsg.say ? {
           kind: 'intro',
-          host: hosts.toPublicHost(host),
+          host: hostPublic,
           segmentTitle: djMsg.segmentTitle || '',
           text: djMsg.say,
           parts: bcParts,
           audioUrls: bcUrls,
           skipAppendMessage: true,
-          durationSec: Math.max(5, Math.ceil(String(djMsg.say).length / 4.2)),
+          durationSec,
         } : null,
         replaceCurrent: true,
         preserveHotlines: true,
@@ -3553,6 +3734,7 @@ app.post('/api/radio/start', async (req, res) => {
       ...(coldStart ? { coldStart: true } : {}),
       ...(discoveryMeta ? { discovery: discoveryMeta } : {}),
       ...(featureEnded.ended ? { featureEnded } : {}),
+      ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -3563,7 +3745,8 @@ app.post('/api/radio/start', async (req, res) => {
 app.post('/api/radio/bridges', async (req, res) => {
   try {
     const tracks = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
-    const startIndex = Number(req.body?.startIndex) || 0;
+    const rawStartIdx = state.toFiniteOrNull(req.body?.startIndex);
+    const startIndex = rawStartIdx !== null && rawStartIdx >= 0 ? Math.floor(rawStartIdx) : 0;
     const settings = state.getSettings();
     const weather = radioEngine.getCachedWeather(settings);
     const result = radioEngine.prepareBridgesForQueue({
@@ -3684,8 +3867,7 @@ app.post('/api/radio/tune-station', async (req, res) => {
       });
     }
 
-    const rawClientSeq = req.body?.seq !== undefined ? Number(req.body.seq) : null;
-    const clientSeq = rawClientSeq !== null && Number.isFinite(rawClientSeq) ? rawClientSeq : null;
+    const clientSeq = state.toFiniteOrNull(req.body?.seq);
 
     tuneStationSeq += 1;
     const mySeq = tuneStationSeq;
@@ -3839,35 +4021,49 @@ app.post('/api/radio/tune-station', async (req, res) => {
         settings,
         weather,
       });
-      readyBridges = prep.ready || {};
+      const rawReady = { ...(prep.ready || {}) };
       if (pendingBridge) {
-        readyBridges[pendingBridge.key] = pendingBridge;
+        rawReady[pendingBridge.key] = pendingBridge;
+      }
+      readyBridges = await enrichBridgesWithFirstVocal(rawReady);
+      if (pendingBridge && readyBridges[pendingBridge.key]) {
+        pendingBridge = readyBridges[pendingBridge.key];
       }
     }
 
     radioEngine.invalidatePrewarm();
     radioEngine.schedulePrewarm(4000);
-    radioEngine.emitEvent('station-tuned', {
-      stationId,
-      station,
-      seq: mySeq,
-      mode,
-    });
+    radioEngine.emitEvent(
+      'station-tuned',
+      {
+        stationId,
+        station,
+        seq: mySeq,
+        mode,
+      },
+      { adminOnly: true }
+    );
 
     if (access.isPublicModeEnabled() && tracks.length) {
       const bcParts = Array.isArray(parts) && parts.length ? parts.map((p) => p.text).filter(Boolean) : [djMsg.say].filter(Boolean);
       const bcUrls = Array.isArray(parts) && parts.length ? parts.map((p) => p.ttsUrl || '') : [djMsg.ttsUrl || ''];
+      const hostPublic = hosts.toPublicHost(host);
+      const isEn = hostPublic?.language ? hostPublic.language === 'en' : undefined;
+      const durationSec =
+        typeof brain.estimateSpeechDurationSec === 'function'
+          ? brain.estimateSpeechDurationSec(djMsg.say, { isEn, minSec: 5 })
+          : Math.max(5, Math.ceil(String(djMsg.say).length / 4.2));
       broadcast.defaultBroadcast.syncFromAdminAction({
         tracks,
         broadcast: djMsg && djMsg.say ? {
           kind: 'intro',
-          host: hosts.toPublicHost(host),
+          host: hostPublic,
           segmentTitle: djMsg.segmentTitle || '',
           text: djMsg.say,
           parts: bcParts,
           audioUrls: bcUrls,
           skipAppendMessage: true,
-          durationSec: Math.max(5, Math.ceil(String(djMsg.say).length / 4.2)),
+          durationSec,
         } : null,
         replaceCurrent: mode === 'now' || mode === 'immediate',
         preserveHotlines: true,
@@ -3890,6 +4086,7 @@ app.post('/api/radio/tune-station', async (req, res) => {
       readyBridges,
       messages,
       ...(featureEnded.ended ? { featureEnded } : {}),
+      ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -3927,12 +4124,13 @@ app.post('/api/radio/refill', async (req, res) => {
           settings,
           weather,
         });
+        const readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
         return res.json({
           tracks: refilled.tracks,
           vibeNote: `主题专场延续：${themeAnchor.title}`,
           themeAnchor: refilled.themeAnchor,
           host: hosts.toPublicHost(host),
-          readyBridges: prep.ready || {},
+          readyBridges,
         });
       }
     }
@@ -3956,7 +4154,7 @@ app.post('/api/radio/refill', async (req, res) => {
           settings,
           weather,
         });
-        readyBridges = prep.ready || {};
+        readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
         return res.json({
           tracks: batch.tracks,
           vibeNote: `歌单延续：《${playlistName}》`,
@@ -3987,7 +4185,7 @@ app.post('/api/radio/refill', async (req, res) => {
         stepDelta: driftRes.stepDelta,
         station: driftedStation,
       };
-      radioEngine.emitEvent('station-drifted', stationDrifted);
+      radioEngine.emitEvent('station-drifted', stationDrifted, { adminOnly: true });
     }
 
     const {
@@ -4050,7 +4248,7 @@ app.post('/api/radio/refill', async (req, res) => {
         settings,
         weather,
       });
-      readyBridges = prep.ready || {};
+      readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
     }
 
     res.json({
@@ -4538,9 +4736,37 @@ app.post('/api/chat', async (req, res) => {
       autoDrift.defaultTracker.notifyManualTune();
       clearAllPendingSpeech();
       const targetStationId = routed.stationId;
-      const settings = state.updateSettings({ activeStationId: targetStationId });
+      let settings = state.updateSettings({ activeStationId: targetStationId });
+
+      const companionActions = actions.validateActions(
+        deterministicActions.filter((a) => a && a.type !== 'play_playlist'),
+        { playlists, currentTrack: nowPlaying, userMessage: message, hosts: hosts.HOSTS }
+      );
+      const tuneLangAct = companionActions.find((a) => a.type === 'switch_host_lang');
+      if (tuneLangAct) {
+        const lang = hosts.normalizeLanguage(tuneLangAct.language);
+        const pool = hosts.getHostsByLanguage(lang);
+        const nextHostId = pool[0]?.id || 'hean';
+        settings = state.updateSettings({
+          djLanguage: lang,
+          pinnedHost: '',
+          persona: nextHostId,
+        });
+        radioEngine.setLastHostId(nextHostId);
+      }
+      const companionExec = companionActions.length
+        ? await executeChatActions(companionActions, {
+            nowPlaying,
+            settings,
+            langAlreadyApplied: Boolean(tuneLangAct),
+          })
+        : null;
+      if (companionExec?.settingsChanged || tuneLangAct) {
+        settings = companionExec?.settings || settings;
+      }
+
       const time = brain.getTimeContext();
-      const host = radioEngine.selectNextHost(settings, time.slotId);
+      const host = companionExec?.switchedHost || radioEngine.selectNextHost(settings, time.slotId);
       const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
       const {
         songs,
@@ -4607,6 +4833,7 @@ app.post('/api/chat', async (req, res) => {
         parts,
         action: tracks.length ? 'play' : 'chat',
         tracks,
+        ...(companionExec?.executedActions?.length ? { actions: companionExec.executedActions } : {}),
         ttsUrl: parts[0]?.ttsUrl || '',
         voice: parts[0]?.voice || host.label,
       };
@@ -4623,7 +4850,7 @@ app.post('/api/chat', async (req, res) => {
           weather,
           station,
         });
-        readyBridges = prep.ready || {};
+        readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
       }
       if (access.isPublicModeEnabled() && tracks.length) {
         broadcast.defaultBroadcast.syncFromAdminAction({
@@ -4641,6 +4868,18 @@ app.post('/api/chat', async (req, res) => {
         station,
         readyBridges,
         ...(featureEnded?.ended ? { featureEnded } : {}),
+        ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
+        ...(companionExec && (companionExec.executedActions.length || companionExec.clientActions.length)
+          ? {
+              actions: companionExec.executedActions,
+              actionResults: companionExec.actionResults,
+              clientActions: companionExec.clientActions,
+              ...(companionExec.sleepTimer ? { sleepTimer: companionExec.sleepTimer } : {}),
+              ...(companionExec.blocklist ? { blocklist: companionExec.blocklist } : {}),
+              ...(companionExec.settingsChanged || tuneLangAct ? { settings } : {}),
+              ...(companionExec.memoryCount !== null ? { memoryCount: companionExec.memoryCount } : {}),
+            }
+          : {}),
         messages,
       });
     }
@@ -4686,12 +4925,14 @@ app.post('/api/chat', async (req, res) => {
         dj: djMsg,
         host: hosts.toPublicHost(host),
         featureEnded: { ended: true, featureId: exited.featureId, reason: 'exited' },
+        ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
         messages,
       });
     }
 
     // Explicit artist / album feature or themed long set
     let preExecutedCompanion = null;
+    let preExecutedCompanionActions = [];
     if (routed.action === 'feature') {
       clearPlaylistSession('feature_preempted');
       state.appendMessage({ role: 'user', text: message });
@@ -4701,14 +4942,20 @@ app.post('/api/chat', async (req, res) => {
         deterministicActions.filter((a) => a.type !== 'play_playlist'),
         { playlists, currentTrack: nowPlaying, userMessage: message, hosts: hosts.HOSTS }
       );
+      preExecutedCompanionActions = companionActions;
       preExecutedCompanion = companionActions.length
         ? await executeChatActions(companionActions, { nowPlaying, settings: state.getSettings() })
         : null;
+      const allowMusicologyNetwork =
+        typeof req.body?.allowMusicologyNetwork === 'boolean'
+          ? req.body.allowMusicologyNetwork
+          : process.env.NODE_ENV !== 'test' && process.env.CHRISFM_DISABLE_BACKGROUND !== '1';
       const featRes = await featureService.startFeature(
         { kind: routed.kind, query: routed.query, nowPlaying },
-        { planService }
+        { planService, allowMusicologyNetwork }
       );
       if (!featRes.notFound && !featRes.aborted && featRes.dj) {
+        const enrichedFeatureBridges = await enrichBridgesWithFirstVocal(featRes.readyBridges || []);
         const messages = state.appendMessage(featRes.dj);
         radioEngine.recordPacingOutcome({
           spoke: Boolean(featRes.dj.say),
@@ -4729,9 +4976,10 @@ app.post('/api/chat', async (req, res) => {
           dj: featRes.dj,
           tracks: featRes.tracks,
           host: featRes.host,
-          readyBridges: featRes.readyBridges || [],
+          readyBridges: enrichedFeatureBridges,
           returnTracks: featRes.returnTracks || [],
           messages,
+          ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
           ...(preExecutedCompanion
             ? {
                 actions: preExecutedCompanion.executedActions,
@@ -4746,14 +4994,20 @@ app.post('/api/chat', async (req, res) => {
       // If artist/album wasn't found, fall through to DJ chat so host explains gracefully
     }
 
-    const validatedDetActions = preExecutedCompanion
-      ? []
-      : actions.validateActions(deterministicActions, {
-          playlists,
-          currentTrack: nowPlaying,
-          userMessage: message,
-          hosts: hosts.HOSTS,
-        });
+    const preExecutedKeys = new Set(
+      preExecutedCompanionActions.map(getActionKeyForDedup).filter(Boolean)
+    );
+    const validatedDetActions = actions
+      .validateActions(deterministicActions, {
+        playlists,
+        currentTrack: nowPlaying,
+        userMessage: message,
+        hosts: hosts.HOSTS,
+      })
+      .filter((act) => {
+        const key = getActionKeyForDedup(act);
+        return !key || !preExecutedKeys.has(key);
+      });
 
     let settings = state.getSettings();
     const langAct = validatedDetActions.find((a) => a.type === 'switch_host_lang');
@@ -4778,22 +5032,46 @@ app.post('/api/chat', async (req, res) => {
       state.appendMessage({ role: 'user', text: message });
     }
 
-    const hasDeterministicPlaylist = validatedDetActions.some((a) => a.type === 'play_playlist');
+    const hasDeterministicPlaylist =
+      validatedDetActions.some((a) => a.type === 'play_playlist') ||
+      Boolean(preExecutedCompanion?.playlistTracks);
     const meaningfulRemaining = String(routed.remainingMessage || '')
       .replace(/^[了啊吧呢哦嘛呀啦，,。！!？?\s]+|[了啊吧呢哦嘛呀啦，,。！!？?\s]+$/g, '')
       .trim();
-    const isPureControlOnly = validatedDetActions.length > 0 && !meaningfulRemaining;
+    const isPureControlOnly =
+      (preExecutedCompanionActions.length > 0 || validatedDetActions.length > 0) && !meaningfulRemaining;
 
     // Execute deterministic actions FIRST so brain.chatWithDJ receives accurate execution outcomes
-    const detExec = preExecutedCompanion
-      ? preExecutedCompanion
-      : validatedDetActions.length
-        ? await executeChatActions(validatedDetActions, {
-            nowPlaying,
-            settings,
-            langAlreadyApplied: Boolean(langAct),
-          })
-        : {
+    const remainingDetExec = validatedDetActions.length
+      ? await executeChatActions(validatedDetActions, {
+          nowPlaying,
+          settings,
+          langAlreadyApplied: Boolean(langAct),
+        })
+      : null;
+
+    const detExec =
+      preExecutedCompanion && remainingDetExec
+        ? {
+            executedActions: [...preExecutedCompanion.executedActions, ...remainingDetExec.executedActions],
+            skippedActions: [...preExecutedCompanion.skippedActions, ...remainingDetExec.skippedActions],
+            actionResults: [...preExecutedCompanion.actionResults, ...remainingDetExec.actionResults],
+            clientActions: [...preExecutedCompanion.clientActions, ...remainingDetExec.clientActions],
+            settings: remainingDetExec.settingsChanged ? remainingDetExec.settings : preExecutedCompanion.settings,
+            settingsChanged: preExecutedCompanion.settingsChanged || remainingDetExec.settingsChanged,
+            switchedHost: remainingDetExec.switchedHost || preExecutedCompanion.switchedHost,
+            blocklist: remainingDetExec.blocklist || preExecutedCompanion.blocklist,
+            sleepTimer: remainingDetExec.sleepTimer || preExecutedCompanion.sleepTimer,
+            memoryCount:
+              remainingDetExec.memoryCount !== null ? remainingDetExec.memoryCount : preExecutedCompanion.memoryCount,
+            playlistSession: remainingDetExec.playlistSession || preExecutedCompanion.playlistSession,
+            playlistTracks: remainingDetExec.playlistTracks || preExecutedCompanion.playlistTracks,
+            featureEnded: remainingDetExec.featureEnded?.ended
+              ? remainingDetExec.featureEnded
+              : preExecutedCompanion.featureEnded,
+          }
+        : preExecutedCompanion ||
+          remainingDetExec || {
             executedActions: [],
             skippedActions: [],
             actionResults: [],
@@ -4828,9 +5106,8 @@ app.post('/api/chat', async (req, res) => {
     ) {
       const nudged = await featureService.nudgeThemeSet(message, { queueIds });
       if (nudged && nudged.tracks.length) {
-        const safeTracks = detExec.blocklist
-          ? memory.filterBlockedTracks(nudged.tracks, detExec.blocklist)
-          : nudged.tracks;
+        const effectiveNudgeBlocklist = getBlocklistSafe(detExec.blocklist);
+        const safeTracks = memory.filterBlockedTracks(nudged.tracks, effectiveNudgeBlocklist);
         const parts = await tts.synthesizeParts(nudged.partsText || nudged.say, host.id, {
           ttsEnabled: settings.ttsEnabled,
           customSpeaker: settings.customSpeaker,
@@ -4871,6 +5148,7 @@ app.post('/api/chat', async (req, res) => {
           host: hosts.toPublicHost(host),
           weather,
           messages,
+          ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
           ...(detExec.executedActions.length || detExec.clientActions.length
             ? {
                 actions: detExec.executedActions,
@@ -4886,11 +5164,6 @@ app.post('/api/chat', async (req, res) => {
     }
 
     let featureEnded = detExec.featureEnded?.ended ? detExec.featureEnded : { ended: false };
-    if (routed.mode === 'music' && !routed.suggestSeries && !isPureControlOnly && !detExec.playlistTracks) {
-      const preempted = featureService.endActive('preempted');
-      if (preempted.ended) featureEnded = preempted;
-      radioEngine.recordManualTune();
-    }
 
     const skipCandidateBuild =
       routed.mode === 'speech-only' ||
@@ -4938,6 +5211,15 @@ app.post('/api/chat', async (req, res) => {
 
     let ai;
     if (shouldUseHostAgent) {
+      const audioCacheForAgent = radioEngine.getAudioCacheModule();
+      const songByIdForQueue = queueIds.length ? new Map(songs.map((s) => [String(s?.id), s])) : null;
+      const currentQueueForAgent = Array.isArray(req.body?.currentQueue)
+        ? req.body.currentQueue
+        : access.isPublicModeEnabled() && Array.isArray(broadcast.defaultBroadcast?.queue)
+          ? broadcast.defaultBroadcast.queue
+          : songByIdForQueue
+            ? queueIds.map((id) => songByIdForQueue.get(String(id))).filter(Boolean)
+            : [];
       ai = await hostAgent.runHostTurn({
         message,
         mode: routed.mode,
@@ -4959,6 +5241,16 @@ app.post('/api/chat', async (req, res) => {
           blocklist: initialBlocklist,
           allowLongMix: Boolean(routed.allowLongMix),
           recordToNotebook: false,
+          isPlayableFn: audioCacheForAgent?.isTrackPlayable,
+          searchSongsFn: netease?.searchSongs,
+          getMusicologyCardFn: musicology?.getMusicologyCard,
+          getArtistPersonalHistoryFn: accountSignals?.getArtistPersonalHistory,
+          currentQueue: currentQueueForAgent,
+          factGuardFn: featureService?.factGuard,
+          allowMusicologyNetwork:
+            typeof req.body?.allowMusicologyNetwork === 'boolean'
+              ? req.body.allowMusicologyNetwork
+              : process.env.NODE_ENV !== 'test' && process.env.CHRISFM_DISABLE_BACKGROUND !== '1',
         },
       });
     } else {
@@ -4989,7 +5281,11 @@ app.post('/api/chat', async (req, res) => {
     }
 
     // Execute only genuinely NEW LLM-emitted fallback actions (never double-execute deterministic actions; strictly blocked for public listeners)
-    const handledDetKeys = new Set(validatedDetActions.map(getActionKeyForDedup).filter(Boolean));
+    const handledDetKeys = new Set(
+      [...preExecutedCompanionActions, ...validatedDetActions]
+        .map(getActionKeyForDedup)
+        .filter(Boolean)
+    );
     const llmValidatedActions = allowChatActions
       ? actions
           .validateActions(Array.isArray(ai.actions) ? ai.actions : [], {
@@ -5052,7 +5348,7 @@ app.post('/api/chat', async (req, res) => {
       featureEnded = execRes.featureEnded;
     }
 
-    const effectiveBlocklist = execRes.blocklist || initialBlocklist;
+    const effectiveBlocklist = execRes.blocklist ? getBlocklistSafe(execRes.blocklist) : initialBlocklist;
     let tracks = [];
     let discoveryMeta = null;
     if (execRes.playlistTracks) {
@@ -5064,14 +5360,14 @@ app.post('/api/chat', async (req, res) => {
       ai.action === 'play' &&
       (ai.tracks || []).length
     ) {
+      const agentTracks = Array.isArray(ai.tracks) ? ai.tracks : [];
       const agentLockedVerified =
         shouldUseHostAgent &&
-        Array.isArray(ai.tracks) &&
-        ai.tracks.length > 0 &&
-        ai.tracks.every((t) => t && t.id !== undefined && t.id !== null);
+        agentTracks.length > 0 &&
+        agentTracks.every((t) => t && t.id !== undefined && t.id !== null && t.verified === true);
       if (agentLockedVerified) {
         tracks = memory
-          .filterBlockedTracks(ai.tracks, effectiveBlocklist)
+          .filterBlockedTracks(agentTracks, effectiveBlocklist)
           .map((t) => selection.normalizeOutputTrack(t, { isDiscovery: Boolean(t.isDiscovery) }));
       } else {
         const sel = await resolveTracksUnified({
@@ -5094,6 +5390,11 @@ app.post('/api/chat', async (req, res) => {
       }
       if (tracks.length > 0) {
         clearPlaylistSession('chat_music_preempted');
+        if (routed.mode === 'music' && !routed.suggestSeries && !isPureControlOnly && !execRes.playlistTracks) {
+          const preempted = featureService.endActive('preempted');
+          if (preempted.ended) featureEnded = preempted;
+          radioEngine.recordManualTune();
+        }
       }
     }
 
@@ -5167,7 +5468,7 @@ app.post('/api/chat', async (req, res) => {
         settings,
         weather,
       });
-      readyBridges = prep.ready || {};
+      readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
     }
 
     if (access.isPublicModeEnabled() && tracks.length) {
@@ -5189,6 +5490,7 @@ app.post('/api/chat', async (req, res) => {
       actions: execRes.executedActions,
       actionResults: execRes.actionResults,
       clientActions: execRes.clientActions,
+      ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
       ...(execRes.playlistSession
         ? { playlistSession: execRes.playlistSession, playlistTracks: execRes.playlistTracks }
         : {}),
@@ -5312,6 +5614,11 @@ function collectProtectedVoiceAssetFiles() {
   if (typeof radioEngine.getActiveBridgeAudioUrls === 'function') {
     for (const u of radioEngine.getActiveBridgeAudioUrls()) {
       if (u) files.push(u);
+    }
+  }
+  if (typeof featureService.getActiveProtectedAssetFiles === 'function') {
+    for (const f of featureService.getActiveProtectedAssetFiles()) {
+      if (f) files.push(f);
     }
   }
   return files;

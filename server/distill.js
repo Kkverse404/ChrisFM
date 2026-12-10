@@ -1,4 +1,5 @@
-const NON_MUSIC_PLAYLIST_RE = /英语磨耳朵|英语演讲|BBC|TED|听力|有声书|白噪音|助眠雨声/i;
+const NON_MUSIC_PLAYLIST_RE =
+  /英语磨耳朵|英语演讲|(?<![A-Za-z])(?:BBC|TED)(?![A-Za-z])|听力|有声书|白噪音|助眠雨声/i;
 
 const INSTRUMENTAL_TITLE_RE =
   /\b(instrumental|inst\.?|nocturne|sonata|concerto|symphony|prelude|etude|étude|waltz|suite|op\.\s*\d+|bwv\s*\d+|kv\.?\s*\d+|k\.\s*\d+|piano\s+ver|acoustic\s+ver|lofi\s+beat|lo-fi\s+beat)\b|纯音乐|伴奏|钢琴曲|大提琴|小提琴|交响曲|奏鸣曲|协奏曲|夜曲|前奏曲|变奏曲|器乐版/i;

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 server/llm-transport.js、server/agent-memory.js、server/actions.js、server/memory.js、server/state.js、server/hosts.js、server/rotation.js、server/artist-bio.js、server/stations.js，以及可注入/延迟加载的 server/brain.js、server/netease.js、server/audio-cache.js、server/feature-service.js、server/sequencer.js、server/musicology.js、server/account-signals.js
- * [OUTPUT]: 提供 TOOL_DEFS / MAX_TOOL_ROUNDS / TOOL_LOOP_BUDGET_MS / executeReadOnlyTool / runDirector / runHostWriter / evaluateDraftCritic / runHostTurn / evaluateReactiveSkip
+ * [OUTPUT]: 提供 TOOL_DEFS / MAX_TOOL_ROUNDS / TOOL_LOOP_BUDGET_MS / executeReadOnlyTool / runDirector / runHostWriter / evaluateDraftCritic / deterministicDowngradeDraft / runHostTurn / evaluateReactiveSkip
  * [POS]: Phase 4 脑手分离四阶段主播智能体（Router 外置 -> Director 受限两步只读工具循环与锁歌排序 -> Host Writer 专心写词 -> 0ms 机械质检门与连跳静默自纠）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -18,7 +18,60 @@ const agentMemory = require('./agent-memory');
 const MAX_TOOL_ROUNDS = 2;
 const MAX_TOOL_CALLS_PER_ROUND = 4;
 const TOOL_LOOP_BUDGET_MS = 8000;
+const CLI_FALLBACK_TOOL_LOOP_BUDGET_MS = 22000;
+const DIRECT_PER_CALL_CAP_MS = 7000;
+const CLI_PER_CALL_CAP_MS = 18000;
 const MAX_ROUTINE_DURATION_MS = 12 * 60 * 1000;
+
+function toFiniteOrNull(val) {
+  if (typeof state.toFiniteOrNull === 'function') {
+    return state.toFiniteOrNull(val);
+  }
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean' || Array.isArray(val)) {
+    return null;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function resolvePlayableFn(deps = {}) {
+  if (deps.isPlayableFn === null || deps.isPlayableFn === false) return null;
+  if (typeof deps.isPlayableFn === 'function') return deps.isPlayableFn;
+  const defaultFn = getAudioCacheSafe()?.isTrackPlayable;
+  if (typeof defaultFn !== 'function') return null;
+  const isStubbed = defaultFn.name !== 'isTrackPlayable';
+  if (!isStubbed && (process.env.NODE_ENV === 'test' || process.env.CHRISFM_DISABLE_BACKGROUND === '1')) {
+    return null;
+  }
+  return defaultFn;
+}
+
+function resolveMusicologyCardFn(deps = {}) {
+  if (deps.getMusicologyCardFn === null || deps.getMusicologyCardFn === false) return null;
+  if (typeof deps.getMusicologyCardFn === 'function') return deps.getMusicologyCardFn;
+  const fn = getMusicologySafe()?.getMusicologyCard;
+  return typeof fn === 'function' ? fn : null;
+}
+
+function hasMusicologyContent(card) {
+  if (!card || typeof card !== 'object') return false;
+  return Boolean(
+    (typeof card.formatted === 'string' && card.formatted.trim()) ||
+      card.wikiBio ||
+      card.neteaseStory ||
+      card.summary ||
+      card.albumNote ||
+      card.lyricSnippet ||
+      card.origin ||
+      card.area ||
+      card.country ||
+      card.beginYear ||
+      (Array.isArray(card.years) && card.years.length) ||
+      (Array.isArray(card.labels) && card.labels.length) ||
+      (Array.isArray(card.tags) && card.tags.length) ||
+      (Array.isArray(card.relatedArtists) && card.relatedArtists.length)
+  );
+}
 const MAX_UNKNOWN_ARTIST_DURATION_MS = 8 * 60 * 1000;
 const LONG_MIX_EXPLICIT_RE = /(?:长混音|dj\s*set|live\s*set|full\s*set|串烧|不间断混音|\bmix\b)/i;
 const TRASH_DJ_RE = /热门DJ|快手抖音|抖音车载|车载DJ|土嗨|社会摇|喊麦|广场舞/i;
@@ -292,7 +345,7 @@ function isRoutineDisqualifiedTrack(track, { blocklist = null, dislikedIds = nul
   const metaText = [track.name, track.album, track.artist, ...pls].filter(Boolean).join(' ');
   if (TRASH_DJ_RE.test(metaText) || NON_MUSIC_RE.test(metaText)) return true;
 
-  const dur = Number(track.durationMs) || 0;
+  const dur = toFiniteOrNull(track.durationMs) || 0;
   if (!allowLongMix && dur > 0) {
     if (dur > MAX_ROUTINE_DURATION_MS) return true;
     const isUnknownArtist = /未知歌手|未知艺人|unknown/i.test(String(track.artist || ''));
@@ -302,7 +355,8 @@ function isRoutineDisqualifiedTrack(track, { blocklist = null, dislikedIds = nul
 }
 
 function runWithTimeout(promiseFactory, timeoutMs, label = 'operation') {
-  const limit = Math.max(100, Number(timeoutMs) || 2000);
+  const rawLimit = toFiniteOrNull(timeoutMs);
+  const limit = Math.max(100, rawLimit !== null && rawLimit > 0 ? rawLimit : 2000);
   let timer = null;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
@@ -339,16 +393,8 @@ function estimateSpeechDurationSec(textOrParts, isEn = false) {
 
 function getTrackMetrics(track, trackTagsMap = {}) {
   const tag = trackTagsMap[String(track?.id)] || trackTagsMap[track?.id] || null;
-  const energy = Number.isFinite(Number(tag?.energy))
-    ? Number(tag.energy)
-    : Number.isFinite(Number(track?.energy))
-      ? Number(track.energy)
-      : null;
-  const bpm = Number.isFinite(Number(tag?.bpm))
-    ? Number(tag.bpm)
-    : Number.isFinite(Number(track?.bpm))
-      ? Number(track.bpm)
-      : null;
+  const energy = toFiniteOrNull(tag?.energy) ?? toFiniteOrNull(track?.energy);
+  const bpm = toFiniteOrNull(tag?.bpm) ?? toFiniteOrNull(track?.bpm);
   const genres = Array.isArray(tag?.genres)
     ? tag.genres
     : Array.isArray(track?.genres)
@@ -432,18 +478,19 @@ function summarizeTrackForTool(track, trackTagsMap = {}, source = 'library') {
     name: track.name || '未知曲目',
     artist: track.artist || '未知歌手',
     album: track.album || '',
-    durationMs: Number(track.durationMs) || 0,
+    durationMs: toFiniteOrNull(track.durationMs) || 0,
     ...(bpm !== null ? { bpm } : {}),
     ...(energy !== null ? { energy: Number(energy.toFixed(2)) } : {}),
     ...(genres.length ? { genres: genres.slice(0, 3) } : {}),
     ...(Array.isArray(tag?.sceneTags) && tag.sceneTags.length ? { sceneTags: tag.sceneTags.slice(0, 3) } : {}),
     ...(cluster ? { cluster } : {}),
     source,
-    verified: true,
+    verified: Boolean(track.verified),
   };
 }
 
-function normalizeOutputTrack(track, { reason = '', isDiscovery = false } = {}) {
+function normalizeOutputTrack(track, { reason = '', isDiscovery = false, verified = undefined } = {}) {
+  const resolvedVerified = verified !== undefined ? Boolean(verified) : Boolean(track.verified);
   return {
     id: track.id,
     name: track.name || '未知曲目',
@@ -452,12 +499,12 @@ function normalizeOutputTrack(track, { reason = '', isDiscovery = false } = {}) 
     album: track.album || '',
     albumId: track.albumId ?? null,
     cover: track.cover || '',
-    durationMs: Number(track.durationMs) || 0,
-    pop: Number(track.pop) || 0,
-    publishTime: Number(track.publishTime) || 0,
+    durationMs: toFiniteOrNull(track.durationMs) || 0,
+    pop: toFiniteOrNull(track.pop) || 0,
+    publishTime: toFiniteOrNull(track.publishTime) || 0,
     reason: String(reason || track.reason || '').trim(),
     isDiscovery: Boolean(isDiscovery || track.isDiscovery),
-    verified: true,
+    verified: resolvedVerified,
     ...(track.fromPlaylist ? { fromPlaylist: track.fromPlaylist } : {}),
     ...(Array.isArray(track.fromPlaylists) ? { fromPlaylists: track.fromPlaylists } : {}),
   };
@@ -479,7 +526,8 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
   const dislikedIds = runtime.dislikedIds || new Set();
   const trackTagsMap = runtime.trackTagsMap || {};
   const songs = runtime.songs || [];
-  const remainingBudgetMs = Math.max(200, Number(runtime.remainingBudgetMs) || 3000);
+  const rawRemBudget = toFiniteOrNull(runtime.remainingBudgetMs);
+  const remainingBudgetMs = Math.max(200, rawRemBudget !== null && rawRemBudget > 0 ? rawRemBudget : 3000);
 
   switch (toolName) {
     case 'search_my_library': {
@@ -492,11 +540,14 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
       const genreFilters = (Array.isArray(args.genres) ? args.genres : args.genres ? [args.genres] : [])
         .map((g) => String(g || '').trim().toLowerCase())
         .filter(Boolean);
-      const bpmMin = Number.isFinite(Number(args.bpmMin)) ? Number(args.bpmMin) : null;
-      const bpmMax = Number.isFinite(Number(args.bpmMax)) ? Number(args.bpmMax) : null;
-      const energyMin = Number.isFinite(Number(args.energyMin)) ? Number(args.energyMin) : null;
-      const energyMax = Number.isFinite(Number(args.energyMax)) ? Number(args.energyMax) : null;
-      const limit = Math.max(1, Math.min(15, Math.floor(Number(args.limit) || 8)));
+      const rawBpmMin = toFiniteOrNull(args.bpmMin);
+      const rawBpmMax = toFiniteOrNull(args.bpmMax);
+      const bpmMin = rawBpmMin !== null && rawBpmMin > 0 ? rawBpmMin : null;
+      const bpmMax = rawBpmMax !== null && rawBpmMax > 0 ? rawBpmMax : null;
+      const energyMin = toFiniteOrNull(args.energyMin);
+      const energyMax = toFiniteOrNull(args.energyMax);
+      const rawLimit = toFiniteOrNull(args.limit);
+      const limit = Math.max(1, Math.min(15, Math.floor(rawLimit !== null && rawLimit > 0 ? rawLimit : 8)));
       const allowLongMix = Boolean(deps.allowLongMix) || LONG_MIX_EXPLICIT_RE.test(query);
 
       const recentPlayIds = new Set(
@@ -569,7 +620,7 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
         scored.push({ song: s, score });
       }
 
-      scored.sort((a, b) => b.score - a.score || (Number(b.song.pop) || 0) - (Number(a.song.pop) || 0));
+      scored.sort((a, b) => b.score - a.score || (toFiniteOrNull(b.song.pop) || 0) - (toFiniteOrNull(a.song.pop) || 0));
       const picked = scored.slice(0, limit).map((x) => x.song);
 
       for (const s of picked) {
@@ -588,15 +639,13 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
       if (!query) {
         return { ok: false, error: 'missing_query', tracks: [] };
       }
-      const limit = Math.max(1, Math.min(8, Math.floor(Number(args.limit) || 5)));
+      const rawNeLimit = toFiniteOrNull(args.limit);
+      const limit = Math.max(1, Math.min(8, Math.floor(rawNeLimit !== null && rawNeLimit > 0 ? rawNeLimit : 5)));
       const allowLongMix = Boolean(deps.allowLongMix) || LONG_MIX_EXPLICIT_RE.test(query);
 
       const searchSongsFn =
         typeof deps.searchSongsFn === 'function' ? deps.searchSongsFn : getNeteaseSafe()?.searchSongs;
-      const isPlayableFn =
-        typeof deps.isPlayableFn === 'function'
-          ? deps.isPlayableFn
-          : getAudioCacheSafe()?.isTrackPlayable;
+      const isPlayableFn = resolvePlayableFn(deps);
 
       if (typeof searchSongsFn !== 'function') {
         return { ok: false, error: 'search_unavailable', tracks: [] };
@@ -621,7 +670,9 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
         seenKeys.add(key);
 
         let playable = true;
+        let playabilityChecked = false;
         if (typeof isPlayableFn === 'function') {
+          playabilityChecked = true;
           try {
             playable = Boolean(
               await runWithTimeout(
@@ -636,7 +687,12 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
         }
         if (!playable) continue;
 
-        const verifiedTrack = { ...cand, isDiscovery: true, discoverySource: 'search', verified: true };
+        const verifiedTrack = {
+          ...cand,
+          isDiscovery: true,
+          discoverySource: 'search',
+          verified: playabilityChecked,
+        };
         verified.push(verifiedTrack);
         runtime.verifiedNeteasePool?.set(String(cand.id), verifiedTrack);
       }
@@ -671,19 +727,21 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
       };
 
       const musicologyMod = getMusicologySafe();
-      const cardFn =
-        typeof deps.getMusicologyCardFn === 'function'
-          ? deps.getMusicologyCardFn
-          : musicologyMod?.getMusicologyCard;
+      const cardFn = resolveMusicologyCardFn(deps);
+      const allowCardNetwork =
+        deps.allowMusicologyNetwork !== undefined
+          ? Boolean(deps.allowMusicologyNetwork)
+          : process.env.NODE_ENV !== 'test' && process.env.CHRISFM_DISABLE_BACKGROUND !== '1';
 
       let card = null;
       if (typeof cardFn === 'function') {
         try {
           card = await runWithTimeout(
-            () => cardFn(targetTrack, { timeoutMs: Math.min(2500, remainingBudgetMs), stateApi }),
+            () => cardFn(targetTrack, { timeoutMs: Math.min(2500, remainingBudgetMs), stateApi, allowNetwork: allowCardNetwork }),
             Math.min(remainingBudgetMs, 3000),
             'get_musicology_card'
           );
+          if (!hasMusicologyContent(card)) card = null;
         } catch {
           card = null;
         }
@@ -973,16 +1031,23 @@ async function runDirector({
     : false;
   const forbidMusicSelection = isSpeechOnly || hasPlaylistTakeover;
 
+  const rawMaxRounds = toFiniteOrNull(deps.maxToolRounds);
   const maxRounds = Math.min(
     MAX_TOOL_ROUNDS,
-    Math.max(0, Number.isFinite(Number(deps.maxToolRounds)) ? Math.floor(Number(deps.maxToolRounds)) : MAX_TOOL_ROUNDS)
+    Math.max(0, rawMaxRounds !== null ? Math.floor(rawMaxRounds) : MAX_TOOL_ROUNDS)
   );
-  const loopBudgetMs = Math.min(
-    TOOL_LOOP_BUDGET_MS,
-    Math.max(300, Number.isFinite(Number(deps.toolBudgetMs)) ? Number(deps.toolBudgetMs) : TOOL_LOOP_BUDGET_MS)
-  );
+  const isDirectGateway =
+    typeof transport.isDirectGatewayConfigured === 'function'
+      ? Boolean(transport.isDirectGatewayConfigured())
+      : false;
+  const defaultLoopBudgetMs = isDirectGateway ? TOOL_LOOP_BUDGET_MS : CLI_FALLBACK_TOOL_LOOP_BUDGET_MS;
+  const perCallCapMs = isDirectGateway ? DIRECT_PER_CALL_CAP_MS : CLI_PER_CALL_CAP_MS;
+  const explicitBudget = toFiniteOrNull(deps.toolBudgetMs);
+  const loopBudgetMs = explicitBudget !== null ? Math.max(300, explicitBudget) : defaultLoopBudgetMs;
   const directorTier = deps.directorTier || 'strong';
-  const targetTrackCount = Math.max(1, Math.min(6, Number(deps.targetTrackCount) || 4));
+  const rawTargetCount = toFiniteOrNull(deps.targetTrackCount);
+  const targetTrackCount = Math.max(1, Math.min(6, Math.floor(rawTargetCount !== null && rawTargetCount > 0 ? rawTargetCount : 4)));
+  const explicitDirectorTimeout = toFiniteOrNull(deps.timeoutMs);
 
   const systemBlocks = [
     {
@@ -1001,6 +1066,15 @@ async function runDirector({
     coreProfile ? { text: coreProfile, cacheable: true } : null,
   ].filter(Boolean);
 
+  const recentDialog = (Array.isArray(recentMessages) ? recentMessages : [])
+    .filter((m) => m && String(m.say || m.text || '').trim())
+    .slice(-4)
+    .map((m) => {
+      const speaker = m.role === 'user' ? 'Listener' : m.hostName || activeHost.name || 'Host';
+      return `${speaker}: ${String(m.say || m.text || '').trim()}`;
+    })
+    .join('\n');
+
   const userContextLines = [
     `## Current Time & Station\n${time.dateStr || ''} ${time.dayOfWeek || ''} ${time.timeStr || ''} · ${time.slot || ''}${
       station ? ` | Station: ${station.freq || ''} ${station.name || ''}` : ''
@@ -1009,6 +1083,7 @@ async function runDirector({
     weather?.radioBrief ? `## Weather\n${weather.radioBrief}` : '',
     episodesText || '',
     notebookText || '',
+    recentDialog ? `## Recent Conversation\n${recentDialog}` : '',
     `## Listener Message\n${String(message || '').trim()}`,
     `## Output Contract\nWhen ready (after 0..2 tool rounds), output strict JSON only:\n{"action":"${forbidMusicSelection ? 'chat' : 'play|chat'}","intentSummary":"...","angle":"...","segmentType":"cold_open|bridge|quick_touch","segueStyle":"intro|cross|tail","trackIds":["<verified_id>"],"tracks":[{"id":"<verified_id>","name":"...","artist":"...","reason":"..."}],"seriesOptions":[],"actions":[]}`,
   ].filter(Boolean);
@@ -1031,21 +1106,39 @@ async function runDirector({
     if (toolBudgetHit) budgetExhausted = true;
     const canOfferTools = step < maxRounds && !toolBudgetHit;
 
+    const roundMessages =
+      !canOfferTools && conversation[conversation.length - 1]?.role === 'tool'
+        ? [
+            ...conversation,
+            {
+              role: 'user',
+              content: 'Tool calls complete. Now output your final strict JSON decision only.',
+            },
+          ]
+        : conversation;
+
     let res;
     try {
       res = await transport.complete({
         systemBlocks,
-        messages: conversation,
+        messages: roundMessages,
         tools: canOfferTools ? offeredTools : [],
         tier: directorTier,
         jsonMode: !canOfferTools,
-        timeoutMs: canOfferTools ? Math.min(remainingForTools, 7000) : Math.min(20000, Number(deps.timeoutMs) || 20000),
+        timeoutMs: canOfferTools
+          ? Math.min(remainingForTools, perCallCapMs)
+          : Math.min(20000, explicitDirectorTimeout !== null && explicitDirectorTimeout > 0 ? explicitDirectorTimeout : 20000),
         priority: 'interactive',
         fetchFn: deps.fetchFn,
         callAgyFn: deps.callAgyFn,
       });
     } catch (err) {
-      if (elapsed >= loopBudgetMs || /timeout/i.test(String(err?.message || ''))) {
+      const postElapsed = Date.now() - loopStartedAt;
+      if (
+        postElapsed >= loopBudgetMs ||
+        err?.code === 'ETIMEDOUT' ||
+        /timeout|timed out|超时/i.test(String(err?.message || ''))
+      ) {
         budgetExhausted = true;
       }
       break;
@@ -1103,13 +1196,16 @@ async function runDirector({
               time,
               isEn,
               allowActions: Boolean(allowActions),
+              remainingBudgetMs: rem,
             }),
           rem,
           `tool:${tc.name}`
         );
       } catch (err) {
         result = { ok: false, error: err?.code === 'ETIMEDOUT' ? 'tool_timeout' : String(err?.message || 'tool_error') };
-        if (err?.code === 'ETIMEDOUT') budgetExhausted = true;
+        if (err?.code === 'ETIMEDOUT' || /timeout|timed out|超时/i.test(String(err?.message || ''))) {
+          budgetExhausted = true;
+        }
       }
 
       const elapsedMs = Date.now() - t0;
@@ -1191,6 +1287,7 @@ async function runDirector({
       })
     );
 
+    const playabilityFn = resolvePlayableFn(deps);
     const tryLockCandidate = async (cand, reason = '', alreadyPlayabilityChecked = false) => {
       if (!cand || lockedTracks.length >= targetTrackCount) return false;
       const idStr = String(cand.id);
@@ -1204,10 +1301,12 @@ async function runDirector({
         return false;
       }
 
-      if (!alreadyPlayabilityChecked && typeof deps.isPlayableFn === 'function') {
+      let isVerified = Boolean(alreadyPlayabilityChecked && cand.verified === true);
+      if (!alreadyPlayabilityChecked && typeof playabilityFn === 'function') {
         try {
-          const ok = await runWithTimeout(() => deps.isPlayableFn(cand), 1500, 'lock_verify_playable');
+          const ok = await runWithTimeout(() => playabilityFn(cand), 1500, 'lock_verify_playable');
           if (!ok) return false;
+          isVerified = true;
         } catch {
           return false;
         }
@@ -1216,7 +1315,7 @@ async function runDirector({
       seenIds.add(idStr);
       if (key) seenKeys.add(key);
       if (primaryArtist) seenPrimaryArtists.add(primaryArtist);
-      lockedTracks.push(normalizeOutputTrack(cand, { reason, isDiscovery: cand.isDiscovery }));
+      lockedTracks.push(normalizeOutputTrack(cand, { reason, isDiscovery: cand.isDiscovery, verified: isVerified }));
       return true;
     };
 
@@ -1227,7 +1326,7 @@ async function runDirector({
 
       if (ref.id && verifiedNeteasePool.has(ref.id)) {
         resolved = verifiedNeteasePool.get(ref.id);
-        alreadyVerified = true;
+        alreadyVerified = resolved?.verified === true;
       } else if (ref.id && verifiedLibraryPool.has(ref.id)) {
         resolved = verifiedLibraryPool.get(ref.id);
       } else if (ref.id && libraryById.has(ref.id)) {
@@ -1236,7 +1335,9 @@ async function runDirector({
         const key = trackTitleArtistKey(ref);
         if (key && poolByKey.has(key)) {
           resolved = poolByKey.get(key);
-          alreadyVerified = verifiedNeteasePool.has(String(resolved.id));
+          alreadyVerified =
+            verifiedNeteasePool.has(String(resolved.id)) &&
+            verifiedNeteasePool.get(String(resolved.id))?.verified === true;
         } else if (key && libraryByKey.has(key)) {
           resolved = libraryByKey.get(key);
         }
@@ -1251,7 +1352,7 @@ async function runDirector({
     if (lockedTracks.length === 0) {
       for (const cand of verifiedNeteasePool.values()) {
         if (lockedTracks.length >= Math.min(3, targetTrackCount)) break;
-        await tryLockCandidate(cand, '', true);
+        await tryLockCandidate(cand, '', cand?.verified === true);
       }
       for (const cand of verifiedLibraryPool.values()) {
         if (lockedTracks.length >= Math.min(3, targetTrackCount)) break;
@@ -1278,16 +1379,28 @@ async function runDirector({
   }
 
   // Optionally fetch lead track musicology card if not already fetched during tool calls
-  if (lockedTracks.length > 0 && collectedCards.size === 0 && typeof deps.getMusicologyCardFn === 'function') {
+  const leadCardFn = resolveMusicologyCardFn(deps);
+  if (lockedTracks.length > 0 && collectedCards.size === 0 && typeof leadCardFn === 'function') {
     const lead = lockedTracks[0];
+    const allowCardNetwork =
+      deps.allowMusicologyNetwork !== undefined
+        ? Boolean(deps.allowMusicologyNetwork)
+        : process.env.NODE_ENV !== 'test' && process.env.CHRISFM_DISABLE_BACKGROUND !== '1';
     try {
       const card = await runWithTimeout(
-        () => deps.getMusicologyCardFn(lead, { timeoutMs: 2000, stateApi }),
+        () => leadCardFn(lead, { timeoutMs: 2000, stateApi, allowNetwork: allowCardNetwork }),
         2200,
         'auto_lead_musicology'
       );
-      if (card) {
-        collectedCards.set(String(lead.id), { ...card, formatted: formatMusicologyCardCompact(card, 320) });
+      if (hasMusicologyContent(card)) {
+        const musicologyMod = getMusicologySafe();
+        const formatted =
+          (musicologyMod && typeof musicologyMod.formatCardForPrompt === 'function'
+            ? musicologyMod.formatCardForPrompt(card, { maxChars: 320, isEn })
+            : '') || formatMusicologyCardCompact(card, 320);
+        if (formatted) {
+          collectedCards.set(String(lead.id), { ...card, formatted });
+        }
       }
     } catch {
       // non-fatal
@@ -1316,6 +1429,70 @@ async function runDirector({
 // =========================================================================
 // Stage 3: Host Writer (Grounded Narration Only From Locked Tracklist + Cards)
 // =========================================================================
+
+function describeDeterministicActionItem(act) {
+  if (!act || !act.type) return '';
+  switch (act.type) {
+    case 'play_playlist':
+      return `切换播放歌单《${act.playlistName || act.query || ''}》`;
+    case 'set_sleep_timer':
+      if (act.mode === 'cancel') return '取消睡眠定时';
+      if (act.mode === 'songs') return `设置播完 ${act.songs} 首后自动暂停`;
+      return `设置 ${act.minutes} 分钟后自动暂停`;
+    case 'ban_track':
+      return `永久拉黑曲目《${act.name || act.trackId || ''}》`;
+    case 'ban_artist':
+      return `永久拉黑艺人 ${act.artist || ''}`;
+    case 'save_memory':
+      return `记住偏好「${act.text || ''}」`;
+    case 'set_talk_frequency':
+      return act.quietMinutes
+        ? `切换为${act.frequency === 'silent' ? '安静免打扰' : '少说话'}模式（持续 ${act.quietMinutes} 分钟）`
+        : `播报频率调整为 ${act.frequency}`;
+    case 'switch_host_lang':
+      return `切换为${act.language === 'en' ? '英文/双语' : '中文'}主播`;
+    default:
+      return '';
+  }
+}
+
+function formatDeterministicActionsBlock(validatedActions = [], rawDeterministicActions = []) {
+  const rawList = Array.isArray(rawDeterministicActions) ? rawDeterministicActions : [];
+  const hasExplicitStatus = rawList.some(
+    (a) => a && typeof a === 'object' && (a.status !== undefined || a.ok !== undefined || a.reason)
+  );
+  const source = hasExplicitStatus
+    ? rawList.filter((a) => a && actionsMod.VALID_ACTION_TYPES.has(String(a.type || '').trim().toLowerCase()))
+    : Array.isArray(validatedActions)
+      ? validatedActions
+      : [];
+  if (!source.length) return '';
+
+  const executed = [];
+  const skipped = [];
+  for (const act of source) {
+    const desc = describeDeterministicActionItem(act);
+    if (!desc) continue;
+    if (act.status === 'skipped' || act.status === 'failed' || act.ok === false) {
+      const reason = act.reason ? `（原因：${act.reason}）` : '';
+      skipped.push(`${desc}${reason}`);
+    } else {
+      executed.push(desc);
+    }
+  }
+
+  const lines = [];
+  if (executed.length) {
+    lines.push(
+      `系统已同步执行：${executed.join('；')}。请用 1~2 句温暖简短的自然电台口语轻轻确认（不要机械复读参数，也不要重复在 actions 里输出相同指令）。`
+    );
+  }
+  if (skipped.length) {
+    lines.push(`以下指令未能执行：${skipped.join('；')}。请如实温和告知听众原因，切勿谎称已经执行成功。`);
+  }
+  if (!lines.length) return '';
+  return `## 已同步执行的确定性指令\n${lines.join('\n')}`;
+}
 
 async function runHostWriter({
   message = '',
@@ -1362,6 +1539,9 @@ async function runHostWriter({
         hosts: hosts.HOSTS,
       })
     : [];
+  const deterministicBlock = allowActions
+    ? formatDeterministicActionsBlock(validatedDeterministic, deterministicActions)
+    : '';
 
   const systemBlocks = [
     {
@@ -1421,6 +1601,7 @@ async function runHostWriter({
     `## 已锁定的最终歌单（严禁擅自更改或编造名单外曲目）\n${lockedTrackText}`,
     cardText ? `## 核实乐评资料卡（自然融进语言，严禁背百科）\n${cardText}` : '',
     directorResult?.directorNotes ? `## 编导视角提示\n${directorResult.directorNotes}` : '',
+    deterministicBlock,
     feedbackBlock,
     `## 听众消息\n${String(message || '').trim()}`,
     `## 写作要求\n- 用自然贴耳的电台口语写 parts（呼吸短句数组）与 say（完整口播词），严禁 Markdown、Emoji、AI 客服腔与套话模板。\n- ${actionsInstruction}\n- 只输出严格合法 JSON：\n{"segmentTitle":"2-5词时刻标题","segmentType":"${defaultSegmentType}","segueStyle":"${defaultSegue}","parts":["第一句","第二句"],"say":"完整口播","reply":"聊天展示文本","actions":[]}`,
@@ -1429,19 +1610,21 @@ async function runHostWriter({
     .join('\n\n');
 
   const writerTier = deps.writerTier || (criticFeedback ? 'fast' : 'fast');
+  const explicitWriterTimeout = toFiniteOrNull(deps.timeoutMs);
   const res = await transport.complete({
     systemBlocks,
     messages: [{ role: 'user', content: userPrompt }],
     tools: [],
     tier: writerTier,
     jsonMode: true,
-    timeoutMs: Number(deps.timeoutMs) || 30000,
+    timeoutMs: explicitWriterTimeout !== null && explicitWriterTimeout > 0 ? explicitWriterTimeout : 30000,
     priority: 'interactive',
     fetchFn: deps.fetchFn,
     callAgyFn: deps.callAgyFn,
   });
 
-  const parsed = safeExtractJson(res.text) || {};
+  const parsedJson = safeExtractJson(res.text);
+  const parsed = parsedJson && typeof parsedJson === 'object' ? parsedJson : {};
   const cleanSpoken = brain?.cleanSpokenText || ((s) => String(s || '').trim());
   const normalizePartsFn =
     brain?.normalizeParts ||
@@ -1459,7 +1642,14 @@ async function runHostWriter({
 
   const segmentType = normalizeSegType(parsed.segmentType, normalizeSegType(defaultSegmentType, 'bridge'));
   const segueStyle = normalizeSegue(parsed.segueStyle, normalizeSegue(defaultSegue, 'cross'));
-  const rawSay = cleanSpoken(parsed.say || parsed.reply || (typeof res.text === 'string' && !parsed.parts ? '' : ''));
+  const isPlainTextFallback =
+    (!parsedJson || (typeof parsedJson === 'object' && Object.keys(parsedJson).length === 0)) &&
+    typeof res.text === 'string' &&
+    Boolean(res.text.trim()) &&
+    !/^\s*(?:```(?:json)?\s*)?[\{\[]/i.test(res.text);
+  const rawSay = cleanSpoken(
+    parsed.say || parsed.reply || (isPlainTextFallback && !parsed.parts ? res.text : '')
+  );
   const parts = normalizePartsFn(parsed.parts, rawSay, segmentType, isEn);
   const say = rawSay || joinPartsFn(parts, isEn);
   const fallbackTitle = brain?.defaultSegmentTitle
@@ -1535,7 +1725,9 @@ function builtinFactGuard(text, facts = {}) {
   const raw = String(text || '');
   const violations = [];
   const allowedYears = new Set(
-    (Array.isArray(facts.years) ? facts.years : Array.from(facts.years || [])).map((y) => Number(y))
+    (Array.isArray(facts.years) ? facts.years : Array.from(facts.years || []))
+      .map((y) => toFiniteOrNull(y))
+      .filter((y) => y !== null)
   );
   allowedYears.add(new Date().getFullYear());
 
@@ -1719,10 +1911,8 @@ function evaluateDraftCritic(draft = {}, context = {}) {
   }
 
   // 3. Intro-duration fit check
-  const nextIntroSec =
-    context.nextIntroSec !== undefined && context.nextIntroSec !== null && Number.isFinite(Number(context.nextIntroSec))
-      ? Number(context.nextIntroSec)
-      : null;
+  const rawNextIntro = toFiniteOrNull(context.nextIntroSec);
+  const nextIntroSec = rawNextIntro !== null && rawNextIntro > 0 ? rawNextIntro : null;
   let suggestedSegueStyle = segueStyle;
   if (segueStyle === 'intro' && !context.nextInstrumental && nextIntroSec !== null && nextIntroSec > 0) {
     if (estimatedSpeechSec > nextIntroSec * 1.1 || estimatedSpeechSec > nextIntroSec + 1.0) {
@@ -1780,11 +1970,126 @@ function evaluateDraftCritic(draft = {}, context = {}) {
   };
 }
 
-function deterministicDowngradeDraft(draft, criticResult, { lockedTracks = [], nowPlaying = null, isEn = false } = {}) {
+function buildDowngradeTemplates({ lead = null, isEn = false } = {}) {
+  if (lead?.name) {
+    if (isEn) {
+      const ref = lead.artist ? `${lead.name} by ${lead.artist}` : lead.name;
+      return [
+        `Up next on the turntable is ${ref}, locking into a clean groove.`,
+        `Letting ${ref} take the floor now with steady percussion and bass.`,
+        `Queued up ${ref} for this stretch, built around crisp instrumentation.`,
+        `Stepping into ${ref} next — listen for how the arrangement opens up.`,
+        `Keeping the momentum with ${ref}, straight from this hour's set.`,
+        `Switching gears into ${ref}, driven by a tight rhythm section.`,
+      ];
+    }
+    const ref = lead.artist ? `${lead.artist} 的《${lead.name}》` : `《${lead.name}》`;
+    return [
+      `把耳机音量稳住，下面放 ${ref}，听听人声和鼓点的咬合。`,
+      `换一轨节奏进来，这一首是 ${ref}，旋律铺开得很干脆。`,
+      `这段空隙留给 ${ref}，吉他和贝斯的层次挺耐听。`,
+      `顺着现在的频道往下听，刚排好的是 ${ref}。`,
+      `挑了这首 ${ref} 放到前面，编曲里有不少值得留意的细节。`,
+      `先让 ${ref} 响起来，节拍和和声走得都很稳。`,
+    ];
+  }
+  if (isEn) {
+    return [
+      'Keeping the frequency steady with the next record.',
+      'Letting the music carry this stretch without extra chatter.',
+      'Holding the groove right here while the next track cues up.',
+      'Stepping back for a moment so the arrangement speaks for itself.',
+      'Staying on pace with the next cut in the lineup.',
+    ];
+  }
+  return [
+    '频道继续往前走，把时间交给下一段旋律。',
+    '节奏还稳在线上，先跟着这组编曲听下去。',
+    '不去打断此刻的律动，留白给后面的音轨。',
+    '把说话收短一点，直接听下一轨的乐器铺陈。',
+    '这一段让声音自己说话，我们继续往下排歌。',
+  ];
+}
+
+function scoreAiredOverlap(text, recentAired, memApi) {
+  const clean = String(text || '').trim();
+  if (!clean || !recentAired.length) return { collides: false, penalty: 0 };
+  const extractOpening = memApi?.extractOpeningPhrase || agentMemory.extractOpeningPhrase;
+  const extractNgrams = memApi?.extractNgrams || agentMemory.extractNgrams;
+  const draftOpening = extractOpening(clean);
+  const draftNgrams = extractNgrams(clean);
+  let openingHit = false;
+  let maxNgramPenalty = 0;
+  let exactHit = false;
+
+  for (const prev of recentAired) {
+    const prevText = typeof prev === 'string' ? prev : String(prev?.text || '');
+    if (prevText.trim() === clean) exactHit = true;
+    const prevOpening = (typeof prev === 'object' && prev?.openingPhrase) || extractOpening(prevText);
+    if (draftOpening && prevOpening) {
+      const minLen = Math.min(draftOpening.length, prevOpening.length);
+      if (
+        draftOpening === prevOpening ||
+        (minLen >= 4 && (draftOpening.startsWith(prevOpening) || prevOpening.startsWith(draftOpening))) ||
+        (minLen >= 4 && bigramDice(draftOpening, prevOpening) >= 0.72)
+      ) {
+        openingHit = true;
+      }
+    }
+    const prevNgrams =
+      typeof prev === 'object' && Array.isArray(prev?.ngrams) && prev.ngrams.length
+        ? prev.ngrams
+        : extractNgrams(prevText);
+    if (draftNgrams.length && prevNgrams.length) {
+      const prevSet = new Set(prevNgrams);
+      const shared = draftNgrams.filter((g) => prevSet.has(g));
+      const ratio = shared.length / Math.max(1, Math.min(draftNgrams.length, prevSet.size));
+      if ((shared.length >= 4 && ratio >= 0.25) || (shared.length >= 2 && ratio >= 0.45)) {
+        maxNgramPenalty = Math.max(maxNgramPenalty, 1 + ratio);
+      } else {
+        maxNgramPenalty = Math.max(maxNgramPenalty, ratio * 0.5);
+      }
+    }
+  }
+  const collides = exactHit || openingHit || maxNgramPenalty >= 1;
+  const penalty = (exactHit ? 10 : 0) + (openingHit ? 4 : 0) + maxNgramPenalty;
+  return { collides, penalty };
+}
+
+function pickVariedDowngradeFallback({ lead = null, isEn = false, recentAired = [], memApi = agentMemory } = {}) {
+  const templates = buildDowngradeTemplates({ lead, isEn });
+  let bestTpl = templates[0];
+  let bestPenalty = Infinity;
+  for (const tpl of templates) {
+    const { collides, penalty } = scoreAiredOverlap(tpl, recentAired, memApi);
+    if (!collides) return tpl;
+    if (penalty < bestPenalty) {
+      bestPenalty = penalty;
+      bestTpl = tpl;
+    }
+  }
+  return bestTpl;
+}
+
+function deterministicDowngradeDraft(
+  draft,
+  criticResult,
+  { lockedTracks = [], nowPlaying = null, isEn = false, airedLines = null, agentMemory: memApi = null } = {}
+) {
   const out = { ...draft };
   const violations = Array.isArray(criticResult?.violations) ? criticResult.violations : [];
   let say = String(out.say || '');
   let forceResetSay = false;
+  const activeMem = memApi || agentMemory;
+  const recentAired = (
+    Array.isArray(airedLines) ? airedLines : activeMem.getNotebook().airedLines || []
+  ).slice(-5);
+
+  const splitSentences = (txt) =>
+    String(txt || '')
+      .split(/(?<=[。！？!?]|\.(?=\s|$))\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
 
   for (const v of violations) {
     if (v.code === 'intro_overflow') {
@@ -1798,14 +2103,27 @@ function deterministicDowngradeDraft(draft, criticResult, { lockedTracks = [], n
         say = say.replace(new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`), '');
       }
     }
+    if (v.code === 'imagery_repeat') {
+      const motifs = Array.isArray(v.motifs) && v.motifs.length ? v.motifs : v.match ? [v.match] : [];
+      if (motifs.length) {
+        const lowerMotifs = motifs.map((m) => String(m || '').toLowerCase()).filter(Boolean);
+        const kept = splitSentences(say).filter((s) => {
+          const lower = s.toLowerCase();
+          return !lowerMotifs.some((m) => lower.includes(m));
+        });
+        say = kept.join(' ').trim();
+      }
+      const extractImagery = activeMem?.extractImageryTokens || agentMemory.extractImageryTokens;
+      if (!say || (motifs.length && extractImagery(say).some((m) => motifs.includes(m)))) {
+        forceResetSay = true;
+      }
+    }
     if (v.code === 'scene_contradiction' && v.match) {
-      const sentences = say.split(/(?<=[。！？!?])/).map((s) => s.trim()).filter(Boolean);
-      const kept = sentences.filter((s) => !s.includes(v.match));
+      const kept = splitSentences(say).filter((s) => !s.includes(v.match));
       say = kept.join('').trim();
     }
     if (v.code === 'fact_guard' && Array.isArray(v.factViolations)) {
-      const sentences = say.split(/(?<=[。！？!?])/).map((s) => s.trim()).filter(Boolean);
-      const kept = sentences.filter((s) => {
+      const kept = splitSentences(say).filter((s) => {
         for (const fv of v.factViolations) {
           if (fv.type === 'year' && s.includes(fv.value)) return false;
           if (fv.type === 'title' && s.includes(`《${fv.value}》`)) return false;
@@ -1817,16 +2135,13 @@ function deterministicDowngradeDraft(draft, criticResult, { lockedTracks = [], n
   }
 
   if (forceResetSay) say = '';
-  say = say.replace(/\s{2,}/g, ' ').trim();
+  say = say.replace(/^[，,、；;：:\s]+/, '').replace(/\s{2,}/g, ' ').trim();
+  if (say && scoreAiredOverlap(say, recentAired, activeMem).collides) {
+    say = '';
+  }
   if (!say) {
     const lead = lockedTracks[0] || nowPlaying;
-    say = isEn
-      ? lead?.name
-        ? `Coming up next, ${lead.name}${lead.artist ? ` by ${lead.artist}` : ''}.`
-        : 'Keeping the frequency steady with the next record.'
-      : lead?.name
-        ? `接下来听${lead.artist ? `${lead.artist} 的` : ''}《${lead.name}》，把耳朵交给这段旋律。`
-        : '频率一直在线，把时间留给下一首歌。';
+    say = pickVariedDowngradeFallback({ lead, isEn, recentAired, memApi: activeMem });
   }
 
   const brain = getBrainSafe();
@@ -1956,14 +2271,129 @@ async function runHostTurn({
     deps: { ...deps, time },
   });
 
-  // Stage 4: 0ms Mechanical Critic (+ at most 1 concise targeted rewrite or deterministic downgrade)
+function buildTurnFacts({ depsFacts = null, nowPlaying = null, lockedTracks = [], musicologyCards = [], currentQueue = [] } = {}) {
+  const years = new Set([new Date().getFullYear()]);
+  const titles = new Set();
+
+  const addYear = (val) => {
+    const n = toFiniteOrNull(val);
+    if (n !== null && n >= 1900 && n <= 2035) years.add(Math.floor(n));
+  };
+  const addYearFromTs = (ts) => {
+    const n = toFiniteOrNull(ts);
+    if (n !== null && n > 0) {
+      const y = new Date(n).getFullYear();
+      if (y >= 1920 && y <= 2035) years.add(y);
+    }
+  };
+  const addTitle = (val) => {
+    const s = String(val || '').trim();
+    if (s) titles.add(s);
+  };
+
+  if (depsFacts && typeof depsFacts === 'object') {
+    for (const y of Array.isArray(depsFacts.years) ? depsFacts.years : Array.from(depsFacts.years || [])) {
+      addYear(y);
+    }
+    for (const t of Array.isArray(depsFacts.titles) ? depsFacts.titles : Array.from(depsFacts.titles || [])) {
+      addTitle(t);
+    }
+  }
+
+  for (const tr of [nowPlaying, ...(Array.isArray(lockedTracks) ? lockedTracks : []), ...(Array.isArray(currentQueue) ? currentQueue.slice(0, 6) : [])]) {
+    if (!tr || typeof tr !== 'object') continue;
+    addTitle(tr.name);
+    addTitle(tr.album);
+    addYearFromTs(tr.publishTime);
+    addYear(tr.year);
+  }
+
+  for (const card of Array.isArray(musicologyCards) ? musicologyCards : []) {
+    if (!card || typeof card !== 'object') continue;
+    addTitle(card.trackName);
+    addTitle(card.album);
+    addYear(card.beginYear);
+    addYear(card.year);
+    addYear(card.endYear);
+    for (const y of Array.isArray(card.years) ? card.years : []) addYear(y);
+    for (const txt of [card.summary, card.wikiBio, card.neteaseStory, card.albumNote, card.formatted]) {
+      if (!txt) continue;
+      for (const y of artistBio.extractYears(txt)) addYear(y);
+      const quoted = String(txt).match(/《([^》]+)》/g) || [];
+      for (const q of quoted) addTitle(q.replace(/[《》]/g, ''));
+    }
+  }
+
+  return { years: Array.from(years), titles: Array.from(titles) };
+}
+
+async function resolveLeadIntroMeta({ deps = {}, leadTrack = null } = {}) {
+  const rawDepsIntro = toFiniteOrNull(deps.nextIntroSec);
+  let nextIntroSec = rawDepsIntro !== null && rawDepsIntro > 0 ? rawDepsIntro : null;
+  let nextInstrumental = deps.nextInstrumental !== undefined ? Boolean(deps.nextInstrumental) : undefined;
+
+  if (leadTrack && typeof leadTrack === 'object') {
+    if (nextIntroSec === null) {
+      const trackIntro = toFiniteOrNull(leadTrack.firstVocalSec) ?? toFiniteOrNull(leadTrack.nextIntroSec);
+      if (trackIntro !== null && trackIntro > 0) nextIntroSec = trackIntro;
+    }
+    if (nextInstrumental === undefined && leadTrack.instrumental !== undefined) {
+      nextInstrumental = Boolean(leadTrack.instrumental);
+    }
+    if (
+      (nextIntroSec === null || nextInstrumental === undefined) &&
+      leadTrack.id !== undefined &&
+      leadTrack.id !== null
+    ) {
+      const lyricFn = typeof deps.getSongLyricFn === 'function' ? deps.getSongLyricFn : getNeteaseSafe()?.getSongLyric;
+      if (typeof lyricFn === 'function') {
+        const isStubbed = typeof deps.getSongLyricFn === 'function' || lyricFn.name !== 'getSongLyric';
+        if (isStubbed || (process.env.NODE_ENV !== 'test' && process.env.CHRISFM_DISABLE_BACKGROUND !== '1')) {
+          try {
+            const lyric = await runWithTimeout(() => lyricFn(leadTrack.id), 600, 'critic_lyric_intro');
+            if (lyric && typeof lyric === 'object' && !lyric.transientError) {
+              const isInstr = Boolean(lyric.instrumental || !Array.isArray(lyric.lines) || !lyric.lines.length);
+              if (nextInstrumental === undefined) nextInstrumental = isInstr;
+              const firstT = !isInstr ? toFiniteOrNull(lyric.lines[0]?.t) : null;
+              if (nextIntroSec === null && firstT !== null && firstT > 0) {
+                nextIntroSec = Number(firstT.toFixed(2));
+              }
+            }
+          } catch {
+            // non-fatal
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    nextIntroSec,
+    nextInstrumental: Boolean(nextInstrumental),
+  };
+}
+
+// Stage 4: 0ms Mechanical Critic (+ at most 1 concise targeted rewrite or deterministic downgrade)
+  const leadTrack =
+    directorResult.action === 'play' && directorResult.lockedTracks.length
+      ? directorResult.lockedTracks[0]
+      : null;
+  const { nextIntroSec, nextInstrumental } = await resolveLeadIntroMeta({ deps, leadTrack });
+  const turnFacts = buildTurnFacts({
+    depsFacts: deps.facts || null,
+    nowPlaying,
+    lockedTracks: directorResult.lockedTracks,
+    musicologyCards: directorResult.musicologyCards,
+    currentQueue: deps.currentQueue,
+  });
+
   const criticContext = {
     airedLines: nbAfterDirector.airedLines,
     activeScene: nbAfterDirector.activeScene,
-    nextIntroSec: deps.nextIntroSec,
-    nextInstrumental: deps.nextInstrumental,
+    nextIntroSec,
+    nextInstrumental,
     isEn,
-    facts: deps.facts || null,
+    facts: turnFacts,
     factGuardFn: deps.factGuardFn,
     agentMemory: memApi,
   };
@@ -2002,6 +2432,8 @@ async function runHostTurn({
           lockedTracks: directorResult.lockedTracks,
           nowPlaying,
           isEn,
+          airedLines: nbAfterDirector.airedLines,
+          agentMemory: memApi,
         });
         critic = evaluateDraftCritic(draft, criticContext);
         criticDowngraded = true;
@@ -2011,6 +2443,8 @@ async function runHostTurn({
         lockedTracks: directorResult.lockedTracks,
         nowPlaying,
         isEn,
+        airedLines: nbAfterDirector.airedLines,
+        agentMemory: memApi,
       });
       critic = evaluateDraftCritic(draft, criticContext);
       criticDowngraded = true;
@@ -2083,6 +2517,7 @@ function evaluateReactiveSkip({
   trackTagsMap = {},
   isQuiet = false,
   recordSignal = true,
+  resetAfterRebalance = false,
   agentMemoryApi = agentMemory,
 } = {}) {
   const tagsMap = unwrapTrackTagsMap(trackTagsMap);
@@ -2093,9 +2528,7 @@ function evaluateReactiveSkip({
     const enriched = {
       ...skipEntry,
       energy:
-        skipEntry.energy !== undefined && skipEntry.energy !== null
-          ? skipEntry.energy
-          : tag?.energy ?? null,
+        toFiniteOrNull(skipEntry.energy) ?? toFiniteOrNull(tag?.energy),
       cluster:
         skipEntry.cluster ||
         skipEntry.clusterHint ||
@@ -2164,6 +2597,10 @@ function evaluateReactiveSkip({
     .sort((a, b) => b.score - a.score || a.idx - b.idx)
     .map((x) => x.track);
 
+  if (resetAfterRebalance && typeof agentMemoryApi.resetSkipStreak === 'function') {
+    agentMemoryApi.resetSkipStreak();
+  }
+
   return {
     shouldRebalance: true,
     targetDirection: check.targetDirection,
@@ -2188,6 +2625,7 @@ module.exports = {
   runDirector,
   runHostWriter,
   evaluateDraftCritic,
+  deterministicDowngradeDraft,
   runHostTurn,
   evaluateReactiveSkip,
 };

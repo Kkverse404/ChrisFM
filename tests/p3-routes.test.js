@@ -2093,6 +2093,139 @@ async function run() {
       }
     });
 
+    // 14. Batch 2 (#18 & #19): Expanded LRC credits, transient lyric error 503 (never cached instrumental), readyBridges firstVocalSec & zero / 4.2 hardcodes
+    await test('#18 & #19: LRC credit headers filtered, transient lyric error returns 503 without caching instrumental, readyBridges enriched with firstVocalSec, and zero / 4.2 speech hardcodes', async () => {
+      const apiMod = require('@neteasecloudmusicapienhanced/api');
+      const netease = require('../server/netease');
+
+      // #18a: parseLrc filters expanded credit headers at t <= 3 while keeping real vocals
+      const parsedLrc = netease.parseLrc(
+        [
+          '[00:00.50]制作人：张三',
+          '[00:01.00]混音：李四',
+          '[00:01.50]母带：王五',
+          '[00:02.00]Producer: Alex',
+          '[00:02.50]Mastering: Sam',
+          '[00:02.80]Guitar: Lee',
+          '[00:14.20]Window lights drift through the rain',
+        ].join('\n')
+      );
+      assert.strictEqual(parsedLrc.length, 1, 'All t<=3s producer/mixing/mastering/guitar credits must be filtered');
+      assert.strictEqual(parsedLrc[0].t, 14.2);
+
+      // #18b: getSongLyric transient error returns transientError:true without caching instrumental:true
+      const origApiLyric = apiMod.lyric;
+      let lyricAttempt = 0;
+      apiMod.lyric = async () => {
+        lyricAttempt += 1;
+        if (lyricAttempt === 1) {
+          return { body: { code: -460, message: 'Cheating' } };
+        }
+        return { body: { code: 200, lrc: { lyric: '[00:14.20]Recovered vocal line' } } };
+      };
+      try {
+        const errRes = await netease.getSongLyric(998877);
+        assert.strictEqual(errRes.transientError, true);
+        assert.strictEqual(errRes.instrumental, false, 'Transient lyric failure must NOT mark instrumental:true');
+
+        // HTTP /api/music/lyric/:id returns 503 on transientError
+        const origGetSongLyric = netease.getSongLyric;
+        netease.getSongLyric = async () => ({
+          id: 998877,
+          instrumental: false,
+          hasTranslation: false,
+          lines: [],
+          transientError: true,
+          error: 'rate_limited',
+        });
+        try {
+          const httpLyric = await httpRequest(port, 'GET', '/api/music/lyric/998877');
+          assert.strictEqual(httpLyric.status, 503, '/api/music/lyric/:id must return HTTP 503 on transientError');
+          assert.strictEqual(httpLyric.body.transientError, true);
+        } finally {
+          netease.getSongLyric = origGetSongLyric;
+        }
+
+        // Next call recovers with real lyrics (proving transient error was NOT cached for 30m)
+        const okRes = await netease.getSongLyric(998877);
+        assert.strictEqual(okRes.instrumental, false);
+        assert.strictEqual(okRes.lines.length, 1);
+        assert.strictEqual(okRes.lines[0].t, 14.2);
+      } finally {
+        apiMod.lyric = origApiLyric;
+      }
+
+      // #18c: readyBridges from /api/radio/bridges attaches firstVocalSec & nextInstrumental
+      const radioEngine = require('../server/radio-engine');
+      radioEngine.storeBridge('881->882', {
+        key: '881->882',
+        prevId: 881,
+        nextId: 882,
+        segmentType: 'bridge',
+        say: '准备切入下一首。',
+        parts: ['准备切入下一首。'],
+      });
+      const origGetLyric = netease.getSongLyric;
+      netease.getSongLyric = async (id) =>
+        String(id) === '882'
+          ? { id: 882, instrumental: false, lines: [{ t: 18.5, text: 'First vocal' }] }
+          : { id, instrumental: true, lines: [] };
+      try {
+        const brRes = await httpRequest(port, 'POST', '/api/radio/bridges', {
+          tracks: [
+            { id: 881, name: 'Prev', artist: 'A' },
+            { id: 882, name: 'Next', artist: 'B' },
+          ],
+          startIndex: 0,
+        });
+        assert.strictEqual(brRes.status, 200);
+        const readyBr = brRes.body.ready?.['881->882'];
+        assert.ok(readyBr, 'Expected cached 881->882 bridge in readyBridges');
+        assert.strictEqual(readyBr.firstVocalSec, 18.5, 'readyBridges must attach firstVocalSec');
+        assert.strictEqual(readyBr.nextInstrumental, false);
+      } finally {
+        netease.getSongLyric = origGetLyric;
+        radioEngine.clearBridges();
+      }
+
+      // #19: All 5 speech-duration modules wire estimateSpeechDurationSec (no bare / 4.2 call sites outside fallback guards),
+      // and broadcast.splitBroadcastIntoOutroAndIntro estimates 20 EN words at ~8s (words/2.6) rather than ~24s
+      for (const rel of [
+        'server/broadcast.js',
+        'server/routes/feature.js',
+        'server/routes/plan.js',
+        'server/index.js',
+      ]) {
+        const src = fs
+          .readFileSync(path.join(ROOT, rel), 'utf8')
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/\/\/[^\r\n]*/g, '');
+        assert.ok(/estimateSpeechDurationSec/.test(src), `${rel} must wire estimateSpeechDurationSec`);
+        const unguardedFallbackMatches = src.match(/\/\s*4\.2\b/g) || [];
+        const guardedFallbackMatches =
+          src.match(/typeof\s+brain\.estimateSpeechDurationSec\s*===\s*['"]function['"][\s\S]{0,220}?\/\s*4\.2\b/g) || [];
+        assert.strictEqual(
+          unguardedFallbackMatches.length,
+          guardedFallbackMatches.length,
+          `${rel} must only keep / 4.2 inside typeof brain.estimateSpeechDurationSec === 'function' fallbacks`
+        );
+      }
+      const { splitBroadcastIntoOutroAndIntro } = require('../server/broadcast');
+      const enSplit = splitBroadcastIntoOutroAndIntro({
+        host: { id: 'tim', name: 'Tim', language: 'en' },
+        text: 'Late night rain falls softly outside the studio window while warm analog guitars carry us gently into this midnight track',
+        parts: [
+          'Late night rain falls softly outside the studio window while',
+          'warm analog guitars carry us gently into this midnight track',
+        ],
+        audioUrls: ['/api/tts/a.mp3', '/api/tts/b.mp3'],
+      });
+      assert.ok(
+        enSplit.intro.fullFallback.durationSec >= 7 && enSplit.intro.fullFallback.durationSec <= 9,
+        `splitBroadcastIntoOutroAndIntro must estimate 20 EN words via words/2.6 (~8s), got ${enSplit.intro.fullFallback.durationSec}`
+      );
+    });
+
     console.log(`\nAll ${passed} Phase 3 route integration tests passed.`);
   } finally {
     if (server) {

@@ -599,7 +599,7 @@ async function ensureEmbeddedServerAliveOnResume() {
   }
   const origin = getActiveLocalOrigin();
   if (!origin) return;
-  const firstCheck = await httpGetStatus(`${origin}/api/state`, 1500);
+  const firstCheck = await httpGetStatus(`${origin}/api/health`, 2500);
   if (firstCheck >= 200 && firstCheck < 300) return;
 
   await delay(1500);
@@ -610,7 +610,7 @@ async function ensureEmbeddedServerAliveOnResume() {
     await attemptEmbeddedServerRecovery('power-resume');
     return;
   }
-  const secondCheck = await httpGetStatus(`${origin}/api/state`, 1500);
+  const secondCheck = await httpGetStatus(`${origin}/api/health`, 2500);
   if (secondCheck >= 200 && secondCheck < 300) return;
 
   console.warn('[ChrisFM-Desktop] Embedded server unresponsive after resume; restarting...');
@@ -644,6 +644,7 @@ async function startEmbeddedServer({ healthTimeoutMs = 10000, pollIntervalMs = 1
 
   let earlyExitError = null;
   let childBecameReady = false;
+  let handledChildFailure = false;
   const recentStderr = [];
 
   const child = fork(SERVER_ENTRY, [], {
@@ -674,6 +675,28 @@ async function startEmbeddedServer({ healthTimeoutMs = 10000, pollIntervalMs = 1
     });
   }
 
+  child.on('error', (err) => {
+    const errMsg = err && err.message ? err.message : String(err);
+    const reason = `Embedded server process error: ${errMsg}${
+      recentStderr.length ? `: ${recentStderr.join(' | ')}` : ''
+    }`;
+    console.error('[ChrisFM-Desktop]', reason);
+    if (serverProcess === child && (child.exitCode !== null || child.signalCode !== null || !child.pid)) {
+      serverProcess = null;
+    }
+    if (isQuitting || intentionallyStoppedChildren.has(child)) {
+      return;
+    }
+    if (!childBecameReady) {
+      if (!earlyExitError) earlyExitError = new Error(reason);
+      return;
+    }
+    if (!handledChildFailure && child.exitCode === null && child.signalCode === null && !child.pid) {
+      handledChildFailure = true;
+      handleEmbeddedServerCrash(reason);
+    }
+  });
+
   child.on('exit', (code, signal) => {
     if (serverProcess === child) {
       serverProcess = null;
@@ -686,16 +709,20 @@ async function startEmbeddedServer({ healthTimeoutMs = 10000, pollIntervalMs = 1
     }`;
     console.error('[ChrisFM-Desktop]', reason);
     if (!childBecameReady) {
-      earlyExitError = new Error(reason);
+      if (!earlyExitError) earlyExitError = new Error(reason);
       return;
     }
+    if (handledChildFailure) {
+      return;
+    }
+    handledChildFailure = true;
     if (serverStartedAt > 0 && Date.now() - serverStartedAt >= SERVER_STABLE_RESET_MS) {
       serverRestartAttempts = 0;
     }
     handleEmbeddedServerCrash(reason);
   });
 
-  const healthUrl = `http://${LOCAL_HOST}:${port}/api/state`;
+  const healthUrl = `http://${LOCAL_HOST}:${port}/api/health`;
   const deadline = Date.now() + healthTimeoutMs;
 
   while (Date.now() < deadline) {
@@ -1286,10 +1313,12 @@ function applyBoundsWithDpiCheck(win, targetBounds) {
   }
 }
 
-function applyWindowBounds(bounds) {
+function applyWindowBounds(bounds, { suppressCooldown = true } = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   isApplyingBounds = true;
-  suppressProgrammaticEventUntil = Date.now() + 350;
+  if (suppressCooldown) {
+    suppressProgrammaticEventUntil = Date.now() + 350;
+  }
   try {
     applyBoundsWithDpiCheck(mainWindow, bounds);
   } finally {
@@ -1542,6 +1571,18 @@ function scheduleTopSnapCheck(delayOverride, { allowTopCollapse = true } = {}) {
   }, debounceMs);
 }
 
+function getEffectivePinned() {
+  return windowMode !== 'normal'
+    ? (mainWindow && !mainWindow.isDestroyed() ? mainWindow.isAlwaysOnTop() : true)
+    : isPinned;
+}
+
+function emitPinChange(pinned = getEffectivePinned()) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.webContents || mainWindow.webContents.isDestroyed()) return;
+  mainWindow.webContents.send('pin-changed', Boolean(pinned));
+}
+
 function setAlwaysOnTop(nextState) {
   const pinned = Boolean(nextState);
   if (windowMode === 'normal') {
@@ -1549,19 +1590,14 @@ function setAlwaysOnTop(nextState) {
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.setAlwaysOnTop(pinned, 'floating');
-    if (mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
-      mainWindow.webContents.send('pin-changed', pinned);
-    }
+    emitPinChange(pinned);
   }
   rebuildTrayMenu();
   return pinned;
 }
 
 function toggleAlwaysOnTop() {
-  const currentPinned = windowMode !== 'normal' && mainWindow && !mainWindow.isDestroyed()
-    ? mainWindow.isAlwaysOnTop()
-    : isPinned;
-  return setAlwaysOnTop(!currentPinned);
+  return setAlwaysOnTop(!getEffectivePinned());
 }
 
 function setWindowMode(mode, options = {}) {
@@ -1578,6 +1614,7 @@ function setWindowMode(mode, options = {}) {
   if (nextMode === windowMode) {
     rebuildTrayMenu();
     emitWindowModeChange();
+    emitPinChange();
     return windowMode;
   }
 
@@ -1635,6 +1672,7 @@ function setWindowMode(mode, options = {}) {
 
   rebuildTrayMenu();
   emitWindowModeChange();
+  emitPinChange();
   return windowMode;
 }
 
@@ -1844,7 +1882,8 @@ function createMainWindow(port) {
   // Manual resize constraint lock (strict 3:4 in normal, locked height in mini/slimbar).
   // Intentionally avoids native OS aspect-ratio lock which glitches on frameless Windows windows.
   mainWindow.on('will-resize', (event, newBounds, details) => {
-    if (isApplyingBounds || Date.now() < suppressProgrammaticEventUntil || !mainWindow || mainWindow.isDestroyed()) return;
+    if (isApplyingBounds || !mainWindow || mainWindow.isDestroyed()) return;
+    suppressProgrammaticEventUntil = 0;
     lastResizeAt = Date.now();
     clearTopSnapTimer();
 
@@ -1857,7 +1896,7 @@ function createMainWindow(port) {
 
     event.preventDefault();
     if (!boundsEqual(curBounds, target)) {
-      applyWindowBounds(target);
+      applyWindowBounds(target, { suppressCooldown: false });
     }
   });
 
@@ -1876,13 +1915,27 @@ function createMainWindow(port) {
       const minWidth = Math.min(SLIMBAR_MIN_WIDTH, maxWidth);
       const clampedWidth = clamp(Math.round(curBounds.width), minWidth, maxWidth);
       slimbarWidth = clampedWidth;
+      let finalSlimbarBounds = curBounds;
       if (
         Math.abs(curBounds.height - lockedHeight) > 2 ||
         curBounds.width < minWidth - 2 ||
         curBounds.width > maxWidth + 2
       ) {
-        applyWindowBounds({ ...curBounds, width: clampedWidth, height: lockedHeight });
+        const nextX = slimbarRightDocked
+          ? Math.max(workArea.x, workArea.x + workArea.width - clampedWidth)
+          : curBounds.x;
+        finalSlimbarBounds = { ...curBounds, x: Math.round(nextX), width: clampedWidth, height: lockedHeight };
+        applyWindowBounds(finalSlimbarBounds, { suppressCooldown: false });
       }
+      const display = getDisplayForBounds(finalSlimbarBounds);
+      const allDisplays = getAllDisplaysSafe();
+      const sharedEdges = computeSharedDisplayEdges(display, allDisplays, finalSlimbarBounds);
+      slimbarBottomDocked =
+        !sharedEdges.bottom &&
+        finalSlimbarBounds.y + finalSlimbarBounds.height >= workArea.y + workArea.height - 2;
+      slimbarRightDocked =
+        !sharedEdges.right &&
+        finalSlimbarBounds.x + finalSlimbarBounds.width >= workArea.x + workArea.width - 2;
       return;
     }
 
@@ -1896,7 +1949,7 @@ function createMainWindow(port) {
         curBounds.width < minWidth - 2 ||
         curBounds.width > maxWidth + 2
       ) {
-        applyWindowBounds({ ...curBounds, width: clampedWidth, height: lockedHeight });
+        applyWindowBounds({ ...curBounds, width: clampedWidth, height: lockedHeight }, { suppressCooldown: false });
       }
       return;
     }
@@ -1908,7 +1961,7 @@ function createMainWindow(port) {
       Math.abs(curBounds.height - lockedSize.height) > 2
     ) {
       finalBounds = { ...curBounds, width: lockedSize.width, height: lockedSize.height };
-      applyWindowBounds(finalBounds);
+      applyWindowBounds(finalBounds, { suppressCooldown: false });
     }
 
     if (finalBounds.y > workArea.y + TOP_SNAP_THRESHOLD_PX) {
@@ -1961,6 +2014,7 @@ function createMainWindow(port) {
       if (windowMode === 'mini') {
         mainWindow.webContents.send('mini-mode-changed', true);
       }
+      emitPinChange();
     }
   });
 
@@ -1995,6 +2049,7 @@ function createMainWindow(port) {
   mainWindow.on('closed', () => {
     clearTopSnapTimer();
     mainWindow = null;
+    isPinned = false;
     windowMode = 'normal';
     isMiniMode = false;
     slimbarExpanded = false;
@@ -2022,14 +2077,15 @@ function createMainWindow(port) {
     setTimeout(() => {
       if (isQuitting) return;
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.loadURL(`${localOrigin}/`);
+        const targetOrigin = getActiveLocalOrigin() || localOrigin;
+        mainWindow.loadURL(`${targetOrigin}/`);
       } else if (activePort) {
         createMainWindow(activePort);
       }
     }, delayMs);
   });
 
-  mainWindow.loadURL(`${localOrigin}/`);
+  mainWindow.loadURL(`${getActiveLocalOrigin() || localOrigin}/`);
 }
 
 function registerPowerMonitor() {
@@ -2197,11 +2253,13 @@ module.exports = {
   setSlimbarExpanded,
   _getStateForTesting: () => ({
     activePort,
+    isPinned,
     windowMode,
     normalBounds,
     slimbarExpanded,
     slimbarBottomDocked,
     slimbarRightDocked,
+    isApplyingBounds,
     suppressProgrammaticEventUntil,
     serverRestartAttempts,
     serverDegradedError,
@@ -2212,6 +2270,7 @@ module.exports = {
   }),
   _setStateForTesting: (patch = {}) => {
     if ('activePort' in patch) activePort = patch.activePort;
+    if ('isPinned' in patch) isPinned = patch.isPinned;
     if ('windowMode' in patch) windowMode = patch.windowMode;
     if ('normalBounds' in patch) normalBounds = patch.normalBounds;
     if ('slimbarExpanded' in patch) slimbarExpanded = patch.slimbarExpanded;

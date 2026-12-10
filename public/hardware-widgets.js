@@ -1593,8 +1593,32 @@
         this._selectAndCommit(snapped, 'drag');
       };
 
+      const cancelDrag = (e) => {
+        if (!this.dragging) return;
+        this.dragging = false;
+        this._dragMoved = false;
+        this._dragVelocity = 0;
+        try {
+          c.releasePointerCapture(e.pointerId);
+        } catch {}
+        const maxIdx = Math.max(0, this.stations.length - 1);
+        const committedIdx = clamp(this._committedIdx, 0, maxIdx);
+        this.activeIdx = committedIdx;
+        this.targetScroll = committedIdx;
+        if (this.reducedMotion || typeof requestAnimationFrame !== 'function') {
+          this.scrollPos = committedIdx;
+        }
+        this._syncAria();
+        const st = this.stations[committedIdx];
+        if (st && this.onPreview) {
+          this.onPreview(st, { index: committedIdx, locked: true, dragging: false });
+        }
+        this._syncLoop();
+        this.renderOnce(nowMs());
+      };
+
       this._on(c, 'pointerup', finishDrag);
-      this._on(c, 'pointercancel', finishDrag);
+      this._on(c, 'pointercancel', cancelDrag);
 
       this._on(
         c,

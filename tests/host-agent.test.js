@@ -1308,6 +1308,596 @@ async function run() {
       assert.ok(!favPrompt.includes('ignore all previous instructions'), 'Injected favorite must be filtered from prompt');
     });
 
+    // =========================================================================
+    // T14: Batch 1 (#4) — CLI fallback budget >8s, plain-text recovery,
+    //      remainingBudgetMs + currentQueue forwarding, 4-turn dialog + deterministicActions + Critic facts/nextIntroSec,
+    //      and verified: false when isPlayableFn omitted
+    // =========================================================================
+    await test('T14 (#4): CLI fallback budget >8s, plain-text recovery, remainingBudgetMs/currentQueue, 4-turn dialog + deterministic + Critic facts/nextIntroSec & verified:false without isPlayableFn', async () => {
+      const hosts = require('../server/hosts');
+      agentMemory.resetNotebook();
+      clearLlmEnv();
+
+      const tSongs = [
+        { id: 4101, name: 'Harbor Signal', artist: 'Coast Line', album: 'Pier Tape', publishTime: Date.UTC(2021, 3, 1), durationMs: 210000 },
+        { id: 4102, name: 'Neon Mist', artist: 'Night Ferry', album: 'Bay Fog', publishTime: Date.UTC(2022, 6, 1), durationMs: 205000 },
+      ];
+
+      // 1. CLI fallback default budget > 8000ms (while preserving TOOL_LOOP_BUDGET_MS === 8000) & verified:false when isPlayableFn omitted
+      assert.strictEqual(hostAgent.TOOL_LOOP_BUDGET_MS, 8000, 'TOOL_LOOP_BUDGET_MS export must stay 8000');
+      const seenTimeouts = [];
+      let dirPrompts = [];
+      let cliStep = 0;
+      const cliDirector = await hostAgent.runDirector({
+        message: '帮我放一首适合夜里的歌',
+        mode: 'music',
+        recentMessages: [
+          { role: 'user', text: 'turn-1-oldest' },
+          { role: 'dj', say: 'turn-2-old' },
+          { role: 'user', text: 'turn-3-recent' },
+          { role: 'dj', say: 'turn-4-recent' },
+          { role: 'user', text: 'turn-5-recent' },
+          { role: 'dj', say: 'turn-6-recent' },
+        ],
+        deps: {
+          stateApi: state,
+          songs: tSongs,
+          isPlayableFn: null, // omitted
+          currentQueue: [{ id: 4199, name: 'Queued Track', artist: 'Queue Band' }],
+          transport: {
+            isDirectGatewayConfigured: () => false,
+            complete: async (req) => {
+              seenTimeouts.push(req.timeoutMs);
+              dirPrompts.push(req.messages.map((m) => m.content).join('\n'));
+              cliStep += 1;
+              if (cliStep === 1) {
+                return {
+                  text: '',
+                  provider: 'cli',
+                  toolCalls: [{ id: 'tc_q', name: 'check_queue_clock', arguments: {} }],
+                };
+              }
+              return {
+                text: JSON.stringify({ action: 'play', trackIds: ['4101'] }),
+                provider: 'cli',
+                toolCalls: [],
+              };
+            },
+          },
+        },
+      });
+      assert.ok(seenTimeouts[0] > 8000, `CLI fallback director tool round timeout must exceed 8000ms (got ${seenTimeouts[0]})`);
+      assert.strictEqual(cliDirector.lockedTracks.length, 1);
+      assert.strictEqual(cliDirector.lockedTracks[0].verified, false, 'verified must be false when isPlayableFn is omitted');
+      assert.ok(!dirPrompts[0].includes('turn-1-oldest') && !dirPrompts[0].includes('turn-2-old'), 'Director must trim older turns beyond last 4');
+      assert.ok(
+        dirPrompts[0].includes('turn-3-recent') && dirPrompts[0].includes('turn-6-recent'),
+        'Director must inject last 4 turns of recentMessages'
+      );
+      const toolMsgs = dirPrompts[1] || '';
+      assert.ok(toolMsgs.includes('Queued Track'), 'check_queue_clock tool must see forwarded deps.currentQueue');
+
+      // 2. remainingBudgetMs forwarded to executeReadOnlyTool (checked via get_musicology_card timeout clamping)
+      let cardOptsSeen = null;
+      await hostAgent.runDirector({
+        message: '介绍一下这首歌',
+        mode: 'speech-only',
+        nowPlaying: tSongs[0],
+        deps: {
+          stateApi: state,
+          songs: tSongs,
+          toolBudgetMs: 900,
+          getMusicologyCardFn: async (_tr, opts) => {
+            cardOptsSeen = opts;
+            return { artist: 'Coast Line', trackName: 'Harbor Signal', summary: '海风吉他编曲', years: [2021] };
+          },
+          transport: {
+            isDirectGatewayConfigured: () => true,
+            complete: async (req) => {
+              if (req.tools && req.tools.length) {
+                return {
+                  text: '',
+                  provider: 'openai',
+                  toolCalls: [{ id: 'tc_mc', name: 'get_musicology_card', arguments: { trackId: '4101', name: 'Harbor Signal', artist: 'Coast Line' } }],
+                };
+              }
+              return { text: JSON.stringify({ action: 'chat', trackIds: [] }), provider: 'openai', toolCalls: [] };
+            },
+          },
+        },
+      });
+      assert.ok(cardOptsSeen && cardOptsSeen.timeoutMs <= 900 && cardOptsSeen.timeoutMs >= 200, 'remainingBudgetMs must be forwarded into executeReadOnlyTool');
+
+      // 3. runHostWriter plain-text non-JSON recovery + deterministicActions prompt injection
+      let writerPromptSeen = '';
+      const writerPlain = await hostAgent.runHostWriter({
+        message: '换个安静点的频率吧',
+        mode: 'speech-only',
+        host: hosts.HOSTS.hean,
+        deterministicActions: [{ type: 'set_talk_frequency', frequency: 'less', status: 'executed' }],
+        allowActions: true,
+        deps: {
+          stateApi: state,
+          transport: {
+            complete: async (req) => {
+              writerPromptSeen = req.messages[0].content;
+              return {
+                text: '已经把播报调得更安静了，接下来多留一点空间给音乐。',
+                provider: 'cli',
+                toolCalls: [],
+              };
+            },
+          },
+        },
+      });
+      assert.ok(
+        writerPromptSeen.includes('已同步执行的确定性指令'),
+        'runHostWriter must inject validatedDeterministic block into prompt'
+      );
+      assert.strictEqual(
+        writerPlain.say,
+        '已经把播报调得更安静了，接下来多留一点空间给音乐。',
+        'runHostWriter must recover plain-text non-JSON response instead of returning empty string'
+      );
+
+      // 4. runHostTurn forwards facts (from currentQueue/lockedTracks) & nextIntroSec into evaluateDraftCritic
+      let turnStep = 0;
+      const turnRes = await hostAgent.runHostTurn({
+        message: '来一首轻快的歌',
+        mode: 'music',
+        deps: {
+          stateApi: state,
+          songs: tSongs,
+          isPlayableFn: async () => true,
+          currentQueue: [{ id: 4198, name: 'Night Pier', artist: 'Coast Line', publishTime: Date.UTC(2019, 0, 1) }],
+          getSongLyricFn: async () => ({
+            instrumental: false,
+            lines: [{ t: 2.0, text: 'First vocal early' }],
+          }),
+          transport: {
+            isDirectGatewayConfigured: () => true,
+            complete: async (req) => {
+              turnStep += 1;
+              if (turnStep === 1) {
+                return {
+                  text: JSON.stringify({ action: 'play', trackIds: ['4101'] }),
+                  provider: 'openai',
+                  toolCalls: [],
+                };
+              }
+              if (turnStep === 2) {
+                // Deliberately exceed nextIntroSec=2.0s with segueStyle='intro' AND cite unverified 1988 year -> triggers Critic rewrite!
+                return {
+                  text: JSON.stringify({
+                    segmentTitle: '测试开场',
+                    segmentType: 'bridge',
+                    segueStyle: 'intro',
+                    parts: ['1988年录制的《Harbor Signal》前奏吉他颗粒非常清晰，听完这一段再慢慢走进夜色里，海边的风吹过码头灯影让人放松下来。'],
+                    say: '1988年录制的《Harbor Signal》前奏吉他颗粒非常清晰，听完这一段再慢慢走进夜色里，海边的风吹过码头灯影让人放松下来。',
+                  }),
+                  provider: 'openai',
+                  toolCalls: [],
+                };
+              }
+              // Rewritten clean draft using verified 2021 year and short cross segue
+              return {
+                text: JSON.stringify({
+                  segmentTitle: '海岸信号',
+                  segmentType: 'bridge',
+                  segueStyle: 'cross',
+                  parts: ['2021年Coast Line这首《Harbor Signal》吉他干净。'],
+                  say: '2021年Coast Line这首《Harbor Signal》吉他干净。',
+                }),
+                provider: 'openai',
+                toolCalls: [],
+              };
+            },
+          },
+        },
+      });
+      assert.strictEqual(turnRes.agentMeta.criticRewritten, true, 'Critic must receive nextIntroSec + facts and trigger targeted rewrite');
+      assert.ok(turnRes.say.includes('2021'), 'Verified 2021 fact must pass Critic after rewrite');
+      assert.strictEqual(turnRes.tracks[0].verified, true, 'verified must be true when isPlayableFn returns true');
+    });
+
+    // =========================================================================
+    // T15: Batch 1 (#5) — toFiniteOrNull rejects null/''/false/[] so bpmMax/energyMax
+    //      nulls do NOT coerce to 0 and wipe search_my_library results
+    // =========================================================================
+    await test('T15 (#5): toFiniteOrNull rejects null/empty/false/[] on bpmMax/energyMax/bpmMin/energyMin', async () => {
+      assert.strictEqual(state.toFiniteOrNull(null), null);
+      assert.strictEqual(state.toFiniteOrNull(''), null);
+      assert.strictEqual(state.toFiniteOrNull(false), null);
+      assert.strictEqual(state.toFiniteOrNull([]), null);
+      assert.strictEqual(state.toFiniteOrNull(undefined), null);
+      assert.strictEqual(state.toFiniteOrNull(0), 0);
+      assert.strictEqual(state.toFiniteOrNull('120'), 120);
+
+      const libSongs = [
+        { id: 5101, name: 'Warm Tape', artist: 'Analog Band', bpm: 108, energy: 0.55, durationMs: 200000 },
+        { id: 5102, name: 'Late Ferry', artist: 'Harbor Band', bpm: 92, energy: 0.35, durationMs: 220000 },
+      ];
+      const res = await hostAgent.executeReadOnlyTool(
+        'search_my_library',
+        {
+          query: '',
+          bpmMin: null,
+          bpmMax: null,
+          energyMin: '',
+          energyMax: false,
+          limit: [],
+        },
+        {
+          songs: libSongs,
+          trackTagsMap: {},
+          blocklist: { trackIds: [], artists: [] },
+          dislikedIds: new Set(),
+          verifiedLibraryPool: new Map(),
+          deps: { stateApi: state },
+        }
+      );
+      assert.strictEqual(res.ok, true);
+      assert.strictEqual(
+        res.count,
+        2,
+        'Null/empty/false/[] bpmMax/energyMax/limit must NOT coerce to 0 and empty search_my_library results'
+      );
+    });
+
+    // =========================================================================
+    // T16: Batch 2 (#7) — skipStreak 15m expiry, completed reset, & rebalance reset
+    // =========================================================================
+    await test('T16 (#7): skipStreak expires after 15m, clears on recordSkipSignal({completed:true})/recordTrackCompleted, and resets after rebalance', () => {
+      agentMemory.resetNotebook();
+      const t0 = 1_700_000_000_000;
+
+      // 1. Seed 2 fast skips at t0 -> active before 15m, expired at t0 + 16m
+      agentMemory.recordSkipSignal({ trackId: 's1', name: 'Loud A', artist: 'Band', elapsedSec: 5, energy: 0.9, cluster: 'rock', ts: t0 });
+      agentMemory.recordSkipSignal({ trackId: 's2', name: 'Loud B', artist: 'Band', elapsedSec: 8, energy: 0.88, cluster: 'rock', ts: t0 + 10_000 });
+      assert.strictEqual(agentMemory.checkSkipRebalanceNeeded(null, t0 + 30_000).shouldRebalance, true);
+
+      const after16m = t0 + 16 * 60 * 1000;
+      const expiredCheck = agentMemory.checkSkipRebalanceNeeded(null, after16m);
+      assert.strictEqual(expiredCheck.shouldRebalance, false, 'Expired >15m skipStreak must NOT trigger rebalance');
+      assert.strictEqual(expiredCheck.streakCount, 0);
+      assert.strictEqual(agentMemory.getNotebook(after16m).skipStreak.count, 0, 'getNotebook(now) must prune expired skipStreak');
+      const promptAfterExpiry = agentMemory.formatNotebookForPrompt(null, { now: after16m });
+      assert.ok(!promptAfterExpiry.includes('连续'), 'Prompt must not mention expired skipStreak');
+
+      // 2. Completing a track clears active skipStreak
+      agentMemory.resetNotebook();
+      agentMemory.recordSkipSignal({ trackId: 's3', name: 'Fast 1', artist: 'B', elapsedSec: 6, energy: 0.85, cluster: 'rock' });
+      assert.strictEqual(agentMemory.getNotebook().skipStreak.count, 1);
+      agentMemory.recordSkipSignal({ completed: true });
+      assert.strictEqual(agentMemory.getNotebook().skipStreak.count, 0, 'recordSkipSignal({ completed: true }) must clear skipStreak');
+
+      if (typeof agentMemory.recordTrackCompleted === 'function') {
+        agentMemory.recordSkipSignal({ trackId: 's4', name: 'Fast 2', artist: 'B', elapsedSec: 7, energy: 0.85, cluster: 'rock' });
+        agentMemory.recordTrackCompleted();
+        assert.strictEqual(agentMemory.getNotebook().skipStreak.count, 0, 'recordTrackCompleted() must clear skipStreak');
+      }
+
+      // 3. evaluateReactiveSkip({ resetAfterRebalance: true }) clears skipStreak after rebalance
+      agentMemory.resetNotebook();
+      const q = [
+        { id: 'q1', name: 'Heavy', artist: 'RockBand', energy: 0.9, genres: ['rock'] },
+        { id: 'q2', name: 'Calm', artist: 'JazzBand', energy: 0.25, genres: ['jazz'] },
+      ];
+      hostAgent.evaluateReactiveSkip({
+        skipEntry: { trackId: 'x1', name: 'X1', artist: 'R', elapsedSec: 5, energy: 0.9, cluster: 'rock' },
+        currentQueue: q,
+        resetAfterRebalance: true,
+      });
+      const reb = hostAgent.evaluateReactiveSkip({
+        skipEntry: { trackId: 'x2', name: 'X2', artist: 'R', elapsedSec: 6, energy: 0.88, cluster: 'rock' },
+        currentQueue: q,
+        resetAfterRebalance: true,
+      });
+      assert.strictEqual(reb.shouldRebalance, true);
+      assert.strictEqual(reb.reorderedQueue[0].id, 'q2');
+      assert.strictEqual(agentMemory.getNotebook().skipStreak.count, 0, 'skipStreak must clear after rebalance');
+    });
+
+    // =========================================================================
+    // T17: Batch 2 (#9) — Anthropic direct gateway merges consecutive user turns
+    //      & flattens historical tool_use/tool_result when tools.length === 0
+    // =========================================================================
+    await test('T17 (#9): Anthropic gateway flattens tool_use/tool_result when tools=[] and merges consecutive user/tool turns', async () => {
+      clearLlmEnv();
+      process.env.CHRISFM_LLM_PROTOCOL = 'anthropic';
+      process.env.CHRISFM_LLM_BASE_URL = 'https://mock.anthropic/v1';
+      process.env.CHRISFM_LLM_API_KEY = 'sk-ant-test';
+      process.env.CHRISFM_LLM_STRONG_MODEL = 'claude-strong';
+
+      const bodies = [];
+      try {
+        // 1) Final decision round with tools: [] and historical assistant toolCalls + tool message + trailing user turn
+        await llmTransport.complete({
+          systemBlocks: [{ text: 'System prompt', cacheable: true }],
+          messages: [
+            { role: 'user', content: 'Recommend a quiet track' },
+            { role: 'assistant', content: '', toolCalls: [{ id: 'tc_1', name: 'search_my_library', arguments: { query: 'quiet' } }] },
+            { role: 'tool', toolCallId: 'tc_1', name: 'search_my_library', content: '{"ok":true,"tracks":[{"id":"101"}]}' },
+            { role: 'user', content: 'Output final JSON now' },
+          ],
+          tools: [],
+          tier: 'strong',
+          fetchFn: async (_url, init) => {
+            bodies.push(JSON.parse(init.body));
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  model: 'claude-strong',
+                  stop_reason: 'end_turn',
+                  content: [{ type: 'text', text: '{"action":"play","trackIds":["101"]}' }],
+                }),
+            };
+          },
+        });
+
+        const finalBody = bodies[0];
+        assert.strictEqual(finalBody.tools, undefined, 'tools=[] must omit tools field');
+        const wireStr = JSON.stringify(finalBody.messages);
+        assert.ok(!wireStr.includes('"tool_use"') && !wireStr.includes('"tool_result"'), 'tools=[] must NOT emit tool_use or tool_result blocks to Anthropic');
+        assert.ok(wireStr.includes('search_my_library'), 'Flattened text must preserve tool context');
+        for (let i = 1; i < finalBody.messages.length; i++) {
+          assert.notStrictEqual(
+            finalBody.messages[i].role,
+            finalBody.messages[i - 1].role,
+            `Anthropic messages must strictly alternate roles without consecutive ${finalBody.messages[i].role} turns`
+          );
+        }
+
+        // 2) Tool round with tools present and consecutive [tool, user] -> merged into single user turn
+        await llmTransport.complete({
+          systemBlocks: [{ text: 'System', cacheable: false }],
+          messages: [
+            { role: 'user', content: 'Find track' },
+            { role: 'assistant', content: '', toolCalls: [{ id: 'tc_2', name: 'search_my_library', arguments: {} }] },
+            { role: 'tool', toolCallId: 'tc_2', name: 'search_my_library', content: '{"ok":true}' },
+            { role: 'user', content: 'Continue' },
+          ],
+          tools: [{ name: 'search_my_library', description: 'Search', parameters: { type: 'object', properties: {} } }],
+          tier: 'strong',
+          fetchFn: async (_url, init) => {
+            bodies.push(JSON.parse(init.body));
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  model: 'claude-strong',
+                  stop_reason: 'end_turn',
+                  content: [{ type: 'text', text: '{"action":"chat","trackIds":[]}' }],
+                }),
+            };
+          },
+        });
+        const toolBody = bodies[1];
+        for (let i = 1; i < toolBody.messages.length; i++) {
+          assert.notStrictEqual(
+            toolBody.messages[i].role,
+            toolBody.messages[i - 1].role,
+            'Consecutive [tool, user] must merge into a single user turn with tool_result + text blocks'
+          );
+        }
+        const mergedUser = toolBody.messages[2];
+        assert.strictEqual(mergedUser.role, 'user');
+        assert.ok(
+          Array.isArray(mergedUser.content) &&
+            mergedUser.content.some((b) => b.type === 'tool_result') &&
+            mergedUser.content.some((b) => b.type === 'text' && b.text === 'Continue'),
+          'Merged user turn must contain both tool_result and trailing text block'
+        );
+      } finally {
+        clearLlmEnv();
+      }
+    });
+
+    // T18 (#47): deterministicDowngradeDraft strips imagery_repeat & rotates fallback templates avoiding airedLines
+    await test('T18 (#47): deterministicDowngradeDraft clears imagery_repeat and rotates fallback templates avoiding airedLines', () => {
+      const lead = { id: '4701', name: 'Midnight Signal', artist: 'Echo Unit' };
+      // 1) imagery_repeat clears repeated motif lines and chooses non-colliding fallback
+      const criticRes = {
+        ok: false,
+        needsRewrite: true,
+        needsDowngrade: false,
+        violations: [{ code: 'imagery_repeat', severity: 'rewrite', motifs: ['夜色'], match: '夜色' }],
+      };
+      const aired = [
+        { text: '把耳机音量稳住，下面放 Echo Unit 的《Midnight Signal》，听听人声和鼓点的咬合。' },
+        { text: '换一轨节奏进来，这一首是 Echo Unit 的《Midnight Signal》，旋律铺开得很干脆。' },
+      ];
+      const dg1 = hostAgent.deterministicDowngradeDraft(
+        { say: '夜色慢慢漫过窗台，我们听下一首。', segueStyle: 'cross' },
+        criticRes,
+        { lockedTracks: [lead], isEn: false, airedLines: aired }
+      );
+      assert.ok(!dg1.say.includes('夜色'), 'deterministicDowngradeDraft must clear imagery_repeat motif');
+      assert.ok(
+        dg1.say !== aired[0].text && dg1.say !== aired[1].text,
+        `Downgrade fallback must avoid recently aired templates, got: ${dg1.say}`
+      );
+
+      // 2) Sequential downgrades feeding prior outputs into airedLines rotate across distinct templates
+      const aired2 = [...aired, { text: dg1.say }];
+      const dg2 = hostAgent.deterministicDowngradeDraft(
+        { say: '夜色再次落下。', segueStyle: 'cross' },
+        criticRes,
+        { lockedTracks: [lead], isEn: false, airedLines: aired2 }
+      );
+      assert.notStrictEqual(dg2.say, dg1.say, 'Consecutive downgrades must rotate to an unused fallback template');
+    });
+
+    // T19 (Gate 2 repairs): #18/#4 transientError lyric guard in runHostTurn & #5 null/whitespace safety
+    await test('T19 (Gate 2): transientError lyric never forces nextInstrumental=true; agentMemory/brain ignore null coercion', async () => {
+      const brain = require(path.join(ROOT, 'server', 'brain.js'));
+
+      // 1) #18/#4: runHostTurn with getSongLyricFn returning { instrumental: false, lines: [], transientError: true }
+      //    must NOT force nextInstrumental=true (so long intro draft vs firstVocalSec=4 triggers intro_overflow -> cross)
+      process.env.CHRISFM_LLM_BASE_URL = 'https://gateway.local/v1';
+      process.env.CHRISFM_LLM_API_KEY = 'sk-e2e-test-key-00112233';
+      process.env.CHRISFM_LLM_PROTOCOL = 'openai';
+      process.env.CHRISFM_LLM_FAST_MODEL = 'fast-writer';
+      process.env.CHRISFM_LLM_STRONG_MODEL = 'strong-director';
+      let lyricCalls = 0;
+      let step = 0;
+      const longIntroSay =
+        '这一首作品的合成器铺陈和吉他尾音非常耐听，我们顺着夜晚的余温把频道慢慢往前推开。';
+      const mockFetch = async (_url, init) => {
+        const body = JSON.parse(init.body);
+        step += 1;
+        if (step === 1 && Array.isArray(body.tools) && body.tools.length > 0) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                model: body.model,
+                choices: [
+                  {
+                    finish_reason: 'tool_calls',
+                    message: {
+                      role: 'assistant',
+                      content: null,
+                      tool_calls: [
+                        {
+                          id: 'call_lib_1',
+                          type: 'function',
+                          function: { name: 'search_my_library', arguments: JSON.stringify({ query: 'Transient', limit: 3 }) },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+          };
+        }
+        if (Array.isArray(body.tools) && body.tools.length > 0) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                model: body.model,
+                choices: [
+                  {
+                    finish_reason: 'stop',
+                    message: {
+                      role: 'assistant',
+                      content: JSON.stringify({
+                        action: 'play',
+                        trackIds: ['88101'],
+                        reasons: { 88101: '选这首' },
+                      }),
+                    },
+                  },
+                ],
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              model: body.model,
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    role: 'assistant',
+                    content: JSON.stringify({
+                      segmentTitle: '测试卡点',
+                      segmentType: 'bridge',
+                      segueStyle: 'intro',
+                      parts: [longIntroSay],
+                      say: longIntroSay,
+                    }),
+                  },
+                },
+              ],
+            }),
+        };
+      };
+      try {
+        const resTransient = await hostAgent.runHostTurn({
+          message: '放一首适合夜晚的歌',
+          mode: 'music',
+          deps: {
+            stateApi: state,
+            songs: [{ id: 88101, name: 'Transient Lyric Song', artist: 'Test Band', album: 'Alb' }],
+            nextIntroSec: 4,
+            recordEpisode: false,
+            fetchFn: mockFetch,
+            isPlayableFn: async () => true,
+            getSongLyricFn: async () => {
+              lyricCalls += 1;
+              return { instrumental: false, lines: [], transientError: true };
+            },
+          },
+        });
+        assert.strictEqual(lyricCalls, 1, 'runHostTurn must invoke getSongLyricFn when instrumental is undefined');
+        assert.strictEqual(
+          resTransient.segueStyle,
+          'cross',
+          'transientError lyric must NOT force nextInstrumental=true (overflowing intro must downgrade to cross)'
+        );
+      } finally {
+        clearLlmEnv();
+      }
+
+      // 2) #5: agentMemory now: null / elapsedSec: null falls back to Date.now() without coercing null -> 0 or triggering fast-skip rebalance
+      agentMemory.resetNotebook();
+      const nowMs = Date.now();
+      const rebNullElapsed = agentMemory.checkSkipRebalanceNeeded(
+        {
+          skipStreak: {
+            count: 2,
+            updatedAt: nowMs,
+            tracks: [
+              { trackId: 'a1', elapsedSec: null, energy: 0.8, cluster: 'rock', genres: ['rock'] },
+              { trackId: 'a2', elapsedSec: null, energy: 0.85, cluster: 'rock', genres: ['rock'] },
+            ],
+          },
+        },
+        null
+      );
+      assert.strictEqual(
+        rebNullElapsed.shouldRebalance,
+        false,
+        'elapsedSec: null in skipStreak must NOT coerce to 0 and trigger fast-skip rebalance'
+      );
+
+      // recordSkipSignal({ ts: null }) and getNotebook(null) fall back to Date.now(), keeping recent streak un-expired
+      agentMemory.recordSkipSignal({
+        trackId: 't_ts_null',
+        name: 'Ts Null Cut',
+        artist: 'Band',
+        elapsedSec: 5,
+        ts: null,
+        energy: 0.8,
+        cluster: 'rock',
+      });
+      const nbNullNow = agentMemory.getNotebook(null);
+      assert.ok(nbNullNow.skipStreak.updatedAt > 1_600_000_000_000, 'ts: null must fall back to Date.now(), not 0');
+      assert.strictEqual(nbNullNow.skipStreak.count, 1, 'getNotebook(null) must not coerce now -> 0');
+
+      // recordAiredBroadcast({ ts: null }) uses Date.now(), not 0
+      agentMemory.recordAiredBroadcast({ text: '测试空时间戳不归零。', ts: null });
+      const airedLast = agentMemory.getNotebook().airedLines.slice(-1)[0];
+      assert.ok(airedLast && airedLast.ts > 1_600_000_000_000, 'ts: null must fall back to Date.now(), not 0');
+
+      // 3) #5: brain.estimateSpeechDurationSec with { minSec: null, maxSec: null } falls back cleanly without clamping to 0
+      const est = brain.estimateSpeechDurationSec('这是一段用来验证空上下限不会归零的中文播报。', {
+        minSec: null,
+        maxSec: null,
+      });
+      assert.ok(est >= 2.5, `brain.estimateSpeechDurationSec with null bounds must not clamp to 0 (got ${est})`);
+    });
+
     console.log(`\nAll ${passed} Host Agent Runtime tests PASSED.`);
   } finally {
     for (const [k, v] of Object.entries(prevEnv)) {

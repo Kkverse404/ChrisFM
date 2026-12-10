@@ -13,27 +13,77 @@
   const SHORT_FADE_IN_SEC = 0.4;
   const CROSS_NEXT_START_FADE = 0.3;
 
-  function clamp(val, min, max) {
+  function toFiniteOrNull(val) {
+    if (
+      val === null ||
+      val === undefined ||
+      typeof val === 'boolean' ||
+      Array.isArray(val) ||
+      (typeof val === 'string' && !val.trim())
+    ) {
+      return null;
+    }
     const n = Number(val);
-    if (!Number.isFinite(n)) return min;
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function clamp(val, min, max) {
+    const n = toFiniteOrNull(val);
+    if (n === null) return min;
     return Math.max(min, Math.min(max, n));
   }
 
   /**
    * Estimate spoken duration in seconds for a bridge text or parts list.
+   * Auto-detects English vs CJK when `isEnOrOpts` is omitted (`words / 2.6` vs `chars / 4.2`).
    */
-  function estimateSpeechDurationSec(textOrParts) {
+  function estimateSpeechDurationSec(textOrParts, isEnOrOpts) {
     let text = '';
     if (Array.isArray(textOrParts)) {
-      text = textOrParts.map((p) => String(p?.text || p || '')).join(' ');
+      text = textOrParts
+        .map((p) => (p && typeof p === 'object' ? String(p.text || '') : String(p || '')))
+        .join(' ');
+    } else if (textOrParts && typeof textOrParts === 'object') {
+      text = String(textOrParts.text || textOrParts.say || '');
     } else {
       text = String(textOrParts || '');
     }
     const clean = text.replace(/\s+/g, ' ').trim();
     if (!clean) return 0;
+
+    let isEn;
+    let minSec = 2.5;
+    let maxSec = 28;
+    if (typeof isEnOrOpts === 'boolean') {
+      isEn = isEnOrOpts;
+    } else if (isEnOrOpts && typeof isEnOrOpts === 'object') {
+      if (typeof isEnOrOpts.isEn === 'boolean') isEn = isEnOrOpts.isEn;
+      const rawMin = toFiniteOrNull(isEnOrOpts.minSec);
+      const rawMax = toFiniteOrNull(isEnOrOpts.maxSec);
+      if (rawMin !== null && rawMin >= 0) minSec = rawMin;
+      if (rawMax !== null && rawMax > 0) maxSec = Math.max(minSec, rawMax);
+    }
+
+    const cjkMatches = clean.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g);
+    const cjkCount = cjkMatches ? cjkMatches.length : 0;
+    const latinWords = clean
+      .replace(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => /[A-Za-z0-9]/.test(w)).length;
+
+    if (isEn === undefined) {
+      isEn = (cjkCount === 0 && latinWords >= 2) || latinWords > cjkCount * 2;
+    }
+
+    if (isEn) {
+      const words = clean.split(/\s+/).filter(Boolean).length;
+      return clamp(words / 2.6, minSec, maxSec);
+    }
+
     const len = Array.from(clean).length;
     // Natural radio narration averages ~4.2 CJK chars/sec including breathing pauses
-    return clamp(len / 4.2, 2.5, 28);
+    return clamp(len / 4.2, minSec, maxSec);
   }
 
   /**
@@ -55,9 +105,12 @@
     nextInstrumental = false,
   } = {}) {
     const rawStyle = String(style || 'cross').trim().toLowerCase();
-    const sSec = Math.max(1.5, Number(speechSec) || 8);
-    const prevRem = Number.isFinite(Number(prevRemainingSec)) ? Math.max(0, Number(prevRemainingSec)) : 60;
-    const introSec = Number.isFinite(Number(nextIntroSec)) ? Math.max(0, Number(nextIntroSec)) : 0;
+    const rawSpeech = toFiniteOrNull(speechSec);
+    const sSec = Math.max(1.5, rawSpeech !== null && rawSpeech > 0 ? rawSpeech : 8);
+    const rawPrevRem = toFiniteOrNull(prevRemainingSec);
+    const prevRem = rawPrevRem !== null ? Math.max(0, rawPrevRem) : 60;
+    const rawIntro = toFiniteOrNull(nextIntroSec);
+    const introSec = rawIntro !== null ? Math.max(0, rawIntro) : 0;
     const isInstr = Boolean(nextInstrumental);
 
     let effective = rawStyle === 'tail' || rawStyle === 'intro' || rawStyle === 'cross' ? rawStyle : 'cross';

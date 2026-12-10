@@ -860,6 +860,106 @@ async function run() {
     });
   });
 
+  await test('startBackgroundEnrichment (#32): stopBackgroundEnrichment aborts ambiguous LLM flush & cancels scheduled rerunTimer', async () => {
+    const enrich = require(path.join(ROOT, 'server', 'enrich.js'));
+
+    await withIsolatedState(async (st) => {
+      st.setPlaylists([{ id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true }]);
+      st.setSongs(
+        Array.from({ length: 4 }, (_, i) => ({
+          id: 9001 + i,
+          name: `Ambig Stop ${i + 1}`,
+          artist: `StopBand ${i + 1}`,
+          artistIds: [901 + i],
+          pop: 30,
+          fromPlaylists: ['我喜欢的音乐'],
+        }))
+      );
+
+      let llmCalls = 0;
+      let runCount = 0;
+
+      // 1) Request stopBackgroundEnrichment right after first track finishes wiki fetch -> remaining ambiguous tracks & flushAmbiguousSlice must bail out cleanly
+      const summary = await enrich.startBackgroundEnrichment({
+        stateApi: st,
+        concurrency: 1,
+        delayRangeMs: [0, 0],
+        sleepFn: async () => {},
+        emitEvent: () => {},
+        neteaseApi: {
+          getSongWikiSummary: async (id) => {
+            if (Number(id) === 9002) {
+              enrich.stopBackgroundEnrichment();
+            }
+            return { genres: [], bpm: null, tags: [], language: '', similarSongs: [] };
+          },
+          getArtistDesc: async () => ({ briefDesc: '' }),
+          getLyricSnippet: async () => '',
+        },
+        callModel: async (_p, meta) => {
+          llmCalls += 1;
+          const out = {};
+          for (const it of meta.items) {
+            out[it.idStr] = { genres: ['独立'], sceneTags: ['夜'], language: 'zh', energy: 0.5, clusterHint: 'indie' };
+          }
+          return JSON.stringify({ tracks: out });
+        },
+      });
+      assert.strictEqual(summary.status, 'stopped', 'Enrichment must stop when stopRequested is set');
+      assert.strictEqual(llmCalls, 0, 'Queued ambiguous tracks must NOT trigger flushAmbiguousSlice LLM call after stopRequested');
+
+      // 2) stopBackgroundEnrichment cancels pending rerunTimer scheduled via overlapping startBackgroundEnrichment
+      st.setSongs([
+        { id: 9051, name: 'Rerun Track', artist: 'Rerun Band', artistIds: [951], pop: 50, fromPlaylists: ['我喜欢的音乐'] },
+      ]);
+      let resolveWikiGate = null;
+      const wikiGate = new Promise((r) => {
+        resolveWikiGate = r;
+      });
+      const pFirst = enrich.startBackgroundEnrichment({
+        stateApi: st,
+        concurrency: 1,
+        delayRangeMs: [0, 0],
+        sleepFn: async () => {},
+        emitEvent: () => {},
+        neteaseApi: {
+          getSongWikiSummary: async () => {
+            runCount += 1;
+            if (runCount === 1) await wikiGate;
+            return { genres: ['Indie Pop'], bpm: 120, tags: [], language: '英语', similarSongs: [] };
+          },
+          getArtistDesc: async () => ({ briefDesc: '' }),
+          getLyricSnippet: async () => '',
+        },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      // Trigger overlapping request to set job.rerunRequested = true
+      const pSecond = enrich.startBackgroundEnrichment({
+        stateApi: st,
+        concurrency: 1,
+        delayRangeMs: [0, 0],
+        sleepFn: async () => {},
+        emitEvent: () => {},
+        neteaseApi: {
+          getSongWikiSummary: async () => {
+            runCount += 1;
+            return { genres: ['Indie Pop'], bpm: 120, tags: [], language: '英语', similarSongs: [] };
+          },
+          getArtistDesc: async () => ({ briefDesc: '' }),
+          getLyricSnippet: async () => '',
+        },
+      });
+      assert.strictEqual(pSecond, pFirst, 'Overlapping call must share in-flight promise and schedule rerun');
+      resolveWikiGate();
+      await pFirst;
+      // Stop right away while 50ms rerunTimer is armed -> rerunTimer must be cancelled!
+      const stopRes = enrich.stopBackgroundEnrichment();
+      assert.strictEqual(stopRes.stopped, true, 'stopBackgroundEnrichment must report stopped: true when clearing rerunTimer');
+      await new Promise((r) => setTimeout(r, 90));
+      assert.strictEqual(runCount, 1, 'Cancelled rerunTimer must NOT launch a second background enrichment run');
+    });
+  });
+
   console.log(`\nResults: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

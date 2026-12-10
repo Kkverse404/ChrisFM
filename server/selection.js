@@ -216,6 +216,9 @@ async function resolveSelection({
     return false;
   };
 
+  // Never allow currently queued/playing tracks to be re-picked even via remote search or substitute fallbackTier
+  const queuedBlockedIds = ctx?.queueIdSet instanceof Set ? ctx.queueIdSet : new Set();
+
   const pickLibSubstitute = async ({ blocked, artistGuard, contextSong = null }) => {
     if (stationLocalSongs.length > 0) {
       const stSub = await audioCache.pickPlayableSubstitute({
@@ -315,10 +318,18 @@ async function resolveSelection({
               Number(audioCache.artistsOverlap(a.artist, qArtist))
           );
         }
-        // Probe top matching hits so a VIP/trial #1 result seamlessly falls through to playable #2/#3/#4
+        // Probe top matching hits so a VIP/trial, queued, blocked, duplicate-artist, or cooled #1 result seamlessly falls through to #2/#3/#4
         let best = null;
         for (const cand of matching.slice(0, 4)) {
-          if (usedIds.has(String(cand.id))) continue;
+          const idStr = String(cand.id);
+          if (usedIds.has(idStr) || queuedBlockedIds.has(idStr)) continue;
+          if (memory.isTrackBlocked(cand, effectiveBlocklist)) continue;
+          const candExplicit = isExplicitlyRequested(cand, explicitText) || isExplicitlyRequested(item, explicitText);
+          const candInLib = localIdSet.has(idStr);
+          if (mode === 'library_only' && !candInLib && !candExplicit) continue;
+          if (violatesFresh(cand, !candInLib)) continue;
+          if (!allowDuplicateArtists && artistsCollide(usedArtists, cand)) continue;
+          if (isCoolingViolation(cand, candExplicit)) continue;
           if (await isPlayableFn(cand)) {
             best = cand;
             break;
@@ -340,8 +351,6 @@ async function resolveSelection({
     return null;
   };
 
-  // Never allow currently queued/playing tracks to be re-picked even via substitute fallbackTier
-  const queuedBlockedIds = ctx?.queueIdSet instanceof Set ? ctx.queueIdSet : new Set();
   const buildSubstituteBlockedSet = () => {
     if (!queuedBlockedIds.size) return new Set(usedIds);
     const merged = new Set(usedIds);

@@ -45,7 +45,8 @@ function getMusicologySafe() {
 
 const PERSONA_DOC_PATH = path.join(__dirname, '..', 'prompts', 'dj-persona.md');
 const MAX_ARGV_PROMPT_CHARS = 28000;
-const AGY_MAX_CONCURRENCY = Math.max(1, Number(process.env.CHRISFM_AGY_CONCURRENCY) || 2);
+const envAgyConc = state.toFiniteOrNull(process.env.CHRISFM_AGY_CONCURRENCY);
+const AGY_MAX_CONCURRENCY = Math.max(1, envAgyConc !== null && envAgyConc >= 1 ? Math.floor(envAgyConc) : 2);
 const MAX_AGY_OUTPUT_BYTES = 2 * 1024 * 1024;
 const AGY_KILL_ESCALATION_MS = 3000;
 
@@ -104,7 +105,8 @@ let agyShuttingDown = false;
 let agyMaxConcurrency = AGY_MAX_CONCURRENCY;
 
 function setAgyMaxConcurrency(limit) {
-  const n = Math.floor(Number(limit));
+  const parsed = state.toFiniteOrNull(limit);
+  const n = parsed !== null ? Math.floor(parsed) : NaN;
   if (Number.isFinite(n) && n >= 1) agyMaxConcurrency = n;
   return agyMaxConcurrency;
 }
@@ -324,7 +326,8 @@ async function callAgy(
 ) {
   const rawPrompt = String(prompt || '');
   const safePrompt = truncatePreservingTail(rawPrompt, MAX_ARGV_PROMPT_CHARS);
-  const maxAttempts = 1 + Math.max(0, Math.min(2, Math.floor(Number(retries) || 0)));
+  const parsedRetries = state.toFiniteOrNull(retries);
+  const maxAttempts = 1 + Math.max(0, Math.min(2, Math.floor(parsedRetries ?? 0)));
 
   let lastErr = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -373,6 +376,7 @@ async function invokeModel(
   } = {}
 ) {
   const runner = typeof callModel === 'function' ? callModel : callAgy;
+  const resolvedTimeoutMs = state.toFiniteOrNull(timeoutMs);
   if (runner === callAgy) {
     const transport = getLlmTransportSafe();
     if (transport && typeof transport.isDirectGatewayConfigured === 'function' && transport.isDirectGatewayConfigured()) {
@@ -382,14 +386,14 @@ async function invokeModel(
         tier: tier === 'strong' ? 'strong' : 'fast',
         jsonMode,
         priority,
-        ...(Number.isFinite(Number(timeoutMs)) ? { timeoutMs: Number(timeoutMs) } : {}),
+        ...(resolvedTimeoutMs !== null && resolvedTimeoutMs > 0 ? { timeoutMs: resolvedTimeoutMs } : {}),
         callAgyFn: callAgy,
       });
       return String(res?.text || '');
     }
   }
   const opts = { effort, priority };
-  if (Number.isFinite(Number(timeoutMs))) opts.timeoutMs = Number(timeoutMs);
+  if (resolvedTimeoutMs !== null && resolvedTimeoutMs > 0) opts.timeoutMs = resolvedTimeoutMs;
   return await runner(prompt, opts);
 }
 
@@ -902,14 +906,18 @@ function trimTailLinesBlock(text, maxChars) {
 function assembleBudgetedPrompt({ sections = [], maxChars = MAX_ARGV_PROMPT_CHARS } = {}) {
   const items = sections
     .filter((s) => s && String(s.text || '').trim())
-    .map((s) => ({
-      key: s.key || 'block',
-      text: String(s.text).trim(),
-      pinned: Boolean(s.pinned),
-      trimOrder: Number.isFinite(Number(s.trimOrder)) ? Number(s.trimOrder) : 50,
-      minChars: Number.isFinite(Number(s.minChars)) ? Number(s.minChars) : 0,
-      mode: s.mode || 'head', // 'head' | 'candidates' | 'tail_lines' | 'taste'
-    }));
+    .map((s) => {
+      const parsedTrimOrder = state.toFiniteOrNull(s.trimOrder);
+      const parsedMinChars = state.toFiniteOrNull(s.minChars);
+      return {
+        key: s.key || 'block',
+        text: String(s.text).trim(),
+        pinned: Boolean(s.pinned),
+        trimOrder: parsedTrimOrder !== null ? parsedTrimOrder : 50,
+        minChars: parsedMinChars !== null ? parsedMinChars : 0,
+        mode: s.mode || 'head', // 'head' | 'candidates' | 'tail_lines' | 'taste'
+      };
+    });
 
   const renderLen = () => items.reduce((sum, it, idx) => sum + it.text.length + (idx > 0 && it.text ? 2 : 0), 0);
 
@@ -961,8 +969,10 @@ function normalizeSegueStyle(rawStyle, fallback = 'cross') {
 }
 
 function describeMoodCoord(x = 0, y = 0, moodQuads = null) {
-  const cx = Number.isFinite(Number(x)) ? Math.max(-1, Math.min(1, Number(x))) : 0;
-  const cy = Number.isFinite(Number(y)) ? Math.max(-1, Math.min(1, Number(y))) : 0;
+  const parsedX = state.toFiniteOrNull(x);
+  const parsedY = state.toFiniteOrNull(y);
+  const cx = parsedX !== null ? Math.max(-1, Math.min(1, parsedX)) : 0;
+  const cy = parsedY !== null ? Math.max(-1, Math.min(1, parsedY)) : 0;
   const dist = Math.hypot(cx, cy);
   const intensity = Math.min(100, Math.round(dist * 100));
 
@@ -1085,7 +1095,10 @@ function buildShortTermHandoverBlock({ shortTermContext = null, draftContext = n
   if (skips.length) {
     const skipStr = skips
       .slice(-5)
-      .map((s) => `《${s.name || '未知曲目'}》${s.artist ? `-${s.artist}` : ''}${Number.isFinite(Number(s.elapsedSec)) ? `(${s.elapsedSec}s跳过)` : ''}`)
+      .map((s) => {
+        const elapsed = state.toFiniteOrNull(s.elapsedSec);
+        return `《${s.name || '未知曲目'}》${s.artist ? `-${s.artist}` : ''}${elapsed !== null ? `(${elapsed}s跳过)` : ''}`;
+      })
       .join('、');
     lines.push(`近期听众提前跳过记录（自然避开类似刺激或重复方向，不要刻意点破）：${skipStr}`);
   }
@@ -1117,11 +1130,9 @@ function buildTimeContextForSlot(slotDef, date = new Date()) {
     evening: 19,
     night: 23,
   };
-  const h = Number.isFinite(Number(representativeHours[slotDef?.id]))
-    ? representativeHours[slotDef.id]
-    : Number.isFinite(Number(slotDef?.startHour))
-      ? Number(slotDef.startHour)
-      : base.getHours();
+  const repHour = state.toFiniteOrNull(representativeHours[slotDef?.id]);
+  const startHour = state.toFiniteOrNull(slotDef?.startHour);
+  const h = repHour !== null ? repHour : startHour !== null ? startHour : base.getHours();
   base.setHours(h, 30, 0, 0);
   const ctx = getTimeContext(base);
   if (slotDef) {
@@ -1381,17 +1392,14 @@ function analyzeRecentPacing(recentMessages = [], pacing = null, settings = {}) 
     inferredSpoken++;
   }
 
-  const consecutiveSilentTracks =
-    pacing && Number.isFinite(Number(pacing.consecutiveSilentTracks))
-      ? Math.max(0, Number(pacing.consecutiveSilentTracks))
-      : 0;
-  const consecutiveSpokenTracks =
-    pacing && Number.isFinite(Number(pacing.consecutiveSpokenTracks))
-      ? Math.max(0, Number(pacing.consecutiveSpokenTracks))
-      : inferredSpoken;
+  const rawSilent = state.toFiniteOrNull(pacing?.consecutiveSilentTracks);
+  const consecutiveSilentTracks = rawSilent !== null ? Math.max(0, rawSilent) : 0;
+  const rawSpoken = state.toFiniteOrNull(pacing?.consecutiveSpokenTracks);
+  const consecutiveSpokenTracks = rawSpoken !== null ? Math.max(0, rawSpoken) : inferredSpoken;
+  const rawLastLen = state.toFiniteOrNull(pacing?.lastSpokenLen);
   const lastSpokenLen =
-    pacing && Number.isFinite(Number(pacing.lastSpokenLen))
-      ? Math.max(0, Number(pacing.lastSpokenLen))
+    rawLastLen !== null
+      ? Math.max(0, rawLastLen)
       : String(recentDj[recentDj.length - 1]?.say || recentDj[recentDj.length - 1]?.text || '').length;
 
   const engine = getRadioEngineSafe();
@@ -2231,8 +2239,10 @@ function pickRandomLoreCue({
 function buildFeatureContinuityBlock(featureContext, isEn = false) {
   if (!featureContext || typeof featureContext !== 'object' || !featureContext.bandName) return '';
   const bandName = String(featureContext.bandName).trim();
-  const chapterIndex = Number.isFinite(Number(featureContext.chapterIndex)) ? Number(featureContext.chapterIndex) : 1;
-  const totalTracks = Number.isFinite(Number(featureContext.totalTracks)) ? Number(featureContext.totalTracks) : 0;
+  const rawChapterIdx = state.toFiniteOrNull(featureContext.chapterIndex);
+  const chapterIndex = rawChapterIdx !== null ? rawChapterIdx : 1;
+  const rawTotalTracks = state.toFiniteOrNull(featureContext.totalTracks);
+  const totalTracks = rawTotalTracks !== null ? rawTotalTracks : 0;
   const previousBeats = Array.isArray(featureContext.previousBeats)
     ? featureContext.previousBeats.map((b) => String(b || '').trim()).filter(Boolean).slice(-4)
     : [];
@@ -3021,12 +3031,12 @@ function formatTrackTagCompact(trackTag) {
   if (Array.isArray(trackTag.genres) && trackTag.genres.length) {
     bits.push(`流派:${trackTag.genres.slice(0, 3).join('/')}`);
   }
-  const bpm = Number(trackTag.bpm);
-  if (Number.isFinite(bpm) && bpm >= 35 && bpm <= 240) {
+  const bpm = state.toFiniteOrNull(trackTag.bpm);
+  if (bpm !== null && bpm >= 35 && bpm <= 240) {
     bits.push(`BPM:${Math.round(bpm)}`);
   }
-  const energy = Number(trackTag.energy);
-  if (Number.isFinite(energy)) {
+  const energy = state.toFiniteOrNull(trackTag.energy);
+  if (energy !== null) {
     bits.push(`能量:${energy.toFixed(2)}`);
   }
   if (Array.isArray(trackTag.sceneTags) && trackTag.sceneTags.length) {
@@ -3139,10 +3149,8 @@ async function generateEvergreenTrackLiner({
   const trackName = String(track?.name || '未知曲目').trim();
   const trackArtist = String(track?.artist || '').trim();
   const trackAlbum = String(track?.album || '').trim();
-  const pubYear =
-    track?.publishTime && Number(track.publishTime) > 0
-      ? new Date(Number(track.publishTime)).getFullYear()
-      : null;
+  const pubTs = state.toFiniteOrNull(track?.publishTime);
+  const pubYear = pubTs !== null && pubTs > 0 ? new Date(pubTs).getFullYear() : null;
   const validYear = pubYear && pubYear >= 1920 && pubYear <= 2035 ? String(pubYear) : '';
   const tagLine = formatTrackTagCompact(trackTag);
   const bioSnippet = String(artistBioSummary || '').replace(/\s+/g, ' ').trim().slice(0, 260);
@@ -3460,6 +3468,44 @@ ${trackLine ? `曲目：${trackLine}\n` : ''}原稿：${draftStr}
   };
 }
 
+function estimateSpeechDurationSec(textOrParts, optsOrIsEn = {}) {
+  const opts =
+    typeof optsOrIsEn === 'boolean'
+      ? { isEn: optsOrIsEn }
+      : optsOrIsEn && typeof optsOrIsEn === 'object'
+        ? optsOrIsEn
+        : {};
+  const text = (Array.isArray(textOrParts)
+    ? textOrParts
+        .map((p) => (typeof p === 'string' ? p : String(p?.text || '').trim()))
+        .filter(Boolean)
+        .join(' ')
+    : String(textOrParts || '')
+  ).trim();
+  const minSec = state.toFiniteOrNull(opts.minSec);
+  const maxSec = state.toFiniteOrNull(opts.maxSec);
+  if (!text) {
+    return Math.max(0, minSec !== null ? minSec : 0);
+  }
+  const cjkCount = (text.match(/[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g) || []).length;
+  const latinWordsList = text.match(/[A-Za-z]+(?:'[A-Za-z]+)*/g) || [];
+  const latinWords = latinWordsList.length;
+  const isEn =
+    typeof opts.isEn === 'boolean'
+      ? opts.isEn
+      : (cjkCount === 0 && latinWords >= 2) || latinWords > cjkCount * 2;
+  let sec;
+  if (isEn) {
+    const words = (text.match(/[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*/g) || []).length || Math.ceil(text.length / 5);
+    sec = Math.ceil(words / 2.6);
+  } else {
+    sec = Math.ceil(text.length / 4.2);
+  }
+  if (minSec !== null) sec = Math.max(minSec, sec);
+  if (maxSec !== null) sec = Math.min(maxSec, sec);
+  return sec;
+}
+
 module.exports = {
   MAX_ARGV_PROMPT_CHARS,
   MAX_AGY_OUTPUT_BYTES,
@@ -3483,6 +3529,7 @@ module.exports = {
   resolvePersonaId,
   resolveActiveHost,
   isEnglishPersona,
+  estimateSpeechDurationSec,
   cleanSpokenText,
   joinSpeechParts,
   normalizeParts,

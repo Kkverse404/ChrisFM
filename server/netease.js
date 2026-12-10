@@ -13,7 +13,8 @@ const LYRIC_CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_LYRIC_CACHE = 80;
 
 const LRC_TIME_RE = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
-const LRC_CREDIT_HEADER_RE = /^(作词|作曲|编曲|制作人|混音|录音|吉他|贝斯|鼓|词|曲)\s*[:：]/;
+const LRC_CREDIT_HEADER_RE =
+  /^(?:作词|作曲|编曲|制作人?|制作团队|配唱(?:制作人)?|监制|统筹|企划|出品人?|联合出品|发行|混音(?:师|室|工程)?|母带(?:处理|工程|师|室)?|录音(?:师|棚|室|工程)?|人声编辑|音频编辑|后期(?:制作)?|吉他|贝斯|鼓|键盘|钢琴|弦乐|大提琴|小提琴|萨克斯|打击乐|和声|和音|合声|词\s*[/／]\s*曲(?:\s*[/／]\s*编曲?)?|词曲|词作者|曲作者|编曲人|词|曲|编|演唱|歌手|原唱|翻唱|特别鸣谢|版权|OP|SP|Lyricist|Lyrics?(?:\s+by)?|Composer|Composed\s+by|Arranger|Arranged\s+by|(?:Executive\s+|Co-)?Producer|Produced\s+by|Mix(?:ing)?(?:\s+Engineer)?|Mixed\s+by|Master(?:ing)?(?:\s+Engineer)?|Mastered\s+by|Record(?:ing)?(?:\s+(?:Engineer|Studio))?|Recorded\s+by|(?:Audio|Sound)\s+Engineer|Engineer|Programming|Programmed\s+by|Guitar|Bass|Drums|Keyboard|Piano|Strings|Backing\s+Vocals?|Vocals?|Written\s+by)(?:\s*[/／&＆、,]\s*(?:作词|作曲|编曲|制作人?|配唱|监制|统筹|企划|出品|发行|混音(?:师|室)?|母带(?:处理|工程|师)?|录音(?:师|棚|室)?|吉他|贝斯|鼓|键盘|钢琴|弦乐|和声|和音|词|曲|编|演唱|OP|SP|Lyricist|Lyrics?|Composer|Arranger|Producer|Mix(?:ing)?|Master(?:ing)?|Record(?:ing)?|Engineer|Programming|Guitar|Bass|Drums|Keyboard|Piano|Strings|Vocals?))*\s*[:：]/i;
 const LYRIC_SNIPPET_CREDIT_RE =
   /^(作词|作曲|编曲|制作人?|监制|混音|母带|录音|吉他|贝斯|鼓|键盘|和声|出品|发行|统筹|企划|弦乐|词\s*[/／]?\s*曲|词|曲|演唱|歌手|原唱|翻唱|OP|SP|Lyricist|Composer|Arranger|Producer|Mixing|Mastering|Vocals?)\s*[:：]/i;
 const RATE_LIMIT_CODES = new Set([405, 429, 503, -460, -462]);
@@ -115,10 +116,10 @@ async function fetchLoginStatus(cookieOverride) {
 }
 
 function normalizeSong(s) {
-  const rawArtists = Array.isArray(s.ar || s.artists) ? s.ar || s.artists : [];
-  const artists = rawArtists.map((a) => a?.name).filter(Boolean);
+  const rawArtists = Array.isArray(s.ar || s.artists || s.artistList) ? s.ar || s.artists || s.artistList : [];
+  const artists = rawArtists.map((a) => (typeof a === 'string' ? a : a?.name ?? a?.artistName)).filter(Boolean);
   const artistIds = rawArtists
-    .map((a) => a?.id)
+    .map((a) => a?.id ?? a?.artistId)
     .filter((id) => id !== undefined && id !== null && Number.isFinite(Number(id)) && Number(id) > 0)
     .map((id) => Number(id));
   const al = s.al || s.album || {};
@@ -786,7 +787,15 @@ async function getSongLyric(id) {
     const res = await callApiWithTimeout(api.lyric, { id: cacheKey, cookie });
     const body = res?.body || {};
     if (body.code !== undefined && body.code !== 200) {
-      return emptyResult;
+      return {
+        id: normalizedId,
+        instrumental: false,
+        hasTranslation: false,
+        lines: [],
+        transientError: true,
+        error: String(body.message || body.msg || `NetEase lyric API returned code ${body.code}`),
+        code: body.code,
+      };
     }
     const mainLines = parseLrc(body.lrc?.lyric || '');
     const isInstrumental =
@@ -839,8 +848,15 @@ async function getSongLyric(id) {
       lyricCache.delete(oldest);
     }
     return data;
-  } catch {
-    return emptyResult;
+  } catch (err) {
+    return {
+      id: normalizedId,
+      instrumental: false,
+      hasTranslation: false,
+      lines: [],
+      transientError: true,
+      error: String(err?.message || err || 'NetEase lyric API error'),
+    };
   }
 }
 
@@ -849,7 +865,7 @@ async function getLyricSnippet(songId, maxChars = 180) {
   const limit = Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 180;
   if (limit <= 0) return '';
   const lyric = await getSongLyric(songId);
-  if (!lyric || lyric.instrumental || !Array.isArray(lyric.lines) || !lyric.lines.length) {
+  if (!lyric || lyric.transientError || lyric.instrumental || !Array.isArray(lyric.lines) || !lyric.lines.length) {
     return '';
   }
 
@@ -937,13 +953,19 @@ function durationToHours(raw) {
   return round1(hours);
 }
 
+function minutesToHours(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return round1(num / 60);
+}
+
 const TIME_SLOT_DEFS = [
   { slot: 'dawn', label: '清晨', re: /清晨|早晨|早间|黎明|dawn|early[_\s-]?morning/i },
   { slot: 'morning', label: '上午', re: /上午|早上|morning/i },
   { slot: 'noon', label: '午间', re: /中午|午间|正午|noon|midday/i },
   { slot: 'afternoon', label: '午后', re: /午后|下午|afternoon/i },
-  { slot: 'evening', label: '晚间', re: /傍晚|晚间|晚上|黄昏|evening/i },
-  { slot: 'night', label: '深夜', re: /深夜|凌晨|半夜|午夜|夜晚|夜里|late[_\s-]?night|midnight|night/i },
+  { slot: 'night', label: '深夜', re: /深夜|凌晨|半夜|午夜|夜晚|夜里|deep[_\s-]?night|late[_\s-]?night|midnight/i },
+  { slot: 'evening', label: '晚间', re: /傍晚|晚间|晚上|黄昏|evening|\bnight\b/i },
 ];
 
 function canonicalTimeSlot(raw) {
@@ -965,32 +987,114 @@ function hourToTimeSlot(hour) {
   return { slot: 'night', label: '深夜' };
 }
 
+function extractNamedRatioName(item) {
+  if (!item || typeof item !== 'object') return '';
+  const nestedTag =
+    typeof item.tag === 'string'
+      ? item.tag
+      : item.tag && typeof item.tag === 'object'
+        ? item.tag.tagName ?? item.tag.name
+        : '';
+  const nestedStyle =
+    typeof item.style === 'string'
+      ? item.style
+      : item.style && typeof item.style === 'object'
+        ? item.style.styleName ?? item.style.tagName ?? item.style.name
+        : '';
+  const nestedLang =
+    typeof item.lang === 'string'
+      ? item.lang
+      : item.lang && typeof item.lang === 'object'
+        ? item.lang.langName ?? item.lang.name
+        : '';
+  return String(
+    item.name ??
+      item.tagName ??
+      item.styleName ??
+      item.langName ??
+      item.language ??
+      item.genre ??
+      item.label ??
+      item.title ??
+      nestedTag ??
+      nestedStyle ??
+      nestedLang ??
+      ''
+  ).trim();
+}
+
 function normalizeNamedRatioList(rawList) {
   if (!rawList) return [];
+  let source = rawList;
+  if (source && typeof source === 'object' && !Array.isArray(source)) {
+    const unwrapped =
+      source.list ??
+      source.items ??
+      source.styleList ??
+      source.styles ??
+      source.topStyles ??
+      source.genres ??
+      source.topGenres ??
+      source.tagList ??
+      source.langList ??
+      source.languageList ??
+      source.languages ??
+      source.topLanguages ??
+      source.data;
+    if (Array.isArray(unwrapped)) {
+      source = unwrapped;
+    } else if (extractNamedRatioName(source)) {
+      source = [source];
+    }
+  }
   const rows = [];
-  if (Array.isArray(rawList)) {
-    for (const item of rawList) {
+  if (Array.isArray(source)) {
+    for (const item of source) {
       if (!item || typeof item !== 'object') continue;
-      const name = String(
-        item.name ?? item.tagName ?? item.styleName ?? item.langName ?? item.language ?? item.genre ?? item.label ?? ''
-      ).trim();
+      const name = extractNamedRatioName(item);
       if (!name) continue;
       const ratio = parseRatioValue(
-        item.ratio ?? item.percent ?? item.percentage ?? item.rate ?? item.proportion
+        item.ratio ?? item.percent ?? item.percentage ?? item.rate ?? item.proportion ?? item.scale
       );
-      const weight = Number(item.duration ?? item.listenDuration ?? item.count ?? item.playCount ?? item.value ?? 0) || 0;
+      const weight =
+        Number(
+          item.duration ??
+            item.listenDuration ??
+            item.listenTime ??
+            item.time ??
+            item.count ??
+            item.playCount ??
+            item.songCount ??
+            item.value ??
+            0
+        ) || 0;
       rows.push({ name, _ratio: ratio, _weight: weight });
     }
-  } else if (typeof rawList === 'object') {
-    for (const [key, val] of Object.entries(rawList)) {
+  } else if (typeof source === 'object') {
+    const plainVals = Object.values(source).filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const maxPlain = plainVals.length ? Math.max(...plainVals) : 0;
+    for (const [key, val] of Object.entries(source)) {
       const name = String(key || '').trim();
       if (!name) continue;
       if (val && typeof val === 'object') {
-        const ratio = parseRatioValue(val.ratio ?? val.percent ?? val.percentage ?? val.rate ?? val.proportion);
-        const weight = Number(val.duration ?? val.listenDuration ?? val.count ?? val.value ?? 0) || 0;
+        const ratio = parseRatioValue(
+          val.ratio ?? val.percent ?? val.percentage ?? val.rate ?? val.proportion ?? val.scale
+        );
+        const weight =
+          Number(
+            val.duration ??
+              val.listenDuration ??
+              val.listenTime ??
+              val.time ??
+              val.count ??
+              val.playCount ??
+              val.songCount ??
+              val.value ??
+              0
+          ) || 0;
         rows.push({ name, _ratio: ratio, _weight: weight });
-      } else {
-        const ratio = parseRatioValue(val);
+      } else if (typeof val === 'number' || typeof val === 'string') {
+        const ratio = maxPlain > 100 && typeof val === 'number' ? null : parseRatioValue(val);
         rows.push({ name, _ratio: ratio, _weight: Number(val) || 0 });
       }
     }
@@ -1003,24 +1107,55 @@ function normalizeNamedRatioList(rawList) {
 
 function normalizeTimeSlots(rawSlots, totalHours = 0) {
   if (!rawSlots) return [];
+  let source = rawSlots;
+  if (source && typeof source === 'object' && !Array.isArray(source)) {
+    const unwrapped =
+      source.listenTimeDistribution ??
+      source.timeDistribution ??
+      source.distribution ??
+      source.timeSlots ??
+      source.slots ??
+      source.periodList ??
+      source.hourDistribution ??
+      source.list ??
+      source.items ??
+      source.data;
+    if (unwrapped && (Array.isArray(unwrapped) || typeof unwrapped === 'object')) {
+      source = unwrapped;
+    }
+  }
   const entries = [];
 
-  if (Array.isArray(rawSlots)) {
+  if (Array.isArray(source)) {
     // Handle 24-hour bucket arrays like [{ hour: 14, duration: 3600 }, ...]
     const looksHourly =
-      rawSlots.length > 0 &&
-      rawSlots.every((item) => item && typeof item === 'object' && item.hour !== undefined && item.slot === undefined && item.period === undefined && item.name === undefined);
+      source.length > 0 &&
+      source.every(
+        (item) =>
+          item &&
+          typeof item === 'object' &&
+          item.hour !== undefined &&
+          item.slot === undefined &&
+          item.period === undefined &&
+          item.name === undefined
+      );
 
     if (looksHourly) {
       const grouped = new Map();
-      for (const item of rawSlots) {
+      for (const item of source) {
         const mapped = hourToTimeSlot(item.hour);
-        const val = Number(item.duration ?? item.listenDuration ?? item.count ?? item.value ?? item.ratio ?? 0) || 0;
+        const rawMin = item.listenTime ?? item.minutes ?? item.listenMinutes;
+        const val =
+          Number(
+            item.duration ?? item.listenDuration ?? rawMin ?? item.count ?? item.value ?? item.ratio ?? 0
+          ) || 0;
         if (val <= 0) continue;
-        const prev = grouped.get(mapped.slot) || { ...mapped, weight: 0, seconds: 0 };
+        const prev = grouped.get(mapped.slot) || { ...mapped, weight: 0, seconds: 0, minutes: 0 };
         prev.weight += val;
         if (item.duration !== undefined || item.listenDuration !== undefined) {
           prev.seconds += Number(item.duration ?? item.listenDuration) || 0;
+        } else if (rawMin !== undefined) {
+          prev.minutes += Number(rawMin) || 0;
         }
         grouped.set(mapped.slot, prev);
       }
@@ -1028,25 +1163,43 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
         entries.push({
           slot: g.slot,
           label: g.label,
-          hours: g.seconds > 0 ? durationToHours(g.seconds) : 0,
+          hours: g.seconds > 0 ? durationToHours(g.seconds) : g.minutes > 0 ? minutesToHours(g.minutes) : 0,
           _ratio: null,
           _weight: g.weight,
         });
       }
     } else {
-      for (const item of rawSlots) {
+      for (const item of source) {
         if (!item || typeof item !== 'object') continue;
         const mapped = canonicalTimeSlot(
-          item.label ?? item.name ?? item.period ?? item.slot ?? item.timeSlot ?? item.timePeriod ?? item.desc
+          item.label ??
+            item.name ??
+            item.period ??
+            item.slot ??
+            item.timeSlot ??
+            item.timePeriod ??
+            item.desc ??
+            item.type ??
+            item.key ??
+            item.timeType ??
+            item.bucket ??
+            item.code ??
+            item.title
         );
         if (!mapped) continue;
-        const ratio = parseRatioValue(item.ratio ?? item.percent ?? item.percentage ?? item.rate ?? item.proportion);
+        const ratio = parseRatioValue(
+          item.ratio ?? item.percent ?? item.percentage ?? item.rate ?? item.proportion ?? item.scale
+        );
         const rawDur = item.duration ?? item.listenDuration ?? item.time;
+        const rawMin = item.listenTime ?? item.minutes ?? item.listenMinutes;
         const explicitHours = Number(item.hours);
-        const hours = Number.isFinite(explicitHours) && explicitHours > 0
-          ? round1(explicitHours)
-          : durationToHours(rawDur);
-        const weight = Number(rawDur ?? item.hours ?? item.value ?? item.count ?? 0) || 0;
+        const hours =
+          Number.isFinite(explicitHours) && explicitHours > 0
+            ? round1(explicitHours)
+            : rawDur !== undefined
+              ? durationToHours(rawDur)
+              : minutesToHours(rawMin);
+        const weight = Number(rawDur ?? rawMin ?? item.hours ?? item.value ?? item.count ?? 0) || 0;
         entries.push({
           slot: mapped.slot,
           label: mapped.label,
@@ -1056,25 +1209,39 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
         });
       }
     }
-  } else if (typeof rawSlots === 'object') {
-    const keys = Object.keys(rawSlots);
+  } else if (typeof source === 'object') {
+    const keys = Object.keys(source);
     const looksHourlyMap =
       keys.length > 0 &&
       keys.every((k) => /^\d{1,2}$/.test(k) && Number(k) >= 0 && Number(k) <= 23);
 
     if (looksHourlyMap) {
       const grouped = new Map();
-      for (const [k, rawVal] of Object.entries(rawSlots)) {
+      for (const [k, rawVal] of Object.entries(source)) {
         const mapped = hourToTimeSlot(Number(k));
+        const rawMin =
+          rawVal && typeof rawVal === 'object'
+            ? rawVal.listenTime ?? rawVal.minutes ?? rawVal.listenMinutes
+            : undefined;
         const val =
           rawVal && typeof rawVal === 'object'
-            ? Number(rawVal.duration ?? rawVal.listenDuration ?? rawVal.count ?? rawVal.value ?? rawVal.ratio ?? 0) || 0
+            ? Number(
+                rawVal.duration ??
+                  rawVal.listenDuration ??
+                  rawMin ??
+                  rawVal.count ??
+                  rawVal.value ??
+                  rawVal.ratio ??
+                  0
+              ) || 0
             : Number(rawVal) || 0;
         if (val <= 0) continue;
-        const prev = grouped.get(mapped.slot) || { ...mapped, weight: 0, seconds: 0 };
+        const prev = grouped.get(mapped.slot) || { ...mapped, weight: 0, seconds: 0, minutes: 0 };
         prev.weight += val;
         if (rawVal && typeof rawVal === 'object' && (rawVal.duration !== undefined || rawVal.listenDuration !== undefined)) {
           prev.seconds += Number(rawVal.duration ?? rawVal.listenDuration) || 0;
+        } else if (rawMin !== undefined) {
+          prev.minutes += Number(rawMin) || 0;
         }
         grouped.set(mapped.slot, prev);
       }
@@ -1082,26 +1249,34 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
         entries.push({
           slot: g.slot,
           label: g.label,
-          hours: g.seconds > 0 ? durationToHours(g.seconds) : 0,
+          hours: g.seconds > 0 ? durationToHours(g.seconds) : g.minutes > 0 ? minutesToHours(g.minutes) : 0,
           _ratio: null,
           _weight: g.weight,
         });
       }
     } else {
-      for (const [key, val] of Object.entries(rawSlots)) {
+      const plainNums = Object.values(source).filter((v) => typeof v === 'number' && Number.isFinite(v));
+      const maxPlain = plainNums.length ? Math.max(...plainNums) : 0;
+      for (const [key, val] of Object.entries(source)) {
         const mapped = canonicalTimeSlot(key);
         if (!mapped) continue;
         if (val && typeof val === 'object') {
-          const ratio = parseRatioValue(val.ratio ?? val.percent ?? val.percentage ?? val.rate ?? val.proportion);
+          const ratio = parseRatioValue(
+            val.ratio ?? val.percent ?? val.percentage ?? val.rate ?? val.proportion ?? val.scale
+          );
           const rawDur = val.duration ?? val.listenDuration ?? val.time;
+          const rawMin = val.listenTime ?? val.minutes ?? val.listenMinutes;
           const explicitHours = Number(val.hours);
-          const hours = Number.isFinite(explicitHours) && explicitHours > 0
-            ? round1(explicitHours)
-            : durationToHours(rawDur);
-          const weight = Number(rawDur ?? val.hours ?? val.value ?? val.count ?? 0) || 0;
+          const hours =
+            Number.isFinite(explicitHours) && explicitHours > 0
+              ? round1(explicitHours)
+              : rawDur !== undefined
+                ? durationToHours(rawDur)
+                : minutesToHours(rawMin);
+          const weight = Number(rawDur ?? rawMin ?? val.hours ?? val.value ?? val.count ?? 0) || 0;
           entries.push({ slot: mapped.slot, label: mapped.label, hours, _ratio: ratio, _weight: weight });
-        } else {
-          const ratio = parseRatioValue(val);
+        } else if (typeof val === 'number' || typeof val === 'string') {
+          const ratio = maxPlain > 100 && typeof val === 'number' ? null : parseRatioValue(val);
           entries.push({ slot: mapped.slot, label: mapped.label, hours: 0, _ratio: ratio, _weight: Number(val) || 0 });
         }
       }
@@ -1119,12 +1294,60 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
     .sort((a, b) => b.ratio - a.ratio);
 }
 
+function extractArtistText(rawVal) {
+  if (!rawVal) return '';
+  if (typeof rawVal === 'string') return rawVal.trim();
+  if (Array.isArray(rawVal)) {
+    return rawVal
+      .map((item) => extractArtistText(item))
+      .filter(Boolean)
+      .join(' / ');
+  }
+  if (typeof rawVal === 'object') {
+    return String(rawVal.artistName ?? rawVal.name ?? rawVal.nickName ?? '').trim();
+  }
+  return '';
+}
+
 function normalizeTopSong(rawTop) {
   if (!rawTop || typeof rawTop !== 'object') return null;
-  const songObj = rawTop.song || rawTop.songInfo || rawTop.music || null;
-  const playCount = Number(rawTop.playCount ?? rawTop.count ?? rawTop.times ?? rawTop.listenCount ?? 0) || 0;
-  if (songObj && typeof songObj === 'object' && (songObj.id != null || songObj.name)) {
-    const norm = normalizeSong(songObj);
+  let target = rawTop;
+  if (
+    target.songName == null &&
+    target.name == null &&
+    !target.song &&
+    !target.songInfo &&
+    !target.music
+  ) {
+    const inner =
+      target.topSong ||
+      target.mostPlayedSong ||
+      target.favoriteSong ||
+      target.info ||
+      (Array.isArray(target.songList) && target.songList[0]) ||
+      (Array.isArray(target.list) && target.list[0]) ||
+      (Array.isArray(target.songs) && target.songs[0]);
+    if (!inner || typeof inner !== 'object') return null;
+    target = inner;
+  }
+  const songObj = target.song || target.songInfo || target.music || null;
+  const playCount =
+    Number(
+      target.playCount ??
+        target.count ??
+        target.times ??
+        target.listenCount ??
+        target.listenTimes ??
+        target.playTimes ??
+        songObj?.playCount ??
+        songObj?.listenCount ??
+        0
+    ) || 0;
+  if (songObj && typeof songObj === 'object' && (songObj.id != null || songObj.name || songObj.songName)) {
+    const norm = normalizeSong({
+      ...songObj,
+      name: songObj.name ?? songObj.songName,
+    });
     return {
       id: norm.id ?? null,
       name: norm.name,
@@ -1132,14 +1355,18 @@ function normalizeTopSong(rawTop) {
       playCount,
     };
   }
-  const name = String(rawTop.songName ?? rawTop.name ?? '').trim();
+  const name = String(target.songName ?? target.name ?? target.title ?? '').trim();
   if (!name) return null;
   const artist =
-    String(rawTop.artistName ?? rawTop.artist ?? '').trim() ||
-    (Array.isArray(rawTop.artists) ? rawTop.artists.map((a) => a?.name || a).filter(Boolean).join(' / ') : '') ||
+    extractArtistText(target.artistName) ||
+    extractArtistText(target.artist) ||
+    extractArtistText(target.artists) ||
+    extractArtistText(target.artistList) ||
+    extractArtistText(target.ar) ||
+    extractArtistText(target.singerName) ||
     '未知歌手';
   return {
-    id: rawTop.songId ?? rawTop.id ?? null,
+    id: target.songId ?? target.id ?? null,
     name,
     artist,
     playCount,
@@ -1155,38 +1382,106 @@ function parseListenReport(body, type = 'month') {
   const base = data.baseInfo || data.summary || data.listenInfo || {};
   const pref = data.preference || data.styleInfo || {};
   const habit = data.habit || data.timeInfo || {};
+  const timeBlock = data.listenTimeBlock && typeof data.listenTimeBlock === 'object' ? data.listenTimeBlock : {};
+  const wallpaperBlock = data.wallpaperBlock && typeof data.wallpaperBlock === 'object' ? data.wallpaperBlock : {};
+  const distBlock = data.listenTimeDistributionBlock ?? null;
+  const styleBlock = data.topStyleBlock ?? null;
+  const langBlock = data.topLanguageBlock ?? null;
+  const songBlock = data.topSongBlock ?? null;
 
-  const explicitHours = Number(data.totalHours ?? data.listenHours ?? base.totalHours ?? base.listenHours);
+  const explicitHours = Number(
+    data.totalHours ??
+      data.listenHours ??
+      timeBlock.totalHours ??
+      timeBlock.listenHours ??
+      wallpaperBlock.totalHours ??
+      wallpaperBlock.listenHours ??
+      base.totalHours ??
+      base.listenHours
+  );
+  const blockMinutes =
+    timeBlock.listenTime ??
+    timeBlock.totalListenTime ??
+    timeBlock.totalTime ??
+    timeBlock.time ??
+    timeBlock.minutes ??
+    timeBlock.listenMinutes ??
+    wallpaperBlock.listenTime ??
+    wallpaperBlock.totalListenTime ??
+    wallpaperBlock.totalTime ??
+    wallpaperBlock.minutes;
+  const durationHours = durationToHours(
+    data.listenDuration ??
+      data.totalListenDuration ??
+      data.totalDuration ??
+      data.duration ??
+      data.listenTime ??
+      timeBlock.listenDuration ??
+      timeBlock.totalDuration ??
+      base.listenDuration ??
+      base.totalDuration
+  );
   const totalHours =
     Number.isFinite(explicitHours) && explicitHours > 0
       ? round1(explicitHours)
-      : durationToHours(
-          data.listenDuration ??
-            data.totalListenDuration ??
-            data.totalDuration ??
-            data.duration ??
-            data.listenTime ??
-            base.listenDuration ??
-            base.totalDuration
-        );
+      : durationHours > 0
+        ? durationHours
+        : minutesToHours(blockMinutes);
 
   const listenDays = Math.max(
     0,
-    Math.floor(Number(data.listenDays ?? data.activeDays ?? data.days ?? data.listenDayCount ?? base.listenDays ?? 0) || 0)
+    Math.floor(
+      Number(
+        data.listenDays ??
+          data.activeDays ??
+          data.days ??
+          data.listenDayCount ??
+          timeBlock.listenDays ??
+          timeBlock.activeDays ??
+          timeBlock.days ??
+          timeBlock.listenDayCount ??
+          wallpaperBlock.listenDays ??
+          wallpaperBlock.activeDays ??
+          wallpaperBlock.days ??
+          base.listenDays ??
+          0
+      ) || 0
+    )
   );
-  const explicitAvg = Number(data.avgDailyHours ?? base.avgDailyHours);
+  const explicitAvg = Number(
+    data.avgDailyHours ?? timeBlock.avgDailyHours ?? wallpaperBlock.avgDailyHours ?? base.avgDailyHours
+  );
+  const avgMinutes = Number(
+    timeBlock.avgListenTime ?? timeBlock.avgDailyTime ?? timeBlock.avgTime ?? wallpaperBlock.avgListenTime
+  );
   const avgDailyHours =
     Number.isFinite(explicitAvg) && explicitAvg > 0
       ? round1(explicitAvg)
-      : totalHours > 0
-        ? round1(totalHours / (listenDays > 0 ? listenDays : normalizedType === 'week' ? 7 : 30))
-        : 0;
+      : Number.isFinite(avgMinutes) && avgMinutes > 0
+        ? minutesToHours(avgMinutes)
+        : totalHours > 0
+          ? round1(totalHours / (listenDays > 0 ? listenDays : normalizedType === 'week' ? 7 : 30))
+          : 0;
 
   const playCount = Math.max(
     0,
     Math.floor(
       Number(
-        data.playCount ?? data.listenSongCount ?? data.songCount ?? data.totalCount ?? base.playCount ?? base.songCount ?? 0
+        data.playCount ??
+          data.listenSongCount ??
+          data.songCount ??
+          data.totalCount ??
+          timeBlock.playCount ??
+          timeBlock.listenSongCount ??
+          timeBlock.songCount ??
+          timeBlock.totalCount ??
+          wallpaperBlock.playCount ??
+          wallpaperBlock.listenSongCount ??
+          wallpaperBlock.songCount ??
+          wallpaperBlock.listenCount ??
+          base.playCount ??
+          base.songCount ??
+          0
       ) || 0
     )
   );
@@ -1202,6 +1497,7 @@ function parseListenReport(body, type = 'month') {
     data.listenTimeSlot ??
     data.dayTimeDistribution ??
     data.hourDistribution ??
+    distBlock ??
     habit.timeSlots ??
     habit.timeDistribution ??
     habit.periodList ??
@@ -1216,9 +1512,12 @@ function parseListenReport(body, type = 'month') {
     data.styleStat ??
     data.musicStyle ??
     data.tagList ??
+    styleBlock ??
     pref.topGenres ??
     pref.genres ??
     pref.styleList ??
+    wallpaperBlock.topStyles ??
+    wallpaperBlock.styleList ??
     [];
 
   const rawLanguages =
@@ -1228,9 +1527,12 @@ function parseListenReport(body, type = 'month') {
     data.languageList ??
     data.languageStat ??
     data.langs ??
+    langBlock ??
     pref.topLanguages ??
     pref.languages ??
     pref.langList ??
+    wallpaperBlock.topLanguages ??
+    wallpaperBlock.langList ??
     [];
 
   const rawTopSong =
@@ -1240,6 +1542,8 @@ function parseListenReport(body, type = 'month') {
     data.maxPlaySong ??
     data.repeatSong ??
     data.songStat?.topSong ??
+    songBlock ??
+    wallpaperBlock.topSong ??
     null;
 
   return {
@@ -1340,19 +1644,39 @@ async function getStylePreference() {
       if (!tagName) continue;
       const tagId = Number(item.tagId ?? item.id) || 0;
       const explicitSubs = item.childrenTags || item.subTags || item.childTags || item.children;
+      const tagCatalog = Array.isArray(body.data?.tags) ? body.data.tags : null;
+      const matchedCatalogTag =
+        tagCatalog && Array.isArray(body.data?.tagPreferenceVos)
+          ? tagCatalog.find(
+              (t) =>
+                t &&
+                ((tagId > 0 && Number(t.tagId ?? t.id) === tagId) ||
+                  (tagName && String(t.tagName ?? t.name ?? '').trim() === tagName))
+            )
+          : null;
+      const catalogChildren = matchedCatalogTag
+        ? matchedCatalogTag.childrenTags ||
+          matchedCatalogTag.subTags ||
+          matchedCatalogTag.childTags ||
+          matchedCatalogTag.children
+        : null;
+      const flatCatalogChildren =
+        tagCatalog && Array.isArray(body.data?.tagPreferenceVos) && tagId > 0
+          ? tagCatalog.filter((t) => t && Number(t.parentTagId ?? t.parentId) === tagId)
+          : [];
       const rawSubs =
         Array.isArray(explicitSubs) && explicitSubs.length
           ? explicitSubs
-          : Array.isArray(body.data?.tags) && Array.isArray(body.data?.tagPreferenceVos) && tagId > 0
-            ? body.data.tags.filter((t) => t && Number(t.parentTagId ?? t.parentId) === tagId)
-            : [];
+          : Array.isArray(catalogChildren) && catalogChildren.length
+            ? catalogChildren
+            : flatCatalogChildren;
       const subDraft = [];
       for (const sub of Array.isArray(rawSubs) ? rawSubs : []) {
         if (typeof sub === 'string') {
           const clean = sub.trim();
           if (clean) subDraft.push({ tagId: 0, tagName: clean, _ratio: null, _weight: 0 });
         } else if (sub && typeof sub === 'object') {
-          const subName = String(sub.tagName ?? sub.name ?? '').trim();
+          const subName = String(sub.tagName ?? sub.name ?? sub.styleName ?? '').trim();
           if (!subName) continue;
           subDraft.push({
             tagId: Number(sub.tagId ?? sub.id) || 0,

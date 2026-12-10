@@ -861,6 +861,124 @@ async function run() {
       assert.strictEqual(accountSignals.formatSignalsForAgent(fixtures), agentText);
     });
 
+    // AS8 (#3): Real NetEase listenTimeBlock/Distribution/topStyle/topLanguage/topSongBlock/childrenTags + hasReportData all-zero guard
+    await test('AS8 (#3): parseListenReport maps listenTimeBlock, night->evening / deep_night->night, artistName objects (no [object Object]), childrenTags & rejects all-zero report', async () => {
+      const reportBody = {
+        code: 200,
+        data: {
+          listenTimeBlock: {
+            totalTime: 7770, // minutes -> 129.5h
+            avgTime: 270, // minutes -> 4.5h
+            listenDays: 29,
+            playCount: 1620,
+          },
+          listenTimeDistributionBlock: {
+            night: { duration: 18000, ratio: 0.4 }, // night -> evening (晚间)
+            deep_night: { duration: 9000, ratio: 0.2 }, // deep_night -> night (深夜)
+            afternoon: { duration: 18000, ratio: 0.4 },
+          },
+          topStyleBlock: [
+            { tagName: 'Indie Rock', ratio: 0.55 },
+            { tagName: 'Jazz', ratio: 0.45 },
+          ],
+          topLanguageBlock: [{ langName: 'English', ratio: 0.72 }],
+          topSongBlock: {
+            songId: 7701,
+            songName: 'Pier Echo',
+            playCount: 42,
+            artistName: [
+              { artistId: 101, artistName: 'Coast Line' },
+              { artistId: 102, artistName: 'Guest Vocal' },
+            ],
+          },
+        },
+      };
+      const parsed = netease.parseListenReport(reportBody, 'month');
+      assert.ok(parsed);
+      assert.strictEqual(parsed.totalHours, 129.5);
+      assert.strictEqual(parsed.avgDailyHours, 4.5);
+      assert.strictEqual(parsed.listenDays, 29);
+      assert.strictEqual(parsed.playCount, 1620);
+      assert.strictEqual(
+        parsed.topSong.artist,
+        'Coast Line / Guest Vocal',
+        'topSong artist object array must extract artistName instead of "[object Object]"'
+      );
+      assert.ok(!parsed.topSong.artist.includes('[object Object]'));
+
+      const eveningSlot = parsed.timeSlots.find((s) => s.slot === 'evening');
+      const nightSlot = parsed.timeSlots.find((s) => s.slot === 'night');
+      assert.ok(eveningSlot && eveningSlot.label === '晚间', 'NetEase "night" bucket must map to evening (晚间)');
+      assert.ok(nightSlot && nightSlot.label === '深夜', 'NetEase "deep_night" bucket must map to night (深夜)');
+      assert.strictEqual(parsed.topGenres[0].name, 'Indie Rock');
+      assert.strictEqual(parsed.topLanguages[0].name, 'English');
+
+      // getStylePreference extracts childrenTags from tagPreferenceVos / catalog
+      const savedStylePref = rawNeteaseApi.style_preference;
+      rawNeteaseApi.style_preference = async () => ({
+        body: {
+          code: 200,
+          data: {
+            tagPreferenceVos: [
+              {
+                tagId: 10,
+                tagName: '摇滚',
+                ratio: 0.6,
+                childrenTags: [
+                  { tagId: 11, tagName: '后摇', ratio: 0.35 },
+                  { tagId: 12, tagName: '独立摇滚', ratio: 0.25 },
+                ],
+              },
+            ],
+          },
+        },
+      });
+      try {
+        const stylePref = await netease.getStylePreference();
+        assert.strictEqual(stylePref.length, 1);
+        assert.deepStrictEqual(
+          stylePref[0].subTags.map((s) => s.tagName),
+          ['后摇', '独立摇滚'],
+          'getStylePreference must extract childrenTags into subTags'
+        );
+      } finally {
+        rawNeteaseApi.style_preference = savedStylePref;
+      }
+
+      // All-zero report object must be rejected by hasReportData & refreshAccountSignals
+      const zeroRep = {
+        type: 'month',
+        listenDays: 0,
+        totalHours: 0,
+        avgDailyHours: 0,
+        playCount: 0,
+        timeSlots: [],
+        topGenres: [],
+        topLanguages: [],
+        topSong: null,
+      };
+      assert.strictEqual(accountSignals.hasReportData(zeroRep), false, 'All-zero report must fail hasReportData');
+      assert.strictEqual(
+        accountSignals.formatSignalsForDistill({ monthReport: zeroRep, weekReport: zeroRep }),
+        '',
+        'All-zero reports must not produce empty clock bullet'
+      );
+    });
+
+    // AS9 (#28): accountSignals.getEffectiveBlocklist merges dislikedIds with base memory blocklist
+    await test('AS9 (#28): accountSignals.getEffectiveBlocklist merges NetEase dislikes with base blocklist without duplicates', () => {
+      const merged = accountSignals.getEffectiveBlocklist({
+        baseBlocklist: { version: 1, trackIds: ['1001', '999'], artists: ['Blocked Band'] },
+        signals: makeRichFixtures(),
+      });
+      assert.deepStrictEqual(
+        merged.trackIds.slice().sort(),
+        ['1001', '998', '999'],
+        'getEffectiveBlocklist must merge disliked trackIds (998, 999) with base blocklist without duplicates'
+      );
+      assert.deepStrictEqual(merged.artists, ['Blocked Band']);
+    });
+
     console.log(`\nAll ${passed} account-signals tests passed!`);
   } finally {
     if (prevDataDir === undefined) delete process.env.CHRISFM_DATA_DIR;

@@ -1645,14 +1645,24 @@ async function run() {
           null,
           'Chapter 2 failure must prevent saving incomplete feature to voice_assets'
         );
+        const activeCh2Mp3s = listFeatureAssetMp3s();
+        assert.ok(
+          activeCh2Mp3s.length >= 2,
+          `While feature session is active, Chapter 0 + Chapter 1 MP3s must remain protected (got ${JSON.stringify(activeCh2Mp3s)})`
+        );
+        featureService.endActive('cleanup');
+        assert.strictEqual(
+          voiceAssets.getFeatureAsset('album:9402', voiceSig, { requireAudio: true }),
+          null,
+          'Incomplete feature must stay absent from voice-assets-index.json after endActive'
+        );
         assert.deepStrictEqual(
           listFeatureAssetMp3s(),
           [],
-          'Chapter 2 failure must clean up ALL leftover MP3s (ch0 + ch1) in voice_assets/features'
+          'Immediately after featureService.endActive("cleanup"), uncommitted Ch 0 + Ch 1 MP3s must be cleaned up'
         );
-        featureService.endActive('cleanup');
 
-        // 16D: isPublicModeIdle() triggers right after Ch 1 LLM before Ch 1 TTS -> aborts TTS, refuses save & cleans up Ch 0 MP3
+        // 16D: isPublicModeIdle() triggers right after Ch 1 LLM before Ch 1 TTS -> aborts TTS, protects Ch 0 while active, cleans up after endActive
         let idleNow = false;
         radioEngine.isPublicModeIdle = () => idleNow;
         const idleTtsCounter = { count: 0 };
@@ -1706,17 +1716,421 @@ async function run() {
           null,
           'isPublicModeIdle() interruption must reject saving to voice_assets'
         );
+        const activeIdleMp3s = listFeatureAssetMp3s();
+        assert.ok(
+          activeIdleMp3s.length >= 1,
+          `While feature session is active, Chapter 0 MP3 must remain protected on idle abort (got ${JSON.stringify(activeIdleMp3s)})`
+        );
+        featureService.endActive('cleanup');
+        assert.strictEqual(
+          voiceAssets.getFeatureAsset('album:9403', voiceSig, { requireAudio: true }),
+          null,
+          'Idle-interrupted feature must not be saved in voice-assets-index.json after endActive'
+        );
         assert.deepStrictEqual(
           listFeatureAssetMp3s(),
           [],
-          'isPublicModeIdle() interruption must clean up Chapter 0 leftover MP3s'
+          'Immediately after featureService.endActive("cleanup"), uncommitted Chapter 0 MP3 must be cleaned up'
         );
+
+        // 16E (#1): album_vinyl uses separate featureKey (album_vinyl:${id} vs album:${id}) & persists without overwriting album cache
+        idleNow = false;
+        const vinylAlbum = {
+          album: { id: 9404, name: 'Velvet Press', artist: 'Mono Press', publishTime: Date.UTC(2021, 5, 1) },
+          songs: [
+            { id: 64301, name: 'Side A1', artist: 'Mono Press', album: 'Velvet Press', albumId: 9404 },
+            { id: 64302, name: 'Side A2', artist: 'Mono Press', album: 'Velvet Press', albumId: 9404 },
+          ],
+        };
+        const vinylCounter = { count: 0 };
+        tts.synthesizeParts = createFakeMp3Synthesizer(vinylCounter);
+        let vinylCalls = 0;
+        const vinylStart = await featureService.startFeature(
+          { kind: 'album_vinyl', id: 9404, query: 'Velvet Press' },
+          {
+            stateApi: state,
+            netease: { getAlbum: async () => vinylAlbum },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async () => {
+              vinylCalls += 1;
+              if (vinylCalls === 1) {
+                return JSON.stringify({
+                  segmentTitle: '黑胶A面',
+                  parts: ['2021年 Mono Press 的黑胶《Velvet Press》从《Side A1》开转。'],
+                  say: '2021年 Mono Press 的黑胶《Velvet Press》从《Side A1》开转。',
+                });
+              }
+              return JSON.stringify({
+                segmentTitle: '黑胶B面',
+                parts: ['接着听《Side A2》，整张黑胶慢慢收尾。'],
+                say: '接着听《Side A2》，整张黑胶慢慢收尾。',
+              });
+            },
+          }
+        );
+        assert.strictEqual(vinylStart.feature?.kind, 'album_vinyl');
+        const vinylSaved = await waitUntil(
+          () => Boolean(voiceAssets.getFeatureAsset('album_vinyl:9404', voiceSig, { requireAudio: true })),
+          1500
+        );
+        assert.strictEqual(vinylSaved, true, 'album_vinyl must archive under album_vinyl:<id> in voice_assets');
+        assert.strictEqual(
+          voiceAssets.getFeatureAsset('album:9404', voiceSig, { requireAudio: true }),
+          null,
+          'album_vinyl:<id> must not collide with or populate album:<id>'
+        );
+        assert.ok(listFeatureAssetMp3s().length >= 2, 'Saved album_vinyl MP3s must survive on disk');
         featureService.endActive('cleanup');
+        assert.ok(listFeatureAssetMp3s().length >= 2, 'Committed album_vinyl MP3s must remain on disk after endActive');
       } finally {
         tts.synthesizeParts = origSynthParts;
         tts.hasApiKey = origHasApiKey;
         radioEngine.isPublicModeIdle = origIsPublicIdle;
         state.updateSettings({ djLanguage: 'zh', pinnedHost: '', ttsEnabled: false });
+      }
+    });
+
+    // F17 (#20, #21, #22): feature-chapter-ready/feature-final snapshot, album_vinyl + lineage parsing, & empty musicology scarcity reminder
+    await test('F17 (#20, #21, #22): chapter/final SSE carries feature snapshot, album_vinyl & lineage strip trailing 的, and empty musicology skeleton preserves scarcity reminder', async () => {
+      // #21a: router.route("来一张《黑旗》的黑胶整专") -> kind: 'album_vinyl', query: '黑旗'
+      const vinylRoute = router.route('来一张《黑旗》的黑胶整专');
+      assert.strictEqual(vinylRoute.action, 'feature');
+      assert.strictEqual(vinylRoute.kind, 'album_vinyl');
+      assert.strictEqual(vinylRoute.query, '黑旗');
+
+      // #21b: lineage feature strips trailing 的 / 的音乐 when querying searchSongs
+      const searchedTerms = [];
+      state.setSongs([]);
+      const linRes = await featureService.startFeature(
+        { kind: 'lineage', query: '从周杰伦到陶喆的血脉对照' },
+        {
+          stateApi: state,
+          netease: {
+            searchSongs: async (term) => {
+              searchedTerms.push(term);
+              return [
+                { id: term === '周杰伦' ? 9101 : 9102, name: `Cut ${term}`, artist: term, album: 'LP' },
+              ];
+            },
+          },
+          isPlayableFn: async () => true,
+          runBackground: false,
+          callModel: async () =>
+            JSON.stringify({
+              segmentTitle: '血脉对照',
+              parts: ['从周杰伦到陶喆的编曲脉络。'],
+              say: '从周杰伦到陶喆的编曲脉络。',
+            }),
+        }
+      );
+      assert.strictEqual(linRes.feature?.kind, 'lineage');
+      assert.deepStrictEqual(searchedTerms, ['周杰伦', '陶喆'], 'Lineage anchor parser must strip trailing 的 from 陶喆的');
+      featureService.endActive('cleanup');
+
+      // #22: empty musicology skeleton preserves 【资料稀缺提醒】 in artist prompt
+      const musicology = require('../server/musicology');
+      const origGetArtistMusicology = musicology.getArtistMusicology;
+      const origEmit = radioEngine.emitEvent;
+      const emittedEvents = [];
+      radioEngine.emitEvent = (type, payload) => {
+        emittedEvents.push({ type, payload });
+        return origEmit(type, payload);
+      };
+      musicology.getArtistMusicology = async (name) => ({
+        artist: name,
+        wikiBio: '',
+        neteaseStory: '',
+        summary: '',
+        origin: '',
+        beginYear: null,
+        tags: [],
+      });
+
+      const promptsSeen = [];
+      state.setSongs([
+        { id: 75001, name: 'Daily Return', artist: 'Daily Band', album: 'Daily LP' },
+        { id: 75002, name: 'Daily Return 2', artist: 'Daily Band', album: 'Daily LP' },
+      ]);
+      try {
+        let modelCallCount = 0;
+        const startRes = await featureService.startFeature(
+          { kind: 'artist', id: 8801, query: 'Sparse Band' },
+          {
+            stateApi: state,
+            enableShowBible: false,
+            fetchFn: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+            netease: {
+              getArtistDesc: async () => ({ briefDesc: '', introduction: [] }),
+              getArtistAlbums: async () => [
+                { id: 9801, name: 'Early Sparse LP', publishTime: Date.UTC(2016, 0, 1) },
+                { id: 9802, name: 'Late Sparse LP', publishTime: Date.UTC(2023, 0, 1) },
+              ],
+              getArtistTopSongs: async () => [
+                { id: 75101, name: 'Cut One', artist: 'Sparse Band', album: 'Early Sparse LP', albumId: 9801, publishTime: Date.UTC(2016, 0, 1) },
+                { id: 75102, name: 'Cut Two', artist: 'Sparse Band', album: 'Early Sparse LP', albumId: 9801, publishTime: Date.UTC(2016, 0, 1) },
+                { id: 75103, name: 'Cut Three', artist: 'Sparse Band', album: 'Late Sparse LP', albumId: 9802, publishTime: Date.UTC(2023, 0, 1) },
+                { id: 75104, name: 'Cut Four', artist: 'Sparse Band', album: 'Late Sparse LP', albumId: 9802, publishTime: Date.UTC(2023, 0, 1) },
+              ],
+              getAlbum: async (id) =>
+                id === 9801
+                  ? {
+                      album: { id: 9801, name: 'Early Sparse LP', artist: 'Sparse Band', publishTime: Date.UTC(2016, 0, 1) },
+                      songs: [
+                        { id: 75101, name: 'Cut One', artist: 'Sparse Band', album: 'Early Sparse LP', albumId: 9801 },
+                        { id: 75102, name: 'Cut Two', artist: 'Sparse Band', album: 'Early Sparse LP', albumId: 9801 },
+                      ],
+                    }
+                  : {
+                      album: { id: 9802, name: 'Late Sparse LP', artist: 'Sparse Band', publishTime: Date.UTC(2023, 0, 1) },
+                      songs: [
+                        { id: 75103, name: 'Cut Three', artist: 'Sparse Band', album: 'Late Sparse LP', albumId: 9802 },
+                        { id: 75104, name: 'Cut Four', artist: 'Sparse Band', album: 'Late Sparse LP', albumId: 9802 },
+                      ],
+                    },
+            },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            callModel: async (prompt) => {
+              promptsSeen.push(prompt);
+              modelCallCount += 1;
+              return JSON.stringify({
+                segmentTitle: `第${modelCallCount}段`,
+                parts: [`围绕器乐质感聊聊第${modelCallCount}段。`],
+                say: `围绕器乐质感聊聊第${modelCallCount}段。`,
+              });
+            },
+          }
+        );
+
+        assert.ok(promptsSeen[0].includes('【资料稀缺提醒】'), 'Empty musicology skeleton must NOT suppress 【资料稀缺提醒】');
+
+        // #20: wait for background chapter-ready & feature-final and verify both carry feature snapshot
+        const doneAll = await waitUntil(
+          () => emittedEvents.some((e) => e.type === 'feature-final'),
+          1500
+        );
+        assert.strictEqual(doneAll, true, 'Expected feature-final event');
+        const chReady = emittedEvents.find((e) => e.type === 'feature-chapter-ready');
+        const chFinal = emittedEvents.find((e) => e.type === 'feature-final');
+        assert.ok(chReady && chReady.payload.feature && chReady.payload.feature.id === startRes.feature.id, 'feature-chapter-ready must carry feature snapshot');
+        assert.ok(chReady.payload.feature.totalChapters >= 2);
+        assert.ok(chFinal && chFinal.payload.feature && chFinal.payload.feature.id === startRes.feature.id, 'feature-final must carry feature snapshot');
+        featureService.endActive('cleanup');
+      } finally {
+        musicology.getArtistMusicology = origGetArtistMusicology;
+        radioEngine.emitEvent = origEmit;
+      }
+    });
+
+    await test('F18 (#24): scheduleThemeWaypoints replaces stale waypoints on refill & 1-chapter dynamic feature emits feature-final with returnTracks', async () => {
+      const featureService = require(path.join(ROOT, 'server', 'feature-service.js'));
+      const radioEngine = require(path.join(ROOT, 'server', 'radio-engine.js'));
+
+      // 1) scheduleThemeWaypoints deduplication across 6 -> 12 track refill
+      const storedBridges = new Map();
+      const deletedKeys = [];
+      const origStoreBridge = radioEngine.storeBridge;
+      const origDeleteBridge = radioEngine.deleteBridge;
+      radioEngine.storeBridge = (k, b) => storedBridges.set(k, b);
+      radioEngine.deleteBridge = (k) => {
+        deletedKeys.push(k);
+        storedBridges.delete(k);
+      };
+      try {
+        const fakeSession = {
+          id: 'feat_wp_24',
+          title: '夜行漫游',
+          host: { id: 'hean', name: '何安', language: 'zh', label: '何安' },
+          settings: { ttsEnabled: false },
+          themeAnchor: { playedIds: [], waypoints: [] },
+        };
+        const tracks6 = Array.from({ length: 6 }, (_, i) => ({
+          id: String(7100 + i),
+          name: `Cut ${i + 1}`,
+          artist: `Artist ${i + 1}`,
+        }));
+        const wps6 = featureService.scheduleThemeWaypoints(fakeSession, tracks6, {
+          host: fakeSession.host,
+          settings: fakeSession.settings,
+          runBackground: false,
+        });
+        assert.strictEqual(wps6.length, 2);
+        fakeSession.themeAnchor.waypoints = wps6;
+        const oldKeys = wps6.map((w) => w.bridgeKey);
+
+        const tracks12 = Array.from({ length: 12 }, (_, i) => ({
+          id: String(7100 + i),
+          name: `Cut ${i + 1}`,
+          artist: `Artist ${i + 1}`,
+        }));
+        const wps12 = featureService.scheduleThemeWaypoints(fakeSession, tracks12, {
+          host: fakeSession.host,
+          settings: fakeSession.settings,
+          runBackground: false,
+        });
+        assert.strictEqual(wps12.length, 2, 'Refill must yield strictly 2 waypoints');
+        const newKeys = new Set(wps12.map((w) => w.bridgeKey));
+        for (const ok of oldKeys) {
+          if (!newKeys.has(ok)) {
+            assert.ok(deletedKeys.includes(ok), `Stale theme_waypoint ${ok} must be deleted on refill`);
+            assert.strictEqual(storedBridges.has(ok), false);
+          }
+        }
+        assert.strictEqual(storedBridges.size, 2, 'Store must contain only the 2 current theme_waypoint bridges');
+      } finally {
+        radioEngine.storeBridge = origStoreBridge;
+        radioEngine.deleteBridge = origDeleteBridge;
+      }
+
+      // 2) 1-chapter dynamic feature (lineage with 1 chapter) still executes closing + emits feature-final with returnTracks
+      const emitted = [];
+      const origEmit = radioEngine.emitEvent;
+      radioEngine.emitEvent = (type, payload) => emitted.push({ type, payload });
+      try {
+        const fakeState = {
+          ...state,
+          getSongs: () => [
+            { id: '8101', name: 'Sole Anchor Song', artist: 'SoloAnchorBand', album: 'SoloAlb' },
+            { id: '8102', name: 'Daily Return Cut A', artist: 'ReturnArtistA', album: 'RetAlb' },
+            { id: '8103', name: 'Daily Return Cut B', artist: 'ReturnArtistB', album: 'RetAlb' },
+          ],
+          getSettings: () => ({ host: 'hean', ttsEnabled: false }),
+          getBlocklist: () => ({ trackIds: [], artists: [] }),
+        };
+        const res = await featureService.startFeature(
+          { kind: 'lineage', query: 'SoloAnchorBand' },
+          {
+            stateApi: fakeState,
+            enableShowBible: false,
+            allowMusicologyNetwork: false,
+            isPlayableFn: async () => true,
+            netease: { searchSongs: async () => [] },
+            callModel: async () =>
+              JSON.stringify({
+                segmentTitle: '单章收尾',
+                parts: ['这段单章旅程收束后，回到日常电台的夜色。'],
+                say: '这段单章旅程收束后，回到日常电台的夜色。',
+              }),
+          }
+        );
+        assert.strictEqual(res.feature.totalChapters, 1, 'Expected 1-chapter dynamic feature');
+        const gotFinal = await waitUntil(
+          () => emitted.some((e) => e.type === 'feature-final'),
+          1500
+        );
+        assert.strictEqual(gotFinal, true, '1-chapter dynamic feature must still emit feature-final');
+        const finalEvt = emitted.find((e) => e.type === 'feature-final');
+        assert.ok(
+          Array.isArray(finalEvt.payload.returnTracks) && finalEvt.payload.returnTracks.length >= 1,
+          '1-chapter dynamic feature-final must include returnTracks'
+        );
+        featureService.endActive('cleanup');
+      } finally {
+        radioEngine.emitEvent = origEmit;
+      }
+    });
+
+    await test('F19 (Gate 2): #5 null chapterIndex/beginYear guard, #28 exitFeature excludes NetEase dislikes, #45 album_vinyl snapshot carries artist', async () => {
+      const featureService = require(path.join(ROOT, 'server', 'feature-service.js'));
+      const netease = require(path.join(ROOT, 'server', 'netease.js'));
+      const musicology = require(path.join(ROOT, 'server', 'musicology.js'));
+
+      // 1) #5: buildFactSheet guards beginYear/year/years via state.toFiniteOrNull(...) > 0
+      const fsSrc = fs.readFileSync(path.join(ROOT, 'server', 'feature-service.js'), 'utf8');
+      assert.ok(
+        /function buildFactSheet[\s\S]{0,650}state\.toFiniteOrNull\(\s*card\.beginYear\s*\)[\s\S]{0,200}beginYear\s*!==\s*null\s*&&\s*beginYear\s*>\s*0/.test(
+          fsSrc
+        ),
+        'buildFactSheet must guard card.beginYear with state.toFiniteOrNull and > 0'
+      );
+
+      // 2) #45 & #5 & #28: start album_vinyl feature -> snapshot includes artist, chapterIndex:null does NOT reset currentChapter, and exitFeature excludes NetEase disliked tracks
+      const origSearchAlbums = netease.searchAlbums;
+      const origGetAlbum = netease.getAlbum;
+      const origChatWithDj = brain.chatWithDJ;
+      const origGetMusicology = musicology.getArtistMusicology;
+      netease.searchAlbums = async () => [{ id: 9912, name: 'Gate2 Vinyl' }];
+      netease.getAlbum = async () => ({
+        album: { id: 9912, name: 'Gate2 Vinyl', artist: 'Gate2 Vinyl Artist', publishTime: null },
+        songs: [
+          { id: 99121, name: 'Track One', artist: 'Gate2 Vinyl Artist', album: 'Gate2 Vinyl' },
+          { id: 99122, name: 'Track Two', artist: 'Gate2 Vinyl Artist', album: 'Gate2 Vinyl' },
+        ],
+      });
+      musicology.getArtistMusicology = async () => ({
+        artist: 'Gate2 Vinyl Artist',
+        beginYear: null,
+        year: null,
+        years: [null, 2021],
+        tags: [],
+        relatedArtists: [],
+      });
+      brain.chatWithDJ = async () => ({
+        segmentTitle: '黑胶专辑',
+        parts: ['这一段走进黑胶专辑。'],
+        say: '这一段走进黑胶专辑。',
+      });
+      const prevDislikedSongs = state.getSongs();
+      const signalsFile = path.join(state.DATA_DIR, 'account-signals.json');
+      const prevSignalsRaw = fs.existsSync(signalsFile) ? fs.readFileSync(signalsFile, 'utf8') : null;
+      try {
+        state.setSongs([
+          { id: 99201, name: 'Disliked Return', artist: 'Skip Artist', isLiked: false, pop: 95 },
+          { id: 99202, name: 'Clean Return', artist: 'Good Artist', isLiked: true, pop: 80 },
+        ]);
+        fs.writeFileSync(
+          signalsFile,
+          JSON.stringify({
+            version: 1,
+            uid: null,
+            updatedAt: Date.now(),
+            fetchedAt: Date.now(),
+            disliked: { trackIds: ['99201'], artistIds: [] },
+          })
+        );
+        const startRes = await featureService.startFeature(
+          { kind: 'album_vinyl', query: 'Gate2 Vinyl' },
+          {
+            stateApi: state,
+            enableShowBible: false,
+            allowMusicologyNetwork: false,
+            isPlayableFn: async () => true,
+            runBackground: false,
+          }
+        );
+        assert.strictEqual(startRes.feature.artist, 'Gate2 Vinyl Artist', 'buildPublicSnapshot must expose album_vinyl artist');
+
+        // Advance to chapter 1 then pass chapterIndex: null -> must NOT coerce null -> 0
+        featureService.onTrackPlayed({ id: 99122, featureId: startRes.feature.id, chapterIndex: 1 });
+        assert.strictEqual(featureService.getActiveSnapshot().currentChapter, 1);
+        featureService.onTrackPlayed({ id: 99122, featureId: startRes.feature.id, chapterIndex: null });
+        assert.strictEqual(
+          featureService.getActiveSnapshot().currentChapter,
+          1,
+          'onTrackPlayed({ chapterIndex: null }) must NOT coerce null -> 0'
+        );
+
+        // #28: exitFeature must exclude NetEase disliked track 99201 from return tracks
+        const exitRes = await featureService.exitFeature({ stateApi: state });
+        assert.strictEqual(exitRes.ended, true);
+        assert.strictEqual(
+          exitRes.tracks.some((t) => String(t.id) === '99201'),
+          false,
+          'exitFeature return tracks must exclude NetEase disliked track 99201'
+        );
+      } finally {
+        musicology.getArtistMusicology = origGetMusicology;
+        netease.searchAlbums = origSearchAlbums;
+        netease.getAlbum = origGetAlbum;
+        brain.chatWithDJ = origChatWithDj;
+        state.setSongs(prevDislikedSongs);
+        if (prevSignalsRaw !== null) {
+          fs.writeFileSync(signalsFile, prevSignalsRaw);
+        } else if (fs.existsSync(signalsFile)) {
+          fs.unlinkSync(signalsFile);
+        }
+        featureService.endActive('cleanup');
       }
     });
   } finally {

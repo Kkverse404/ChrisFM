@@ -73,6 +73,9 @@ const VALID_WEATHER_FX = new Set([
   'wind',
   'ocean_tide',
   'ocean_cross',
+  'klein_ascii',
+  'klein_silk',
+  'klein_dual',
   'off',
 ]);
 
@@ -285,17 +288,28 @@ function writeText(file, text) {
   writeFileAtomic(file, String(text ?? ''));
 }
 
+function toFiniteOrNull(val) {
+  if (
+    val === null ||
+    val === undefined ||
+    typeof val === 'boolean' ||
+    Array.isArray(val) ||
+    (typeof val === 'string' && !val.trim())
+  ) {
+    return null;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 function clampVolume(value, fallback) {
-  if (value === undefined || value === null || value === '') return fallback;
-  const num = Number(value);
-  if (!Number.isFinite(num)) return fallback;
+  const num = toFiniteOrNull(value);
+  if (num === null) return fallback;
   return Math.max(0, Math.min(100, Math.round(num)));
 }
 
 function normalizeCoord(value) {
-  if (value === undefined || value === null || value === '') return null;
-  const num = Number(value);
-  return Number.isFinite(num) ? num : null;
+  return toFiniteOrNull(value);
 }
 
 function normalizeSettings(raw = {}) {
@@ -360,13 +374,11 @@ function normalizeSettings(raw = {}) {
     typeof raw.talkFrequency === 'string' ? raw.talkFrequency.trim().toLowerCase() : DEFAULT_SETTINGS.talkFrequency;
   const talkFrequency = VALID_TALK_FREQUENCIES.has(talkRaw) ? talkRaw : DEFAULT_SETTINGS.talkFrequency;
 
-  const rawWeatherIntensity =
-    raw.weatherIntensity !== undefined && raw.weatherIntensity !== null && raw.weatherIntensity !== ''
-      ? Number(raw.weatherIntensity)
-      : NaN;
-  const weatherIntensity = Number.isFinite(rawWeatherIntensity)
-    ? Math.max(1, Math.min(3, Math.round(rawWeatherIntensity)))
-    : DEFAULT_SETTINGS.weatherIntensity;
+  const rawWeatherIntensity = toFiniteOrNull(raw.weatherIntensity);
+  const weatherIntensity =
+    rawWeatherIntensity !== null
+      ? Math.max(1, Math.min(3, Math.round(rawWeatherIntensity)))
+      : DEFAULT_SETTINGS.weatherIntensity;
 
   return {
     radioName,
@@ -426,7 +438,8 @@ function bootstrapPlayStatsFromPlays(plays) {
   for (const p of Array.isArray(plays) ? plays : []) {
     if (!p || p.id === undefined || p.id === null) continue;
     const idStr = String(p.id);
-    const ts = Number(p.ts) || Date.now();
+    const parsedTs = toFiniteOrNull(p.ts);
+    const ts = parsedTs !== null && parsedTs > 0 ? parsedTs : Date.now();
     if (!tracks[idStr]) {
       tracks[idStr] = { c: 1, t: ts };
     } else {
@@ -470,6 +483,7 @@ module.exports = {
   readJson,
   readText,
   writeText,
+  toFiniteOrNull,
   normalizeSettings,
 
   getCookie: () => readText(FILES.cookie, '').trim(),
@@ -546,7 +560,8 @@ module.exports = {
   getPlayStats,
   recordPlay: (track) => {
     if (!track || track.id === undefined || track.id === null) return;
-    const now = Number(track.ts) || Date.now();
+    const parsedTs = toFiniteOrNull(track.ts);
+    const now = parsedTs !== null && parsedTs > 0 ? parsedTs : Date.now();
     const stats = getPlayStats();
     const list = readJson(FILES.plays, []);
     list.push({ id: track.id, name: track.name, artist: track.artist, ts: now });
@@ -555,8 +570,8 @@ module.exports = {
     const idStr = String(track.id);
     const prev = stats.tracks[idStr];
     stats.tracks[idStr] = {
-      c: (Number(prev?.c) || 0) + 1,
-      t: Math.max(Number(prev?.t) || 0, now),
+      c: (toFiniteOrNull(prev?.c) ?? 0) + 1,
+      t: Math.max(toFiniteOrNull(prev?.t) ?? 0, now),
     };
     writeJson(FILES.playStats, stats);
   },
@@ -570,7 +585,7 @@ module.exports = {
   getTrackTags: () => {
     const raw = readJsonCached(FILES.trackTags, null);
     if (raw && typeof raw === 'object' && raw.tracks && typeof raw.tracks === 'object') {
-      return { ...raw, version: Number(raw.version) || 1, tracks: { ...raw.tracks } };
+      return { ...raw, version: toFiniteOrNull(raw.version) || 1, tracks: { ...raw.tracks } };
     }
     return { version: 1, tracks: {} };
   },
@@ -603,12 +618,12 @@ module.exports = {
     if (raw && typeof raw === 'object') {
       return {
         ...raw,
-        version: Number(raw.version) || 1,
+        version: toFiniteOrNull(raw.version) || 1,
         status: typeof raw.status === 'string' ? raw.status : 'idle',
-        total: Number(raw.total) || 0,
-        done: Number(raw.done) || 0,
+        total: toFiniteOrNull(raw.total) ?? 0,
+        done: toFiniteOrNull(raw.done) ?? 0,
         failedIds: raw.failedIds && typeof raw.failedIds === 'object' ? raw.failedIds : {},
-        updatedAt: Number(raw.updatedAt) || 0,
+        updatedAt: toFiniteOrNull(raw.updatedAt) ?? 0,
       };
     }
     return { version: 1, status: 'idle', total: 0, done: 0, failedIds: {}, updatedAt: 0 };
@@ -618,7 +633,7 @@ module.exports = {
   getMemory: () => {
     const raw = readJson(FILES.memory, null);
     if (raw && typeof raw === 'object' && Array.isArray(raw.items)) {
-      return { version: Number(raw.version) || 1, items: raw.items };
+      return { version: toFiniteOrNull(raw.version) || 1, items: raw.items };
     }
     return { version: 1, items: [] };
   },
@@ -628,7 +643,7 @@ module.exports = {
     const raw = readJson(FILES.blocklist, null);
     if (raw && typeof raw === 'object') {
       return {
-        version: Number(raw.version) || 1,
+        version: toFiniteOrNull(raw.version) || 1,
         trackIds: Array.isArray(raw.trackIds) ? raw.trackIds : [],
         artists: Array.isArray(raw.artists) ? raw.artists : [],
       };

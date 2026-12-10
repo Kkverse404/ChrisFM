@@ -69,6 +69,7 @@ async function runTests() {
       'server/routes/plan.js',
       'server/index.js',
       'public/audio-graph.js',
+      'public/klein-ocean-gl.js',
       'public/weather-fx.js',
       'public/ascii-type.js',
       'public/hardware-widgets.js',
@@ -345,8 +346,8 @@ async function runTests() {
       assert.strictEqual(updated.musicVolume, 100);
       assert.strictEqual(updated.djVolume, 0);
 
-      // Persist newly added ASCII ocean modes & clear without falling back to auto
-      for (const fxMode of ['ocean_tide', 'ocean_cross', 'clear']) {
+      // Persist newly added ASCII ocean & WebGL2 Klein tide modes & clear without falling back to auto
+      for (const fxMode of ['ocean_tide', 'ocean_cross', 'klein_ascii', 'klein_silk', 'klein_dual', 'clear']) {
         const savedFx = freshState.updateSettings({ weatherFxOverride: fxMode });
         assert.strictEqual(savedFx.weatherFxOverride, fxMode);
         assert.strictEqual(freshState.getSettings().weatherFxOverride, fxMode);
@@ -1714,6 +1715,211 @@ async function runTests() {
       if (prevPubEnv === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
       else process.env.CHRISFM_PUBLIC_MODE = prevPubEnv;
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('Batch 1 (#2 & #10): less quiet mode not bypassed by set_boundary, anchored startIndex preserves intra_set silence, and SSE role isolation sanitizes listener events', async () => {
+    const EventEmitter = require('events');
+    const radioEngine = require('../server/radio-engine');
+    const state = require('../server/state');
+    const prevPubEnv = process.env.CHRISFM_PUBLIC_MODE;
+    const prevBgEnv = process.env.CHRISFM_DISABLE_BACKGROUND;
+    const prevDataEnv = process.env.CHRISFM_DATA_DIR;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-rc-b1-'));
+    const origGetTags = state.getTrackTags;
+
+    const makeMockSseRes = () => {
+      const res = new EventEmitter();
+      res.destroyed = false;
+      res.writableEnded = false;
+      res.writableLength = 0;
+      res.headers = {};
+      res.chunks = [];
+      res.setHeader = (k, v) => {
+        res.headers[String(k).toLowerCase()] = v;
+      };
+      res.flushHeaders = () => {};
+      res.write = (chunk) => {
+        res.chunks.push(String(chunk));
+        return true;
+      };
+      return res;
+    };
+
+    try {
+      process.env.CHRISFM_DATA_DIR = tmpDir;
+      process.env.CHRISFM_DISABLE_BACKGROUND = '1';
+      radioEngine.resetShortTermState();
+      radioEngine.resetPacingState();
+      radioEngine.resetModularPacingForTests();
+      radioEngine.clearBridges();
+
+      // #2a: talkFrequency === 'less' must NOT be bypassed by microSetRole === 'set_boundary'
+      const lessDecision = radioEngine.decideTransitionStrategy({
+        prevTrack: { id: 7001, name: 'Quiet A', artist: 'A1' },
+        nextTrack: { id: 7002, name: 'Quiet B', artist: 'B1' },
+        pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0, lastSegmentType: 'silence' },
+        recentMessages: [],
+        settings: { talkFrequency: 'less', autoDj: true },
+        microSetRole: 'set_boundary',
+      });
+      assert.strictEqual(
+        lessDecision.mode,
+        'silence',
+        'talkFrequency="less" quietMode must NOT be bypassed by microSetRole="set_boundary"'
+      );
+
+      // #2b: prepareBridgesForQueue runs planMicroSetClock across full tracks with startIndex, preserving cached intra_set silence
+      state.getTrackTags = () => ({
+        version: 1,
+        tracks: {
+          7101: { energy: 0.5, genres: ['indie'] },
+          7102: { energy: 0.5, genres: ['jazz'] },
+          7103: { energy: 0.5, genres: ['folk'] },
+          7104: { energy: 0.5, genres: ['electronic'] },
+          7105: { energy: 0.5, genres: ['ambient'] },
+        },
+      });
+      const qTracks = [
+        { id: 7101, name: 'T1', artist: 'Art1' },
+        { id: 7102, name: 'T2', artist: 'Art2' },
+        { id: 7103, name: 'T3', artist: 'Art3' },
+        { id: 7104, name: 'T4', artist: 'Art4' },
+        { id: 7105, name: 'T5', artist: 'Art5' },
+      ];
+      const fullSeams = radioEngine.planMicroSetClock(qTracks);
+      assert.strictEqual(fullSeams[0].role, 'intra_set');
+      assert.strictEqual(fullSeams[1].role, 'set_boundary');
+      assert.strictEqual(fullSeams[2].role, 'intra_set');
+
+      // Seed cached silence at seam 2 (7103->7104, intra_set in full array; would look like set_boundary if sliced at startIndex=1)
+      radioEngine.storeBridge('7103->7104', {
+        key: '7103->7104',
+        segmentType: 'silence',
+        parts: [],
+        say: '',
+      });
+      radioEngine.recordPacingOutcome({ spoke: false, segmentType: 'silence', textLength: 0 });
+      const prepAt1 = radioEngine.prepareBridgesForQueue({
+        tracks: qTracks,
+        startIndex: 1,
+        settings: { talkFrequency: 'normal', autoDj: true },
+      });
+      assert.ok(
+        prepAt1.ready['7103->7104'] && prepAt1.ready['7103->7104'].segmentType === 'silence',
+        'prepareBridgesForQueue with anchored startIndex=1 must keep seam 2 as intra_set and preserve cached silence'
+      );
+
+      // #10: SSE role isolation & sanitization
+      process.env.CHRISFM_PUBLIC_MODE = '1';
+      const adminRes = makeMockSseRes();
+      const listenerRes = makeMockSseRes();
+      const adminClient = radioEngine.addSseClient(adminRes, { role: 'admin' });
+      const listenerClient = radioEngine.addSseClient(listenerRes, { role: 'listener' });
+      assert.strictEqual(adminClient.ok, true);
+      assert.strictEqual(listenerClient.ok, true);
+
+      try {
+        const adminOnlyEvents = [
+          'prewarm-ready',
+          'enrichment-progress',
+          'sleep-timer-updated',
+          'blocklist-updated',
+          'plan-updated',
+          'slot-handover',
+          'station-drifted',
+          'bridge-ready',
+          'station-tuned',
+          'playlist-session-started',
+          'playlist-session-ended',
+        ];
+        for (const evType of adminOnlyEvents) {
+          radioEngine.emitEvent(evType, { secret: true, evType });
+        }
+        radioEngine.emitEvent('hourly-check', { queue: [{ id: 1 }], lat: 30.1, lon: 120.2 });
+        radioEngine.emitEvent('weather-update', {
+          city: '杭州',
+          skyconLabel: '晴',
+          fxKind: 'clear_day',
+          temperature: 22,
+          lat: 30.2741,
+          lon: 120.1551,
+        });
+        radioEngine.emitEvent('stations-updated', {
+          stations: [
+            { id: 's1', name: '夜航', trackIds: [101, 102, 103], trackCount: 3, strength: 0.88 },
+          ],
+        });
+
+        const adminJoined = adminRes.chunks.join('');
+        const listenerJoined = listenerRes.chunks.join('');
+
+        for (const evType of adminOnlyEvents) {
+          assert.ok(adminJoined.includes(`event: ${evType}\n`), `Admin SSE must receive ${evType}`);
+          assert.ok(!listenerJoined.includes(`event: ${evType}\n`), `Listener SSE must NOT receive admin-only ${evType}`);
+        }
+        assert.ok(adminJoined.includes('event: hourly-check\n'), 'Admin SSE must receive hourly-check');
+        assert.ok(!listenerJoined.includes('event: hourly-check\n'), 'Public listener SSE must NOT receive raw hourly-check');
+
+        const weatherMatch = /event: weather-update\ndata: ([^\n]+)\n/.exec(listenerJoined);
+        assert.ok(weatherMatch, 'Listener SSE must receive weather-update');
+        const listenerWeather = JSON.parse(weatherMatch[1]);
+        assert.strictEqual(listenerWeather.city, '杭州');
+        assert.strictEqual('lat' in listenerWeather, false, 'Listener weather-update must strip lat');
+        assert.strictEqual('lon' in listenerWeather, false, 'Listener weather-update must strip lon');
+
+        const adminWeatherMatch = /event: weather-update\ndata: ([^\n]+)\n/.exec(adminJoined);
+        assert.ok(adminWeatherMatch && JSON.parse(adminWeatherMatch[1]).lat === 30.2741, 'Admin weather-update must keep lat');
+
+        const stationsMatch = /event: stations-updated\ndata: ([^\n]+)\n/.exec(listenerJoined);
+        assert.ok(stationsMatch, 'Listener SSE must receive stations-updated');
+        const listenerStations = JSON.parse(stationsMatch[1]);
+        assert.strictEqual('trackIds' in listenerStations.stations[0], false, 'Listener stations-updated must strip trackIds');
+        assert.strictEqual(listenerStations.stations[0].trackCount, 3, 'Listener stations-updated must preserve trackCount');
+        assert.strictEqual(listenerStations.stations[0].strength, 0.88, 'Listener stations-updated must preserve strength');
+      } finally {
+        adminClient.cleanup();
+        listenerClient.cleanup();
+      }
+    } finally {
+      state.getTrackTags = origGetTags;
+      radioEngine.resetShortTermState();
+      radioEngine.resetPacingState();
+      radioEngine.resetModularPacingForTests();
+      radioEngine.clearBridges();
+      if (prevPubEnv === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+      else process.env.CHRISFM_PUBLIC_MODE = prevPubEnv;
+      if (prevBgEnv === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+      else process.env.CHRISFM_DISABLE_BACKGROUND = prevBgEnv;
+      if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;
+      else process.env.CHRISFM_DATA_DIR = prevDataEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('Gate 2 (#5): state.toFiniteOrNull rejects whitespace and radioEngine.setSleepTimerState ignores whitespace/null safely', () => {
+    const state = require('../server/state');
+    const radioEngine = require('../server/radio-engine');
+
+    assert.strictEqual(state.toFiniteOrNull('  '), null);
+    assert.strictEqual(state.toFiniteOrNull('\t\n'), null);
+    assert.strictEqual(state.toFiniteOrNull(null), null);
+    assert.strictEqual(state.toFiniteOrNull(false), null);
+    assert.strictEqual(state.toFiniteOrNull([]), null);
+    assert.strictEqual(state.toFiniteOrNull(' 42.5 '), 42.5);
+
+    const prevTimer = radioEngine.setSleepTimerState();
+    try {
+      const st = radioEngine.setSleepTimerState({
+        active: true,
+        mode: 'duration',
+        deadlineTs: '  ',
+        songsLeft: null,
+      });
+      assert.strictEqual(st.deadlineTs, null, 'Whitespace deadlineTs must normalize to null, not 0');
+      assert.strictEqual(st.songsLeft, null, 'Null songsLeft must remain null, not 0');
+    } finally {
+      radioEngine.setSleepTimerState({ mode: 'cancel', active: false, stopped: Boolean(prevTimer?.stopped) });
     }
   });
 

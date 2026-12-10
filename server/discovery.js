@@ -33,8 +33,9 @@ function isPersonalStationId(stationId, stationObj = null) {
 
 function estimateDiscoveryTrackEnergy(track, trackTagsMap = null) {
   const tag = trackTagsMap && (trackTagsMap[String(track?.id)] || trackTagsMap[track?.id]);
-  if (tag && Number.isFinite(Number(tag.energy))) {
-    return Number(tag.energy);
+  const tagEnergy = state.toFiniteOrNull(tag?.energy);
+  if (tagEnergy !== null) {
+    return tagEnergy;
   }
   const text = `${track?.name || ''} ${track?.artist || ''} ${track?.album || ''}`;
   if (HIGH_ENERGY_POLLUTANT_RE.test(text)) return 0.86;
@@ -44,8 +45,8 @@ function estimateDiscoveryTrackEnergy(track, trackTagsMap = null) {
 
 function passesStationVibeGate(track, stationObj, trackTagsMap = null) {
   if (!stationObj || stationObj.kind !== 'personal') return true;
-  const stationEnergy = Number(stationObj.energy);
-  if (!Number.isFinite(stationEnergy)) return true;
+  const stationEnergy = state.toFiniteOrNull(stationObj.energy);
+  if (stationEnergy === null) return true;
 
   const text = `${track?.name || ''} ${track?.artist || ''} ${track?.album || ''}`;
   const tag = trackTagsMap && (trackTagsMap[String(track?.id)] || trackTagsMap[track?.id]);
@@ -72,7 +73,8 @@ function passesStationVibeGate(track, stationObj, trackTagsMap = null) {
   }
 
   // General energy band check when explicit energy tag is known
-  if (tag && Number.isFinite(Number(tag.energy)) && Math.abs(Number(tag.energy) - stationEnergy) > 0.35) {
+  const tagEnergy = state.toFiniteOrNull(tag?.energy);
+  if (tagEnergy !== null && Math.abs(tagEnergy - stationEnergy) > 0.35) {
     return false;
   }
 
@@ -184,7 +186,10 @@ function selectSeeds({
       const [chosen] = rotation.weightedSample(
         clusterAvail,
         1,
-        (s) => Math.max(0.25, ((Number(s.pop) || 50) / 50) * rotation.weightOf(s, rotationCtx)),
+        (s) => {
+          const popVal = state.toFiniteOrNull(s.pop);
+          return Math.max(0.25, ((popVal !== null && popVal > 0 ? popVal : 50) / 50) * rotation.weightOf(s, rotationCtx));
+        },
         rng
       );
       if (chosen) {
@@ -206,7 +211,10 @@ function selectSeeds({
       const extra = rotation.weightedSample(
         fillSource,
         Math.min(3 - picked.length, fillSource.length),
-        (s) => Math.max(0.25, ((Number(s.pop) || 50) / 50) * rotation.weightOf(s, rotationCtx)),
+        (s) => {
+          const popVal = state.toFiniteOrNull(s.pop);
+          return Math.max(0.25, ((popVal !== null && popVal > 0 ? popVal : 50) / 50) * rotation.weightOf(s, rotationCtx));
+        },
         rng
       );
       picked.push(...extra);
@@ -436,7 +444,8 @@ function collectAllPlayedIds(rotationCtx, plays = []) {
   }
   if (rotationCtx?.stats && typeof rotationCtx.stats === 'object') {
     for (const [id, rec] of Object.entries(rotationCtx.stats)) {
-      if (rec && Number(rec.c) > 0) set.add(String(id));
+      const cVal = state.toFiniteOrNull(rec?.c);
+      if (rec && cVal !== null && cVal > 0) set.add(String(id));
     }
   }
   for (const p of Array.isArray(plays) ? plays : []) {
@@ -473,7 +482,7 @@ function filterDiscoveryTracks(
       continue;
     }
 
-    const dur = Number(t.durationMs || 0);
+    const dur = state.toFiniteOrNull(t.durationMs) ?? 0;
     if (dur > 0 && dur <= MIN_DURATION_MS) continue;
 
     seenIds.add(idStr);

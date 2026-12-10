@@ -46,9 +46,15 @@ function matchStationFromContext(rawTarget, stationsList = []) {
 }
 
 const ALBUM_FEATURE_RE =
-  /(?:放|来|听)(?:一?张)?[《「]?([^《》「」\s，。！？?!]+?)[》」]?(?:这张)?专辑.*?(?:细讲|幕后|精听|聊聊|讲讲)/;
+  /(?:放|来|听|播)(?:一?张)?\s*(?:[《「]([^《》「」，。！？?!]{1,60})[》」]|(?!一?张)([^《》「」\s，。！？?!]+?))\s*(?:这张)?专辑.*?(?:细讲|幕后|精听|聊聊|讲讲)/;
 const ALBUM_FEATURE_ALT_RE =
-  /(?:细讲|精听|聊聊|讲讲)(?:一下)?[《「]?([^《》「」\s，。！？?!]+?)[》」]?(?:这张)?专辑/;
+  /(?:细讲|精听|聊聊|讲讲)(?:一下)?\s*(?:[《「]([^《》「」，。！？?!]{1,60})[》」]|([^《》「」\s，。！？?!]+?))\s*(?:这张)?专辑/;
+const ALBUM_VINYL_QUOTED_RE =
+  /[《「]([^《》「」，。！？?!]{1,60})[》」]\s*(?:这张)?(?:的)?(?:专辑)?(?:的)?(?:黑胶整专|整专精听|黑胶精听)/i;
+const ALBUM_VINYL_AFTER_RE =
+  /(?:黑胶整专|整专精听|黑胶精听)\s*(?:一下)?\s*[《「]([^《》「」，。！？?!]{1,60})[》」]/i;
+const ALBUM_VINYL_UNQUOTED_RE =
+  /(?:放|来|听|播)(?:一?张)?\s*(?!一?张|黑胶|整专|最近常听|近期常听)([^《》「」\s，。！？?!]+?)\s*(?:这张)?(?:的)?(?:黑胶整专|整专精听|黑胶精听)/i;
 const ALBUM_VINYL_GENERIC_RE =
   /(?:黑胶整专|整专精听|黑胶精听|听(?:一?张)?(?:最近常听|近期常听)的专辑)/i;
 
@@ -237,10 +243,10 @@ const SLEEP_SONGS_EN_RE =
   /(?:pause|stop)(?:\s+playing)?\s+after\s+(?:this\s+(?:song|track)|(\d+)\s+(?:more\s+)?(?:songs?|tracks?))/i;
 
 const SLEEP_DURATION_HM_ZH_RE = new RegExp(
-  `(${NUM_TOK})\\s*(?:个)?(?:小时|钟头)\\s*(?:零|又)?\\s*(${NUM_TOK})\\s*(?:分钟|分)(?:钟)?\\s*(?:之?后|以后|就)?\\s*(?:自动)?(?:暂停|停播|停止(?:播放)?|关掉|关闭|休眠|停)`
+  `(${NUM_TOK})\\s*(?:个)?(?:小时|钟头)\\s*(?:零|又)?\\s*(${NUM_TOK})\\s*(?:分钟|分)(?:钟)?\\s*(?:之?后|以后|就)?\\s*(?:自动)?(?:定时)?(?:暂停|停播|停止(?:播放)?|关掉|关闭|休眠|停)`
 );
 const SLEEP_DURATION_ZH_RE = new RegExp(
-  `(${NUM_TOK})\\s*(?:个)?(小时|钟头|分钟|分)(?:钟)?\\s*(?:之?后|以后|就)?\\s*(?:自动)?(?:暂停|停播|停止(?:播放)?|关掉|关闭|休眠|停)`
+  `(${NUM_TOK})\\s*(?:个)?(小时|钟头|分钟|分)(?:钟)?\\s*(?:之?后|以后|就)?\\s*(?:自动)?(?:定时)?(?:暂停|停播|停止(?:播放)?|关掉|关闭|休眠|停)`
 );
 const SLEEP_DURATION_PREFIX_ZH_RE = new RegExp(
   `(?:睡眠定时|定时(?:暂停|停播|关闭)?|设置(?:睡眠)?定时(?:为)?|定(?:个|一个)?(?:睡眠)?定时)\\s*(${NUM_TOK})\\s*(?:个)?(小时|钟头|分钟|分)(?:钟)?(?:\\s*(?:之?后|以后)?(?:自动)?(?:暂停|停播|关闭|关掉))?`
@@ -590,14 +596,30 @@ function route(message, context = null) {
       return attachActions({ action: 'feature', kind: 'lineage', query: evalText, message: msg });
     }
 
+    const hasVinylCue = ALBUM_VINYL_GENERIC_RE.test(evalText);
+    const vinylNamedMatch =
+      ALBUM_VINYL_QUOTED_RE.exec(evalText) ||
+      ALBUM_VINYL_AFTER_RE.exec(evalText) ||
+      ALBUM_VINYL_UNQUOTED_RE.exec(evalText);
     const albumMatch = ALBUM_FEATURE_RE.exec(evalText) || ALBUM_FEATURE_ALT_RE.exec(evalText);
-    if (albumMatch && albumMatch[1]) {
-      const query = cleanExtractedQuery(albumMatch[1]);
-      if (query) return attachActions({ action: 'feature', kind: 'album', query, message: msg });
+
+    if (hasVinylCue) {
+      const rawVinylQuery =
+        (vinylNamedMatch && (vinylNamedMatch[1] || vinylNamedMatch[2])) ||
+        (albumMatch && (albumMatch[1] || albumMatch[2])) ||
+        '';
+      const strippedVinyl = cleanExtractedQuery(
+        String(rawVinylQuery || '')
+          .replace(/^(?:来一张|放一张|听一张|播一张|来张|放张|听张|一张|这首|这张)/, '')
+          .trim()
+      );
+      const query = /^(?:最近常听|近期常听|常听|黑胶|整专)?$/.test(strippedVinyl) ? '' : strippedVinyl;
+      return attachActions({ action: 'feature', kind: 'album_vinyl', query, message: msg });
     }
 
-    if (ALBUM_VINYL_GENERIC_RE.test(evalText)) {
-      return attachActions({ action: 'feature', kind: 'album_vinyl', query: '', message: msg });
+    if (albumMatch) {
+      const query = cleanExtractedQuery(albumMatch[1] || albumMatch[2] || '');
+      if (query) return attachActions({ action: 'feature', kind: 'album', query, message: msg });
     }
 
     const artistMatch = ARTIST_FEATURE_RE.exec(evalText);

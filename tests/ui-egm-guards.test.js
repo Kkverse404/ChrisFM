@@ -105,6 +105,7 @@ async function runEgmGuards() {
   const asciiTypeJs = fs.readFileSync(path.join(ROOT, 'public/ascii-type.js'), 'utf8');
   const audioGraphJs = fs.readFileSync(path.join(ROOT, 'public/audio-graph.js'), 'utf8');
   const hardwareWidgetsJs = fs.readFileSync(path.join(ROOT, 'public/hardware-widgets.js'), 'utf8');
+  const kleinOceanGlJs = fs.readFileSync(path.join(ROOT, 'public/klein-ocean-gl.js'), 'utf8');
   const weatherFxJs = fs.readFileSync(path.join(ROOT, 'public/weather-fx.js'), 'utf8');
   const playbackDirectorJs = fs.readFileSync(path.join(ROOT, 'public/playback-director.js'), 'utf8');
   const programClientJs = fs.readFileSync(path.join(ROOT, 'public/program-client.js'), 'utf8');
@@ -198,6 +199,7 @@ async function runEgmGuards() {
     const scripts = [...indexHtml.matchAll(/<script\s+[^>]*src="([^"]+)"/g)].map((m) => m[1]);
     const idxAudio = scripts.indexOf('/audio-graph.js');
     const idxChrome = scripts.indexOf('/ascii-chrome.js');
+    const idxKleinGl = scripts.indexOf('/klein-ocean-gl.js');
     const idxWeather = scripts.indexOf('/weather-fx.js');
     const idxHw = scripts.indexOf('/hardware-widgets.js');
     const idxDirector = scripts.indexOf('/playback-director.js');
@@ -206,6 +208,7 @@ async function runEgmGuards() {
     const idxProgram = scripts.indexOf('/program-client.js');
     assert.ok(idxAudio !== -1 && idxAudio < idxApp, '/audio-graph.js must load before /app.js');
     assert.ok(idxChrome !== -1 && idxChrome < idxApp, '/ascii-chrome.js must load before /app.js');
+    assert.ok(idxKleinGl !== -1 && idxKleinGl < idxWeather, '/klein-ocean-gl.js must load before /weather-fx.js');
     assert.ok(idxWeather !== -1 && idxWeather < idxApp, '/weather-fx.js must load before /app.js');
     assert.ok(idxHw !== -1 && idxHw < idxApp, '/hardware-widgets.js must load before /app.js');
     assert.ok(idxDirector !== -1 && idxDirector < idxApp, '/playback-director.js must load before /app.js');
@@ -236,6 +239,7 @@ async function runEgmGuards() {
       ['public/ascii-type.js', asciiTypeJs],
       ['public/audio-graph.js', audioGraphJs],
       ['public/hardware-widgets.js', hardwareWidgetsJs],
+      ['public/klein-ocean-gl.js', kleinOceanGlJs],
       ['public/weather-fx.js', weatherFxJs],
       ['public/playback-director.js', playbackDirectorJs],
       ['public/program-client.js', programClientJs],
@@ -1572,6 +1576,626 @@ async function runEgmGuards() {
     assert.ok(/#voiceAssetsPanel\b/.test(cleanCss), 'public/style.css must style #voiceAssetsPanel');
     assert.ok(/#clearVoiceAssetsBtn\[data-armed=["']1["']\]/.test(cleanCss), 'public/style.css must style armed #clearVoiceAssetsBtn state');
     assert.ok(/body\.is-listener\s+#voiceAssetsPanel\b/.test(cleanCss), 'public/style.css must hide #voiceAssetsPanel for body.is-listener');
+  });
+
+  // BATCH1-UI-GUARDS-01 (#2, #5, #10, #11, #13, #14, #15): Client-side Batch 1 regression & isolation guards
+  await test('BATCH1-UI-GUARDS-01 (#2, #5, #10, #11, #13, #14, #15): anchored bridges, toFiniteOrNull, SSE listener guards, clientId/connToken, caller deadlock fix, trackActionEpoch & single live playback', () => {
+    // #2: requestBridges sends anchored { tracks: list, startIndex: mappedStart }
+    const reqStart = appJs.indexOf('function requestBridges(');
+    const reqEnd = appJs.indexOf('function reportBridgeAired(', reqStart);
+    assert.ok(reqStart !== -1 && reqEnd > reqStart, 'public/app.js must define requestBridges()');
+    const reqBridgesBody = appJs.slice(reqStart, reqEnd);
+    assert.ok(
+      /body\s*:\s*JSON\.stringify\(\s*\{\s*tracks\s*:\s*list\s*,\s*startIndex\s*:\s*mappedStart\s*\}\s*\)/.test(reqBridgesBody),
+      'requestBridges must send full tracks list with anchored startIndex'
+    );
+
+    // #5: Execute toFiniteOrNull from public/app.js in VM & verify nullable coercion traps return null
+    const toFiniteBodyMatch = /function\s+toFiniteOrNull\s*\([^)]*\)\s*\{[\s\S]*?\n\}/.exec(appJs);
+    assert.ok(toFiniteBodyMatch, 'public/app.js must define toFiniteOrNull()');
+    const fnBox = vm.runInNewContext(`(${toFiniteBodyMatch[0]})`, {});
+    for (const bad of [null, undefined, '', false, true, [], [1], NaN, 'abc']) {
+      assert.strictEqual(fnBox(bad), null, `toFiniteOrNull(${JSON.stringify(bad)}) must return null`);
+    }
+    assert.strictEqual(fnBox(0), 0);
+    assert.strictEqual(fnBox('0'), 0);
+    assert.strictEqual(fnBox(-5.5), -5.5);
+
+    // #10: Client-side defense-in-depth guards on blocklist-updated & program-client SSE handlers
+    const connectBody = extractFnBody(appJs, 'connectEvents');
+    assert.ok(
+      /['"]blocklist-updated['"][\s\S]{0,120}if\s*\(\s*isPublicListener\(\)\s*\)\s*return/.test(connectBody),
+      'blocklist-updated listener must guard with if (isPublicListener()) return;'
+    );
+    assert.ok(
+      /['"]feature-chapter-ready['"][\s\S]{0,360}if\s*\(\s*isListenerReadOnly\(\)\s*\|\|\s*app\.isPublicSharedMode\?\.\(\)\s*\)\s*return/.test(programClientJs) &&
+        /['"]feature-final['"][\s\S]{0,360}if\s*\(\s*isListenerReadOnly\(\)\s*\|\|\s*app\.isPublicSharedMode\?\.\(\)\s*\)\s*return/.test(programClientJs),
+      'program-client.js must guard feature-chapter-ready & feature-final against mutating queue in listener/shared mode'
+    );
+
+    // #11: live-session updates appState.listenerClientId & sendPublicHotline forwards connToken
+    assert.ok(
+      /['"]live-session['"][\s\S]{0,200}appState\.listenerClientId\s*=\s*data\.clientId/.test(connectBody),
+      'live-session SSE listener must update appState.listenerClientId when server disambiguates colliding clientId'
+    );
+    const hotlineBody = extractFnBody(appJs, 'sendPublicHotline');
+    assert.ok(
+      /clientId\s*:\s*appState\.listenerClientId[\s\S]{0,80}connToken\s*:\s*appState\.listenerConnToken/.test(hotlineBody),
+      'sendPublicHotline must forward both clientId and connToken'
+    );
+
+    // #13: Caller voice interruption resolves activeCallerResolve & sendChat uses chatSeq + chatPendingCount
+    const stopCallerBody = extractFnBody(appJs, 'stopCallerAudio');
+    assert.ok(/resolveActiveCaller\s*\(\s*false\s*\)/.test(stopCallerBody), 'stopCallerAudio must settle pending caller promise');
+    const resolveCallerBody = extractFnBody(appJs, 'resolveActiveCaller');
+    assert.ok(/activeCallerResolve/.test(resolveCallerBody), 'resolveActiveCaller must settle and clear activeCallerResolve');
+    const sendChatBody = extractFnBody(appJs, 'sendChat');
+    assert.ok(
+      /myChatSeq\s*=\s*\+\+chatSeq/.test(sendChatBody) &&
+        /chatPendingCount\s*\+=\s*1/.test(sendChatBody) &&
+        /myChatSeq\s*!==\s*chatSeq/.test(sendChatBody) &&
+        /chatPendingCount\s*=\s*Math\.max\(\s*0\s*,\s*chatPendingCount\s*-\s*1\s*\)/.test(sendChatBody),
+      'sendChat must guard stale responses via chatSeq and reference-count hotlinePending via chatPendingCount'
+    );
+
+    // #14: trackActionEpoch stale-sequence guards on handleTrackEnded & startRadioStation
+    assert.ok(/function\s+bumpTrackActionEpoch\b/.test(appJs), 'public/app.js must define bumpTrackActionEpoch()');
+    const trackEndedBody = extractFnBody(appJs, 'handleTrackEnded');
+    assert.ok(
+      /myEpoch\s*=\s*trackActionEpoch/.test(trackEndedBody) &&
+        /myEpoch\s*!==\s*trackActionEpoch/.test(trackEndedBody),
+      'handleTrackEnded must abort if trackActionEpoch advanced during async awaits'
+    );
+    const startStationBody = extractFnBody(appJs, 'startRadioStation');
+    assert.ok(
+      /myEpoch\s*=\s*bumpTrackActionEpoch\(\)/.test(startStationBody) &&
+        /myEpoch\s*!==\s*trackActionEpoch/.test(startStationBody),
+      'startRadioStation must bump trackActionEpoch and abort if superseded during /api/radio/start'
+    );
+
+    // #15: Admin in isPublicSharedMode() uses single authoritative server live playback (no duplicate local playTrackAt)
+    assert.ok(/function\s+isAdminPublicShared\b/.test(appJs), 'public/app.js must define isAdminPublicShared()');
+    assert.ok(/function\s+applyAdminLiveOrResync\b/.test(appJs), 'public/app.js must define applyAdminLiveOrResync()');
+    assert.ok(
+      /isAdminPublicShared\(\)[\s\S]{0,160}applyAdminLiveOrResync/.test(startStationBody),
+      'startRadioStation must delegate to applyAdminLiveOrResync in isAdminPublicShared()'
+    );
+    const takeoverBody = extractFnBody(appJs, 'applyPlaylistTakeover');
+    assert.ok(
+      /isAdminPublicShared\(\)[\s\S]{0,160}applyAdminLiveOrResync/.test(takeoverBody),
+      'applyPlaylistTakeover must delegate to applyAdminLiveOrResync in isAdminPublicShared()'
+    );
+    const instantBody = extractFnBody(appJs, 'handleInstantControl');
+    assert.ok(
+      /isAdminPublicShared\(\)[\s\S]{0,80}sendAdminLiveControl\(\s*['"]next['"]/.test(instantBody) &&
+        /isAdminPublicShared\(\)[\s\S]{0,80}sendAdminLiveControl\(\s*['"]pause['"]/.test(instantBody) &&
+        /isAdminPublicShared\(\)[\s\S]{0,80}sendAdminLiveControl\(\s*['"]resume['"]/.test(instantBody),
+      'handleInstantControl must forward next/pause/resume to sendAdminLiveControl in isAdminPublicShared()'
+    );
+    const playOrJumpBody = extractFnBody(appJs, 'playOrJumpTrack');
+    assert.ok(
+      /isAdminPublicShared\(\)[\s\S]{0,400}sendAdminLiveControl\(\s*['"]sync['"]/.test(playOrJumpBody),
+      'playOrJumpTrack must sync non-queued tracks to server live controller in isAdminPublicShared()'
+    );
+    assert.ok(
+      /isAdminPublicShared\?\.\(\)[\s\S]{0,180}applyAdminLiveOrResync/.test(programClientJs),
+      'program-client.js must delegate feature/plan start to applyAdminLiveOrResync when isAdminPublicShared()'
+    );
+  });
+
+  // ---------------------------------------------------------------------------
+  // BATCH2-UI-GUARDS-01: Batch 2 UI regressions (#7, #18, #20)
+  // ---------------------------------------------------------------------------
+  await test('BATCH2-UI-GUARDS-01: Early-skip Math.floor + completed:true (#7), transientError lyric cache guard + prefetch (#18), and program-client feature event buffering/progress (#20)', () => {
+    // #7: reportEarlySkipFeedback uses Math.floor(<25s) & handleTrackEnded sends completed:true
+    const reportSkipBody = extractFnBody(appJs, 'reportEarlySkipFeedback');
+    assert.ok(
+      /sec\s*<\s*=\s*0\s*\|\|\s*sec\s*>=\s*25|sec\s*<=\s*0\s*\|\|\s*sec\s*>=\s*25/.test(reportSkipBody) &&
+        /elapsedSec:\s*Math\.min\(\s*24\s*,\s*Math\.floor\(\s*sec\s*\)\s*\)/.test(reportSkipBody),
+      'reportEarlySkipFeedback must clamp < 25s using Math.floor(sec)'
+    );
+    const endedBody = extractFnBody(appJs, 'handleTrackEnded');
+    assert.ok(
+      /\/api\/radio\/skip-feedback[\s\S]{0,260}completed:\s*true/.test(endedBody),
+      'handleTrackEnded must report completed: true to /api/radio/skip-feedback on natural completion'
+    );
+
+    // #18: transientError/error must NOT be cached as instrumental in either prefetch or fetch
+    const prefetchBody = extractFnBody(appJs, 'prefetchNextTrackLyrics');
+    assert.ok(
+      /if\s*\(\s*!data\s*\|\|\s*data\.transientError\s*\|\|\s*data\.error\s*\)\s*return/.test(prefetchBody),
+      'prefetchNextTrackLyrics must skip caching on data.transientError / data.error'
+    );
+    const fetchLyricsBody = extractFnBody(appJs, 'fetchLyricsForTrack');
+    assert.ok(
+      /if\s*\(\s*data\.transientError\s*\|\|\s*data\.error\s*\)/.test(fetchLyricsBody),
+      'fetchLyricsForTrack must bail out without caching instrumental on data.transientError / data.error'
+    );
+    const replaceUpcomingBody = extractFnBody(appJs, 'replaceUpcoming');
+    const appendUpcomingBody = extractFnBody(appJs, 'appendUpcomingUnique');
+    assert.ok(
+      /prefetchNextTrackLyrics\s*\(/.test(replaceUpcomingBody),
+      'replaceUpcoming must trigger prefetchNextTrackLyrics'
+    );
+    assert.ok(
+      /prefetchNextTrackLyrics\s*\(/.test(appendUpcomingBody),
+      'appendUpcomingUnique must trigger prefetchNextTrackLyrics'
+    );
+
+    // #20: Execute public/program-client.js in a minimal vm sandbox to test real event buffering, replay, and track chapter pill sync
+    const listeners = new Map();
+    const fakeEventSource = {
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      emit(type, payload) {
+        for (const fn of listeners.get(type) || []) {
+          fn({ data: JSON.stringify(payload) });
+        }
+      },
+    };
+    const specialBtn = {
+      disabled: false,
+      textContent: '',
+      title: '',
+      classList: { toggle() {}, add() {}, remove() {} },
+      setAttribute() {},
+      addEventListener() {},
+    };
+    const pillClasses = new Set(['hidden']);
+    const featureStatusPill = {
+      classList: {
+        add(c) { pillClasses.add(c); },
+        remove(c) { pillClasses.delete(c); },
+        contains(c) { return pillClasses.has(c); },
+      },
+    };
+    const featureStatusText = { textContent: '' };
+    const ingestedBridges = [];
+    const appendedTracks = [];
+    let syncBadgeCalls = 0;
+    const vmSandbox = {
+      console,
+      Map,
+      Set,
+      Array,
+      JSON,
+      String,
+      Number,
+      Boolean,
+      Math,
+      Date,
+      fetch: async () => ({ ok: true, json: async () => ({}) }),
+      document: {
+        body: { classList: { contains: () => false } },
+        getElementById(id) {
+          if (id === 'specialBtn') return specialBtn;
+          if (id === 'featureStatusPill') return featureStatusPill;
+          if (id === 'featureStatusText') return featureStatusText;
+          return null;
+        },
+        createElement() {
+          return { classList: { add() {}, remove() {} }, style: {}, dataset: {}, addEventListener() {}, appendChild() {} };
+        },
+      },
+      ChrisApp: {
+        state: { settings: {}, radio: {}, plan: null, feature: null },
+        isPublicListener: () => false,
+        isPublicSharedMode: () => false,
+        isAdminPublicShared: () => false,
+        getEventSource: () => fakeEventSource,
+        registerProgramClient(hooks) {
+          this._hooks = hooks;
+        },
+        ingestBridgesPayload(items) {
+          ingestedBridges.push(...items);
+        },
+        appendUpcomingUnique(tracks) {
+          appendedTracks.push(...tracks);
+        },
+        replaceUpcoming() {
+          return { cut: 0 };
+        },
+        transitionToTrack() {},
+        setActiveHost() {},
+        applyServerMessages() {},
+        setStatus() {},
+        flashStrip() {},
+        clearSleepStop() {},
+        bumpTrackActionEpoch() {},
+        getCurrentTrack: () => null,
+        getQueueIds: () => [],
+      },
+    };
+    vmSandbox.window = vmSandbox;
+    vm.runInNewContext(programClientJs, vmSandbox, { filename: 'program-client.js' });
+    const pc = vmSandbox.ChrisProgramClient;
+    assert.ok(pc && typeof pc.syncFeatureProgressForTrack === 'function');
+
+    // Emit feature-chapter-ready and feature-final BEFORE activeFeature is set!
+    fakeEventSource.emit('feature-chapter-ready', {
+      featureId: 'feat_20',
+      feature: {
+        id: 'feat_20',
+        kind: 'topic',
+        title: 'Early Buffer',
+        status: 'active',
+        currentChapter: 0,
+        totalChapters: 2,
+        chapters: [
+          { title: 'Ch1', trackIds: ['t1'] },
+          { title: 'Ch2', trackIds: ['t2'] },
+        ],
+      },
+      bridge: { key: 't1->t2', say: 'Ch2 bridge' },
+      tracks: [{ id: 't2', name: 'Track 2' }],
+    });
+    assert.strictEqual(ingestedBridges.length, 0, 'Buffered event should wait until activeFeature is attached');
+
+    // Now applyFeatureStartResponse sets activeFeature and replays pendingFeatureEvents!
+    pc.applyFeatureStartResponse(
+      {
+        ok: true,
+        feature: {
+          id: 'feat_20',
+          kind: 'topic',
+          title: 'Early Buffer',
+          status: 'active',
+          currentChapter: 0,
+          totalChapters: 2,
+          chapters: [
+            { title: 'Ch1', trackIds: ['t1'] },
+            { title: 'Ch2', trackIds: ['t2'] },
+          ],
+        },
+        tracks: [{ id: 't1', name: 'Track 1' }],
+      },
+      { autoPlay: false }
+    );
+    assert.strictEqual(ingestedBridges.length, 1, 'Replay must deliver buffered feature-chapter-ready bridge');
+    assert.strictEqual(ingestedBridges[0].key, 't1->t2');
+    assert.strictEqual(appendedTracks.length, 1, 'Replay must append buffered feature-chapter-ready tracks');
+    assert.strictEqual(appendedTracks[0].id, 't2');
+
+    // Track switch to t2 must update currentChapter from 0 -> 1 and re-render featureStatusPill/featureStatusText
+    pc.syncFeatureProgressForTrack({ id: 't2' });
+    assert.strictEqual(pc.getActiveFeature().currentChapter, 1, 'syncFeatureProgressForTrack must update currentChapter');
+    assert.strictEqual(pillClasses.has('hidden'), false, 'featureStatusPill must be visible');
+    assert.ok(
+      featureStatusText.textContent.includes('2/2'),
+      `Expected pill 2/2 in featureStatusText, got: ${featureStatusText.textContent}`
+    );
+  });
+
+  // ---------------------------------------------------------------------------
+  // BATCH3-UI-GUARDS-01: Batch 3 UI regressions (#33, #34, #40, #41, #42, #43, #45)
+  // ---------------------------------------------------------------------------
+  await test('BATCH3-UI-GUARDS-01: prune refill force (#33), live near-end guard (#34), SSE reconnect timer (#40), transcript/modal z-index (#41), tuner pointercancel (#42), weather ResizeObserver (#43) & albumCompleted favorite (#45)', () => {
+    // #33: pruneBlockedFromQueue empties queue -> calls maybeRefillQueue({ force: true }) and maybeRefillQueue allows force when queue is empty
+    const pruneBody = extractFnBody(appJs, 'pruneBlockedFromQueue');
+    assert.ok(
+      /maybeRefillQueue\(\s*\{\s*force:\s*true\s*\}\s*\)/.test(pruneBody),
+      'pruneBlockedFromQueue must invoke maybeRefillQueue({ force: true }) when queue empties'
+    );
+    const refillStart = appJs.indexOf('async function maybeRefillQueue');
+    assert.ok(refillStart >= 0);
+    const refillHead = appJs.slice(refillStart, refillStart + 420);
+    assert.ok(
+      /if\s*\(\s*!force\s*&&\s*!appState\.queue\.length\s*\)\s*return\s+false/.test(refillHead),
+      'maybeRefillQueue must permit empty queue when force: true'
+    );
+
+    // #34: applyLiveSnapshot checks nearEndEnded (musicAudio.ended near end of track) before calling musicAudio.play()
+    const applyLiveBody = extractFnBody(appJs, 'applyLiveSnapshot');
+    assert.ok(
+      /nearEndEnded[\s\S]{0,160}Boolean\(\s*musicAudio\.ended\s*\)/.test(applyLiveBody) &&
+        /if\s*\(\s*nearEndEnded\s*\)/.test(applyLiveBody),
+      'applyLiveSnapshot must guard against replaying a track that ended slightly early (nearEndEnded)'
+    );
+
+    // #40: clearSseReconnectTimer clears sseReconnectTimer in connectEvents, es.onopen, and online handler
+    const connectBody = extractFnBody(appJs, 'connectEvents');
+    assert.ok(
+      /clearSseReconnectTimer\s*\(\s*\)/.test(connectBody),
+      'connectEvents must clear pending sseReconnectTimer'
+    );
+    assert.ok(
+      /addEventListener\(\s*['"]online['"][\s\S]{0,200}clearSseReconnectTimer\s*\(\s*\)/.test(appJs),
+      'online listener must clear pending sseReconnectTimer'
+    );
+
+    // #41: .transcript-layer z-index strictly < .modal-backdrop z-index (95 < 100) & openModal() calls closeBroadcastCard()
+    const transcriptLayerBlock = /\.transcript-layer\s*\{[\s\S]*?\}/.exec(styleCss);
+    const modalBackdropBlock = /\.modal-backdrop\s*\{[\s\S]*?\}/.exec(styleCss);
+    assert.ok(transcriptLayerBlock && modalBackdropBlock);
+    const tlZ = Number(/z-index:\s*(\d+)/.exec(transcriptLayerBlock[0])?.[1]);
+    const mbZ = Number(/z-index:\s*(\d+)/.exec(modalBackdropBlock[0])?.[1]);
+    assert.ok(Number.isFinite(tlZ) && Number.isFinite(mbZ) && tlZ < mbZ, `.transcript-layer z-index (${tlZ}) must be < .modal-backdrop (${mbZ})`);
+    const openModalBody = extractFnBody(appJs, 'openModal');
+    assert.ok(/closeBroadcastCard\s*\(\s*\)/.test(openModalBody), 'openModal() must call closeBroadcastCard()');
+
+    // #42: Execute MechanicalFmTuner pointercancel in sandbox and verify it restores _committedIdx without calling onCommit
+    const hwListeners = new Map();
+    const fakeCanvas = {
+      width: 300,
+      height: 80,
+      clientWidth: 300,
+      clientHeight: 80,
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      getContext: () => ({
+        setTransform() {},
+        clearRect() {},
+        fillRect() {},
+        fillText() {},
+        measureText: () => ({ width: 20 }),
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        quadraticCurveTo() {},
+        arc() {},
+        roundRect() {},
+        stroke() {},
+        fill() {},
+        save() {},
+        restore() {},
+      }),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 300, height: 80 }),
+      setAttribute() {},
+      addEventListener(t, fn) {
+        if (!hwListeners.has(t)) hwListeners.set(t, []);
+        hwListeners.get(t).push(fn);
+      },
+      removeEventListener() {},
+      setPointerCapture() {},
+      releasePointerCapture() {},
+    };
+    const hwSandbox = {
+      console,
+      Math,
+      Number,
+      String,
+      Array,
+      Boolean,
+      Date,
+      Set,
+      Map,
+      devicePixelRatio: 1,
+      matchMedia: () => ({ matches: false }),
+      getComputedStyle: () => ({ getPropertyValue: () => '#ff4d00' }),
+      ResizeObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      document: {
+        hidden: false,
+        documentElement: { getAttribute: () => 'vermilion' },
+        body: { classList: { contains: () => false } },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    };
+    hwSandbox.window = hwSandbox;
+    vm.runInNewContext(hardwareWidgetsJs, hwSandbox, { filename: 'hardware-widgets.js' });
+    let commitCount = 0;
+    const tuner = new hwSandbox.ChrisHardware.MechanicalFmTuner(fakeCanvas, {
+      stations: [
+        { id: 'now', name: '此刻', freq: '88.5' },
+        { id: 's1', name: '静夜', freq: '91.6' },
+        { id: 's2', name: '微醺', freq: '94.8' },
+      ],
+      activeId: 'now',
+      onCommit: () => {
+        commitCount += 1;
+      },
+    });
+    // Start drag on pointerdown, move pointer, then fire pointercancel -> must NOT commit & must revert activeIdx to 0
+    for (const fn of hwListeners.get('pointerdown') || []) {
+      fn({ button: 0, clientX: 150, clientY: 40, pointerId: 1 });
+    }
+    for (const fn of hwListeners.get('pointermove') || []) {
+      fn({ clientX: 50, clientY: 40, pointerId: 1 });
+    }
+    for (const fn of hwListeners.get('pointercancel') || []) {
+      fn({ pointerId: 1 });
+    }
+    assert.strictEqual(commitCount, 0, 'pointercancel on MechanicalFmTuner must never commit station change');
+    assert.strictEqual(tuner.activeIdx, 0, 'pointercancel must revert activeIdx back to _committedIdx');
+
+    // #43: Execute WeatherFxEngine ResizeObserver callback when paused/disabled -> clears to obsidian without calling _renderFrame
+    let roCallback = null;
+    let fillRectCount = 0;
+    const wCanvas = {
+      width: 400,
+      height: 300,
+      clientWidth: 400,
+      clientHeight: 300,
+      getBoundingClientRect: () => ({ width: 400, height: 300 }),
+      getContext: () => ({
+        setTransform() {},
+        clearRect() {},
+        fillRect() {
+          fillRectCount += 1;
+        },
+        fillText() {},
+      }),
+    };
+    const wSandbox = {
+      console,
+      Math,
+      Number,
+      String,
+      Array,
+      Boolean,
+      Date,
+      Set,
+      Map,
+      devicePixelRatio: 1,
+      matchMedia: () => ({ matches: false }),
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+      ResizeObserver: class {
+        constructor(cb) {
+          roCallback = cb;
+        }
+        observe() {}
+        disconnect() {}
+      },
+      document: {
+        hidden: false,
+        documentElement: { getAttribute: () => 'vermilion' },
+        body: { classList: { contains: () => false } },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    };
+    wSandbox.window = wSandbox;
+    vm.runInNewContext(weatherFxJs, wSandbox, { filename: 'weather-fx.js' });
+    const fx = new wSandbox.WeatherFxEngine(wCanvas, { enabled: true });
+    fx.setWeather('rain');
+    fx.setPaused(true);
+    let renderCallsWhenPaused = 0;
+    let clearCallsWhenPaused = 0;
+    fx._renderFrame = () => {
+      renderCallsWhenPaused += 1;
+    };
+    fx._clearToObsidian = () => {
+      clearCallsWhenPaused += 1;
+    };
+    assert.ok(typeof roCallback === 'function', 'WeatherFxEngine must register ResizeObserver callback');
+    roCallback();
+    assert.strictEqual(renderCallsWhenPaused, 0, 'Paused WeatherFxEngine ResizeObserver must NOT call _renderFrame');
+    assert.ok(clearCallsWhenPaused >= 1, 'Paused WeatherFxEngine ResizeObserver must call _clearToObsidian');
+
+    // #45: playTrackAt /api/music/played response handles featureEnded for album/album_vinyl by POSTing /api/favorites with albumCompleted
+    const playTrackBody = extractFnBody(appJs, 'playTrackAt');
+    assert.ok(
+      /playedRes\?\.featureEnded\?\.ended[\s\S]{0,600}\/api\/favorites[\s\S]{0,300}albumCompleted/.test(playTrackBody),
+      'playTrackAt must POST /api/favorites with albumCompleted when album/album_vinyl featureEnded fires'
+    );
+  });
+
+  // ---------------------------------------------------------------------------
+  // GATE2-UI-GUARDS-01: Gate 2 UI repair guards (#5, #14, #15)
+  // ---------------------------------------------------------------------------
+  await test('GATE2-UI-GUARDS-01: app.js toFiniteOrNull("  ") === null (#5), runStationTune epoch guard (#14) & pruneBlockedFromQueue admin resync (#15)', () => {
+    // #5: Execute real toFiniteOrNull from public/app.js in vm
+    const fnMatch = /function toFiniteOrNull\([\s\S]*?\n\}/.exec(appJs);
+    assert.ok(fnMatch, 'public/app.js must define toFiniteOrNull');
+    const sb = {};
+    vm.runInNewContext(`${fnMatch[0]}\nthis.toFiniteOrNull = toFiniteOrNull;`, sb);
+    assert.strictEqual(sb.toFiniteOrNull('  '), null);
+    assert.strictEqual(sb.toFiniteOrNull('\t'), null);
+    assert.strictEqual(sb.toFiniteOrNull(null), null);
+    assert.strictEqual(sb.toFiniteOrNull(false), null);
+    assert.strictEqual(sb.toFiniteOrNull([]), null);
+    assert.strictEqual(sb.toFiniteOrNull('12.5'), 12.5);
+
+    // #14: runStationTune captures myEpoch = bumpTrackActionEpoch() and checks myEpoch !== trackActionEpoch after awaits
+    const tuneBody = extractFnBody(appJs, 'runStationTune');
+    assert.ok(
+      /const\s+myEpoch\s*=\s*bumpTrackActionEpoch\(\)/.test(tuneBody) &&
+        /myEpoch\s*!==\s*trackActionEpoch/.test(tuneBody),
+      'runStationTune must capture myEpoch = bumpTrackActionEpoch() and abort on myEpoch !== trackActionEpoch'
+    );
+
+    // #15: pruneBlockedFromQueue in isAdminPublicShared() calls resyncLiveFromServer instead of local transitionToTrack
+    const pruneBody = extractFnBody(appJs, 'pruneBlockedFromQueue');
+    assert.ok(
+      /if\s*\(\s*isAdminPublicShared\(\)\s*\)\s*\{[\s\S]{0,200}resyncLiveFromServer\([\s\S]{0,120}return\s+true/.test(pruneBody),
+      'pruneBlockedFromQueue must delegate current-blocked recovery to resyncLiveFromServer under isAdminPublicShared()'
+    );
+  });
+
+  // ---------------------------------------------------------------------------
+  // KLEIN-OCEAN-FX-01: 3 WebGL2 Klein-Blue tide selectable backgrounds + 2D fallback
+  // ---------------------------------------------------------------------------
+  await test('KLEIN-OCEAN-FX-01: klein_ascii, klein_silk & klein_dual option parity, 50-glyph atlas, no click ripple & graceful 2D fallback', () => {
+    const KleinOceanGlRenderer = require(path.join(ROOT, 'public/klein-ocean-gl.js'));
+    const WeatherFxEngine = require(path.join(ROOT, 'public/weather-fx.js'));
+    const stateMod = require(path.join(ROOT, 'server/state.js'));
+
+    const kleinModes = ['klein_ascii', 'klein_silk', 'klein_dual'];
+    for (const mode of kleinModes) {
+      assert.strictEqual(WeatherFxEngine.normalizeKind(mode), mode, `normalizeKind must preserve ${mode}`);
+      assert.ok(stateMod.VALID_WEATHER_FX.has(mode), `server/state.js VALID_WEATHER_FX must include ${mode}`);
+      assert.ok(new RegExp(`<option\\s+value="${mode}"`).test(indexHtml), `public/index.html must expose ${mode} option`);
+      assert.ok(KleinOceanGlRenderer.PRESETS[mode], `KleinOceanGlRenderer.PRESETS must define ${mode}`);
+    }
+
+    const atlasMeta = KleinOceanGlRenderer.getSharedAtlasMeta();
+    assert.strictEqual(atlasMeta.count, 50, 'Shared 5x7 atlas must contain 50 glyphs (10 ramp + 32 strokes + 8 seafoam)');
+    assert.strictEqual(atlasMeta.strokes, 10, 'Shared 5x7 atlas strokes offset must be 10');
+    assert.strictEqual(atlasMeta.foamBase, 42, 'Shared 5x7 atlas foamBase offset must be 42');
+    assert.strictEqual(KleinOceanGlRenderer.PRESETS.klein_ascii.renderMode, 0);
+    assert.strictEqual(KleinOceanGlRenderer.PRESETS.klein_silk.renderMode, 1);
+    assert.strictEqual(KleinOceanGlRenderer.PRESETS.klein_dual.renderMode, 2);
+
+    const cleanCss = stripCssComments(styleCss);
+    assert.ok(
+      /body\.is-slimbar\s+#fullWeatherCanvas[\s\S]{0,120}\.full-weather-gl-canvas[\s\S]*?display\s*:\s*none/i.test(cleanCss),
+      'body.is-slimbar must hide .full-weather-gl-canvas'
+    );
+    assert.ok(
+      /body\.is-mini[\s\S]{0,120}\.full-weather-gl-canvas[\s\S]*?opacity\s*:\s*0\.45/i.test(cleanCss),
+      'body.is-mini must dim .full-weather-gl-canvas to 0.45'
+    );
+
+    let drawnCells = 0;
+    const noopGrad = { addColorStop() {} };
+    const mockCtx = {
+      fillStyle: '',
+      font: '',
+      textAlign: '',
+      textBaseline: '',
+      globalCompositeOperation: 'source-over',
+      setTransform() {},
+      clearRect() {},
+      fillRect() {},
+      fillText() {
+        drawnCells += 1;
+      },
+      save() {},
+      restore() {},
+      createRadialGradient: () => noopGrad,
+    };
+    const fakeCanvas = {
+      width: 540,
+      height: 690,
+      clientWidth: 540,
+      clientHeight: 690,
+      style: {},
+      getContext: () => mockCtx,
+      getBoundingClientRect: () => ({ width: 540, height: 690 }),
+    };
+
+    const prevRaf = global.requestAnimationFrame;
+    const prevCancel = global.cancelAnimationFrame;
+    global.requestAnimationFrame = () => 1;
+    global.cancelAnimationFrame = () => {};
+    try {
+      const fx = new WeatherFxEngine(fakeCanvas, { kind: 'klein_ascii', intensity: 2 });
+      fx.setPlaying(true);
+      for (const mode of kleinModes) {
+        drawnCells = 0;
+        fx.setWeather(mode);
+        const spraysBeforeClick = fx.oceanSprays.length;
+        // Click ripples must be disabled in Klein tide modes
+        fx.triggerClickRipple(240, 320, 540, 690);
+        fx.triggerRipple(0, 0, { strength: 0.85, speed: 0.55 });
+        assert.strictEqual(fx.ripples.length, 0, `${mode} must suppress click/track ripples`);
+        assert.strictEqual(fx.oceanSprays.length, spraysBeforeClick, `${mode} must not spawn click spray droplets`);
+        for (let i = 0; i < 6; i++) fx._renderFrame(0.05);
+        assert.ok(drawnCells > 500, `${mode} must fall back cleanly to 2D ocean rendering without WebGL2 (got ${drawnCells})`);
+      }
+      fx.setSuspended(true);
+      assert.strictEqual(fx._shouldRun(), false, 'Suspended Klein tide mode must halt animation');
+      fx.destroy();
+    } finally {
+      global.requestAnimationFrame = prevRaf;
+      global.cancelAnimationFrame = prevCancel;
+    }
   });
 
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);

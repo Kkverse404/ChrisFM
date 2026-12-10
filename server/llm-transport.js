@@ -16,6 +16,20 @@ const ANTHROPIC_VERSION = '2023-06-01';
 const ANTHROPIC_CACHE_BETA = 'prompt-caching-2024-07-31';
 const MAX_ANTHROPIC_CACHE_BLOCKS = 4;
 
+function toFiniteOrNull(val) {
+  if (
+    val === null ||
+    val === undefined ||
+    typeof val === 'boolean' ||
+    Array.isArray(val) ||
+    (typeof val === 'string' && !val.trim())
+  ) {
+    return null;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 function getDefaultCallAgy() {
   // Lazy require prevents circular dependency when brain.js adopts llm-transport.js
   const brain = require('./brain');
@@ -214,7 +228,8 @@ function buildEndpointUrl(baseUrl, suffix) {
 }
 
 async function fetchJsonWithTimeout(url, options, fetchFn, timeoutMs, apiKey) {
-  const limit = Math.max(500, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
+  const parsedTimeout = toFiniteOrNull(timeoutMs);
+  const limit = Math.max(500, parsedTimeout !== null && parsedTimeout > 0 ? parsedTimeout : DEFAULT_TIMEOUT_MS);
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   let timer = null;
 
@@ -336,11 +351,13 @@ async function callOpenAiGateway({
     model,
     messages: wireMessages,
   };
-  if (Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0) {
-    body.max_tokens = Math.floor(Number(maxTokens));
+  const resolvedMaxTokens = toFiniteOrNull(maxTokens);
+  if (resolvedMaxTokens !== null && resolvedMaxTokens > 0) {
+    body.max_tokens = Math.floor(resolvedMaxTokens);
   }
-  if (Number.isFinite(Number(temperature))) {
-    body.temperature = Number(temperature);
+  const resolvedTemp = toFiniteOrNull(temperature);
+  if (resolvedTemp !== null) {
+    body.temperature = resolvedTemp;
   }
   if (tools.length) {
     body.tools = tools.map((t) => ({
@@ -393,9 +410,9 @@ async function callOpenAiGateway({
 
   const usage = data?.usage
     ? {
-        promptTokens: Number(data.usage.prompt_tokens) || 0,
-        completionTokens: Number(data.usage.completion_tokens) || 0,
-        cachedTokens: Number(data.usage.prompt_tokens_details?.cached_tokens) || 0,
+        promptTokens: toFiniteOrNull(data.usage.prompt_tokens) ?? 0,
+        completionTokens: toFiniteOrNull(data.usage.completion_tokens) ?? 0,
+        cachedTokens: toFiniteOrNull(data.usage.prompt_tokens_details?.cached_tokens) ?? 0,
       }
     : null;
 
@@ -411,6 +428,55 @@ async function callOpenAiGateway({
   };
 }
 
+function serializeToolCallsToText(toolCalls = []) {
+  return `[Assistant Tool Request]\n${JSON.stringify({
+    tool_calls: toolCalls.map((tc) => ({
+      name: tc.name,
+      arguments: tc.arguments || {},
+    })),
+  })}`;
+}
+
+function serializeAnthropicBlocksToText(blocks) {
+  if (typeof blocks === 'string') return blocks;
+  if (!Array.isArray(blocks)) return String(blocks ?? '');
+  return blocks
+    .map((b) => {
+      if (!b || typeof b !== 'object') return String(b ?? '');
+      if (b.type === 'text') return String(b.text || '');
+      if (b.type === 'tool_use') {
+        return serializeToolCallsToText([{ name: b.name, arguments: b.input || {} }]);
+      }
+      if (b.type === 'tool_result') {
+        const body = typeof b.content === 'string' ? b.content : JSON.stringify(b.content ?? '');
+        return `[Tool Result: ${b.tool_use_id || 'tool'}]\n${body}`;
+      }
+      return JSON.stringify(b);
+    })
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function toAnthropicBlockArray(content) {
+  if (Array.isArray(content)) return content.slice();
+  const str = String(content ?? '');
+  return str ? [{ type: 'text', text: str }] : [];
+}
+
+function pushAnthropicWireMessage(wireMessages, role, content) {
+  const prev = wireMessages[wireMessages.length - 1];
+  if (prev && prev.role === role) {
+    if (typeof prev.content === 'string' && typeof content === 'string') {
+      prev.content = prev.content && content ? `${prev.content}\n\n${content}` : prev.content || content;
+    } else {
+      const merged = [...toAnthropicBlockArray(prev.content), ...toAnthropicBlockArray(content)];
+      prev.content = merged.length ? merged : [{ type: 'text', text: '' }];
+    }
+    return;
+  }
+  wireMessages.push({ role, content });
+}
+
 async function callAnthropicGateway({
   cfg,
   model,
@@ -424,6 +490,7 @@ async function callAnthropicGateway({
   fetchFn,
 }) {
   const endpoint = buildEndpointUrl(cfg.baseUrl, '/messages');
+  const hasTools = Array.isArray(tools) && tools.length > 0;
 
   // Attach cache_control: { type: 'ephemeral' } to cacheable system blocks (capped per Anthropic spec)
   let cacheMarked = 0;
@@ -436,63 +503,73 @@ async function callAnthropicGateway({
     return block;
   });
 
-  // Merge consecutive tool results into a single user turn per Anthropic API requirements
+  // Merge consecutive turns of the same role and flatten tool_use/tool_result to plain text when tools.length === 0
   const wireMessages = [];
   for (const m of messages) {
-    if (m.role === 'system') continue;
+    if (!m || m.role === 'system') continue;
     if (m.role === 'tool') {
-      const toolResultBlock = {
-        type: 'tool_result',
-        tool_use_id: m.toolCallId || 'call_unknown',
-        content: m.content,
-      };
-      const prev = wireMessages[wireMessages.length - 1];
-      if (prev && prev.role === 'user' && Array.isArray(prev.content) && prev._isToolBatch) {
-        prev.content.push(toolResultBlock);
+      if (hasTools) {
+        const toolResultBlock = {
+          type: 'tool_result',
+          tool_use_id: m.toolCallId || 'call_unknown',
+          content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
+        };
+        pushAnthropicWireMessage(wireMessages, 'user', [toolResultBlock]);
       } else {
-        wireMessages.push({
-          role: 'user',
-          content: [toolResultBlock],
-          _isToolBatch: true,
-        });
+        const bodyText = typeof m.content === 'string' ? m.content : serializeAnthropicBlocksToText(m.content);
+        pushAnthropicWireMessage(wireMessages, 'user', `[Tool Result: ${m.name || m.toolCallId || 'tool'}]\n${bodyText}`);
       }
     } else if (m.role === 'assistant') {
-      const blocks = [];
-      if (m.content) blocks.push({ type: 'text', text: m.content });
-      for (const tc of m.toolCalls || []) {
-        blocks.push({
-          type: 'tool_use',
-          id: tc.id,
-          name: tc.name,
-          input: tc.arguments || {},
-        });
-      }
-      wireMessages.push({
-        role: 'assistant',
-        content: blocks.length ? blocks : [{ type: 'text', text: '' }],
-      });
-    } else {
-      const prev = wireMessages[wireMessages.length - 1];
-      if (prev && prev.role === 'user' && !prev._isToolBatch && typeof prev.content === 'string') {
-        prev.content = `${prev.content}\n\n${m.content}`;
+      if (hasTools) {
+        const blocks = [];
+        if (Array.isArray(m.content)) {
+          blocks.push(...m.content);
+        } else if (m.content) {
+          blocks.push({ type: 'text', text: String(m.content) });
+        }
+        for (const tc of m.toolCalls || []) {
+          blocks.push({
+            type: 'tool_use',
+            id: tc.id,
+            name: tc.name,
+            input: tc.arguments || {},
+          });
+        }
+        pushAnthropicWireMessage(
+          wireMessages,
+          'assistant',
+          blocks.length ? blocks : [{ type: 'text', text: '' }]
+        );
       } else {
-        wireMessages.push({
-          role: 'user',
-          content: m.content,
-        });
+        const parts = [];
+        const baseText = serializeAnthropicBlocksToText(m.content);
+        if (baseText) parts.push(baseText);
+        if (Array.isArray(m.toolCalls) && m.toolCalls.length) {
+          parts.push(serializeToolCallsToText(m.toolCalls));
+        }
+        pushAnthropicWireMessage(wireMessages, 'assistant', parts.join('\n\n') || '');
       }
+    } else {
+      const content = hasTools
+        ? Array.isArray(m.content)
+          ? m.content
+          : String(m.content ?? '')
+        : serializeAnthropicBlocksToText(m.content);
+      pushAnthropicWireMessage(wireMessages, 'user', content);
     }
   }
 
-  // Strip internal marker before sending
   const cleanMessages = wireMessages.map(({ role, content }) => ({ role, content }));
   if (!cleanMessages.length) {
     cleanMessages.push({ role: 'user', content: 'Please proceed.' });
+  } else if (cleanMessages[0].role !== 'user') {
+    cleanMessages.unshift({ role: 'user', content: 'Please proceed.' });
   }
 
+  const parsedMaxTokens = toFiniteOrNull(maxTokens);
   const resolvedMaxTokens =
-    Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
-      ? Math.floor(Number(maxTokens))
+    parsedMaxTokens !== null && parsedMaxTokens > 0
+      ? Math.floor(parsedMaxTokens)
       : tier === 'strong'
         ? 2048
         : 1024;
@@ -505,10 +582,11 @@ async function callAnthropicGateway({
   if (wireSystem.length) {
     body.system = wireSystem;
   }
-  if (Number.isFinite(Number(temperature))) {
-    body.temperature = Number(temperature);
+  const resolvedTemp = toFiniteOrNull(temperature);
+  if (resolvedTemp !== null) {
+    body.temperature = resolvedTemp;
   }
-  if (tools.length) {
+  if (hasTools) {
     body.tools = tools.map((t) => ({
       name: t.name,
       description: t.description,
@@ -555,10 +633,10 @@ async function callAnthropicGateway({
 
   const usage = data?.usage
     ? {
-        promptTokens: Number(data.usage.input_tokens) || 0,
-        completionTokens: Number(data.usage.output_tokens) || 0,
-        cachedTokens: Number(data.usage.cache_read_input_tokens) || 0,
-        cacheCreationTokens: Number(data.usage.cache_creation_input_tokens) || 0,
+        promptTokens: toFiniteOrNull(data.usage.input_tokens) ?? 0,
+        completionTokens: toFiniteOrNull(data.usage.output_tokens) ?? 0,
+        cachedTokens: toFiniteOrNull(data.usage.cache_read_input_tokens) ?? 0,
+        cacheCreationTokens: toFiniteOrNull(data.usage.cache_creation_input_tokens) ?? 0,
       }
     : null;
 

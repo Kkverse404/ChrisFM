@@ -949,6 +949,180 @@ async function runElectronGuards() {
     );
   });
 
+  // 10. Batch 1 (#16): Lightweight /api/health probe on startup & resume + synchronous server /api/health contract
+  await test('HEALTH-01 (#16): startEmbeddedServer & ensureEmbeddedServerAliveOnResume probe /api/health (never /api/state) and server /api/health is synchronous', async () => {
+    const probedUrls = [];
+    const probeTimeouts = [];
+    const h = createHarness({
+      onHttpGet: (url, cb) => {
+        probedUrls.push(url);
+        const req = new EventEmitter();
+        req.setTimeout = (ms) => {
+          probeTimeouts.push(ms);
+        };
+        req.destroy = () => {};
+        process.nextTick(() => {
+          cb({ statusCode: 200, resume: () => {} });
+        });
+        return req;
+      },
+    });
+    try {
+      const port = await h.mainMod.startEmbeddedServer({ healthTimeoutMs: 2000, pollIntervalMs: 20 });
+      assert.ok(
+        probedUrls.length >= 1 && probedUrls.every((u) => u.endsWith(`:${port}/api/health`)),
+        `startEmbeddedServer must probe /api/health, got ${JSON.stringify(probedUrls)}`
+      );
+      assert.ok(probeTimeouts[0] >= 1200, `Startup health probe timeout must be >= 1200ms (got ${probeTimeouts[0]})`);
+
+      probedUrls.length = 0;
+      probeTimeouts.length = 0;
+      const aliveChild = { exitCode: null, signalCode: null, killed: false };
+      h.mainMod._setStateForTesting({ serverProcess: aliveChild, activePort: port, isQuitting: false });
+      await h.mainMod.ensureEmbeddedServerAliveOnResume();
+      assert.ok(
+        probedUrls.length === 1 && probedUrls[0].endsWith(`:${port}/api/health`),
+        `ensureEmbeddedServerAliveOnResume must probe /api/health, got ${JSON.stringify(probedUrls)}`
+      );
+      assert.strictEqual(probeTimeouts[0], 2500, 'Resume /api/health probe must use 2500ms timeout');
+
+      const serverSrc = fs.readFileSync(path.join(ROOT, 'server', 'index.js'), 'utf8');
+      const healthRouteMatch = /app\.get\(\s*['"]\/api\/health['"][\s\S]{0,500}\}\s*\)\s*;/.exec(serverSrc);
+      assert.ok(healthRouteMatch, 'server/index.js must define GET /api/health');
+      const healthBlock = healthRouteMatch[0];
+      assert.ok(/private,\s*no-store/i.test(healthBlock), '/api/health must set Cache-Control: private, no-store');
+      assert.ok(!/\b(?:netease|weather|planService|await)\b/.test(healthBlock), '/api/health must be synchronous with zero external/async calls');
+      assert.ok(/\/api\/health/.test(serverSrc), 'PUBLIC_LISTENER_GET_ALLOW must permit /api/health');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  // 11. Batch 1 (#17): Rapid manual will-resize frames & mouse-release resized within 350ms are never swallowed by cooldown
+  await test('RESIZE-01 (#17): Rapid manual will-resize & mouse-release resized inside 350ms enforce 3:4 aspect without cooldown swallowing', () => {
+    const h = createHarness();
+    try {
+      assert.ok(/function\s+applyWindowPosition\b/.test(mainSrc), 'applyWindowPosition must be preserved');
+      assert.ok(/suppressProgrammaticEventUntil/.test(mainSrc), 'suppressProgrammaticEventUntil must be preserved');
+      assert.ok(
+        /will-resize[\s\S]{0,650}suppressCooldown\s*:\s*false/.test(mainSrc) &&
+          /['"]resized['"][\s\S]{0,1400}suppressCooldown\s*:\s*false/.test(mainSrc),
+        'Manual will-resize and resized handlers must pass { suppressCooldown: false }'
+      );
+
+      h.mainMod.createMainWindow(3791);
+      const win = h.createdWindows[0];
+      h.mainMod._setStateForTesting({ windowMode: 'normal', suppressProgrammaticEventUntil: 0 });
+
+      // Simulate 3 rapid consecutive will-resize drag frames in <20ms (all distorted 1:1 instead of 3:4)
+      for (const w of [600, 640, 680]) {
+        let prevented = false;
+        const ev = { preventDefault: () => { prevented = true; } };
+        win.emit('will-resize', ev, { x: 100, y: 100, width: w, height: w }, { edge: 'bottom-right' });
+        assert.strictEqual(prevented, true, `will-resize width=${w} must prevent distorted bounds`);
+        const cur = win.getBounds();
+        const expectedH = Math.round((cur.width * 4) / 3);
+        assert.ok(
+          Math.abs(cur.height - expectedH) <= 2,
+          `Rapid will-resize width=${w} must keep 3:4 ratio (got ${cur.width}x${cur.height}, expected height ~${expectedH})`
+        );
+      }
+
+      // Immediately emit native `resized` on mouse release inside 350ms with distorted bounds -> must NOT be skipped!
+      win._bounds = { x: 100, y: 100, width: 680, height: 680 };
+      win.boundsCalls.length = 0;
+      win.emit('resized');
+      const afterRelease = win.getBounds();
+      assert.ok(win.boundsCalls.length >= 1, 'resized inside 350ms after will-resize must NOT be swallowed by cooldown');
+      assert.strictEqual(afterRelease.width, 680);
+      assert.strictEqual(afterRelease.height, Math.round((680 * 4) / 3), 'resized must snap distorted height back to 3:4');
+      assert.strictEqual(h.mainMod._getStateForTesting().normalBounds.height, afterRelease.height);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  // 12. Batch 3 (#35 & #44): Dynamic active origin on crash reload + child.on('error'), pin reset on closed,
+  //     emitPinChange on mode/load, and slimbar manual resize updating slimbarRightDocked
+  await test('BATCH3-ELECTRON-01 (#35 & #44): render-process-gone uses dynamic origin, child error handler, pin reset/sync & slimbar right-dock update', async () => {
+    const h = createHarness();
+    try {
+      // Source structural checks for child.on('error') & dynamic origin across did-finish-load / will-navigate / render-process-gone
+      assert.ok(
+        /child\.on\(\s*['"]error['"]/.test(mainSrc),
+        "electron/main.js must attach child.on('error') handler on forked server process"
+      );
+      assert.ok(
+        /render-process-gone[\s\S]{0,900}getActiveLocalOrigin\(\)\s*\|\|\s*localOrigin/.test(mainSrc),
+        'electron/main.js render-process-gone must use dynamic getActiveLocalOrigin() || localOrigin'
+      );
+      assert.ok(
+        /did-finish-load[\s\S]{0,200}getActiveLocalOrigin\(\)\s*\|\|\s*localOrigin/.test(mainSrc),
+        'electron/main.js did-finish-load must use dynamic getActiveLocalOrigin() || localOrigin'
+      );
+      assert.ok(
+        /will-navigate[\s\S]{0,200}getActiveLocalOrigin\(\)\s*\|\|\s*localOrigin/.test(mainSrc),
+        'electron/main.js will-navigate must use dynamic getActiveLocalOrigin() || localOrigin'
+      );
+
+      h.mainMod.createMainWindow(3791);
+      const win = h.createdWindows[0];
+
+      // #44: did-finish-load emits pin-changed
+      h.mainMod._setStateForTesting({ isPinned: true, windowMode: 'normal' });
+      win.sentMessages.length = 0;
+      win.webContents.emit('did-finish-load');
+      assert.ok(
+        win.sentMessages.some((m) => m.channel === 'pin-changed' && m.args[0] === true),
+        'did-finish-load must emit pin-changed'
+      );
+
+      // #44: setWindowMode('mini') emits pin-changed(true) for always-on-top mini mode, then restoring emits pin-changed(true)
+      win.sentMessages.length = 0;
+      h.mainMod.setWindowMode('mini');
+      assert.ok(
+        win.sentMessages.some((m) => m.channel === 'pin-changed' && m.args[0] === true),
+        'setWindowMode must call emitPinChange()'
+      );
+
+      // #44: slimbar manual resized updates slimbarRightDocked when dragged flush to right workArea edge
+      h.mainMod.setWindowMode('slimbar');
+      const wa = h.mockScreen.getPrimaryDisplay().workArea;
+      win._bounds = { x: wa.x + wa.width - 420, y: wa.y + 120, width: 420, height: 38 };
+      h.mainMod._setStateForTesting({ suppressProgrammaticEventUntil: 0 });
+      win.emit('resized');
+      assert.strictEqual(
+        h.mainMod._getStateForTesting().slimbarRightDocked,
+        true,
+        'Manual slimbar resize flush with right edge must set slimbarRightDocked=true'
+      );
+      win._bounds = { x: wa.x + 80, y: wa.y + 120, width: 420, height: 38 };
+      win.emit('resized');
+      assert.strictEqual(
+        h.mainMod._getStateForTesting().slimbarRightDocked,
+        false,
+        'Manual slimbar resize away from right edge must clear slimbarRightDocked'
+      );
+
+      // #35: render-process-gone reloads using updated activePort via getActiveLocalOrigin()
+      h.mainMod._setStateForTesting({ activePort: 4899, isQuitting: false });
+      win.loadedUrls.length = 0;
+      win.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+      await new Promise((r) => setTimeout(r, 500));
+      assert.ok(
+        win.loadedUrls.some((u) => u.startsWith('http://127.0.0.1:4899/')),
+        `render-process-gone must reload using updated activePort 4899, got ${JSON.stringify(win.loadedUrls)}`
+      );
+
+      // #44: window closed resets isPinned to false
+      h.mainMod._setStateForTesting({ isPinned: true });
+      win.emit('closed');
+      assert.strictEqual(h.mainMod._getStateForTesting().isPinned, false, 'Window closed must reset isPinned=false');
+    } finally {
+      h.cleanup();
+    }
+  });
+
   console.log(`\nAll ${passed} Electron desktop guard tests passed!`);
   return passed;
 }

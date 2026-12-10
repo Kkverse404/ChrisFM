@@ -12,12 +12,16 @@
 
   const clientState = {
     activeFeature: null, // { id, kind, title, subtitle, status, currentChapter, totalChapters, chapters }
+    pendingFeatureEvents: new Map(),
     pendingFeatureStart: false,
     pendingFeatureExit: false,
     generatingPlan: false,
     rerollingSlotId: '',
     listeningSlotId: '',
   };
+
+  const MAX_BUFFERED_FEATURE_IDS = 10;
+  const MAX_BUFFERED_EVENTS_PER_FEATURE = 24;
 
   function isListenerReadOnly() {
     return Boolean(
@@ -139,10 +143,18 @@
     if (bar && barText) {
       if (isActive) {
         const prefix = feat.kind === 'theme_set' ? '专场' : '专题';
-        const progress =
-          feat.kind === 'theme_set'
-            ? ''
-            : ` ${Math.min(feat.totalChapters || 1, (feat.currentChapter || 0) + 1)}/${feat.totalChapters || 1}`;
+        const totalCh = Math.max(
+          1,
+          Number(feat.totalChapters ?? (Array.isArray(feat.chapters) ? feat.chapters.length : 1)) || 1
+        );
+        const rawCur =
+          feat.currentChapter !== undefined && feat.currentChapter !== null
+            ? Number(feat.currentChapter)
+            : feat.currentChapterIndex !== undefined && feat.currentChapterIndex !== null
+              ? Number(feat.currentChapterIndex)
+              : 0;
+        const curCh = Math.max(0, Math.min(totalCh - 1, Number.isFinite(rawCur) ? Math.floor(rawCur) : 0));
+        const progress = feat.kind === 'theme_set' ? '' : ` ${curCh + 1}/${totalCh}`;
         barText.textContent = `${prefix} · ${feat.title || ''}${progress}`;
         bar.classList.remove('hidden');
       } else {
@@ -152,9 +164,116 @@
     }
   }
 
-  function setActiveFeature(feature) {
+  function normalizeFeatureState(feature) {
+    if (!feature || typeof feature !== 'object') return null;
+    const totalChapters = Math.max(
+      1,
+      Number(feature.totalChapters ?? (Array.isArray(feature.chapters) ? feature.chapters.length : 1)) || 1
+    );
+    const rawCurrent =
+      feature.currentChapter !== undefined && feature.currentChapter !== null
+        ? Number(feature.currentChapter)
+        : feature.currentChapterIndex !== undefined && feature.currentChapterIndex !== null
+          ? Number(feature.currentChapterIndex)
+          : 0;
+    const currentChapter = Math.max(
+      0,
+      Math.min(totalChapters - 1, Number.isFinite(rawCurrent) ? Math.floor(rawCurrent) : 0)
+    );
+    return {
+      ...feature,
+      totalChapters,
+      currentChapter,
+    };
+  }
+
+  function bufferFeatureEvent(featureId, type, data) {
+    const fid = String(featureId || '').trim();
+    if (!fid) return;
+    if (!clientState.pendingFeatureEvents.has(fid)) {
+      if (clientState.pendingFeatureEvents.size >= MAX_BUFFERED_FEATURE_IDS) {
+        const oldestKey = clientState.pendingFeatureEvents.keys().next().value;
+        if (oldestKey !== undefined) clientState.pendingFeatureEvents.delete(oldestKey);
+      }
+      clientState.pendingFeatureEvents.set(fid, []);
+    }
+    const list = clientState.pendingFeatureEvents.get(fid);
+    if (list.length >= MAX_BUFFERED_EVENTS_PER_FEATURE) {
+      list.shift();
+    }
+    list.push({ type, data });
+  }
+
+  function applyFeatureChapterReadyData(data) {
+    if (!data || !data.featureId) return;
+    if (!clientState.activeFeature || clientState.activeFeature.id !== data.featureId) return;
+    if (data.feature) {
+      clientState.activeFeature = normalizeFeatureState(data.feature);
+    }
+    if (!isListenerReadOnly() && !app.isPublicSharedMode?.()) {
+      if (data.bridge) app.ingestBridgesPayload?.([data.bridge]);
+      if (Array.isArray(data.tracks) && data.tracks.length) {
+        app.appendUpcomingUnique?.(data.tracks);
+      }
+    }
+    syncSpecialButtonUI();
+  }
+
+  function applyFeatureFinalData(data) {
+    if (!data || !data.featureId) return;
+    if (!clientState.activeFeature || clientState.activeFeature.id !== data.featureId) return;
+    if (data.feature) {
+      clientState.activeFeature = normalizeFeatureState(data.feature);
+    }
+    if (!isListenerReadOnly() && !app.isPublicSharedMode?.()) {
+      const outroBridge = data.outroBridge || data.bridge;
+      if (outroBridge) ingestReadyBridges([outroBridge]);
+      if (Array.isArray(data.returnTracks) && data.returnTracks.length) {
+        appendReturnTracks(data.returnTracks);
+      }
+    }
+    syncSpecialButtonUI();
+  }
+
+  function replayBufferedFeatureEvents(featureId) {
+    const fid = String(featureId || '').trim();
+    if (!fid) return;
+    const buffered = clientState.pendingFeatureEvents.get(fid);
+    if (!buffered || !buffered.length) return;
+    clientState.pendingFeatureEvents.delete(fid);
+    for (const evt of buffered) {
+      if (!clientState.activeFeature || clientState.activeFeature.id !== fid) break;
+      if (evt.type === 'feature-chapter-ready') {
+        applyFeatureChapterReadyData(evt.data);
+      } else if (evt.type === 'feature-final') {
+        applyFeatureFinalData(evt.data);
+      } else if (evt.type === 'feature-ended') {
+        setActiveFeature(null);
+        break;
+      }
+    }
+  }
+
+  function syncFeatureProgressForTrack(track) {
+    const feat = clientState.activeFeature;
+    if (!feat || !feat.id || feat.status === 'idle' || !track || !track.id) return;
+    if (!Array.isArray(feat.chapters) || !feat.chapters.length) return;
+    const tid = String(track.id);
+    const matchedIdx = feat.chapters.findIndex(
+      (ch) => Array.isArray(ch?.trackIds) && ch.trackIds.some((id) => String(id) === tid)
+    );
+    if (matchedIdx >= 0 && matchedIdx !== feat.currentChapter) {
+      feat.currentChapter = matchedIdx;
+      syncSpecialButtonUI();
+    }
+  }
+
+  function setActiveFeature(feature, { replay = true } = {}) {
     if (feature && feature.id && feature.status !== 'idle') {
-      clientState.activeFeature = feature;
+      clientState.activeFeature = normalizeFeatureState(feature);
+      if (replay) {
+        replayBufferedFeatureEvents(clientState.activeFeature.id);
+      }
     } else {
       clientState.activeFeature = null;
     }
@@ -194,10 +313,11 @@
 
   function applyFeatureStartResponse(data, { replaceCurrent = true } = {}) {
     if (!data || data.aborted) return;
+    app.bumpTrackActionEpoch?.();
     app.clearSleepStop?.({ syncServer: true });
     hideSeriesOptions();
     if (data.feature) {
-      setActiveFeature(data.feature);
+      setActiveFeature(data.feature, { replay: false });
     }
     if (data.host) app.setActiveHost?.(data.host);
     if (data.messages) app.applyServerMessages?.(data.messages);
@@ -206,7 +326,13 @@
     const tracks = Array.isArray(data.tracks) ? data.tracks : [];
     const returnTracks = Array.isArray(data.returnTracks) ? data.returnTracks : [];
     const dj = data.dj || null;
-    if (tracks.length) {
+    if (app.isAdminPublicShared?.()) {
+      if (tracks.length || data.live) {
+        app.applyAdminLiveOrResync?.(data, { forceAudioSync: replaceCurrent });
+      } else if (dj) {
+        app.playDjFromObj?.(dj);
+      }
+    } else if (tracks.length) {
       const swap = app.replaceUpcoming(tracks);
       if (returnTracks.length) {
         appendReturnTracks(returnTracks);
@@ -227,13 +353,17 @@
       }
     }
 
-    if (data.feature?.title) {
-      const prefix = data.feature.kind === 'theme_set' ? '专场' : '专题';
-      const chapterInfo =
-        data.feature.kind === 'theme_set'
-          ? ''
-          : ` 1/${data.feature.totalChapters || data.feature.chapters?.length || 1}`;
-      app.flashStrip?.(`${prefix} · ${data.feature.title}${chapterInfo}`, {
+    if (data.feature?.id) {
+      replayBufferedFeatureEvents(data.feature.id);
+    }
+
+    const activeFeat = clientState.activeFeature || data.feature;
+    if (activeFeat?.title) {
+      const prefix = activeFeat.kind === 'theme_set' ? '专场' : '专题';
+      const totalCh = Math.max(1, Number(activeFeat.totalChapters ?? activeFeat.chapters?.length ?? 1) || 1);
+      const curCh = Math.max(0, Math.min(totalCh - 1, Number(activeFeat.currentChapter ?? 0) || 0));
+      const chapterInfo = activeFeat.kind === 'theme_set' ? '' : ` ${curCh + 1}/${totalCh}`;
+      app.flashStrip?.(`${prefix} · ${activeFeat.title}${chapterInfo}`, {
         duration: 6000,
         actionLabel: '回到日常',
         action: () => exitFeature(),
@@ -244,6 +374,7 @@
   async function startFeature(payload = {}) {
     if (isListenerReadOnly()) return null;
     if (clientState.pendingFeatureStart) return null;
+    app.bumpTrackActionEpoch?.();
     clientState.pendingFeatureStart = true;
     syncSpecialButtonUI();
     hideSeriesOptions();
@@ -280,6 +411,7 @@
   async function exitFeature() {
     if (isListenerReadOnly()) return null;
     if (clientState.pendingFeatureExit) return null;
+    app.bumpTrackActionEpoch?.();
     clientState.pendingFeatureExit = true;
     syncSpecialButtonUI();
     try {
@@ -293,8 +425,32 @@
         }),
       });
       const data = await res.json().catch(() => ({}));
+      app.bumpTrackActionEpoch?.();
       setActiveFeature(null);
       if (data.readyBridges) app.ingestBridgesPayload?.(data.readyBridges);
+      if (app.isAdminPublicShared?.()) {
+        if (data.live) {
+          app.applyLiveSnapshot?.(data.live, { forceAudioSync: false });
+        } else if (Array.isArray(data.tracks) && data.tracks.length) {
+          await app.sendAdminLiveControl?.('sync', {
+            tracks: data.tracks,
+            replaceCurrent: false,
+            preserveHotlines: true,
+          });
+        } else {
+          app.resyncLiveFromServer?.({ forceAudioSync: false, silent: true });
+        }
+        if (Array.isArray(data.tracks) && data.tracks.length) {
+          app.flashStrip?.('已回到日常频道 · 下一首生效', {
+            duration: 5000,
+            actionLabel: '立即淡出切歌',
+            action: () => app.sendAdminLiveControl?.('next'),
+          });
+        } else {
+          app.flashStrip?.('已回到日常频道');
+        }
+        return data;
+      }
       if (Array.isArray(data.tracks) && data.tracks.length) {
         const swap = app.replaceUpcoming(data.tracks);
         app.flashStrip?.('已回到日常频道 · 下一首生效', {
@@ -554,6 +710,7 @@
   async function listenSlot(slotId) {
     if (isListenerReadOnly()) return;
     if (!slotId || clientState.listeningSlotId) return;
+    app.bumpTrackActionEpoch?.();
     clientState.listeningSlotId = slotId;
     renderPlanV2();
     try {
@@ -567,11 +724,17 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || '切换档位失败');
+      app.bumpTrackActionEpoch?.();
       if (data.featureEnded?.ended) setActiveFeature(null);
       if (data.host) app.setActiveHost?.(data.host);
       if (data.messages) app.applyServerMessages?.(data.messages);
       if (data.readyBridges) app.ingestBridgesPayload?.(data.readyBridges);
-      if (Array.isArray(data.tracks) && data.tracks.length) {
+      if (app.isAdminPublicShared?.()) {
+        if ((Array.isArray(data.tracks) && data.tracks.length) || data.live) {
+          app.clearSleepStop?.({ syncServer: true });
+          app.applyAdminLiveOrResync?.(data, { forceAudioSync: true });
+        }
+      } else if (Array.isArray(data.tracks) && data.tracks.length) {
         app.clearSleepStop?.({ syncServer: true });
         const swap = app.replaceUpcoming(data.tracks);
         app.transitionToTrack(swap.cut, {
@@ -629,7 +792,7 @@
     es.addEventListener('slot-handover', (ev) => {
       try {
         if (app.isSleepStopped?.()) return;
-        if (app.state?.access?.publicMode) return;
+        if (isListenerReadOnly() || app.isPublicSharedMode?.() || app.state?.access?.publicMode) return;
         const data = JSON.parse(ev.data);
         if (!data) return;
         if (data.host) app.setActiveHost?.(data.host);
@@ -656,12 +819,16 @@
       try {
         const data = JSON.parse(ev.data);
         if (!data || !data.featureId) return;
-        if (!clientState.activeFeature || clientState.activeFeature.id !== data.featureId) return;
-        if (data.feature) setActiveFeature(data.feature);
-        if (data.bridge) app.ingestBridgesPayload?.([data.bridge]);
-        if (Array.isArray(data.tracks) && data.tracks.length) {
-          app.appendUpcomingUnique?.(data.tracks);
+        if (!clientState.activeFeature || clientState.activeFeature.id !== data.featureId) {
+          bufferFeatureEvent(data.featureId, 'feature-chapter-ready', data);
+          return;
         }
+        if (data.feature) {
+          clientState.activeFeature = normalizeFeatureState(data.feature);
+          syncSpecialButtonUI();
+        }
+        if (isListenerReadOnly() || app.isPublicSharedMode?.()) return;
+        applyFeatureChapterReadyData(data);
       } catch {}
     });
 
@@ -669,13 +836,16 @@
       try {
         const data = JSON.parse(ev.data);
         if (!data || !data.featureId) return;
-        if (!clientState.activeFeature || clientState.activeFeature.id !== data.featureId) return;
-        if (data.feature) setActiveFeature(data.feature);
-        const outroBridge = data.outroBridge || data.bridge;
-        if (outroBridge) ingestReadyBridges([outroBridge]);
-        if (Array.isArray(data.returnTracks) && data.returnTracks.length) {
-          appendReturnTracks(data.returnTracks);
+        if (!clientState.activeFeature || clientState.activeFeature.id !== data.featureId) {
+          bufferFeatureEvent(data.featureId, 'feature-final', data);
+          return;
         }
+        if (data.feature) {
+          clientState.activeFeature = normalizeFeatureState(data.feature);
+          syncSpecialButtonUI();
+        }
+        if (isListenerReadOnly() || app.isPublicSharedMode?.()) return;
+        applyFeatureFinalData(data);
       } catch {}
     });
 
@@ -683,6 +853,10 @@
       try {
         const data = JSON.parse(ev.data);
         if (!data) return;
+        if (data.featureId && !clientState.activeFeature) {
+          bufferFeatureEvent(data.featureId, 'feature-ended', data);
+          return;
+        }
         if (
           data.featureId &&
           clientState.activeFeature &&
@@ -702,6 +876,7 @@
     setActiveFeature,
     getActiveFeature: () => clientState.activeFeature,
     applyFeatureStartResponse,
+    syncFeatureProgressForTrack,
     showSeriesOptions,
     hideSeriesOptions,
     syncSpecialButtonUI,
@@ -723,6 +898,7 @@
     hideSeriesOptions,
     setActiveFeature,
     applyFeatureStartResponse,
+    syncFeatureProgressForTrack,
     getActiveFeature: () => clientState.activeFeature,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

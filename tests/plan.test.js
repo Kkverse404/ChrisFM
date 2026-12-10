@@ -345,6 +345,34 @@ async function run() {
       assert.ok(nightPrompt.includes('23:30') && nightPrompt.includes('Late Night'), 'Night slot must inject target slot time context');
       assert.ok(!nightPrompt.includes('2小时后转小雨'), 'Plan slot prompt must strip short-horizon rain forecast');
       assert.ok(nightPrompt.includes('Output strictly valid JSON only'), 'English host must trigger English generatePlanSlot prompt');
+
+      // #36: rerollSlot forwards stationId: 'now', stations, playlists, rotationCtx, blocklist, audioCacheApi without retired moodKey: 'center'
+      state.updateSettings({ discoveryMode: 'balanced', pinnedHost: 'tim', djLanguage: 'en', ttsEnabled: false });
+      const discoveryMod = require('../server/discovery');
+      const origGetDiscoveryPool = discoveryMod.getDiscoveryPool;
+      let capturedDiscOpts = null;
+      discoveryMod.getDiscoveryPool = async (opts) => {
+        capturedDiscOpts = opts;
+        return { tracks: [], stats: {} };
+      };
+      try {
+        const customAudioCache = { isTrackPlayable: async () => true };
+        const rerollRes = await planService.rerollSlot('morning', {
+          ...deps,
+          discoveryPool: undefined,
+          audioCacheApi: customAudioCache,
+          blocklist: { trackIds: ['500'], artists: [] },
+        });
+        assert.ok(rerollRes && rerollRes.slot && rerollRes.slot.id === 'morning');
+        assert.ok(capturedDiscOpts, 'rerollSlot must call discovery.getDiscoveryPool when discoveryPool is omitted');
+        assert.strictEqual(capturedDiscOpts.stationId, 'now');
+        assert.strictEqual('moodKey' in capturedDiscOpts, false, 'rerollSlot must not pass retired moodKey: center');
+        assert.ok(Array.isArray(capturedDiscOpts.playlists) && capturedDiscOpts.playlists.length > 0);
+        assert.ok(capturedDiscOpts.rotationCtx && capturedDiscOpts.blocklist && capturedDiscOpts.audioCacheApi === customAudioCache);
+        assert.ok(capturedDiscOpts.stations && Array.isArray(capturedDiscOpts.stations.stations));
+      } finally {
+        discoveryMod.getDiscoveryPool = origGetDiscoveryPool;
+      }
     } finally {
       for (const m of mods) delete require.cache[require.resolve(m)];
       if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;

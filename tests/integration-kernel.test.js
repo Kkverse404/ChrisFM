@@ -1202,6 +1202,638 @@ async function run() {
       assert.ok(snippet.includes('data.rebalancedTracks'), 'reportEarlySkipFeedback must apply rebalancedTracks to appState.queue');
       assert.ok(snippet.includes('renderQueue()'), 'reportEarlySkipFeedback must re-render queue after silent rebalance');
     });
+
+    // =========================================================================
+    // IK11: Batch 1 (#6, #10, #16) — Cloud long mix exclusion + poolCount alignment,
+    //       public-mode SSE role isolation, and /api/health synchronous public probe
+    // =========================================================================
+    await test('IK11: Batch 1 (#6, #10, #16): distillationPool excludes cloud long mix & aligns poolCount, /api/health works synchronously in public mode, and /api/events isolates listeners', async () => {
+      const enrich = require('../server/enrich');
+      const stations = require('../server/stations');
+
+      // #6a: orderTracksForEnrichment({ distillationPool: true }) excludes cloud long mixes & aligns poolCount with getDistillationPool
+      const poolSongs = [
+        { id: 8101, name: 'Quiet Pine', artist: 'A1', durationMs: 220000, isLiked: true, fromPlaylist: '我喜欢的音乐', fromPlaylists: ['我喜欢的音乐'] },
+        { id: 8102, name: 'Evening Tide', artist: 'A2', durationMs: 210000, isLiked: true, fromPlaylist: '我喜欢的音乐', fromPlaylists: ['我喜欢的音乐'] },
+        { id: 8103, name: 'Morning Fog', artist: 'A3', durationMs: 205000, isLiked: true, fromPlaylist: '我喜欢的音乐', fromPlaylists: ['我喜欢的音乐'] },
+        { id: 8104, name: 'Slow Train', artist: 'A4', durationMs: 230000, isLiked: true, fromPlaylist: '我喜欢的音乐', fromPlaylists: ['我喜欢的音乐'] },
+        { id: 8105, name: 'Harbor Bell', artist: 'A5', durationMs: 240000, isLiked: true, fromPlaylist: '我喜欢的音乐', fromPlaylists: ['我喜欢的音乐'] },
+        // Cloud long mix (>15m or cloud mix) inside liked -> must be excluded from both likedCount & poolCount
+        { id: 8106, name: '2-Hour Deep Mix Set', artist: 'DJ Cloud', durationMs: 45 * 60 * 1000, isLiked: true, isCloud: true, fromPlaylist: '我喜欢的音乐', fromPlaylists: ['我喜欢的音乐'] },
+        // User-created non-liked playlist track -> included in distillationPool
+        { id: 8107, name: 'Curated Loft Cut', artist: 'A7', durationMs: 198000, isLiked: false, fromPlaylist: '自建深夜', fromPlaylists: ['自建深夜'] },
+      ];
+      const poolPlaylists = [
+        { id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true, trackCount: 6 },
+        { id: 2, name: '自建深夜', isLiked: false, isUserCreated: true, trackCount: 1 },
+      ];
+
+      const distRes = stations.getDistillationPool(poolSongs, poolPlaylists);
+      const enrichPool = enrich.orderTracksForEnrichment(poolSongs, poolPlaylists, { distillationPool: true });
+      assert.strictEqual(
+        enrichPool.ordered.some((s) => s.id === 8106),
+        false,
+        'Cloud long mix must be excluded from distillationPool enrichment'
+      );
+      assert.strictEqual(
+        enrichPool.ordered.some((s) => s.id === 8107),
+        true,
+        'User-created non-liked playlist track must be included in distillationPool'
+      );
+      assert.strictEqual(
+        enrichPool.poolCount,
+        distRes.pool.length,
+        'enrich poolCount must strictly equal stations.getDistillationPool().pool.length'
+      );
+      assert.strictEqual(enrichPool.likedCount, 5, 'likedCount must exclude cloud long mix');
+      assert.strictEqual(enrichPool.poolCount, 6, 'poolCount must include 5 liked + 1 curated track');
+
+      // #6b: distillLikedStations saves poolCount matching enrich summaryTotal so restart/wake sees exact match
+      const savedTags = { version: 1, tracks: {} };
+      for (const s of distRes.pool) {
+        savedTags.tracks[String(s.id)] = { energy: 0.45, genres: ['indie'] };
+      }
+      state.setSongs(poolSongs);
+      state.setPlaylists(poolPlaylists);
+      state.saveTrackTags(savedTags);
+      const distilled = await stations.distillLikedStations({
+        songs: poolSongs,
+        playlists: poolPlaylists,
+        trackTags: savedTags,
+        callModel: null,
+        stateApi: state,
+        emitEvent: null,
+      });
+      assert.strictEqual(distilled.poolCount, enrichPool.poolCount, 'Saved stations.json must record poolCount === enrichPool.poolCount');
+      assert.strictEqual(distilled.likedCount, 5);
+      assert.strictEqual(distilled.taggedCount, enrichPool.poolCount);
+      assert.strictEqual(distilled.isProvisional, false);
+
+      // #16 & #10 over HTTP in CHRISFM_PUBLIC_MODE=1
+      const prevPubMode = process.env.CHRISFM_PUBLIC_MODE;
+      process.env.CHRISFM_PUBLIC_MODE = '1';
+      try {
+        // #16: /api/health returns 200 synchronously without auth in public mode
+        const healthRes = await httpJson(port, 'GET', '/api/health', null, {
+          'x-forwarded-for': '203.0.113.77',
+        });
+        assert.strictEqual(healthRes.status, 200, '/api/health must allow public/unauthenticated probes with 200');
+        assert.strictEqual(healthRes.headers['cache-control'], 'private, no-store');
+        assert.strictEqual(healthRes.json?.ok, true);
+        assert.strictEqual(healthRes.json?.pid, process.pid);
+        assert.strictEqual(typeof healthRes.json?.uptimeSec, 'number');
+
+        // #10: Public listener SSE stream at /api/events filters admin-only events & strips lat/lon and trackIds
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            req.destroy();
+            reject(new Error('SSE listener isolation probe timed out'));
+          }, 4000);
+          let raw = '';
+          let emitted = false;
+          const req = http.request(
+            {
+              hostname: '127.0.0.1',
+              port,
+              path: '/api/events?clientId=ik11_listener&name=Tester',
+              method: 'GET',
+              headers: {
+                'x-forwarded-for': '203.0.113.78',
+              },
+            },
+            (res) => {
+              assert.strictEqual(res.statusCode, 200);
+              res.on('data', (chunk) => {
+                raw += chunk.toString('utf8');
+                if (!emitted && raw.includes('event: live-state')) {
+                  emitted = true;
+                  radioEngine.emitEvent('blocklist-updated', { trackIds: ['999'] });
+                  radioEngine.emitEvent('sleep-timer-updated', { active: true });
+                  radioEngine.emitEvent('weather-update', { city: '上海', lat: 31.23, lon: 121.47, temperature: 19 });
+                  radioEngine.emitEvent('stations-updated', {
+                    stations: [{ id: 's1', name: '夜航', trackIds: [11, 22], trackCount: 2, strength: 0.9 }],
+                  });
+                }
+                if (raw.includes('event: weather-update') && raw.includes('event: stations-updated')) {
+                  clearTimeout(timer);
+                  req.destroy();
+                  try {
+                    assert.ok(!raw.includes('event: blocklist-updated'), 'Listener SSE must filter blocklist-updated');
+                    assert.ok(!raw.includes('event: sleep-timer-updated'), 'Listener SSE must filter sleep-timer-updated');
+                    const wMatch = /event: weather-update\ndata: ([^\n]+)\n/.exec(raw);
+                    assert.ok(wMatch);
+                    const wJson = JSON.parse(wMatch[1]);
+                    assert.strictEqual('lat' in wJson, false, 'Listener SSE weather-update must strip lat');
+                    assert.strictEqual('lon' in wJson, false, 'Listener SSE weather-update must strip lon');
+                    const sMatch = /event: stations-updated\ndata: ([^\n]+)\n/.exec(raw);
+                    assert.ok(sMatch);
+                    const sJson = JSON.parse(sMatch[1]);
+                    assert.strictEqual('trackIds' in sJson.stations[0], false, 'Listener SSE stations-updated must strip trackIds');
+                    assert.strictEqual(sJson.stations[0].trackCount, 2);
+                    resolve();
+                  } catch (e) {
+                    reject(e);
+                  }
+                }
+              });
+            }
+          );
+          req.on('error', (err) => {
+            if (err && err.code === 'ECONNRESET') return;
+            clearTimeout(timer);
+            reject(err);
+          });
+          req.end();
+        });
+      } finally {
+        process.env.CHRISFM_PUBLIC_MODE = prevPubMode;
+        broadcast.defaultBroadcast.listeners.clear();
+        broadcast.defaultBroadcast.destroy();
+      }
+    });
+
+    // =========================================================================
+    // IK12: Batch 2 (#22 & #28) — Musicology production allowNetwork & broadcast preload,
+    //       playlist exit syncing public broadcast, and disliked track exclusion across paths
+    // =========================================================================
+    await test('IK12: Batch 2 (#22 & #28): broadcast _preloadAhead preloads musicology cards, playlist exit syncs public broadcast, and NetEase dislikes are excluded across playlist/plan/feature/chat', async () => {
+      const planService = require('../server/plan-service');
+
+      // #22a: LiveBroadcastController._preloadAhead invokes musicology.preloadCardsInBackground
+      const preloadedCardTracks = [];
+      const ctrl = new broadcast.LiveBroadcastController({
+        autoStationDj: false,
+        state: {
+          getSettings: () => ({}),
+          getSongs: () => [],
+          getPlaylists: () => [],
+          recordPlay: () => {},
+          appendMessage: () => [],
+        },
+        radioEngine: {
+          emitEvent: () => {},
+          setNowPlaying: () => {},
+          getAudioCacheModule: () => null,
+          isPublicModeIdle: () => false,
+          isSleepStopped: () => false,
+        },
+        musicology: {
+          preloadCardsInBackground: async (tracks) => {
+            preloadedCardTracks.push(...tracks.map((t) => t.id));
+          },
+        },
+      });
+      ctrl.currentTrack = { id: '2201', name: 'Now Card', artist: 'Band A', durationSec: 180 };
+      ctrl.queue = [
+        { id: '2202', name: 'Next Card 1', artist: 'Band B', durationSec: 180 },
+        { id: '2203', name: 'Next Card 2', artist: 'Band C', durationSec: 180 },
+      ];
+      ctrl._preloadAhead();
+      assert.deepStrictEqual(
+        preloadedCardTracks,
+        ['2201', '2202', '2203'],
+        'Broadcast _preloadAhead must trigger musicology.preloadCardsInBackground for current + upcoming 2'
+      );
+      ctrl.destroy();
+
+      // #22b: feature route enables allowMusicologyNetwork in production (NODE_ENV !== 'test' && CHRISFM_DISABLE_BACKGROUND !== '1')
+      const featRouteSrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'routes', 'feature.js'), 'utf8');
+      assert.ok(
+        /allowMusicologyNetwork[\s\S]{0,120}NODE_ENV\s*!==\s*['"]test['"][\s\S]{0,60}CHRISFM_DISABLE_BACKGROUND\s*!==\s*['"]1['"]/.test(featRouteSrc),
+        'server/routes/feature.js must enable allowMusicologyNetwork in production'
+      );
+
+      // #28a: Seed NetEase dislikes in account-signals.json & verify exclusion in playlist, plan, feature, chat
+      const signalsPath = path.join(tmpDataDir, 'account-signals.json');
+      fs.writeFileSync(
+        signalsPath,
+        JSON.stringify({
+          version: 1,
+          uid: 1,
+          updatedAt: Date.now(),
+          fetchedAt: Date.now(),
+          allTimeTop: [],
+          weekTop: [],
+          recentSongs: [],
+          stylePreference: [],
+          followedArtists: [],
+          recentAlbums: [],
+          disliked: { trackIds: ['77701'], artistIds: [] },
+        })
+      );
+      const dislikedTrack = {
+        id: 77701,
+        name: 'Disliked Cut',
+        artist: 'Band Disliked',
+        album: 'Test LP',
+        durationMs: 200000,
+        fromPlaylist: '深夜驾驶',
+        fromPlaylists: ['深夜驾驶', '我喜欢的音乐'],
+      };
+      const cleanTrack1 = {
+        id: 77702,
+        name: 'Clean Cut One',
+        artist: 'Band Alpha',
+        album: 'Clean LP',
+        durationMs: 210000,
+        fromPlaylist: '深夜驾驶',
+        fromPlaylists: ['深夜驾驶', '我喜欢的音乐'],
+      };
+      const cleanTrack2 = {
+        id: 77703,
+        name: 'Clean Cut Two',
+        artist: 'Band Beta',
+        album: 'Clean LP 2',
+        durationMs: 215000,
+        fromPlaylist: '深夜驾驶',
+        fromPlaylists: ['深夜驾驶', '我喜欢的音乐'],
+      };
+      state.setSongs([dislikedTrack, cleanTrack1, cleanTrack2]);
+      state.setPlaylists([
+        { id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true, trackCount: 3 },
+        { id: 20, name: '深夜驾驶', isLiked: false, isUserCreated: true, trackCount: 3 },
+      ]);
+
+      // Playlist takeover (/api/playlist/play-by-name) excludes disliked 77701
+      const prevPubMode = process.env.CHRISFM_PUBLIC_MODE;
+      process.env.CHRISFM_PUBLIC_MODE = '1';
+      try {
+        broadcast.defaultBroadcast._destroyed = false;
+        const plStartRes = await httpJson(port, 'POST', '/api/playlist/play-by-name', { query: '深夜驾驶', count: 5 });
+        assert.strictEqual(plStartRes.status, 200);
+        assert.strictEqual(
+          plStartRes.json.tracks.some((t) => String(t.id) === '77701'),
+          false,
+          'Playlist takeover must exclude NetEase disliked track 77701'
+        );
+        assert.ok(plStartRes.json.tracks.some((t) => String(t.id) === '77702'));
+
+        // #28b: /api/playlist/exit in public mode syncs broadcast.defaultBroadcast & returns live snapshot
+        const plExitRes = await httpJson(port, 'POST', '/api/playlist/exit', { queueIds: [] });
+        assert.strictEqual(plExitRes.status, 200);
+        assert.strictEqual(plExitRes.json.ok, true);
+        assert.ok(plExitRes.json.live && plExitRes.json.live.currentTrack, '/api/playlist/exit in public mode must return synced live snapshot');
+        assert.strictEqual(
+          String(broadcast.defaultBroadcast.currentTrack?.id || ''),
+          String(plExitRes.json.live.currentTrack.id),
+          '/api/playlist/exit must sync broadcast.defaultBroadcast'
+        );
+        assert.notStrictEqual(String(plExitRes.json.live.currentTrack.id), '77701', 'Exit refill must exclude disliked track 77701');
+      } finally {
+        process.env.CHRISFM_PUBLIC_MODE = prevPubMode;
+        broadcast.defaultBroadcast.listeners.clear();
+        broadcast.defaultBroadcast.destroy();
+      }
+
+      // Plan generation & listenSlot exclude disliked 77701
+      const generatedPlan = await planService.generateDay(
+        { dayTone: '' },
+        {
+          stateApi: state,
+          callModel: async () => JSON.stringify({ title: '测试时段', vibe: '放松', openingSay: '继续听歌。', tracks: [] }),
+          weather: null,
+          discoveryPool: [],
+          isPlayableFn: async () => true,
+          emitEvent: null,
+        }
+      );
+      const allPlanTracks = (generatedPlan.slots || []).flatMap((sl) => sl.tracks || []);
+      assert.strictEqual(
+        allPlanTracks.some((t) => String(t.id) === '77701'),
+        false,
+        'planService.generateDay must exclude NetEase disliked track 77701'
+      );
+      const listenedSlot = await planService.listenSlot(
+        'evening',
+        {},
+        { stateApi: state, isPlayableFn: async () => true }
+      );
+      assert.strictEqual(
+        (listenedSlot.tracks || []).some((t) => String(t.id) === '77701'),
+        false,
+        'planService.listenSlot must exclude NetEase disliked track 77701'
+      );
+
+      // Theme_set feature excludes disliked 77701
+      const themeFeat = await featureService.startFeature(
+        { kind: 'theme_set', query: '深夜驾驶' },
+        {
+          stateApi: state,
+          isPlayableFn: async () => true,
+          runBackground: false,
+          callModel: async () =>
+            JSON.stringify({
+              segmentTitle: '深夜驾驶',
+              parts: ['深夜驾驶开启，先听第一首。'],
+              say: '深夜驾驶开启，先听第一首。',
+            }),
+        }
+      );
+      assert.strictEqual(
+        (themeFeat.tracks || []).some((t) => String(t.id) === '77701'),
+        false,
+        'featureService theme_set must exclude NetEase disliked track 77701'
+      );
+      featureService.endActive('cleanup');
+
+      // /api/chat excludes disliked 77701 even if returned in ai.tracks
+      hostAgent.runHostTurn = async () => ({
+        segmentTitle: '选曲测试',
+        segmentType: 'bridge',
+        segueStyle: 'cross',
+        parts: ['为你选出几首歌。'],
+        say: '为你选出几首歌。',
+        reply: '为你选出几首歌。',
+        action: 'play',
+        tracks: [dislikedTrack, cleanTrack1],
+        seriesOptions: [],
+        actions: [],
+        hostId: 'hean',
+        hostName: '何安',
+      });
+      try {
+        const chatDislikeRes = await httpJson(port, 'POST', '/api/chat', { message: '放几首深夜适合听的歌' });
+        assert.strictEqual(chatDislikeRes.status, 200);
+        const returnedIds = (chatDislikeRes.json.dj?.tracks || []).map((t) => String(t.id));
+        assert.strictEqual(returnedIds.includes('77701'), false, '/api/chat must exclude NetEase disliked track 77701');
+      } finally {
+        hostAgent.runHostTurn = origRunHostTurn;
+      }
+    });
+
+    // =========================================================================
+    // IK13: Batch 3 (#23, #27, #37, #45, #46) — station_tune companion actions & feature fallback dedup,
+    //       stream Cache-Control + 403/404 trial re-check, pinnedHost->djLanguage sync,
+    //       /api/music/played featureEnded, and feature/plan opening recordAiredBroadcast
+    // =========================================================================
+    await test('IK13: Batch 3 (#23, #27, #37, #45, #46): settings/onboarding djLanguage sync, station_tune/feature fallback actions, stream no-store + trial re-check, played featureEnded & recordAiredBroadcast', async () => {
+      // 1) #37: /api/settings & /api/onboarding/complete sync djLanguage to pinnedHost.language
+      const setRes = await httpJson(port, 'POST', '/api/settings', { pinnedHost: 'tim', djLanguage: 'zh' });
+      assert.strictEqual(setRes.status, 200);
+      assert.strictEqual(setRes.json.settings.pinnedHost, 'tim');
+      assert.strictEqual(setRes.json.settings.djLanguage, 'en', '/api/settings must sync djLanguage to pinnedHost language');
+
+      const onbRes = await httpJson(port, 'POST', '/api/onboarding/complete', {
+        pinnedHost: 'hean',
+        djLanguage: 'en',
+        userCallName: 'Chris',
+      });
+      assert.strictEqual(onbRes.status, 200);
+      assert.strictEqual(onbRes.json.settings.pinnedHost, 'hean');
+      assert.strictEqual(onbRes.json.settings.djLanguage, 'zh', '/api/onboarding/complete must sync djLanguage to pinnedHost language');
+
+      // 2) #23: station_tune executes companion actions (sleep timer); feature notFound fallback preserves play_playlist & deduplicates companion actions
+      const s1 = { id: '23001', name: 'Companion Cut 1', artist: 'Band C1', album: 'Alb C1', isLiked: true, pop: 80 };
+      const s2 = { id: '23002', name: 'Companion Cut 2', artist: 'Band C2', album: 'Alb C2', isLiked: true, pop: 75 };
+      const plTrack = { id: '23003', name: 'Night Playlist Cut', artist: 'Band PL', album: 'Alb PL', duration: 200000 };
+      state.setPlaylists([
+        { id: 1, name: '我喜欢的音乐', isLiked: true, isUserCreated: true },
+        { id: 888, name: '夜行歌单', isLiked: false, isUserCreated: true },
+      ]);
+      state.setSongs([s1, s2]);
+      state.saveTrackTags({
+        version: 1,
+        tracks: {
+          '23001': { energy: 0.35, genres: ['indie'], sceneTags: ['深夜'] },
+          '23002': { energy: 0.4, genres: ['folk'], sceneTags: ['微醺'] },
+        },
+      });
+      state.updateSettings({ activeStationId: 'now', djLanguage: 'zh', pinnedHost: 'hean', ttsEnabled: false });
+
+      const origRetune = brain.retuneByMood;
+      const origGetPlaylistTracksById = netease.getPlaylistTracksById;
+      const origGetSongUrl = netease.getSongUrl;
+      const origSearchAlbumsIk = netease.searchAlbums;
+      const origGetAlbumIk = netease.getAlbum;
+      brain.retuneByMood = async () => ({
+        segmentTitle: '微醺调频',
+        segmentType: 'bridge',
+        say: '切进微醺频段。',
+        parts: ['切进微醺频段。'],
+        tracks: [{ ref: 'L01', reason: '微醺切歌' }],
+      });
+      netease.getPlaylistTracksById = async (plId) => (Number(plId) === 888 ? [plTrack] : []);
+      try {
+        const tuneComboRes = await httpJson(port, 'POST', '/api/chat', {
+          message: '切到 108.0，30分钟后自动暂停',
+        });
+        assert.strictEqual(tuneComboRes.status, 200);
+        assert.strictEqual(tuneComboRes.json.activeStationId, 'fresh');
+        assert.strictEqual(tuneComboRes.json.sleepTimer?.active, true, 'station_tune must execute companion sleep timer');
+        assert.ok(
+          (tuneComboRes.json.actions || []).some((a) => a.type === 'set_sleep_timer'),
+          'station_tune response must include executed companion action'
+        );
+
+        // Feature fallback preserving play_playlist and deduplicating pre-executed set_sleep_timer
+        netease.searchAlbums = async () => [];
+        hostAgent.runHostTurn = async ({ deterministicActions = [] }) => ({
+          segmentTitle: '歌单兜底',
+          segmentType: 'bridge',
+          segueStyle: 'cross',
+          parts: ['没找到这张专辑，先帮你切进夜行歌单。'],
+          say: '没找到这张专辑，先帮你切进夜行歌单。',
+          reply: '没找到这张专辑，先帮你切进夜行歌单。',
+          action: 'play',
+          tracks: [],
+          seriesOptions: [],
+          actions: deterministicActions, // simulate LLM echoing deterministic actions -> must be deduplicated!
+          hostId: 'hean',
+          hostName: '何安',
+        });
+        const featFallbackRes = await httpJson(port, 'POST', '/api/chat', {
+          message: '来一张《MissingNoSuchAlbum999》的黑胶整专，45分钟后自动暂停并播放我的歌单「夜行歌单」',
+        });
+        assert.strictEqual(featFallbackRes.status, 200);
+        const sleepTimerActions = (featFallbackRes.json.actions || []).filter((a) => a.type === 'set_sleep_timer');
+        assert.strictEqual(sleepTimerActions.length, 1, 'Pre-executed companion set_sleep_timer must NOT be duplicated on feature fallback');
+        assert.strictEqual(sleepTimerActions[0].minutes, 45);
+        assert.strictEqual(featFallbackRes.json.sleepTimer?.active, true);
+        assert.ok(featFallbackRes.json.sleepTimer?.deadlineTs > Date.now() + 40 * 60 * 1000);
+        assert.strictEqual(featFallbackRes.json.playlistSession?.active, true, 'feature fallback must preserve and execute play_playlist');
+        assert.ok(
+          (featFallbackRes.json.actions || []).some((a) => a.type === 'play_playlist'),
+          'feature fallback must include executed play_playlist action'
+        );
+      } finally {
+        brain.retuneByMood = origRetune;
+        netease.getPlaylistTracksById = origGetPlaylistTracksById;
+        hostAgent.runHostTurn = origRunHostTurn;
+        netease.searchAlbums = origSearchAlbumsIk;
+      }
+
+      // 3) #27: /api/music/stream/:id sets Cache-Control: private, no-store in public mode & re-checks isTrialOrUnavailable on 403/404 retry
+      const upstreamServer = http.createServer((req, res) => {
+        if (req.url === '/expired.mp3') {
+          res.writeHead(403);
+          return res.end('Forbidden');
+        }
+        if (req.url === '/fresh.mp3') {
+          res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+          return res.end(Buffer.from('ID3_MOCK_AUDIO'));
+        }
+        res.writeHead(404);
+        res.end('Not found');
+      });
+      await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+      const upPort = upstreamServer.address().port;
+      const prevPub = process.env.CHRISFM_PUBLIC_MODE;
+      process.env.CHRISFM_PUBLIC_MODE = '1';
+      try {
+        let trialMode = false;
+        netease.getSongUrl = async (_id, forceRefresh = false) => {
+          if (!forceRefresh) {
+            return { url: `http://127.0.0.1:${upPort}/expired.mp3`, freeTrialInfo: null, fee: 0 };
+          }
+          return trialMode
+            ? { url: `http://127.0.0.1:${upPort}/fresh.mp3`, freeTrialInfo: { start: 0, end: 30 }, fee: 1 }
+            : { url: `http://127.0.0.1:${upPort}/fresh.mp3`, freeTrialInfo: null, fee: 0 };
+        };
+
+        const streamOk = await httpJson(port, 'GET', '/api/music/stream/23001');
+        assert.strictEqual(streamOk.status, 200, '403 retry to fresh non-trial URL must succeed with 200');
+        assert.strictEqual(streamOk.headers['cache-control'], 'private, no-store', 'Public stream must send Cache-Control: private, no-store');
+
+        trialMode = true;
+        const streamTrial = await httpJson(port, 'GET', '/api/music/stream/23001');
+        assert.strictEqual(streamTrial.status, 404, '403 retry returning freeTrialInfo must be rejected as 404 trial');
+      } finally {
+        process.env.CHRISFM_PUBLIC_MODE = prevPub;
+        netease.getSongUrl = origGetSongUrl;
+        await new Promise((resolve) => upstreamServer.close(resolve));
+      }
+
+      // 4) #46 & #45: /api/feature/start & /api/plan/slots/:id/listen recordAiredBroadcast, and /api/music/played returns featureEnded on completion
+      netease.searchAlbums = async () => [{ id: 5511, name: 'Completed Vinyl' }];
+      netease.getAlbum = async () => ({
+        album: { id: 5511, name: 'Completed Vinyl', artist: { name: 'Vinyl Band' }, publishTime: Date.UTC(2020, 0, 1) },
+        songs: [
+          { id: 55111, name: 'Side A', artist: 'Vinyl Band', album: 'Completed Vinyl' },
+          { id: 55112, name: 'Side B', artist: 'Vinyl Band', album: 'Completed Vinyl' },
+        ],
+      });
+      const origChatWithDjIk = brain.chatWithDJ;
+      const origCallAgyIk = brain.callAgy;
+      brain.callAgy = async () =>
+        JSON.stringify({
+          segmentTitle: '黑胶整专',
+          parts: ['这一段带你顺着《Completed Vinyl》听完。'],
+          say: '这一段带你顺着《Completed Vinyl》听完。',
+        });
+      brain.chatWithDJ = async () => ({
+        segmentTitle: '黑胶整专',
+        parts: ['这一段开启黑胶整专。'],
+        say: '这一段开启黑胶整专。',
+      });
+      try {
+        agentMemory.resetNotebook();
+        const featStartRes = await httpJson(port, 'POST', '/api/feature/start', {
+          kind: 'album',
+          query: 'Completed Vinyl',
+          allowMusicologyNetwork: false,
+        });
+        assert.strictEqual(featStartRes.status, 200);
+        assert.ok(featStartRes.json.feature?.id);
+        assert.ok(agentMemory.getNotebook().airedLines.length >= 1, '/api/feature/start must call agentMemory.recordAiredBroadcast');
+
+        for (let i = 0; i < 60; i++) {
+          if (featureService.getActiveSnapshot()?.status === 'closing') break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        assert.strictEqual(featureService.getActiveSnapshot()?.status, 'closing', 'Feature should reach closing status');
+
+        // #45: Playing feature track keeps feature active; playing return-to-daily track ends feature and returns featureEnded
+        const played1 = await httpJson(port, 'POST', '/api/music/played', featStartRes.json.tracks[0]);
+        assert.strictEqual(played1.status, 200);
+        assert.ok(played1.json.feature, 'Feature remains active while playing feature track');
+        assert.strictEqual(played1.json.featureEnded, undefined);
+
+        const played2 = await httpJson(port, 'POST', '/api/music/played', {
+          id: '23001',
+          name: 'Companion Cut 1',
+          artist: 'Band C1',
+        });
+        assert.strictEqual(played2.status, 200);
+        assert.strictEqual(played2.json.feature, null, 'Feature must finish when transitioning back to daily track after closing');
+        assert.strictEqual(played2.json.featureEnded?.ended, true, '/api/music/played must return featureEnded on completion');
+        assert.strictEqual(played2.json.featureEnded?.kind, 'album');
+        assert.strictEqual(played2.json.featureEnded?.reason, 'completed');
+
+        // #46: /api/plan/slots/:id/listen records opening broadcast to agentMemory.airedLines
+        agentMemory.resetNotebook();
+        const planService = require('../server/plan-service');
+        state.setPlan({
+          version: 2,
+          date: (() => {
+            const d = new Date();
+            return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+          })(),
+          djLanguage: 'zh',
+          slots: [
+            {
+              id: 'morning',
+              title: '晨光序曲',
+              hostId: 'hean',
+              status: 'ready',
+              openingSay: '早安，欢迎接入晨光序曲。',
+              tracks: [{ id: '23001', name: 'Companion Cut 1', artist: 'Band C1' }],
+            },
+          ],
+        });
+        const listenRes = await httpJson(port, 'POST', '/api/plan/slots/morning/listen', { queueIds: [] });
+        assert.strictEqual(listenRes.status, 200);
+        assert.ok(
+          agentMemory.getNotebook().airedLines.length >= 1,
+          '/api/plan/slots/:id/listen must call agentMemory.recordAiredBroadcast'
+        );
+
+        // Gate 2 (#23): router.route('切回此刻，15分钟后定时关闭') routes to station_tune + set_sleep_timer(15)
+        const routed15 = router.route('切回此刻，15分钟后定时关闭', { stations: [] });
+        assert.strictEqual(routed15.action, 'station_tune');
+        assert.strictEqual(routed15.stationId, 'now');
+        assert.ok(
+          Array.isArray(routed15.actions) &&
+            routed15.actions.some((a) => a.type === 'set_sleep_timer' && a.minutes === 15),
+          'router.route("切回此刻，15分钟后定时关闭") must carry companion set_sleep_timer(minutes: 15)'
+        );
+
+        // Gate 2 (#45): POST /api/music/played populates featureEnded.artist accurately for completed album_vinyl
+        netease.searchAlbums = async () => [{ id: 5522, name: 'Vinyl Artist Test' }];
+        netease.getAlbum = async () => ({
+          album: { id: 5522, name: 'Vinyl Artist Test', artist: 'Real Vinyl Artist', publishTime: Date.UTC(2022, 0, 1) },
+          songs: [{ id: 55221, name: 'Only Cut', artist: 'Real Vinyl Artist', album: 'Vinyl Artist Test' }],
+        });
+        const vinylStart = await httpJson(port, 'POST', '/api/feature/start', {
+          kind: 'album_vinyl',
+          query: 'Vinyl Artist Test',
+          allowMusicologyNetwork: false,
+        });
+        assert.strictEqual(vinylStart.status, 200);
+        assert.strictEqual(vinylStart.json.feature?.artist, 'Real Vinyl Artist');
+        for (let i = 0; i < 60; i++) {
+          if (featureService.getActiveSnapshot()?.status === 'closing') break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const vinylEnded = await httpJson(port, 'POST', '/api/music/played', {
+          id: '23001',
+          name: 'Companion Cut 1',
+          artist: 'Band C1',
+        });
+        assert.strictEqual(vinylEnded.status, 200);
+        assert.strictEqual(vinylEnded.json.featureEnded?.ended, true);
+        assert.strictEqual(vinylEnded.json.featureEnded?.kind, 'album_vinyl');
+        assert.strictEqual(
+          vinylEnded.json.featureEnded?.artist,
+          'Real Vinyl Artist',
+          'POST /api/music/played featureEnded must populate artist for album_vinyl'
+        );
+      } finally {
+        brain.callAgy = origCallAgyIk;
+        brain.chatWithDJ = origChatWithDjIk;
+        netease.searchAlbums = origSearchAlbumsIk;
+        netease.getAlbum = origGetAlbumIk;
+      }
+    });
   } finally {
     // Restore all patched functions & shutdown test server cleanly
     netease.syncUserLibrary = origSyncUserLibrary;

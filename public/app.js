@@ -88,6 +88,20 @@ function monoNowMs() {
     : Date.now();
 }
 
+function toFiniteOrNull(val) {
+  if (
+    val === null ||
+    val === undefined ||
+    typeof val === 'boolean' ||
+    Array.isArray(val) ||
+    (typeof val === 'string' && !val.trim())
+  ) {
+    return null;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 function loadListenerLocalPrefs() {
   try {
     const raw = JSON.parse(localStorage.getItem(LISTENER_PREFS_KEY) || '{}');
@@ -834,7 +848,7 @@ function syncSlimbarUI({ force = false } = {}) {
       appState.lastSlimbarText = partText;
       if (slimbarTyper) {
         slimbarTyper.setText(partText);
-        slimbarTyper.setProgress(Number(session?.maxPartProg) || 0);
+        slimbarTyper.setProgress(toFiniteOrNull(session?.maxPartProg) ?? 0);
         requestAnimationFrame(() => slimbarTyper?.refreshScroll?.());
       } else if ($('slimbarTicker')) {
         $('slimbarTicker').textContent = partText;
@@ -1091,18 +1105,21 @@ function normalizeStationsLocal(rawList) {
   }
   return rawList.map((st, idx) => {
     const fb = DEFAULT_STATIONS[idx] || DEFAULT_STATIONS[0];
+    const energy = toFiniteOrNull(st?.energy);
+    const strength = toFiniteOrNull(st?.strength);
+    const trackCount = toFiniteOrNull(st?.trackCount);
     return {
       id: String(st?.id || fb.id),
       freq: String(st?.freq || fb.freq),
       name: String(st?.name || fb.name),
       kind: String(st?.kind || fb.kind),
-      energy: Number.isFinite(Number(st?.energy)) ? Math.max(0, Math.min(1, Number(st.energy))) : fb.energy,
-      strength: Number.isFinite(Number(st?.strength)) ? Math.max(0.5, Math.min(1, Number(st.strength))) : fb.strength,
+      energy: energy !== null ? Math.max(0, Math.min(1, energy)) : fb.energy,
+      strength: strength !== null ? Math.max(0.5, Math.min(1, strength)) : fb.strength,
       clusterStyle: String(st?.clusterStyle || fb.clusterStyle || st?.id || 'now'),
       topArtists: Array.isArray(st?.topArtists) ? st.topArtists.slice(0, 4) : [],
       genres: Array.isArray(st?.genres) ? st.genres.slice(0, 4) : [],
       sourceDesc: String(st?.sourceDesc || fb.sourceDesc || ''),
-      trackCount: Number(st?.trackCount) || 0,
+      trackCount: trackCount !== null ? Math.max(0, Math.round(trackCount)) : 0,
     };
   });
 }
@@ -1201,9 +1218,9 @@ async function refreshStationsFromServer() {
 
 function renderEnrichStatusUI() {
   const st = appState.enrichStatus || {};
-  const total = Number(st.total) || 0;
-  const done = Number(st.done) || 0;
-  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : Number(st.percent) || 0;
+  const total = Math.max(0, toFiniteOrNull(st.total) ?? 0);
+  const done = Math.max(0, toFiniteOrNull(st.done) ?? 0);
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : Math.max(0, toFiniteOrNull(st.percent) ?? 0);
   const isRunning = Boolean(st.running);
   const isDone = st.status === 'done' && total > 0;
 
@@ -1300,6 +1317,7 @@ function applyServerMessages(messages) {
 
 // Swap everything after the current track for a fresh batch; the current song keeps playing.
 function replaceUpcoming(tracks) {
+  bumpTrackActionEpoch();
   const cut = appState.currentIndex >= 0 ? appState.currentIndex + 1 : 0;
   const previous = appState.queue.slice(cut);
   pendingTrackTargetIdx = -1;
@@ -1309,21 +1327,25 @@ function replaceUpcoming(tracks) {
   appState.pendingManualIntroTrackId = '';
   renderQueue();
   requestPreload(tracks.slice(0, 3));
-  requestBridges(appState.queue.slice(Math.max(0, cut - 1), cut + 3));
+  requestBridges(appState.queue, Math.max(0, cut - 1));
+  prefetchNextTrackLyrics(cut);
   syncWaveformUI();
   return { cut, previous };
 }
 
 function undoStationTune(swap, prevStationId, pendingBridgeKey = '') {
-  if (appState.currentIndex + 1 !== swap.cut) {
+  if (
+    appState.currentIndex + 1 !== swap.cut ||
+    (swap.curTrackId && String(appState.queue[appState.currentIndex]?.id || '') !== String(swap.curTrackId))
+  ) {
     setStatus('已经换到新歌了，这次撤销不了');
     return;
   }
+  bumpTrackActionEpoch();
   appState.stationTuneSeq += 1;
   if (pendingBridgeKey) {
     delete appState.bridges[pendingBridgeKey];
   }
-  appState.queue.splice(swap.cut, appState.queue.length - swap.cut, ...swap.previous);
   const prevSt = getActiveStation(prevStationId);
   appState.activeStationId = prevSt.id;
   appState.settings.activeStationId = prevSt.id;
@@ -1331,8 +1353,23 @@ function undoStationTune(swap, prevStationId, pendingBridgeKey = '') {
   fmTuner?.setError?.(null);
   handleStationPreview(prevSt, { locked: true, dragging: false });
   scheduleSettingsPersist({ activeStationId: prevSt.id });
+  if (isAdminPublicShared()) {
+    if (Array.isArray(swap.previous) && swap.previous.length) {
+      sendAdminLiveControl('sync', {
+        tracks: swap.previous,
+        replaceCurrent: false,
+        preserveHotlines: true,
+      });
+    } else {
+      resyncLiveFromServer({ forceAudioSync: false, silent: true });
+    }
+    setStatus('已撤销，接着放原来的频点');
+    return;
+  }
+  appState.queue.splice(swap.cut, appState.queue.length - swap.cut, ...swap.previous);
   renderQueue();
-  requestBridges(appState.queue.slice(Math.max(0, swap.cut - 1), swap.cut + 3));
+  requestBridges(appState.queue, Math.max(0, swap.cut - 1));
+  prefetchNextTrackLyrics(swap.cut);
   syncWaveformUI();
   setStatus('已撤销，接着放原来的频点');
 }
@@ -1342,6 +1379,7 @@ async function runStationTune(station, { mode = 'next' } = {}) {
   const targetStation = station || getActiveStation();
   if (!targetStation) return;
 
+  const myEpoch = bumpTrackActionEpoch();
   clearSleepStop({ syncServer: true });
   if (appState.activePlaylistSession?.active) {
     appState.activePlaylistSession = null;
@@ -1369,8 +1407,9 @@ async function runStationTune(station, { mode = 'next' } = {}) {
         queueIds: getQueueIds(),
       }),
     });
+    if (mySeq !== appState.stationTuneSeq || myEpoch !== trackActionEpoch) return;
     const data = await res.json().catch(() => ({}));
-    if (mySeq !== appState.stationTuneSeq || data.stale || data.ignored) return;
+    if (mySeq !== appState.stationTuneSeq || myEpoch !== trackActionEpoch || data.stale || data.ignored) return;
     if (!res.ok) throw new Error(data.error || '调频失败');
 
     const confirmedId = data.stationId || targetStation.id;
@@ -1398,14 +1437,43 @@ async function runStationTune(station, { mode = 'next' } = {}) {
 
     const tracks = data.tracks?.length ? data.tracks : data.dj?.tracks || [];
     const wasLive = Boolean(musicAudio.src);
-    let swap = null;
-    if (tracks.length) {
-      swap = replaceUpcoming(tracks);
-    }
-
     const pendingBridge = data.pendingBridge || null;
     if (pendingBridge && pendingBridge.key) {
       appState.bridges[pendingBridge.key] = pendingBridge;
+    }
+
+    if (isAdminPublicShared()) {
+      const prevCut = appState.currentIndex >= 0 ? appState.currentIndex + 1 : 0;
+      const prevSwap = {
+        cut: prevCut,
+        previous: appState.queue.slice(prevCut),
+        curTrackId: appState.currentIndex >= 0 ? String(appState.queue[appState.currentIndex]?.id || '') : '',
+      };
+      const isImmediateTune = mode !== 'next' || !wasLive;
+      if (tracks.length || data.live) {
+        applyAdminLiveOrResync(data, { forceAudioSync: isImmediateTune });
+      } else {
+        const immediateNarration = data.dj || pendingBridge || null;
+        if (immediateNarration) {
+          playDjFromObj(immediateNarration, { segmentTitle: stationLabel });
+        }
+      }
+      if (tracks.length && mode === 'next' && wasLive) {
+        flashStrip(`已锁定「${stationLabel}」· 下一首生效`, {
+          duration: 7000,
+          actionLabel: '立即淡出切歌',
+          action: () => sendAdminLiveControl('next'),
+          undo: () => undoStationTune(prevSwap, prevStationId, pendingBridge?.key || ''),
+        });
+      } else {
+        flashStrip(`已锁定「${stationLabel}」`);
+      }
+      return;
+    }
+
+    let swap = null;
+    if (tracks.length) {
+      swap = replaceUpcoming(tracks);
     }
 
     if (swap && mode === 'next' && wasLive) {
@@ -1437,7 +1505,7 @@ async function runStationTune(station, { mode = 'next' } = {}) {
       flashStrip(`已锁定「${stationLabel}」`);
     }
   } catch (err) {
-    if (mySeq !== appState.stationTuneSeq) return;
+    if (mySeq !== appState.stationTuneSeq || myEpoch !== trackActionEpoch) return;
     fmTuner?.setError?.('没调上 · 点此重试', () => runStationTune(targetStation, { mode }));
     setStatus(`频点没调上：${err.message}`, { error: true });
   } finally {
@@ -1456,15 +1524,25 @@ let previewRequestSeq = 0;
 let speechSeq = 0;
 let playSeq = 0;
 let callerSeq = 0;
+let trackActionEpoch = 0;
+let chatSeq = 0;
+let chatPendingCount = 0;
+let activeCallerResolve = null;
+let callerPlaybackTimer = null;
 let consecutiveMusicErrors = 0;
+
+function bumpTrackActionEpoch() {
+  trackActionEpoch += 1;
+  return trackActionEpoch;
+}
 
 function clamp01(val) {
   return Math.max(0, Math.min(1, Number.isFinite(val) ? val : 0));
 }
 
 function clampPct(val, fallback = 80) {
-  const n = Number(val);
-  if (!Number.isFinite(n)) return fallback;
+  const n = toFiniteOrNull(val);
+  if (n === null) return fallback;
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
@@ -1615,8 +1693,7 @@ function clearClientBridges({ stopSpeaking = false } = {}) {
 function refreshBridgesForCurrentQueue() {
   if (isFrontendQuietActive() || !appState.queue.length) return;
   const start = Math.max(0, appState.currentIndex);
-  const slice = appState.queue.slice(start, start + 4);
-  if (slice.length >= 2) requestBridges(slice);
+  if (appState.queue.length - start >= 2) requestBridges(appState.queue, start);
 }
 
 function applyTalkFrequencyUI(freq, { persist = false } = {}) {
@@ -1696,12 +1773,14 @@ function renderSleepTimerChip() {
 
   let label = '';
   let slimLabel = '';
-  if (st.mode === 'songs' && Number.isFinite(Number(st.songsLeft))) {
-    const n = Math.max(0, Math.round(Number(st.songsLeft)));
+  const songsLeftVal = toFiniteOrNull(st.songsLeft);
+  const deadlineVal = toFiniteOrNull(st.deadlineTs);
+  if (st.mode === 'songs' && songsLeftVal !== null) {
+    const n = Math.max(0, Math.round(songsLeftVal));
     label = `☾ 余${n}首`;
     slimLabel = `☾${n}首`;
-  } else if (Number.isFinite(Number(st.deadlineTs))) {
-    const remSec = Math.max(0, (Number(st.deadlineTs) - Date.now()) / 1000);
+  } else if (deadlineVal !== null && deadlineVal > 0) {
+    const remSec = Math.max(0, (deadlineVal - Date.now()) / 1000);
     const fmt = formatSleepCountdown(remSec);
     label = `☾ ${fmt}`;
     slimLabel = `☾${fmt}`;
@@ -1731,6 +1810,7 @@ function triggerSleepStop({ immediate = false } = {}) {
   };
   playSeq += 1;
   speechSeq += 1;
+  bumpTrackActionEpoch();
   stopSleepTimerInterval();
   transitionCtrl?.cancel?.();
   appState.pendingIntroBridge = null;
@@ -1797,7 +1877,8 @@ function checkSleepTimerDeadline() {
     renderSleepTimerChip();
     return false;
   }
-  if (Number.isFinite(Number(st.deadlineTs))) {
+  const deadlineVal = toFiniteOrNull(st.deadlineTs);
+  if (deadlineVal !== null && deadlineVal > 0) {
     const now = Date.now();
     if (now >= Number(st.deadlineTs)) {
       const overdueMs = now - Number(st.deadlineTs);
@@ -1856,15 +1937,19 @@ function applySleepTimerState(raw, { fromServer = false } = {}) {
   }
 
   let mode = raw.mode === 'songs' ? 'songs' : 'deadline';
-  let deadlineTs = Number.isFinite(Number(raw.deadlineTs)) ? Number(raw.deadlineTs) : null;
-  let songsLeft = Number.isFinite(Number(raw.songsLeft))
-    ? Math.max(0, Math.round(Number(raw.songsLeft)))
-    : Number.isFinite(Number(raw.songs))
-      ? Math.max(0, Math.round(Number(raw.songs)))
+  const rawDeadline = toFiniteOrNull(raw.deadlineTs);
+  let deadlineTs = rawDeadline !== null && rawDeadline > 0 ? rawDeadline : null;
+  const rawSongsLeft = toFiniteOrNull(raw.songsLeft);
+  const rawSongs = toFiniteOrNull(raw.songs);
+  let songsLeft = rawSongsLeft !== null
+    ? Math.max(0, Math.round(rawSongsLeft))
+    : rawSongs !== null
+      ? Math.max(0, Math.round(rawSongs))
       : null;
 
-  if (mode === 'deadline' && !deadlineTs && Number.isFinite(Number(raw.minutes))) {
-    deadlineTs = Date.now() + Math.max(1, Math.min(480, Math.round(Number(raw.minutes)))) * 60 * 1000;
+  const rawMinutes = toFiniteOrNull(raw.minutes);
+  if (mode === 'deadline' && !deadlineTs && rawMinutes !== null && rawMinutes > 0) {
+    deadlineTs = Date.now() + Math.max(1, Math.min(480, Math.round(rawMinutes))) * 60 * 1000;
   }
 
   const isActive = mode === 'songs' ? songsLeft !== null && songsLeft > 0 : Boolean(deadlineTs);
@@ -1987,6 +2072,12 @@ function pruneBlockedFromQueue(bl = appState.blocklist, { skipCurrentIfBlocked =
   pendingTrackTargetIdx = -1;
   appState.queue = nextQueue;
   if (currentBlocked && skipCurrentIfBlocked) {
+    if (isAdminPublicShared()) {
+      appState.currentIndex = -1;
+      renderQueue();
+      resyncLiveFromServer({ forceAudioSync: true, silent: true });
+      return true;
+    }
     const targetIdx = nextAfterCurIdx >= 0 ? nextAfterCurIdx : 0;
     appState.currentIndex = -1;
     renderQueue();
@@ -1995,7 +2086,7 @@ function pruneBlockedFromQueue(bl = appState.blocklist, { skipCurrentIfBlocked =
     } else {
       if (!musicAudio.paused) musicAudio.pause();
       if (!appState.sleepStopped) {
-        maybeRefillQueue().then((ok) => {
+        maybeRefillQueue({ force: true }).then((ok) => {
           if (ok && appState.queue.length > 0 && !appState.sleepStopped) {
             transitionToTrack(0, { immediate: true });
           }
@@ -2203,8 +2294,8 @@ function renderVoiceAssetsStats(stats) {
   const featureCount = Math.max(0, Number(data?.featureCount) || 0);
   const stingerCount = Math.max(0, Number(data?.stingerCount) || 0);
   const totalBytes = Math.max(0, Number(data?.totalBytes) || 0);
-  const rawMax = Number(data?.maxBytes);
-  const maxBytes = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : DEFAULT_VOICE_ASSETS_MAX_BYTES;
+  const rawMax = toFiniteOrNull(data?.maxBytes);
+  const maxBytes = rawMax !== null && rawMax > 0 ? rawMax : DEFAULT_VOICE_ASSETS_MAX_BYTES;
 
   const usedMb = (totalBytes / (1024 * 1024)).toFixed(1);
   const maxMbNum = maxBytes / (1024 * 1024);
@@ -2324,22 +2415,31 @@ function renderPlaylistSessionBar() {
   requestAnimationFrame(() => refreshAsciiChrome());
 }
 
-function applyPlaylistTakeover(session, tracks, { narration = null } = {}) {
+function applyPlaylistTakeover(session, tracks, { narration = null, live = null } = {}) {
+  bumpTrackActionEpoch();
   clearSleepStop({ syncServer: true });
   programClientHooks?.setActiveFeature?.(null);
   appState.activePlaylistSession = session && session.active !== false ? { ...session, active: true } : null;
   renderPlaylistSessionBar();
   const list = Array.isArray(tracks) ? tracks.filter((t) => t && t.id) : [];
+  if (isAdminPublicShared()) {
+    if (list.length || live) {
+      applyAdminLiveOrResync({ live }, { forceAudioSync: true });
+    }
+    return;
+  }
   if (!list.length) return;
   appState.queue = [...list];
   appState.currentIndex = -1;
   renderQueue();
   requestPreload(list.slice(0, 3));
-  requestBridges(list.slice(0, 4));
+  requestBridges(appState.queue, 0);
+  prefetchNextTrackLyrics(0);
   transitionToTrack(0, { narration, immediate: !isMusicPlaying() });
 }
 
 $('playlistExitBtn')?.addEventListener('click', async () => {
+  bumpTrackActionEpoch();
   let exitData = null;
   try {
     const curTrack = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
@@ -2353,10 +2453,27 @@ $('playlistExitBtn')?.addEventListener('click', async () => {
     });
     if (res.ok) exitData = await res.json().catch(() => null);
   } catch {}
+  bumpTrackActionEpoch();
   appState.activePlaylistSession = null;
   renderPlaylistSessionBar();
   const nextTracks = Array.isArray(exitData?.tracks) ? exitData.tracks.filter((t) => t && t.id) : [];
   if (exitData?.readyBridges) ingestBridgesPayload(exitData.readyBridges);
+  if (isAdminPublicShared()) {
+    const needStart = !isMusicPlaying() || appState.currentIndex < 0;
+    if (exitData?.live) {
+      applyLiveSnapshot(exitData.live, { forceAudioSync: needStart });
+    } else if (nextTracks.length) {
+      await sendAdminLiveControl('sync', {
+        tracks: nextTracks,
+        replaceCurrent: needStart,
+        preserveHotlines: true,
+      });
+    } else {
+      resyncLiveFromServer({ forceAudioSync: needStart, silent: true });
+    }
+    setStatus('已退出歌单接管，恢复日常电台');
+    return;
+  }
   if (nextTracks.length) {
     pendingTrackTargetIdx = -1;
     if (!isMusicPlaying() || appState.currentIndex < 0) {
@@ -2364,7 +2481,8 @@ $('playlistExitBtn')?.addEventListener('click', async () => {
       appState.currentIndex = -1;
       renderQueue();
       requestPreload(nextTracks.slice(0, 3));
-      requestBridges(nextTracks.slice(0, 4));
+      requestBridges(appState.queue, 0);
+      prefetchNextTrackLyrics(0);
       transitionToTrack(0, { immediate: true });
     } else {
       const curId = String(appState.queue[appState.currentIndex]?.id || '');
@@ -2374,7 +2492,8 @@ $('playlistExitBtn')?.addEventListener('click', async () => {
         appState.pendingIntroBridge = null;
         renderQueue();
         requestPreload(fresh.slice(0, 3));
-        requestBridges(appState.queue.slice(Math.max(0, appState.currentIndex), appState.currentIndex + 4));
+        requestBridges(appState.queue, Math.max(0, appState.currentIndex));
+        prefetchNextTrackLyrics(appState.currentIndex + 1);
       }
     }
   }
@@ -2384,8 +2503,8 @@ $('playlistExitBtn')?.addEventListener('click', async () => {
 // --- Phase 3: Manual Early-Skip Feedback (< 25s) + Silent Reactive Rebalance ---
 function reportEarlySkipFeedback(track, elapsedSec) {
   if (!track || !track.id) return;
-  const sec = Number(elapsedSec);
-  if (!Number.isFinite(sec) || sec <= 0 || sec >= 25) return;
+  const sec = toFiniteOrNull(elapsedSec);
+  if (sec === null || sec <= 0 || sec >= 25) return;
   const baseIdx = pendingTrackTargetIdx >= 0 ? pendingTrackTargetIdx : appState.currentIndex;
   const upcomingStart = Math.max(0, baseIdx + 2);
   const upcomingQueue = Array.isArray(appState.queue)
@@ -2403,7 +2522,7 @@ function reportEarlySkipFeedback(track, elapsedSec) {
       trackId: String(track.id),
       name: track.name || '',
       artist: track.artist || '',
-      elapsedSec: Math.round(sec),
+      elapsedSec: Math.min(24, Math.floor(sec)),
       currentQueue: upcomingQueue,
     }),
   })
@@ -2448,7 +2567,8 @@ function reportEarlySkipFeedback(track, elapsedSec) {
       appState.queue.splice(safeStart, tail.length, ...nextTail);
       renderQueue();
       requestPreload(appState.queue.slice(safeStart, safeStart + 3));
-      requestBridges(appState.queue.slice(Math.max(0, safeStart - 1), safeStart + 4));
+      requestBridges(appState.queue, Math.max(0, safeStart - 1));
+      prefetchNextTrackLyrics(safeStart);
     })
     .catch(() => {});
 }
@@ -2482,8 +2602,9 @@ function applyChatClientActions(data) {
     applySleepTimerState(data.sleepTimer, { fromServer: true });
   }
 
-  if (Number.isFinite(Number(data.memoryCount))) {
-    appState.memoryCount = Number(data.memoryCount);
+  const memCount = toFiniteOrNull(data.memoryCount);
+  if (memCount !== null && memCount >= 0) {
+    appState.memoryCount = memCount;
     if ($('memoryCountBadge')) $('memoryCountBadge').textContent = String(appState.memoryCount);
   }
 
@@ -2524,20 +2645,23 @@ function applyChatClientActions(data) {
         result.skipCurrentBlocked = true;
       }
     } else if (act.type === 'save_memory' || act.type === 'memory_updated') {
-      if (Number.isFinite(Number(act.memoryCount))) {
-        appState.memoryCount = Number(act.memoryCount);
+      const actMemCount = toFiniteOrNull(act.memoryCount);
+      if (actMemCount !== null && actMemCount >= 0) {
+        appState.memoryCount = actMemCount;
         if ($('memoryCountBadge')) $('memoryCountBadge').textContent = String(appState.memoryCount);
       }
       if (!$('profileModal')?.classList.contains('hidden')) {
         loadMemoryList();
       }
     } else if (act.type === 'set_talk_frequency') {
-      if (Number(act.quietMinutes) > 0) {
+      const quietMin = toFiniteOrNull(act.quietMinutes);
+      if (quietMin !== null && quietMin > 0) {
         const targetFreq = normalizeTalkFrequency(act.frequency || 'silent');
+        const rawUntil = toFiniteOrNull(act.quietUntilTs);
         const untilTs =
-          Number(act.quietUntilTs) > Date.now()
-            ? Number(act.quietUntilTs)
-            : Date.now() + Number(act.quietMinutes) * 60000;
+          rawUntil !== null && rawUntil > Date.now()
+            ? rawUntil
+            : Date.now() + quietMin * 60000;
         if (targetFreq === 'silent') {
           appState.shortTerm = {
             ...appState.shortTerm,
@@ -3194,14 +3318,17 @@ function prefetchNextTrackLyrics(nextIndex) {
   fetch(`/api/music/lyric/${encodeURIComponent(trackId)}`)
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
-      if (!data) return;
+      if (!data || data.transientError || data.error) return;
       const rawLines = Array.isArray(data.lines) ? data.lines : [];
       const cleaned = rawLines
-        .map((item) => ({
-          t: Number.isFinite(Number(item?.t)) ? Math.max(0, Number(item.t)) : 0,
-          text: String(item?.text || '').trim(),
-          trans: String(item?.trans || '').trim(),
-        }))
+        .map((item) => {
+          const tVal = toFiniteOrNull(item?.t);
+          return {
+            t: tVal !== null ? Math.max(0, tVal) : 0,
+            text: String(item?.text || '').trim(),
+            trans: String(item?.trans || '').trim(),
+          };
+        })
         .filter((item) => item.text)
         .sort((a, b) => a.t - b.t);
       const payload = {
@@ -3283,14 +3410,26 @@ async function fetchLyricsForTrack(track) {
     }
     const data = await res.json().catch(() => ({}));
     if (mySeq !== lyr.seq) return;
+    if (data.transientError || data.error) {
+      lyr.loading = false;
+      lyr.instrumental = false;
+      lyr.hasTranslation = false;
+      lyr.lines = [];
+      lyr.activeIdx = -1;
+      syncLyricsUI({ forceRebuild: true });
+      return;
+    }
 
     const rawLines = Array.isArray(data.lines) ? data.lines : [];
     const cleaned = rawLines
-      .map((item) => ({
-        t: Number.isFinite(Number(item?.t)) ? Math.max(0, Number(item.t)) : 0,
-        text: String(item?.text || '').trim(),
-        trans: String(item?.trans || '').trim(),
-      }))
+      .map((item) => {
+        const tVal = toFiniteOrNull(item?.t);
+        return {
+          t: tVal !== null ? Math.max(0, tVal) : 0,
+          text: String(item?.text || '').trim(),
+          trans: String(item?.trans || '').trim(),
+        };
+      })
       .filter((item) => item.text)
       .sort((a, b) => a.t - b.t);
 
@@ -3316,7 +3455,7 @@ async function fetchLyricsForTrack(track) {
     if (err && err.name === 'AbortError') return;
     if (mySeq !== lyr.seq) return;
     lyr.loading = false;
-    lyr.instrumental = true;
+    lyr.instrumental = false;
     lyr.hasTranslation = false;
     lyr.lines = [];
     lyr.activeIdx = -1;
@@ -3390,7 +3529,8 @@ $('seamHero')?.addEventListener('pointerdown', (e) => {
 
 // --- Full-Chassis Translucent ASCII Weather Overlay Sync ---
 function clampWeatherIntensity(val) {
-  const n = Math.round(Number(val));
+  const raw = toFiniteOrNull(val);
+  const n = raw !== null ? Math.round(raw) : 2;
   return n === 1 || n === 3 ? n : 2;
 }
 
@@ -3467,7 +3607,8 @@ if (reducedMotionMQ && typeof reducedMotionMQ.addEventListener === 'function') {
 function renderWeatherStrip() {
   const w = appState.weather;
   if (w) {
-    const tempTxt = Number.isFinite(Number(w.temperature)) ? `${Math.round(Number(w.temperature))}°C` : '--°C';
+    const tempVal = toFiniteOrNull(w.temperature);
+    const tempTxt = tempVal !== null ? `${Math.round(tempVal)}°C` : '--°C';
     const heroRight = [w.city, tempTxt, w.skyconLabel].filter(Boolean).join(' ');
     if (asciiChrome && typeof asciiChrome.setRuleMeta === 'function') {
       asciiChrome.setRuleMeta('#heroSectionRule', { right: heroRight });
@@ -3475,7 +3616,8 @@ function renderWeatherStrip() {
       $('heroSectionRule').dataset.right = heroRight;
     }
     if ($('consoleWeatherPreview')) {
-      const apparent = Number.isFinite(Number(w.apparentTemperature)) ? `体感 ${Math.round(Number(w.apparentTemperature))}°C` : '';
+      const apparentVal = toFiniteOrNull(w.apparentTemperature);
+      const apparent = apparentVal !== null ? `体感 ${Math.round(apparentVal)}°C` : '';
       const sunset = w.sunset ? `日落 ${w.sunset}` : '';
       const detail = [w.city, `${w.skyconLabel || ''} ${tempTxt}`, apparent, sunset, w.hourlyRainHint || w.forecastKeypoint]
         .filter(Boolean)
@@ -3537,6 +3679,7 @@ function getTopmostOpenModal() {
 function openModal(id, { focusId = '' } = {}) {
   const el = $(id);
   if (!el) return;
+  closeBroadcastCard();
   const wasHidden = el.classList.contains('hidden');
   if (wasHidden && document.activeElement && document.activeElement !== document.body) {
     modalOpeners.set(id, document.activeElement);
@@ -5158,7 +5301,8 @@ function appendUpcomingUnique(tracks) {
   appState.queue.push(...fresh);
   renderQueue();
   requestPreload(fresh.slice(0, 3));
-  requestBridges(appState.queue.slice(Math.max(0, appState.currentIndex), appState.currentIndex + 5));
+  requestBridges(appState.queue, Math.max(0, appState.currentIndex));
+  prefetchNextTrackLyrics(appState.currentIndex >= 0 ? appState.currentIndex + 1 : 0);
   return fresh;
 }
 
@@ -5167,7 +5311,7 @@ function playOrJumpTrack(track) {
   if (!track || !track.id) return;
   clearSleepStop({ syncServer: true });
   const existingIdx = appState.queue.findIndex((q) => String(q.id) === String(track.id));
-  if (isPublicSharedMode() && appState.access.canControl) {
+  if (isAdminPublicShared()) {
     if (existingIdx === 0 && appState.currentIndex === 0) {
       sendAdminLiveControl('seek', { seconds: 0 });
       return;
@@ -5179,6 +5323,8 @@ function playOrJumpTrack(track) {
         return;
       }
     }
+    sendAdminLiveControl('sync', { tracks: [track], replaceCurrent: true, preserveHotlines: true });
+    return;
   }
   if (existingIdx >= 0) {
     transitionToTrack(existingIdx);
@@ -5407,13 +5553,23 @@ function ingestBridgesPayload(payload) {
   }
 }
 
-function requestBridges(tracksSlice) {
+function requestBridges(tracksSlice = appState.queue, startIndex = Math.max(0, appState.currentIndex)) {
   if (isFrontendQuietActive()) return;
-  const list = (tracksSlice || []).filter((t) => t && t.id);
-  if (list.length < 2) return;
+  const rawList = Array.isArray(tracksSlice) ? tracksSlice : [];
+  const rawStart = Math.max(0, toFiniteOrNull(startIndex) ?? 0);
+  const list = [];
+  let mappedStart = 0;
+  for (let i = 0; i < rawList.length; i += 1) {
+    const t = rawList[i];
+    if (!t || !t.id) continue;
+    if (i < rawStart) mappedStart += 1;
+    list.push(t);
+  }
+  if (list.length < 2 || mappedStart >= list.length - 1) return;
 
+  const end = Math.min(list.length - 2, mappedStart + 2);
   let needsPrep = false;
-  for (let i = 0; i < list.length - 1; i++) {
+  for (let i = mappedStart; i <= end; i += 1) {
     const key = `${list[i].id}->${list[i + 1].id}`;
     if (!appState.bridges[key]) {
       needsPrep = true;
@@ -5425,7 +5581,7 @@ function requestBridges(tracksSlice) {
   fetch('/api/radio/bridges', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tracks: list }),
+    body: JSON.stringify({ tracks: list, startIndex: mappedStart }),
   })
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
@@ -5538,14 +5694,14 @@ async function advanceNextManual({ userResume = false } = {}) {
   return false;
 }
 
-async function maybeRefillQueue() {
+async function maybeRefillQueue({ force = false } = {}) {
   if (isPublicSharedMode()) return false;
   if (appState.sleepStopped) return false;
   if (appState.refilling) return false;
-  if (!appState.queue.length) return false;
+  if (!force && !appState.queue.length) return false;
   const tracksLeft = appState.queue.length - 1 - appState.currentIndex;
-  if (tracksLeft > REFILL_LOW_WATER_TRACKS) return false;
-  if (Date.now() - appState.lastRefillFailAt < 15000) return false;
+  if (!force && tracksLeft > REFILL_LOW_WATER_TRACKS) return false;
+  if (!force && Date.now() - appState.lastRefillFailAt < 15000) return false;
 
   appState.refilling = true;
   try {
@@ -5580,7 +5736,8 @@ async function maybeRefillQueue() {
     if (data.readyBridges) ingestBridgesPayload(data.readyBridges);
     renderQueue();
     requestPreload(fresh.slice(0, 3));
-    requestBridges(appState.queue.slice(Math.max(0, appState.currentIndex), appState.currentIndex + 5));
+    requestBridges(appState.queue, Math.max(0, appState.currentIndex));
+    prefetchNextTrackLyrics(appState.currentIndex >= 0 ? appState.currentIndex + 1 : 0);
     syncWaveformUI();
     return true;
   } catch {
@@ -5626,6 +5783,7 @@ function updateTrackDisplay(track) {
     $('systemStrip').textContent = `NOW PLAYING // ${track.name} · ${track.artist || '网易云'}`;
   }
   fetchLyricsForTrack(track);
+  programClientHooks?.syncFeatureProgressForTrack?.(track);
   updateBroadcastMeta();
   syncPrevBtnState();
   syncSlimbarUI({ force: true });
@@ -5641,6 +5799,7 @@ function transitionToTrack(
 ) {
   if (isPublicListener()) return;
   if (index < 0 || index >= appState.queue.length) return;
+  bumpTrackActionEpoch();
   pendingTrackTargetIdx = index;
   const hasNarration = Boolean(
     narration &&
@@ -5703,12 +5862,14 @@ async function playTrackAt(
     targetFade = 1,
     fadeInSec = null,
     introNarration = null,
+    bumpEpoch = true,
   } = {}
 ) {
   if (isPublicListener()) return;
   pendingTrackTargetIdx = -1;
   if (appState.sleepStopped) return;
   if (index < 0 || index >= appState.queue.length) return;
+  if (bumpEpoch) bumpTrackActionEpoch();
   const mySeq = ++playSeq;
   if (!musicAudio.paused) musicAudio.pause();
   appState.currentIndex = index;
@@ -5724,8 +5885,7 @@ async function playTrackAt(
   // Immediately kick off lookahead preload, next-track lyrics prefetch & bridge synthesis
   const upcomingPreload = appState.queue.slice(index + 1, index + 3);
   if (upcomingPreload.length) requestPreload(upcomingPreload);
-  const bridgeWindow = appState.queue.slice(index, index + 4);
-  if (bridgeWindow.length >= 2) requestBridges(bridgeWindow);
+  if (appState.queue.length - index >= 2) requestBridges(appState.queue, index);
   prefetchNextTrackLyrics(index + 1);
 
   // Trigger silent refill if near end of queue
@@ -5812,9 +5972,8 @@ async function playTrackAt(
         b.segmentType === 'silence' ||
         (!(b.parts && b.parts.length) && !String(b.say || '').trim()) ||
         !isHostMatchingCurrentSettings(b.hostId);
-      const targetElapsedSec = Number.isFinite(Number(matchedIntro.atElapsedSec))
-        ? Math.max(0.6, Number(matchedIntro.atElapsedSec))
-        : 0.6;
+      const rawAtElapsed = toFiniteOrNull(matchedIntro.atElapsedSec);
+      const targetElapsedSec = rawAtElapsed !== null ? Math.max(0.6, rawAtElapsed) : 0.6;
       if (isSilence) {
         reportBridgeAired(b, matchedIntro.key, { silent: true });
       } else if (targetElapsedSec <= 0.6) {
@@ -5862,7 +6021,31 @@ async function playTrackAt(
       .then((r) => (r.ok ? r.json() : null))
       .then((playedRes) => {
         if (playedRes?.featureEnded?.ended) {
+          const fe = playedRes.featureEnded;
           programClientHooks?.setActiveFeature?.(null);
+          if (
+            !isPublicListener() &&
+            (fe.kind === 'album' || fe.kind === 'album_vinyl') &&
+            fe.reason !== 'preempted' &&
+            fe.reason !== 'exited'
+          ) {
+            const albumName = String(fe.title || '').trim();
+            if (albumName) {
+              fetch('/api/favorites', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  favorites: Array.isArray(appState.favs) ? appState.favs.slice(0, 200) : [],
+                  albumCompleted: {
+                    name: albumName,
+                    album: albumName,
+                    artist: String(fe.artist || '').trim(),
+                    kind: fe.kind,
+                  },
+                }),
+              }).catch(() => {});
+            }
+          }
         } else if (playedRes?.feature) {
           programClientHooks?.setActiveFeature?.(playedRes.feature);
         }
@@ -5898,6 +6081,7 @@ async function playTrackAt(
 function enqueueAndPlay(tracks, autoplayFirst = true, { narration = null } = {}) {
   const incoming = (Array.isArray(tracks) ? tracks : []).filter((t) => t && t.id);
   if (!incoming.length) return;
+  bumpTrackActionEpoch();
   const insertAt = appState.currentIndex >= 0 ? appState.currentIndex + 1 : 0;
   const incomingIds = new Set(incoming.map((t) => String(t.id)));
   // Dedupe any upcoming duplicates before inserting right after currentIndex
@@ -5910,7 +6094,8 @@ function enqueueAndPlay(tracks, autoplayFirst = true, { narration = null } = {})
   appState.pendingIntroBridge = null;
   renderQueue();
   requestPreload(incoming.slice(0, 3));
-  requestBridges(appState.queue.slice(Math.max(0, insertAt - 1), insertAt + 4));
+  requestBridges(appState.queue, Math.max(0, insertAt - 1));
+  prefetchNextTrackLyrics(insertAt);
   if (autoplayFirst) {
     transitionToTrack(insertAt, { narration });
   }
@@ -6246,11 +6431,13 @@ musicAudio.addEventListener('timeupdate', () => {
   }
 
   // Dynamic Natural Segue Scheduler (planSegue: tail / cross / intro)
+  const sleepSongsLeft = toFiniteOrNull(appState.sleepTimer.songsLeft);
   const isFinalSleepSong =
     appState.sleepTimer.active &&
     !appState.sleepTimer.triggered &&
     appState.sleepTimer.mode === 'songs' &&
-    Number(appState.sleepTimer.songsLeft) <= 1;
+    sleepSongsLeft !== null &&
+    sleepSongsLeft <= 1;
   if (
     !appState.sleepStopped &&
     !isFinalSleepSong &&
@@ -6267,11 +6454,13 @@ musicAudio.addEventListener('timeupdate', () => {
     if (bridge && !appState.triggeredSegues.has(key)) {
       const nextLyr = appState.lyrics.cache.get(String(nextTrack.id));
       const lyricFirstVocalSec = nextLyr && nextLyr.lines && nextLyr.lines.length ? Number(nextLyr.lines[0].t) : 0;
+      const bridgeVocalSec = toFiniteOrNull(bridge.firstVocalSec);
+      const trackVocalSec = toFiniteOrNull(nextTrack.firstVocalSec);
       const hintVocalSec =
-        Number.isFinite(Number(bridge.firstVocalSec)) && Number(bridge.firstVocalSec) > 0
-          ? Number(bridge.firstVocalSec)
-          : Number.isFinite(Number(nextTrack.firstVocalSec)) && Number(nextTrack.firstVocalSec) > 0
-            ? Number(nextTrack.firstVocalSec)
+        bridgeVocalSec !== null && bridgeVocalSec > 0
+          ? bridgeVocalSec
+          : trackVocalSec !== null && trackVocalSec > 0
+            ? trackVocalSec
             : 0;
       const nextIntroSec = lyricFirstVocalSec > 0 ? lyricFirstVocalSec : hintVocalSec;
       const nextInstrumental = nextLyr
@@ -6291,9 +6480,8 @@ musicAudio.addEventListener('timeupdate', () => {
         : { style: 'cross', trigger: { track: 'prev', atRemainingSec: 10 }, nextStartFade: 0.3 };
 
       if (plan.trigger.track === 'next') {
-        const atElapsedSec = Number.isFinite(Number(plan.trigger.atElapsedSec))
-          ? Math.max(0.6, Number(plan.trigger.atElapsedSec))
-          : 0.6;
+        const rawPlanAt = toFiniteOrNull(plan.trigger.atElapsedSec);
+        const atElapsedSec = rawPlanAt !== null ? Math.max(0.6, rawPlanAt) : 0.6;
         appState.pendingIntroBridge = { key, trackId: String(nextTrack.id), bridge, atElapsedSec };
       } else if (remaining <= plan.trigger.atRemainingSec) {
         appState.triggeredSegues.add(key);
@@ -6328,10 +6516,28 @@ async function handleTrackEnded() {
   }
   // Lock 5: hard-block track-end advance & transition while sleepStopped
   if (appState.sleepStopped) return;
+  const myEpoch = trackActionEpoch;
+
+  const prevTrack = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
+  if (prevTrack && prevTrack.id && (musicAudio.ended || (toFiniteOrNull(musicAudio.currentTime) ?? 0) >= 25)) {
+    const durSec = toFiniteOrNull(musicAudio.duration) ?? toFiniteOrNull(musicAudio.currentTime) ?? 0;
+    fetch('/api/radio/skip-feedback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        trackId: String(prevTrack.id),
+        name: prevTrack.name || '',
+        artist: prevTrack.artist || '',
+        completed: true,
+        elapsedSec: Math.max(25, Math.round(durSec)),
+      }),
+    }).catch(() => {});
+  }
 
   // Songs-mode sleep timer: decrement on track finish and trigger sleep stop at 0
   if (appState.sleepTimer.active && !appState.sleepTimer.triggered && appState.sleepTimer.mode === 'songs') {
-    const nextLeft = Math.max(0, (Number(appState.sleepTimer.songsLeft) || 1) - 1);
+    const curSongsLeft = toFiniteOrNull(appState.sleepTimer.songsLeft);
+    const nextLeft = Math.max(0, (curSongsLeft !== null ? curSongsLeft : 1) - 1);
     appState.sleepTimer.songsLeft = nextLeft;
     renderSleepTimerChip();
     if (nextLeft <= 0) {
@@ -6346,7 +6552,6 @@ async function handleTrackEnded() {
     });
   }
 
-  const prevTrack = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
   let hasNext = appState.currentIndex + 1 < appState.queue.length;
   const crossStillSpeaking = isAnyVoicePlaying() && appState.activeSegueStyle === 'cross';
   const crossFade = appState.segueNextStartFade || 0.3;
@@ -6361,15 +6566,17 @@ async function handleTrackEnded() {
     appState.segueNextStartFade = 1;
     if (!hasNext) {
       await maybeRefillQueue();
+      if (myEpoch !== trackActionEpoch || appState.sleepStopped) return;
       hasNext = appState.currentIndex + 1 < appState.queue.length;
     }
     if (hasNext) {
       if (crossStillSpeaking) {
-        playTrackAt(appState.currentIndex + 1, { fadeIn: false, startFade: crossFade, targetFade: crossFade });
+        playTrackAt(appState.currentIndex + 1, { fadeIn: false, startFade: crossFade, targetFade: crossFade, bumpEpoch: false });
       } else {
         playTrackAt(appState.currentIndex + 1, {
           fadeIn: true,
           fadeInSec: playbackDirector?.SHORT_FADE_IN_SEC ?? 0.4,
+          bumpEpoch: false,
         });
       }
     } else {
@@ -6381,12 +6588,14 @@ async function handleTrackEnded() {
   if (isFrontendQuietActive()) {
     if (!hasNext) {
       await maybeRefillQueue();
+      if (myEpoch !== trackActionEpoch || appState.sleepStopped) return;
       hasNext = appState.currentIndex + 1 < appState.queue.length;
     }
     if (hasNext) {
       playTrackAt(appState.currentIndex + 1, {
         fadeIn: true,
         fadeInSec: playbackDirector?.SHORT_FADE_IN_SEC ?? 0.4,
+        bumpEpoch: false,
       });
     } else {
       renderStation();
@@ -6410,8 +6619,9 @@ async function handleTrackEnded() {
         queueIds: getQueueIds(),
       }),
     });
+    if (myEpoch !== trackActionEpoch || appState.sleepStopped) return;
     const data = await res.json();
-    if (appState.sleepStopped) return;
+    if (myEpoch !== trackActionEpoch || appState.sleepStopped) return;
     if (res.ok && data.transition) {
       if (!nextTrack && data.nextTracks?.length) {
         appState.queue.push(...data.nextTracks);
@@ -6430,6 +6640,7 @@ async function handleTrackEnded() {
           fadeIn: true,
           fadeInSec: playbackDirector?.SHORT_FADE_IN_SEC ?? 0.4,
           introNarration: isSilence ? null : tr,
+          bumpEpoch: false,
         });
       }
       return;
@@ -6441,11 +6652,12 @@ async function handleTrackEnded() {
     renderStation();
   }
 
-  if (appState.sleepStopped) return;
+  if (myEpoch !== trackActionEpoch || appState.sleepStopped) return;
   if (appState.currentIndex + 1 < appState.queue.length) {
     playTrackAt(appState.currentIndex + 1, {
       fadeIn: true,
       fadeInSec: playbackDirector?.SHORT_FADE_IN_SEC ?? 0.4,
+      bumpEpoch: false,
     });
   } else {
     renderStation();
@@ -6653,6 +6865,11 @@ function handleInstantControl(control) {
   const action = String(control.action).toLowerCase();
 
   if (action === 'next') {
+    if (isAdminPublicShared()) {
+      sendAdminLiveControl('next');
+      flashStrip('已为你切到下一首');
+      return;
+    }
     if (appState.currentIndex + 1 < appState.queue.length) {
       advanceNextManual();
       flashStrip('已为你切到下一首');
@@ -6666,6 +6883,11 @@ function handleInstantControl(control) {
   }
 
   if (action === 'pause') {
+    if (isAdminPublicShared()) {
+      sendAdminLiveControl('pause');
+      flashStrip('已暂停音乐播放');
+      return;
+    }
     if (!musicAudio.paused) musicAudio.pause();
     renderStation();
     flashStrip('已暂停音乐播放');
@@ -6675,6 +6897,11 @@ function handleInstantControl(control) {
   if (action === 'resume') {
     clearSleepStop({ syncServer: true });
     resumeAudioGraph();
+    if (isAdminPublicShared()) {
+      sendAdminLiveControl('resume');
+      flashStrip('已恢复播放');
+      return;
+    }
     if (!musicAudio.src) {
       if (appState.queue.length) {
         playTrackAt(Math.max(0, appState.currentIndex));
@@ -6692,8 +6919,8 @@ function handleInstantControl(control) {
   }
 
   if (action === 'volume') {
-    let delta = Number(control.delta);
-    if (!Number.isFinite(delta) || delta === 0) delta = 10;
+    let delta = toFiniteOrNull(control.delta);
+    if (delta === null || delta === 0) delta = 10;
     if (Math.abs(delta) <= 1) delta = Math.round(delta * 100);
     const current = clampPct(appState.settings.musicVolume, 80);
     const nextVol = clampPct(current + delta, current);
@@ -6708,42 +6935,78 @@ function isLikelyInstantControlText(text) {
   );
 }
 
+function resolveActiveCaller(result = false) {
+  if (callerPlaybackTimer) {
+    clearTimeout(callerPlaybackTimer);
+    callerPlaybackTimer = null;
+  }
+  const res = activeCallerResolve;
+  activeCallerResolve = null;
+  if (typeof res === 'function') {
+    try {
+      res(result);
+    } catch {}
+  }
+}
+
 function stopCallerAudio() {
   callerSeq += 1;
   callerAudio.onended = null;
   callerAudio.onerror = null;
   if (!callerAudio.paused) callerAudio.pause();
   callerAudio.removeAttribute('src');
+  resolveActiveCaller(false);
 }
 
 function playCallerVoiceAsync(text) {
+  stopCallerAudio();
   const mySeq = ++callerSeq;
-  return new Promise(async (resolve) => {
-    try {
-      const res = await fetch('/api/tts/caller', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-      if (mySeq !== callerSeq) return resolve(false);
-      const data = await res.json();
-      if (!res.ok || !data.url || mySeq !== callerSeq) return resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const settle = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (activeCallerResolve === settle) {
+        activeCallerResolve = null;
+      }
+      if (callerPlaybackTimer) {
+        clearTimeout(callerPlaybackTimer);
+        callerPlaybackTimer = null;
+      }
+      resolve(ok);
+    };
+    activeCallerResolve = settle;
 
-      callerAudio.volume = getDjTargetVol();
-      callerAudio.src = data.url;
+    (async () => {
+      try {
+        const res = await fetch('/api/tts/caller', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text }),
+        });
+        if (mySeq !== callerSeq) return settle(false);
+        const data = await res.json();
+        if (!res.ok || !data.url || mySeq !== callerSeq) return settle(false);
 
-      callerAudio.onended = () => {
-        if (mySeq !== callerSeq) return resolve(false);
-        setTimeout(() => resolve(true), 320);
-      };
-      callerAudio.onerror = () => resolve(false);
+        callerAudio.volume = getDjTargetVol();
+        callerAudio.src = data.url;
 
-      await callerAudio.play();
-      if (mySeq !== callerSeq) return resolve(false);
-      duckMusicSmooth();
-    } catch {
-      resolve(false);
-    }
+        callerAudio.onended = () => {
+          if (mySeq !== callerSeq) return settle(false);
+          callerPlaybackTimer = setTimeout(() => {
+            callerPlaybackTimer = null;
+            settle(mySeq === callerSeq);
+          }, 320);
+        };
+        callerAudio.onerror = () => settle(false);
+
+        await callerAudio.play();
+        if (mySeq !== callerSeq) return settle(false);
+        duckMusicSmooth();
+      } catch {
+        settle(false);
+      }
+    })();
   });
 }
 
@@ -6754,6 +7017,7 @@ async function startRadioStation({ auto = false } = {}) {
     clearSleepStop({ syncServer: true });
   }
   if (appState.startingStation) return;
+  const myEpoch = bumpTrackActionEpoch();
   if (appState.activePlaylistSession?.active) {
     appState.activePlaylistSession = null;
     renderPlaylistSessionBar();
@@ -6770,7 +7034,9 @@ async function startRadioStation({ auto = false } = {}) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ auto, queueIds: getQueueIds() }),
     });
+    if (myEpoch !== trackActionEpoch) return;
     const data = await res.json();
+    if (myEpoch !== trackActionEpoch) return;
     if (!res.ok) throw new Error(data.error || '开播失败');
 
     if (data.featureEnded?.ended) {
@@ -6806,12 +7072,27 @@ async function startRadioStation({ auto = false } = {}) {
     const parts = normalizeDjParts(dj?.parts, dj?.say || dj?.text, dj?.ttsUrl);
     const hasSpokenOpening = parts.length > 0 && dj?.segmentType !== 'silence' && appState.settings.ttsEnabled !== false;
 
+    if (isAdminPublicShared()) {
+      if (tracks.length || data.live) {
+        applyAdminLiveOrResync(data, { forceAudioSync: true });
+      } else if (parts.length && dj?.segmentType !== 'silence') {
+        playDjFromObj(dj, {
+          hostId: dj?.hostId || data.host?.id,
+          hostName: dj?.hostName || data.host?.name,
+          segmentType: dj?.segmentType || 'cold_open',
+        });
+      }
+      renderMessages();
+      return;
+    }
+
     if (tracks.length) {
       appState.queue = [...tracks];
       appState.currentIndex = -1;
       renderQueue();
       requestPreload(tracks.slice(0, 3));
-      requestBridges(tracks.slice(0, 4));
+      requestBridges(appState.queue, 0);
+      prefetchNextTrackLyrics(0);
       if (hasSpokenOpening) {
         transitionToTrack(0, { narration: dj, voiceFirst: true, immediate: !isMusicPlaying() });
       } else {
@@ -6827,6 +7108,7 @@ async function startRadioStation({ auto = false } = {}) {
 
     renderMessages();
   } catch (err) {
+    if (myEpoch !== trackActionEpoch) return;
     setStatus(`开播失败：${err.message}`, { error: true });
   } finally {
     appState.startingStation = false;
@@ -6869,7 +7151,9 @@ async function sendChat(text) {
 
   const hostName = appState.activeHost?.shortLabel || appState.activeHost?.name || '主播';
   const shortEcho = clean.length > 20 ? `${clean.slice(0, 20)}…` : clean;
-  appState.hotlinePending = true;
+  const myChatSeq = ++chatSeq;
+  chatPendingCount += 1;
+  appState.hotlinePending = chatPendingCount > 0;
   renderStation();
   updateLiveTicker(`${hostName} 正在看留言… · 「${shortEcho}」`, hostName, { preserveBase: false });
 
@@ -6890,6 +7174,7 @@ async function sendChat(text) {
       body: JSON.stringify({ message: clean, nowPlaying, queueIds: getQueueIds() }),
     });
     const data = await res.json();
+    if (myChatSeq !== chatSeq) return;
     if (!res.ok) throw new Error(data.error || '请求失败');
 
     if (data.messages) {
@@ -6920,6 +7205,7 @@ async function sendChat(text) {
     if (data.feature && programClientHooks?.applyFeatureStartResponse) {
       applyChatClientActions(data);
       await callerPromise;
+      if (myChatSeq !== chatSeq) return;
       programClientHooks.applyFeatureStartResponse(data, { replaceCurrent: true });
       if (!appState.historyOpen) appState.unreadHistoryCount += 1;
       renderMessages();
@@ -6950,6 +7236,7 @@ async function sendChat(text) {
 
     // Wait for optional caller voice to complete before DJ replies
     await callerPromise;
+    if (myChatSeq !== chatSeq) return;
 
     const parts = normalizeDjParts(dj?.parts, dj?.say || dj?.text, dj?.ttsUrl);
     const hasSpokenReply = parts.length > 0 && dj?.segmentType !== 'silence';
@@ -6957,6 +7244,7 @@ async function sendChat(text) {
     if (actionResult.playlistTakeover) {
       applyPlaylistTakeover(actionResult.playlistTakeover.session, actionResult.playlistTakeover.tracks, {
         narration: hasSpokenReply ? dj : null,
+        live: data.live || null,
       });
     } else if (dj?.tracks?.length && dj.action === 'play') {
       clearSleepStop({ syncServer: true });
@@ -6964,9 +7252,13 @@ async function sendChat(text) {
         appState.activePlaylistSession = null;
         renderPlaylistSessionBar();
       }
-      enqueueAndPlay(dj.tracks, true, {
-        narration: hasSpokenReply ? dj : null,
-      });
+      if (isAdminPublicShared()) {
+        applyAdminLiveOrResync(data, { forceAudioSync: true });
+      } else {
+        enqueueAndPlay(dj.tracks, true, {
+          narration: hasSpokenReply ? dj : null,
+        });
+      }
     } else if (hasSpokenReply) {
       playDjParts(parts, {
         text: dj?.say || dj?.text,
@@ -6982,13 +7274,15 @@ async function sendChat(text) {
       restoreMusicSmooth();
     }
   } catch (err) {
+    if (myChatSeq !== chatSeq) return;
     stopCallerAudio();
     restoreMusicSmooth();
     appState.messages.push({ role: 'dj', text: `刚刚信号断了一下：${err.message}`, ts: Date.now() });
     renderMessages();
     setStatus(`信号波动：${err.message}`, { error: true });
   } finally {
-    appState.hotlinePending = false;
+    chatPendingCount = Math.max(0, chatPendingCount - 1);
+    appState.hotlinePending = chatPendingCount > 0;
     renderStation();
   }
 }
@@ -7003,8 +7297,18 @@ document.querySelectorAll('.chip-btn[data-prompt]').forEach((chip) => {
 });
 
 // --- SSE Live Events Client (`/api/events`) ---
+let sseReconnectTimer = null;
+
+function clearSseReconnectTimer() {
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+}
+
 function connectEvents() {
   if (typeof EventSource === 'undefined') return;
+  clearSseReconnectTimer();
   if (appState.eventSource) {
     try {
       appState.eventSource.close();
@@ -7020,6 +7324,7 @@ function connectEvents() {
     appState.eventSource = es;
 
     es.onopen = () => {
+      clearSseReconnectTimer();
       const isReconnect = appState.sseConnectedCount > 0;
       appState.sseConnectedCount += 1;
       if (isReconnect) {
@@ -7034,6 +7339,9 @@ function connectEvents() {
     es.addEventListener('live-session', (ev) => {
       try {
         const data = JSON.parse(ev.data);
+        if (data && typeof data.clientId === 'string' && data.clientId) {
+          appState.listenerClientId = data.clientId;
+        }
         if (data && typeof data.connToken === 'string' && data.connToken) {
           appState.listenerConnToken = data.connToken;
           // If listener already submitted a nickname before SSE connToken arrived, sync it now
@@ -7082,8 +7390,9 @@ function connectEvents() {
     es.addEventListener('listeners-updated', (ev) => {
       try {
         const data = JSON.parse(ev.data);
-        if (data && Number.isFinite(Number(data.count))) {
-          renderListenerCount(Number(data.count));
+        const cnt = toFiniteOrNull(data?.count);
+        if (cnt !== null && cnt >= 0) {
+          renderListenerCount(cnt);
         }
       } catch {}
     });
@@ -7185,6 +7494,7 @@ function connectEvents() {
 
     es.addEventListener('blocklist-updated', (ev) => {
       try {
+        if (isPublicListener()) return;
         const data = JSON.parse(ev.data);
         if (data && typeof data === 'object') {
           appState.blocklist = normalizeBlocklistLocal(data);
@@ -7232,7 +7542,8 @@ function connectEvents() {
           }
           renderQueue();
           requestPreload(data.tracks.slice(0, 3));
-          requestBridges(appState.queue.slice(Math.max(0, appState.currentIndex), appState.currentIndex + 4));
+          requestBridges(appState.queue, Math.max(0, appState.currentIndex));
+          prefetchNextTrackLyrics(appState.currentIndex >= 0 ? appState.currentIndex + 1 : 0);
         }
 
         const dj = data.dj;
@@ -7272,7 +7583,11 @@ function connectEvents() {
 
     es.onerror = () => {
       if (es.readyState === EventSource.CLOSED) {
-        setTimeout(connectEvents, 5000);
+        clearSseReconnectTimer();
+        sseReconnectTimer = setTimeout(() => {
+          sseReconnectTimer = null;
+          connectEvents();
+        }, 5000);
       }
     };
     programClientHooks?.bindSseHandlers?.(es);
@@ -7281,6 +7596,7 @@ function connectEvents() {
 
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
+    clearSseReconnectTimer();
     if (!appState.eventSource || appState.eventSource.readyState === EventSource.CLOSED) {
       connectEvents();
     }
@@ -8048,6 +8364,18 @@ function isPublicListener() {
   return Boolean(appState.access && appState.access.publicMode && !appState.access.canControl);
 }
 
+function isAdminPublicShared() {
+  return Boolean(isPublicSharedMode() && appState.access?.canControl);
+}
+
+function applyAdminLiveOrResync(data, { forceAudioSync = true } = {}) {
+  if (data && data.live && typeof data.live === 'object') {
+    applyLiveSnapshot(data.live, { forceAudioSync });
+    return;
+  }
+  resyncLiveFromServer({ forceAudioSync, silent: true });
+}
+
 function renderListenerCount(count) {
   const pill = $('listenerCountPill');
   if (!pill) return;
@@ -8200,6 +8528,7 @@ async function sendPublicHotline(cleanText) {
         username: appState.listenerName,
         message: cleanText,
         clientId: appState.listenerClientId,
+        connToken: appState.listenerConnToken,
       }),
     });
     const data = await res.json();
@@ -8250,8 +8579,8 @@ function isTimeSeekable(audioEl, sec) {
 }
 
 function updateLiveClockCalibration(serverNowMs) {
-  const sNow = Number(serverNowMs);
-  if (!Number.isFinite(sNow) || sNow <= 0) return;
+  const sNow = toFiniteOrNull(serverNowMs);
+  if (sNow === null || sNow <= 0) return;
   const sampleOffset = sNow - Date.now();
   if (!Number.isFinite(appState.liveClockOffsetMs) || appState.liveClockOffsetMs === 0) {
     appState.liveClockOffsetMs = sampleOffset;
@@ -8327,17 +8656,20 @@ function handleLiveSync(sync) {
   }
 
   updateLiveClockCalibration(sync.serverNowMs);
-  const rev = Number(sync.revision);
-  if (Number.isFinite(rev) && rev >= appState.liveRevision) {
+  const rev = toFiniteOrNull(sync.revision);
+  if (rev !== null && rev >= appState.liveRevision) {
     appState.liveRevision = rev;
   }
+  const syncPos = toFiniteOrNull(sync.positionSec);
+  const syncDur = toFiniteOrNull(sync.durationSec);
+  const syncSrvNow = toFiniteOrNull(sync.serverNowMs);
   appState.live = {
     ...appState.live,
     bootId: incomingBootId || appState.live.bootId,
     status: sync.status || appState.live.status,
-    positionSec: Number.isFinite(Number(sync.positionSec)) ? Number(sync.positionSec) : appState.live.positionSec,
-    durationSec: Number.isFinite(Number(sync.durationSec)) ? Number(sync.durationSec) : appState.live.durationSec,
-    serverNowMs: Number.isFinite(Number(sync.serverNowMs)) ? Number(sync.serverNowMs) : Date.now(),
+    positionSec: syncPos !== null && syncPos >= 0 ? syncPos : appState.live.positionSec,
+    durationSec: syncDur !== null && syncDur > 0 ? syncDur : appState.live.durationSec,
+    serverNowMs: syncSrvNow !== null && syncSrvNow > 0 ? syncSrvNow : Date.now(),
     _receivedMonoMs: monoNowMs(),
     _receivedAtMs: Date.now(),
   };
@@ -8444,9 +8776,9 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
     appState.liveBootId = incomingBootId;
   }
 
-  const rev = Number(live.revision);
+  const rev = toFiniteOrNull(live.revision);
   if (
-    Number.isFinite(rev) &&
+    rev !== null &&
     Number.isFinite(appState.liveRevision) &&
     appState.liveRevision >= 0 &&
     rev < appState.liveRevision
@@ -8454,7 +8786,7 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
     // Ignore stale out-of-order snapshot (e.g., slow /api/state arriving after live SSE)
     return;
   }
-  if (Number.isFinite(rev)) {
+  if (rev !== null) {
     appState.liveRevision = rev;
   }
   updateLiveClockCalibration(live.serverNowMs);
@@ -8564,33 +8896,41 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
         const targetSec = computeLiveTargetSec(stampedLive);
         const signedDrift = (musicAudio.currentTime || 0) - targetSec;
         const absDrift = Math.abs(signedDrift);
-        if ((forceAudioSync || absDrift > 4.0) && Number.isFinite(musicAudio.duration) && targetSec < musicAudio.duration - 1) {
-          if (isTimeSeekable(musicAudio, targetSec)) {
-            try {
-              musicAudio.playbackRate = 1;
-              musicAudio.currentTime = targetSec;
-            } catch {}
-          }
-        } else if (absDrift > 0.8 && Number.isFinite(musicAudio.duration)) {
-          // Smooth inaudible playbackRate catch-up instead of harsh hard-seek stutter
-          musicAudio.playbackRate = signedDrift > 0 ? 0.96 : 1.04;
-        } else if (musicAudio.playbackRate !== 1) {
+        const dur = musicAudio.duration;
+        const nearEndEnded =
+          Boolean(musicAudio.ended) &&
+          (!Number.isFinite(dur) || dur <= 0 || targetSec >= Math.max(0, dur - 8));
+        if (nearEndEnded) {
           musicAudio.playbackRate = 1;
-        }
-        if (musicAudio.paused) {
-          setMusicLevel(currentMusicLevel());
-          setMusicFade(1);
-          musicAudio
-            .play()
-            .then(() => {
-              if (forceAudioSync) reconcileLivePlaybackDrift({ forceSeek: true });
-              renderStation();
-            })
-            .catch((err) => {
-              if (err && err.name === 'NotAllowedError') {
-                armAutoplayUnlock({ music: true });
-              }
-            });
+        } else {
+          if ((forceAudioSync || absDrift > 4.0) && Number.isFinite(dur) && targetSec < dur - 1) {
+            if (isTimeSeekable(musicAudio, targetSec)) {
+              try {
+                musicAudio.playbackRate = 1;
+                musicAudio.currentTime = targetSec;
+              } catch {}
+            }
+          } else if (absDrift > 0.8 && Number.isFinite(dur)) {
+            // Smooth inaudible playbackRate catch-up instead of harsh hard-seek stutter
+            musicAudio.playbackRate = signedDrift > 0 ? 0.96 : 1.04;
+          } else if (musicAudio.playbackRate !== 1) {
+            musicAudio.playbackRate = 1;
+          }
+          if (musicAudio.paused && !musicAudio.ended) {
+            setMusicLevel(currentMusicLevel());
+            setMusicFade(1);
+            musicAudio
+              .play()
+              .then(() => {
+                if (forceAudioSync) reconcileLivePlaybackDrift({ forceSeek: true });
+                renderStation();
+              })
+              .catch((err) => {
+                if (err && err.name === 'NotAllowedError') {
+                  armAutoplayUnlock({ music: true });
+                }
+              });
+          }
         }
       }
       // If a DJ broadcast was queued before autoplay unlocked, resume ttsAudio now
@@ -8781,10 +9121,10 @@ function renderOnboardingWeatherCard(weather) {
     return;
   }
   const icon = renderWeatherIconSvg(weather.fxKind);
-  const temp = Number.isFinite(Number(weather.temperature)) ? `${Math.round(Number(weather.temperature))}°C` : '';
-  const apparent = Number.isFinite(Number(weather.apparentTemperature))
-    ? `体感 ${Math.round(Number(weather.apparentTemperature))}°C`
-    : '';
+  const tempVal = toFiniteOrNull(weather.temperature);
+  const apparentVal = toFiniteOrNull(weather.apparentTemperature);
+  const temp = tempVal !== null ? `${Math.round(tempVal)}°C` : '';
+  const apparent = apparentVal !== null ? `体感 ${Math.round(apparentVal)}°C` : '';
   const sunset = weather.sunset ? `日落 ${weather.sunset}` : '';
   const forecast = weather.hourlyRainHint || weather.forecastKeypoint || weather.radioBrief || '';
   card.classList.add('ready');
@@ -8840,8 +9180,11 @@ function renderOnboardingSummary() {
   if (!box) return;
   const callName = appState.onboarding.userCallName || appState.user?.nickname || '朋友';
   const city = appState.onboarding.city || '未指定城市';
+  const obTempVal = toFiniteOrNull(appState.onboarding.weather?.temperature);
   const weatherTxt = appState.onboarding.weather
-    ? `${appState.onboarding.weather.skyconLabel || ''} ${Math.round(Number(appState.onboarding.weather.temperature))}°C`
+    ? [appState.onboarding.weather.skyconLabel || '', obTempVal !== null ? `${Math.round(obTempVal)}°C` : '']
+        .filter(Boolean)
+        .join(' ') || '待获取实况'
     : '待获取实况';
   const langHosts = getHostsByLanguage(appState.onboarding.djLanguage);
   const langTxt = appState.onboarding.djLanguage === 'en' ? '欧美双语电台 (Tim / Stokie / Dacey)' : '中文电台 (何安)';
@@ -9219,8 +9562,9 @@ async function loadState({ bootAutoStart = true } = {}) {
       appState.blocklist = normalizeBlocklistLocal(data.blocklist);
       renderBlocklist();
     }
-    if (Number.isFinite(Number(data.memoryCount))) {
-      appState.memoryCount = Number(data.memoryCount);
+    const loadMemCount = toFiniteOrNull(data.memoryCount);
+    if (loadMemCount !== null && loadMemCount >= 0) {
+      appState.memoryCount = loadMemCount;
       if ($('memoryCountBadge')) $('memoryCountBadge').textContent = String(appState.memoryCount);
     }
     if (data.activePlaylistSession !== undefined) {
@@ -9374,6 +9718,11 @@ if (typeof window !== 'undefined') {
     applyAccentColor,
     isPublicListener,
     isPublicSharedMode,
+    isAdminPublicShared,
+    applyLiveSnapshot,
+    applyAdminLiveOrResync,
+    resyncLiveFromServer,
+    bumpTrackActionEpoch,
     sendAdminLiveControl,
     isSleepStopped: () => Boolean(appState.sleepStopped),
     clearSleepStop,

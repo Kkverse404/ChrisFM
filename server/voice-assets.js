@@ -325,6 +325,7 @@ function resetForTests({ clearEpochsToo = true } = {}) {
   loadedIndexPath = '';
   dirty = false;
   inFlight.clear();
+  inFlightScopes.clear();
   protectedFilesProvider = null;
   if (clearEpochsToo) {
     clearEpochs.all = 0;
@@ -343,7 +344,22 @@ function getClearEpochs() {
   return { ...clearEpochs };
 }
 
-async function runSingleFlight(key, fn) {
+const inFlightScopes = new Map();
+
+function doesInFlightKeyMatchScope(key, scope) {
+  const s = VALID_SCOPES.has(scope) ? scope : 'all';
+  if (s === 'all') return true;
+  const explicitScope = inFlightScopes.get(key);
+  if (explicitScope) return explicitScope === s;
+  const k = String(key || '').toLowerCase();
+  if (!k) return false;
+  if (s === 'tracks') return /(?:^|:)tracks?(?:[:\-_]|$)/.test(k);
+  if (s === 'features') return /(?:^|:)(?:features?|album|album_vinyl|artist)(?:[:\-_]|$)/.test(k);
+  if (s === 'stingers') return /(?:^|:)stingers?(?:[:\-_]|$)/.test(k);
+  return false;
+}
+
+async function runSingleFlight(key, fn, opts = {}) {
   const k = String(key || '').trim();
   if (!k || typeof fn !== 'function') {
     return typeof fn === 'function' ? fn() : null;
@@ -353,11 +369,15 @@ async function runSingleFlight(key, fn) {
   }
   const work = (async () => fn())();
   inFlight.set(k, work);
+  if (opts && VALID_SCOPES.has(opts.scope)) {
+    inFlightScopes.set(k, opts.scope);
+  }
   try {
     return await work;
   } finally {
     if (inFlight.get(k) === work) {
       inFlight.delete(k);
+      inFlightScopes.delete(k);
     }
   }
 }
@@ -677,13 +697,14 @@ function checkAssetFileHealth(relOrUrl, defaultBucket = '') {
 
 function cleanupTempAssetFiles(relFiles = [], defaultBucket = '') {
   const list = Array.isArray(relFiles) ? relFiles : [relFiles];
+  const protectedSet = collectProtectedRelFiles();
   let removed = 0;
   const seen = new Set();
   for (const item of list) {
     if (!item) continue;
-    const raw = typeof item === 'string' ? item : item.file || item.ttsUrl || item.url || '';
+    const raw = typeof item === 'string' ? item : item.file || item.ttsUrl || item.url || item.relPath || '';
     const rel = normalizeRelAssetFile(raw, defaultBucket);
-    if (!rel || seen.has(rel)) continue;
+    if (!rel || seen.has(rel) || protectedSet.has(rel)) continue;
     seen.add(rel);
     const absPath = resolveAssetAbsPath(rel);
     if (!absPath) continue;
@@ -812,11 +833,12 @@ function cleanupUncommittedFiles(items, defaultBucket, idx) {
 
 function unlinkFilesNotReferenced(files, idx) {
   const refs = collectAllReferencedFiles(idx);
+  const protectedSet = collectProtectedRelFiles();
   let removed = 0;
   const seen = new Set();
   for (const f of files) {
     const rel = normalizeRelAssetFile(f);
-    if (!rel || seen.has(rel) || refs.has(rel)) continue;
+    if (!rel || seen.has(rel) || refs.has(rel) || protectedSet.has(rel)) continue;
     seen.add(rel);
     const absPath = resolveAssetAbsPath(rel);
     if (!absPath) continue;
@@ -1500,7 +1522,7 @@ function saveFeatureAsset({
   const fKey = String(featureKey || '').trim();
   const idx = ensureLoaded();
 
-  if (kind !== 'album' && kind !== 'artist') {
+  if (kind !== 'album' && kind !== 'album_vinyl' && kind !== 'artist') {
     cleanupUncommittedFiles(candidateFiles, 'features', idx);
     return { saved: false, reason: 'unsupported_kind' };
   }
@@ -1556,8 +1578,9 @@ function saveFeatureAsset({
       }
     }
 
+    const chIndex = state.toFiniteOrNull(ch?.index);
     normalizedChapters.push({
-      index: Number.isFinite(Number(ch?.index)) ? Number(ch.index) : i,
+      index: chIndex !== null ? chIndex : i,
       title: String(ch?.title || '').trim(),
       segmentType: String(ch?.segmentType || (i === 0 ? 'feature_intro' : 'feature_chapter')),
       segmentTitle: String(ch?.segmentTitle || ch?.title || '').trim(),
@@ -1911,6 +1934,7 @@ function collectProtectedRelFiles(explicitProtected) {
       if (val.file) add(val.file);
       if (val.ttsUrl) add(val.ttsUrl);
       if (val.url) add(val.url);
+      if (val.relPath) add(val.relPath);
     }
   };
   add(explicitProtected);
@@ -2243,8 +2267,16 @@ function clearAssets(scope = 'all') {
     clearEpochs.tracks += 1;
     clearEpochs.features += 1;
     clearEpochs.stingers += 1;
+    inFlight.clear();
+    inFlightScopes.clear();
   } else {
     clearEpochs[s] += 1;
+    for (const k of Array.from(inFlight.keys())) {
+      if (doesInFlightKeyMatchScope(k, s)) {
+        inFlight.delete(k);
+        inFlightScopes.delete(k);
+      }
+    }
   }
 
   const targetBuckets = s === 'all' ? ['tracks', 'features', 'stingers'] : [s];

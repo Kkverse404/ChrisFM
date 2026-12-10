@@ -1,9 +1,11 @@
 /**
- * [INPUT]: 依赖播放记录 plays、累计播放统计 stats、当前队列 queueIds、曲库规模 librarySize，以及可选红心顺序 likedIndexMap/likedIds 与账号亲和映射 accountAffinityMap
+ * [INPUT]: 依赖 server/state.js 数值解析、播放记录 plays、累计播放统计 stats、当前队列 queueIds、曲库规模 librarySize，以及可选红心顺序 likedIndexMap/likedIds 与账号亲和映射 accountAffinityMap
  * [OUTPUT]: 提供 splitArtists / buildRotationContext / isBlocked / artistFactor / weightOf / weightedSample / shuffle
  * [POS]: 后端防重与曲库盘活唯一纯函数核心，为 candidates、selection、discovery 与 audio-cache 提供冷却判定与久未播加权抽样
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
+
+const state = require('./state');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_BLOCK_WINDOW = 150;
@@ -38,8 +40,8 @@ function normalizeLikedIndexMap(likedIndexMap, likedIds) {
   if (likedIndexMap && typeof likedIndexMap === 'object') {
     const map = new Map();
     for (const [k, v] of Object.entries(likedIndexMap)) {
-      const idx = Number(v);
-      if (Number.isFinite(idx) && idx >= 0) map.set(String(k), idx);
+      const idx = state.toFiniteOrNull(v);
+      if (idx !== null && idx >= 0) map.set(String(k), idx);
     }
     return { map, total: map.size };
   }
@@ -61,21 +63,22 @@ function normalizeLikedIndexMap(likedIndexMap, likedIds) {
 function computeLikedRecencyMultiplier(track, ctx) {
   const idStr = track?.id !== undefined && track?.id !== null ? String(track.id) : '';
   let idx = undefined;
-  let total = Number(ctx?.likedTotal) || 0;
+  let total = state.toFiniteOrNull(ctx?.likedTotal) || 0;
 
   if (idStr && ctx?.likedIndexMap) {
-    const mapped = readMapOrObj(ctx.likedIndexMap, idStr);
-    if (Number.isFinite(Number(mapped)) && Number(mapped) >= 0) {
-      idx = Number(mapped);
+    const mapped = state.toFiniteOrNull(readMapOrObj(ctx.likedIndexMap, idStr));
+    if (mapped !== null && mapped >= 0) {
+      idx = mapped;
       if (!total) {
         total = ctx.likedIndexMap instanceof Map ? ctx.likedIndexMap.size : Object.keys(ctx.likedIndexMap).length;
       }
     }
   }
-  if (idx === undefined && track && Number.isFinite(Number(track.likedIndex)) && Number(track.likedIndex) >= 0) {
-    idx = Number(track.likedIndex);
+  const trackLikedIdx = state.toFiniteOrNull(track?.likedIndex);
+  if (idx === undefined && trackLikedIdx !== null && trackLikedIdx >= 0) {
+    idx = trackLikedIdx;
     if (!total) {
-      total = Number(track.likedTotal) || Math.max(idx + 1, 100);
+      total = state.toFiniteOrNull(track.likedTotal) || Math.max(idx + 1, 100);
     }
   }
   if (idx === undefined) return 1.0;
@@ -86,8 +89,8 @@ function computeLikedRecencyMultiplier(track, ctx) {
 }
 
 function scoreToAffinityMultiplier(rawScore) {
-  const val = Number(rawScore);
-  if (!Number.isFinite(val) || val === 0) return 1.0;
+  const val = state.toFiniteOrNull(rawScore);
+  if (val === null || val === 0) return 1.0;
   if (val < 0) {
     return Math.max(0.65, Math.min(1.0, 1 + val * 0.25));
   }
@@ -116,18 +119,18 @@ function computeAccountAffinityMultiplier(track, ctx) {
 
   let bestScore = null;
   if (idStr && trackStore) {
-    const hit = readMapOrObj(trackStore, idStr);
-    if (hit !== undefined && Number.isFinite(Number(hit))) {
-      bestScore = Number(hit);
+    const hit = state.toFiniteOrNull(readMapOrObj(trackStore, idStr));
+    if (hit !== null) {
+      bestScore = hit;
     }
   }
 
   if (artistStore) {
     for (const ar of splitArtists(track?.artist)) {
-      const direct = readMapOrObj(artistStore, ar);
-      const prefixed = readMapOrObj(artistStore, `artist:${ar}`);
-      const cand = direct !== undefined ? Number(direct) : prefixed !== undefined ? Number(prefixed) : NaN;
-      if (Number.isFinite(cand) && (bestScore === null || cand > bestScore)) {
+      const direct = state.toFiniteOrNull(readMapOrObj(artistStore, ar));
+      const prefixed = state.toFiniteOrNull(readMapOrObj(artistStore, `artist:${ar}`));
+      const cand = direct !== null ? direct : prefixed;
+      if (cand !== null && (bestScore === null || cand > bestScore)) {
         bestScore = cand;
       }
     }
@@ -154,7 +157,7 @@ function buildRotationContext({
   now = Date.now(),
 } = {}) {
   const playList = Array.isArray(plays) ? plays : [];
-  const libSize = Number(librarySize) || 0;
+  const libSize = state.toFiniteOrNull(librarySize) || 0;
   const windowSize =
     libSize > 0
       ? Math.max(1, Math.min(MAX_BLOCK_WINDOW, Math.floor(libSize * BLOCK_WINDOW_RATIO)))
@@ -221,7 +224,10 @@ function buildRotationContext({
     likedIndexMap: normalizedLikedMap,
     likedTotal,
     accountAffinityMap: accountAffinityMap && typeof accountAffinityMap === 'object' ? accountAffinityMap : null,
-    now: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
+    now: (() => {
+      const parsedNow = state.toFiniteOrNull(now);
+      return parsedNow !== null && parsedNow > 0 ? parsedNow : Date.now();
+    })(),
     windowSize,
   };
 }
@@ -253,12 +259,13 @@ function weightOf(track, ctx) {
   const rec = idStr && ctx?.stats ? ctx.stats[idStr] : null;
 
   let baseWeight;
-  if (!rec || !Number(rec.c)) {
+  const recCount = state.toFiniteOrNull(rec?.c);
+  if (!rec || recCount === null || recCount <= 0) {
     baseWeight = UNPLAYED_WEIGHT;
   } else {
-    const count = Math.max(1, Number(rec.c) || 1);
-    const lastTs = Number(rec.t) || 0;
-    const now = Number(ctx?.now) || Date.now();
+    const count = Math.max(1, recCount);
+    const lastTs = state.toFiniteOrNull(rec.t) ?? 0;
+    const now = state.toFiniteOrNull(ctx?.now) || Date.now();
     const daysSince = Math.max(0, (now - lastTs) / DAY_MS);
     const recency = 0.15 + 0.85 * Math.min(1, daysSince / 30);
     const freqPenalty = 1 + 0.35 * Math.log2(1 + count);
@@ -272,16 +279,16 @@ function weightOf(track, ctx) {
 
 function weightedSample(items, k, weightFn, rng = Math.random) {
   const list = Array.isArray(items) ? items : [];
-  const count = Math.max(0, Math.floor(Number(k) || 0));
+  const count = Math.max(0, Math.floor(state.toFiniteOrNull(k) ?? 0));
   if (!list.length || count === 0) return [];
 
   const scored = [];
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
-    const w = Number(typeof weightFn === 'function' ? weightFn(item, i) : 1);
-    if (!Number.isFinite(w) || w <= 0) continue;
-    const rawU = Number(rng());
-    const u = Math.max(1e-12, Math.min(1 - 1e-12, Number.isFinite(rawU) ? rawU : 0.5));
+    const w = state.toFiniteOrNull(typeof weightFn === 'function' ? weightFn(item, i) : 1);
+    if (w === null || w <= 0) continue;
+    const rawU = state.toFiniteOrNull(rng());
+    const u = Math.max(1e-12, Math.min(1 - 1e-12, rawU !== null ? rawU : 0.5));
     const key = Math.pow(u, 1 / w);
     scored.push({ item, key });
   }
@@ -293,8 +300,8 @@ function weightedSample(items, k, weightFn, rng = Math.random) {
 function shuffle(arr, rng = Math.random) {
   const out = Array.isArray(arr) ? arr.slice() : [];
   for (let i = out.length - 1; i > 0; i--) {
-    const r = Number(rng());
-    const j = Math.floor(Math.max(0, Math.min(0.999999999, Number.isFinite(r) ? r : 0.5)) * (i + 1));
+    const r = state.toFiniteOrNull(rng());
+    const j = Math.floor(Math.max(0, Math.min(0.999999999, r !== null ? r : 0.5)) * (i + 1));
     const tmp = out[i];
     out[i] = out[j];
     out[j] = tmp;

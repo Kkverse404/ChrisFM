@@ -1,7 +1,8 @@
 /**
- * [INPUT]: server/state.js, server/hosts.js, server/brain.js, server/tts.js, server/router.js, server/netease.js, server/memory.js, server/radio-engine.js, server/stations.js, server/candidates.js, server/selection.js, server/discovery.js, server/feature-service.js
- * [OUTPUT]: Authoritative shared live broadcast controller (listener presence auto-pause, non-preempting FIFO hotline & band-feature queue, outro+intro timed announcements, admin-only transport sync)
+ * [INPUT]: server/state.js, server/hosts.js, server/brain.js, server/tts.js, server/router.js, server/netease.js, server/memory.js, server/radio-engine.js, server/stations.js, server/candidates.js, server/selection.js, server/discovery.js, server/agent-memory.js, server/account-signals.js, server/musicology.js
+ * [OUTPUT]: Authoritative shared live broadcast controller (listener presence auto-pause, non-preempting FIFO hotline & band-feature queue, outro+intro timed announcements, stale-bridge invalidation, admin-only transport sync)
  * [POS]: Core server-driven shared FM station runtime for public H5 deployment (fm.kverse.cc)
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
 const crypto = require('crypto');
@@ -18,6 +19,41 @@ const stations = require('./stations');
 const candidates = require('./candidates');
 const selection = require('./selection');
 const discovery = require('./discovery');
+const agentMemory = require('./agent-memory');
+const accountSignals = require('./account-signals');
+const musicology = require('./musicology');
+
+function estimateSpeechDuration(textOrParts, { brainApi = brain, host = null, minSec = 4, maxSec = undefined } = {}) {
+  const isEn = host?.language ? host.language === 'en' : undefined;
+  if (typeof brainApi?.estimateSpeechDurationSec === 'function') {
+    return brainApi.estimateSpeechDurationSec(textOrParts, { isEn, minSec, maxSec });
+  }
+  if (typeof brain.estimateSpeechDurationSec === 'function') {
+    return brain.estimateSpeechDurationSec(textOrParts, { isEn, minSec, maxSec });
+  }
+  const text = String(textOrParts || '');
+  let sec = Math.ceil(text.length / 4.2);
+  if (Number.isFinite(Number(minSec))) sec = Math.max(Number(minSec), sec);
+  if (Number.isFinite(Number(maxSec))) sec = Math.min(Number(maxSec), sec);
+  return sec;
+}
+
+const toFiniteOrNull =
+  typeof state.toFiniteOrNull === 'function'
+    ? state.toFiniteOrNull
+    : (val) => {
+        if (
+          val === null ||
+          val === undefined ||
+          (typeof val === 'string' && !val.trim()) ||
+          typeof val === 'boolean' ||
+          Array.isArray(val)
+        ) {
+          return null;
+        }
+        const n = Number(val);
+        return Number.isFinite(n) ? n : null;
+      };
 
 const DEFAULT_TRACK_DURATION_SEC = 215;
 const MIN_TRACK_DURATION_SEC = 30;
@@ -115,14 +151,11 @@ function normalizeLiveTrack(raw, meta = {}) {
     featureGroupId: meta.featureGroupId ?? raw.featureGroupId ?? null,
     featureLabel: meta.featureLabel ?? raw.featureLabel ?? '',
     featureBand: meta.featureBand ?? raw.featureBand ?? '',
-    featureIndex: Number.isFinite(Number(meta.featureIndex ?? raw.featureIndex))
-      ? Number(meta.featureIndex ?? raw.featureIndex)
-      : null,
-    featureTotal: Number.isFinite(Number(meta.featureTotal ?? raw.featureTotal))
-      ? Number(meta.featureTotal ?? raw.featureTotal)
-      : null,
+    featureIndex: toFiniteOrNull(meta.featureIndex ?? raw.featureIndex),
+    featureTotal: toFiniteOrNull(meta.featureTotal ?? raw.featureTotal),
     pendingOutro: meta.pendingOutro ?? raw.pendingOutro ?? null,
     pendingIntro: meta.pendingIntro ?? raw.pendingIntro ?? null,
+    pendingSilence: Boolean(meta.pendingSilence ?? raw.pendingSilence),
   };
 }
 
@@ -287,8 +320,10 @@ function splitBroadcastIntoOutroAndIntro(broadcastPayload) {
   if (parts.length >= 2) {
     const outroPart = parts[0];
     const introParts = parts.slice(1);
+    const introText = introParts.join(' ');
     const outroUrls = audioUrls.length >= 1 ? [audioUrls[0]] : [];
     const introUrls = audioUrls.length >= 2 ? audioUrls.slice(1) : [];
+    const host = broadcastPayload.host || null;
     return {
       outro: {
         ...broadcastPayload,
@@ -296,22 +331,22 @@ function splitBroadcastIntoOutroAndIntro(broadcastPayload) {
         text: outroPart,
         parts: [outroPart],
         audioUrls: outroUrls,
-        durationSec: Math.max(4, Math.min(14, Math.ceil(outroPart.length / 4.2))),
+        durationSec: estimateSpeechDuration(outroPart, { host, minSec: 4, maxSec: 14 }),
       },
       intro: {
         ...broadcastPayload,
         kind: 'intro',
-        text: introParts.join(' '),
+        text: introText,
         parts: introParts,
         audioUrls: introUrls,
-        durationSec: Math.max(4, Math.min(28, Math.ceil(introParts.join(' ').length / 4.2))),
+        durationSec: estimateSpeechDuration(introText, { host, minSec: 4, maxSec: 28 }),
         fullFallback: {
           ...broadcastPayload,
           kind: 'intro',
           text: fullText,
           parts,
           audioUrls,
-          durationSec: Math.max(5, Math.min(35, Math.ceil(fullText.length / 4.2))),
+          durationSec: estimateSpeechDuration(fullText, { host, minSec: 5, maxSec: 35 }),
         },
       },
     };
@@ -326,7 +361,7 @@ function splitBroadcastIntoOutroAndIntro(broadcastPayload) {
       text: fullText,
       parts: parts.length ? parts : [fullText],
       audioUrls,
-      durationSec: Math.max(4, Math.min(24, Math.ceil(fullText.length / 4.2))),
+      durationSec: estimateSpeechDuration(fullText, { host: broadcastPayload.host || null, minSec: 4, maxSec: 24 }),
       fullFallback: null,
     },
   };
@@ -347,8 +382,14 @@ class LiveBroadcastController {
       candidates: deps.candidates || candidates,
       selection: deps.selection || selection,
       discovery: deps.discovery || discovery,
+      agentMemory: deps.agentMemory || agentMemory,
+      accountSignals: deps.accountSignals || accountSignals,
+      musicology: deps.musicology || musicology,
       now: deps.now || (() => Date.now()),
     };
+    this._hasExplicitAgentMemory = Boolean(deps.agentMemory);
+    this._hasExplicitAccountSignals = Boolean(deps.accountSignals);
+    this._hasExplicitMusicology = Boolean(deps.musicology);
 
     this.bootId = String(deps.bootId || crypto.randomBytes(6).toString('hex'));
     this.idleGraceMs = Number.isFinite(deps.idleGraceMs) ? deps.idleGraceMs : DEFAULT_IDLE_GRACE_MS;
@@ -454,10 +495,12 @@ class LiveBroadcastController {
     let now;
     let opts;
     if (nowOrOpts && typeof nowOrOpts === 'object') {
-      now = Number.isFinite(Number(nowOrOpts.now)) ? Number(nowOrOpts.now) : this._now();
+      const n = toFiniteOrNull(nowOrOpts.now);
+      now = n !== null ? n : this._now();
       opts = nowOrOpts;
     } else {
-      now = Number.isFinite(Number(nowOrOpts)) ? Number(nowOrOpts) : this._now();
+      const n = toFiniteOrNull(nowOrOpts);
+      now = n !== null ? n : this._now();
       opts = maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : {};
     }
     const maskIds = Boolean(opts.isListener || opts.maskListeners || opts.maskIds);
@@ -494,9 +537,10 @@ class LiveBroadcastController {
     let cleared = 0;
     for (const item of this.queue) {
       if (!item || isProtectedQueueItem(item)) continue;
-      if (item.pendingOutro || item.pendingIntro) {
+      if (item.pendingOutro || item.pendingIntro || item.pendingSilence) {
         item.pendingOutro = null;
         item.pendingIntro = null;
+        item.pendingSilence = false;
         cleared += 1;
       }
     }
@@ -507,6 +551,34 @@ class LiveBroadcastController {
     }
     if (cleared > 0 || clearedActive) {
       this._broadcastState();
+    }
+    return cleared;
+  }
+
+  clearStalePendingBridges(prevQueue = null, prevCurrentTrack = this.currentTrack) {
+    const oldPrevById = new Map();
+    if (Array.isArray(prevQueue)) {
+      for (let i = 0; i < prevQueue.length; i++) {
+        const item = prevQueue[i];
+        if (!item?.id) continue;
+        const prev = i === 0 ? prevCurrentTrack : prevQueue[i - 1];
+        oldPrevById.set(String(item.id), prev?.id ? String(prev.id) : '');
+      }
+    }
+    let cleared = 0;
+    for (let i = 0; i < this.queue.length; i++) {
+      const item = this.queue[i];
+      if (!item || isProtectedQueueItem(item)) continue;
+      if (!item.pendingIntro && !item.pendingOutro && !item.pendingSilence) continue;
+      const newPrev = i === 0 ? this.currentTrack : this.queue[i - 1];
+      const newPrevId = newPrev?.id ? String(newPrev.id) : '';
+      const oldPrevId = oldPrevById.get(String(item.id));
+      if (!Array.isArray(prevQueue) || oldPrevId !== newPrevId) {
+        item.pendingIntro = null;
+        item.pendingOutro = null;
+        item.pendingSilence = false;
+        cleared += 1;
+      }
     }
     return cleared;
   }
@@ -576,25 +648,46 @@ class LiveBroadcastController {
   }
 
   registerListener({ clientId, role = 'listener', nickname = '', ip = '', connToken = '' } = {}) {
-    const id = String(clientId || `l_${this._now()}_${Math.random().toString(36).slice(2, 7)}`);
+    const rawId = String(clientId || '').trim() || `l_${this._now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const normalizedRole = role === 'admin' ? 'admin' : 'listener';
+    const normalizedIp = String(ip || '').trim();
+    const normalizedToken = String(connToken || '').trim();
+    let effectiveId = rawId;
+    if (this.listeners.has(rawId)) {
+      const existing = this.listeners.get(rawId);
+      const roleMismatch = existing.role !== normalizedRole;
+      const ipMismatch = Boolean(existing.ip && normalizedIp && existing.ip !== normalizedIp);
+      const tokenMismatch = Boolean(existing.connToken && normalizedToken !== existing.connToken);
+      if (roleMismatch || ipMismatch || tokenMismatch) {
+        const suffix = normalizedToken || `s_${this._now()}_${Math.random().toString(36).slice(2, 6)}`;
+        effectiveId = `${rawId}_${suffix}`;
+        while (this.listeners.has(effectiveId)) {
+          effectiveId = `${rawId}_${suffix}_${Math.random().toString(36).slice(2, 6)}`;
+        }
+      }
+    }
     const prevCount = this.listeners.size;
-    this.listeners.set(id, {
-      id,
-      role,
-      nickname: nickname || (role === 'admin' ? '电台主理人' : '听众'),
-      ip,
-      connToken: String(connToken || ''),
+    this.listeners.set(effectiveId, {
+      id: effectiveId,
+      role: normalizedRole,
+      nickname: nickname || (normalizedRole === 'admin' ? '电台主理人' : '听众'),
+      ip: normalizedIp,
+      connToken: normalizedToken,
       connectedAt: this._now(),
       lastSeen: this._now(),
     });
     this._clearIdleTimer();
     this._emit('listeners-updated', this.getListenersSummary({ maskIds: true }));
 
-    // Auto-resume from idle pause when first listener arrives (unless sleep-stopped)
+    // Auto-resume from idle pause when first listener arrives (unless sleep-stopped or admin-paused)
     const sleepStopped =
       typeof this.deps.radioEngine?.isSleepStopped === 'function' &&
       this.deps.radioEngine.isSleepStopped(this._now());
-    if (prevCount === 0 && this.status === 'paused_idle' && !sleepStopped) {
+    const adminPaused =
+      this.status === 'paused_admin' ||
+      (typeof this.deps.radioEngine?.isPublicPausedAdmin === 'function' &&
+        this.deps.radioEngine.isPublicPausedAdmin());
+    if (prevCount === 0 && this.status === 'paused_idle' && !sleepStopped && !adminPaused) {
       if (this.currentTrack) {
         this._resumeInternal('listener_joined');
       } else {
@@ -604,18 +697,20 @@ class LiveBroadcastController {
       this._ensureTickLoop();
     }
 
-    return id;
+    return effectiveId;
   }
 
   updateListenerNickname(clientId, nickname, { ip = '', connToken = '', requireMatch = false } = {}) {
     const entry = this.listeners.get(clientId);
     if (!entry) return false;
     if (requireMatch) {
-      const tokenOk = Boolean(connToken && entry.connToken && String(connToken) === String(entry.connToken));
+      const tokenStr = String(connToken || '').trim();
+      const ipStr = String(ip || '').trim();
+      const tokenOk = Boolean(tokenStr && entry.connToken && tokenStr === String(entry.connToken));
       if (entry.connToken) {
         if (!tokenOk) return false;
       } else {
-        const ipOk = Boolean(ip && entry.ip && String(ip) === String(entry.ip));
+        const ipOk = Boolean(ipStr && entry.ip && ipStr === String(entry.ip));
         if (!ipOk) return false;
       }
     }
@@ -628,8 +723,8 @@ class LiveBroadcastController {
   unregisterListener(clientId, connToken = '') {
     const existing = this.listeners.get(clientId);
     if (!existing) return;
-    if (connToken && existing.connToken && existing.connToken !== String(connToken)) {
-      // Stale SSE socket closed after a newer reconnect already replaced this clientId
+    if (existing.connToken && existing.connToken !== String(connToken || '')) {
+      // Stale SSE socket closed or mismatched token must NOT evict active listener
       return;
     }
     this.listeners.delete(clientId);
@@ -673,6 +768,7 @@ class LiveBroadcastController {
         if (!item || isProtectedQueueItem(item)) continue;
         item.pendingOutro = null;
         item.pendingIntro = null;
+        item.pendingSilence = false;
       }
     }
     this.idlePausedAtMs = 0;
@@ -702,7 +798,40 @@ class LiveBroadcastController {
     const plays = typeof st.getPlays === 'function' ? st.getPlays() : [];
     const playStats = typeof st.getPlayStats === 'function' ? st.getPlayStats() : {};
     const trackTags = typeof st.getTrackTags === 'function' ? st.getTrackTags() : null;
-    const blocklist = memMod.getBlocklist();
+    const baseBlocklist = memMod.getBlocklist();
+    const acctMod = this.deps.accountSignals;
+    const canReadAcct = Boolean(
+      acctMod && (this._hasExplicitAccountSignals || st?.DATA_DIR || typeof st?.readJson === 'function')
+    );
+    let blocklist = baseBlocklist;
+    if (canReadAcct) {
+      try {
+        if (typeof acctMod.getEffectiveBlocklist === 'function') {
+          blocklist = acctMod.getEffectiveBlocklist({ stateApi: st, baseBlocklist });
+        } else if (typeof acctMod.getDislikedTrackIds === 'function') {
+          const rawDisliked = acctMod.getDislikedTrackIds({ stateApi: st });
+          const dislikedArr =
+            rawDisliked instanceof Set
+              ? Array.from(rawDisliked)
+              : Array.isArray(rawDisliked)
+                ? rawDisliked
+                : [];
+          if (dislikedArr.length) {
+            blocklist = {
+              ...baseBlocklist,
+              trackIds: Array.from(
+                new Set([
+                  ...(Array.isArray(baseBlocklist?.trackIds) ? baseBlocklist.trackIds : []),
+                  ...dislikedArr.map(String),
+                ])
+              ),
+            };
+          }
+        }
+      } catch {
+        blocklist = baseBlocklist;
+      }
+    }
     if (!songs.length) return [];
 
     const activeStationId = stationMod.isValidStationId(settings.activeStationId) ? settings.activeStationId : 'now';
@@ -718,16 +847,41 @@ class LiveBroadcastController {
     if (this.currentTrack?.id) excludeIds.add(String(this.currentTrack.id));
     for (const q of this.queue) excludeIds.add(String(q.id));
 
+    const likedSongs =
+      typeof stationMod.getLikedSongs === 'function'
+        ? stationMod.getLikedSongs(songs, playlists, typeof st.getUser === 'function' ? st.getUser() : null)
+        : [];
+    const likedIds = likedSongs.map((item) => item.id);
+    let accountAffinityMap = null;
+    if (
+      canReadAcct &&
+      typeof acctMod.getCachedSignals === 'function' &&
+      typeof acctMod.buildTrackAffinityMap === 'function'
+    ) {
+      try {
+        const cachedSignals = acctMod.getCachedSignals({ stateApi: st });
+        if (cachedSignals) {
+          accountAffinityMap = acctMod.buildTrackAffinityMap(cachedSignals);
+        }
+      } catch {
+        accountAffinityMap = null;
+      }
+    }
+
     const now = this._now();
     const timeContext = typeof brainMod?.getTimeContext === 'function' ? brainMod.getTimeContext(new Date(now)) : null;
     const weather = typeof re.getCachedWeather === 'function' ? re.getCachedWeather(settings) : null;
+    const queueTracks = [this.currentTrack, ...this.queue].filter(Boolean);
     const rotationCtx =
       rotMod && typeof rotMod.buildRotationContext === 'function'
         ? rotMod.buildRotationContext({
             plays,
             stats: playStats,
             queueIds: Array.from(excludeIds),
+            queueTracks,
             librarySize: songs.length,
+            likedIds,
+            accountAffinityMap,
             now,
           })
         : null;
@@ -768,6 +922,7 @@ class LiveBroadcastController {
       discoveryPool,
       discoveryMode: activeStationId === 'fresh' ? 'explore' : settings.discoveryMode || 'balanced',
       blocklist,
+      accountAffinityMap,
       limits: { library: activeStationId === 'fresh' ? 0 : 40, discovery: 20 },
     });
 
@@ -878,11 +1033,30 @@ class LiveBroadcastController {
 
   _preloadAhead() {
     const audioCache = this.deps.radioEngine.getAudioCacheModule();
-    if (!audioCache || typeof audioCache.preloadTracks !== 'function') return;
     const toPreload = [this.currentTrack, ...this.queue.slice(0, 2)].filter(Boolean);
-    if (toPreload.length) {
+    if (!toPreload.length) return;
+    if (audioCache && typeof audioCache.preloadTracks === 'function') {
       try {
         audioCache.preloadTracks(toPreload);
+      } catch {
+        // non-fatal
+      }
+    }
+    const bgAllowed =
+      this._hasExplicitMusicology ||
+      (process.env.CHRISFM_DISABLE_BACKGROUND !== '1' && process.env.NODE_ENV !== 'test');
+    const isIdleOrStopped =
+      (typeof this.deps.radioEngine?.isPublicModeIdle === 'function' && this.deps.radioEngine.isPublicModeIdle()) ||
+      (typeof this.deps.radioEngine?.isPublicPausedAdmin === 'function' && this.deps.radioEngine.isPublicPausedAdmin()) ||
+      (typeof this.deps.radioEngine?.isSleepStopped === 'function' && this.deps.radioEngine.isSleepStopped());
+    if (bgAllowed && !isIdleOrStopped && typeof this.deps.musicology?.preloadCardsInBackground === 'function') {
+      try {
+        Promise.resolve(
+          this.deps.musicology.preloadCardsInBackground(toPreload, {
+            limit: 3,
+            stateApi: this.deps.state,
+          })
+        ).catch(() => {});
       } catch {
         // non-fatal
       }
@@ -931,7 +1105,9 @@ class LiveBroadcastController {
       featureLabel: segment.featureLabel || '',
       forTrackId: trackId || null,
       startedAtMs: this._now(),
-      durationSec: Number(segment.durationSec) || Math.max(5, Math.ceil(cleanText.length / 4.2)),
+      durationSec:
+        Number(segment.durationSec) ||
+        estimateSpeechDuration(cleanText, { brainApi: this.deps.brain, host: segment.host || null, minSec: 5 }),
     };
     this.activeBroadcast = payload;
     this._emit('live-broadcast', payload);
@@ -951,8 +1127,8 @@ class LiveBroadcastController {
       }
       if (
         typeof re.recordWeatherMention === 'function' &&
-        typeof re.detectWeatherMentionInText === 'function' &&
-        re.detectWeatherMentionInText(payload.text)
+        (segment.mentionedWeather ||
+          (typeof re.detectWeatherMentionInText === 'function' && re.detectWeatherMentionInText(payload.text)))
       ) {
         const curWeather = typeof re.getCachedWeather === 'function' ? re.getCachedWeather() : null;
         re.recordWeatherMention(curWeather || payload.text);
@@ -960,6 +1136,26 @@ class LiveBroadcastController {
       if (typeof re.recordTopic === 'function') {
         const topic = String(payload.segmentTitle || payload.text.slice(0, 60)).trim();
         if (topic) re.recordTopic(topic);
+      }
+      const recordAiredFn = this._hasExplicitAgentMemory
+        ? typeof this.deps.agentMemory?.recordAiredBroadcast === 'function'
+          ? this.deps.agentMemory.recordAiredBroadcast
+          : null
+        : typeof re.recordAiredBroadcast === 'function'
+          ? re.recordAiredBroadcast
+          : typeof this.deps.agentMemory?.recordAiredBroadcast === 'function'
+            ? this.deps.agentMemory.recordAiredBroadcast
+            : null;
+      if (recordAiredFn) {
+        try {
+          recordAiredFn({
+            text: payload.text,
+            segmentTitle: payload.segmentTitle,
+            segmentType: segment.segmentType || (payload.isHotline ? 'hotline' : 'bridge'),
+          });
+        } catch {
+          // non-fatal
+        }
       }
     }
     if (payload.text && !segment.skipAppendMessage) {
@@ -973,6 +1169,7 @@ class LiveBroadcastController {
         }));
         this.deps.state.appendMessage({
           role: 'dj',
+          text: payload.text,
           say: payload.text,
           parts: structuredParts,
           audioUrls: payload.audioUrls,
@@ -1067,7 +1264,10 @@ class LiveBroadcastController {
           sayText = String(ai.say || parts.join(' ')).trim();
           segmentTitle = ai.segmentTitle || '';
           if (this.listeners.size === 0 || this.status !== 'playing') return;
-          audioUrls = await this._synthesizePartsSafe(parts, host, settings);
+          audioUrls = await this._synthesizePartsSafe(parts, host, settings, {
+            track: firstTrack,
+            segmentType: 'cold_open',
+          });
         }
       }
 
@@ -1080,24 +1280,22 @@ class LiveBroadcastController {
       this._emitBroadcastSegment(
         {
           kind: 'intro',
+          segmentType: 'cold_open',
           host: publicHost,
           segmentTitle,
           text: sayText,
           parts,
           audioUrls,
-          durationSec: Math.max(5, Math.min(35, Math.ceil(sayText.length / 4.2))),
+          mentionedWeather,
+          durationSec: estimateSpeechDuration(sayText, {
+            brainApi: this.deps.brain,
+            host: publicHost,
+            minSec: 5,
+            maxSec: 35,
+          }),
         },
         firstTrack.id
       );
-      if (typeof re.recordPacingOutcome === 'function') {
-        re.recordPacingOutcome({ spoke: true, segmentType: 'cold_open', textLength: sayText.length });
-      }
-      if (
-        typeof re.recordWeatherMention === 'function' &&
-        (mentionedWeather || (typeof re.detectWeatherMentionInText === 'function' && re.detectWeatherMentionInText(sayText)))
-      ) {
-        re.recordWeatherMention(weather || sayText);
-      }
       this._broadcastState();
     } catch (err) {
       console.warn(`[ChrisFM Broadcast] 开场播报准备失败: ${err?.message || err}`);
@@ -1112,8 +1310,8 @@ class LiveBroadcastController {
     const prevTrack = this.currentTrack;
     const nextTrack = this.queue[0];
     if (!prevTrack?.id || !nextTrack?.id) return;
-    // Never overwrite already-prepared broadcasts
-    if (nextTrack.pendingOutro || nextTrack.pendingIntro) return;
+    // Never overwrite already-prepared broadcasts or already-planned silence
+    if (nextTrack.pendingOutro || nextTrack.pendingIntro || nextTrack.pendingSilence) return;
 
     // Detect ongoing band-feature continuation or closing transition
     const isFeatureContinuation = Boolean(
@@ -1195,19 +1393,25 @@ class LiveBroadcastController {
         ...(featureContext ? { featureContext } : {}),
       });
       if (!bridge) return;
+      // Re-verify prevTrack is still current and nextTrack is still queue[0] and untouched
+      if (
+        !this.currentTrack ||
+        String(this.currentTrack.id) !== String(prevTrack.id) ||
+        !this.queue[0] ||
+        String(this.queue[0].id) !== String(nextTrack.id)
+      ) {
+        return;
+      }
+      const liveNext = this.queue[0];
+      if (liveNext.pendingOutro || liveNext.pendingIntro || liveNext.pendingSilence) return;
+
       const isSilence =
         bridge.segmentType === 'silence' ||
         (!(bridge.parts && bridge.parts.length) && !String(bridge.say || '').trim());
       if (isSilence) {
-        if (typeof re.recordPacingOutcome === 'function') {
-          re.recordPacingOutcome({ spoke: false, segmentType: 'silence', textLength: 0 });
-        }
+        liveNext.pendingSilence = true;
         return;
       }
-
-      // Re-verify nextTrack is still upcoming and untouched
-      const liveNext = this.queue.find((t) => String(t.id) === String(nextTrack.id));
-      if (!liveNext || liveNext.pendingOutro || liveNext.pendingIntro) return;
 
       const { parts, audioUrls } = normalizeBroadcastPartsAndUrls(bridge.parts, [], bridge.say);
       if (!parts.length) return;
@@ -1248,7 +1452,12 @@ class LiveBroadcastController {
           ...basePayload,
           kind: 'intro',
           segmentType: bridge.segmentType || 'bridge',
-          durationSec: Math.max(5, Math.min(35, Math.ceil(String(basePayload.text || '').length / 4.2))),
+          durationSec: estimateSpeechDuration(basePayload.text || '', {
+            brainApi: this.deps.brain,
+            host: hostObj,
+            minSec: 5,
+            maxSec: 35,
+          }),
           fullFallback: null,
         };
       } else {
@@ -1373,8 +1582,15 @@ class LiveBroadcastController {
       }
     }
 
-    // Decrement sleep timer song counter when a track finishes naturally
+    // Decrement sleep timer song counter & reset skipStreak when a track finishes naturally
     if (reason === 'ended') {
+      if (typeof this.deps.agentMemory?.resetSkipStreak === 'function') {
+        try {
+          this.deps.agentMemory.resetSkipStreak(this.deps.state);
+        } catch {
+          // non-fatal
+        }
+      }
       if (typeof this.deps.radioEngine?.decrementSleepSongs === 'function') {
         this.deps.radioEngine.decrementSleepSongs();
       }
@@ -1467,6 +1683,10 @@ class LiveBroadcastController {
     // Deliver queued intro broadcast at the start of the new track.
     // If outro did NOT fire specifically for THIS next track (e.g. admin skipped early, short song,
     // or a hotline was inserted ahead after another track's outro), deliver fullFallback so nothing is lost.
+    const hadPendingSilence = Boolean(next.pendingSilence);
+    if (next.pendingSilence) {
+      next.pendingSilence = false;
+    }
     let introToAir = null;
     if (next.pendingIntro) {
       introToAir = !outroMatchedNext && next.pendingIntro.fullFallback ? next.pendingIntro.fullFallback : next.pendingIntro;
@@ -1493,9 +1713,17 @@ class LiveBroadcastController {
         this._emitBroadcastSegment(introToAir, next.id);
       } else {
         this.activeBroadcast = null;
+        if (hadPendingSilence && typeof this.deps.radioEngine?.recordPacingOutcome === 'function') {
+          this.deps.radioEngine.recordPacingOutcome({ spoke: false, segmentType: 'silence', textLength: 0 });
+        }
       }
-    } else if (reason === 'admin_next' || reason === 'admin_jump' || reason === 'blocked') {
-      this.activeBroadcast = null;
+    } else {
+      if (hadPendingSilence && !isProtectedQueueItem(next) && typeof this.deps.radioEngine?.recordPacingOutcome === 'function') {
+        this.deps.radioEngine.recordPacingOutcome({ spoke: false, segmentType: 'silence', textLength: 0 });
+      }
+      if (reason === 'admin_next' || reason === 'admin_jump' || reason === 'blocked') {
+        this.activeBroadcast = null;
+      }
     }
 
     this._preloadAhead();
@@ -1512,9 +1740,10 @@ class LiveBroadcastController {
       return { removedCount: 0, currentBlocked: false };
     }
 
-    const beforeLen = this.queue.length;
+    const prevQueue = this.queue.slice();
+    const beforeLen = prevQueue.length;
     const kept = [];
-    for (const item of this.queue) {
+    for (const item of prevQueue) {
       if (memMod.isTrackBlocked(item, bl)) {
         if (item.hotlineId) this._updateHotlineStatus(item.hotlineId, 'aired');
         continue;
@@ -1523,6 +1752,9 @@ class LiveBroadcastController {
     }
     this.queue = kept;
     const removedCount = beforeLen - kept.length;
+    if (removedCount > 0) {
+      this.clearStalePendingBridges(prevQueue, this.currentTrack);
+    }
 
     const currentBlocked = Boolean(this.currentTrack && memMod.isTrackBlocked(this.currentTrack, bl));
     if (currentBlocked && skipCurrent) {
@@ -1595,10 +1827,13 @@ class LiveBroadcastController {
           this._broadcastState();
           return this.getSnapshot();
         }
+        const prevQueue = this.queue.slice();
+        const prevCurrent = this.currentTrack;
         if (this.currentTrack) {
           this.queue.unshift(this.currentTrack);
         }
         this.currentTrack = prev;
+        this.clearStalePendingBridges(prevQueue, prevCurrent);
         this.pausedOffsetSec = 0;
         this.currentTrackOutroFired = false;
         this.outroFiredForTrackId = null;
@@ -1610,16 +1845,19 @@ class LiveBroadcastController {
       }
       case 'jump': {
         this._controlEpoch += 1;
-        const idx = Number(payload.index);
-        if (!Number.isInteger(idx) || idx < 0 || idx >= this.queue.length) {
+        const idx = toFiniteOrNull(payload.index);
+        if (idx === null || !Number.isInteger(idx) || idx < 0 || idx >= this.queue.length) {
           return this.getSnapshot();
         }
+        const prevQueue = this.queue.slice();
+        const prevCurrent = this.currentTrack;
         const [picked] = this.queue.splice(idx, 1);
         if (this.currentTrack) {
           this.history.unshift(this.currentTrack);
           if (this.history.length > MAX_HISTORY_TRACKS) this.history.length = MAX_HISTORY_TRACKS;
         }
         this.currentTrack = picked;
+        this.clearStalePendingBridges(prevQueue, prevCurrent);
         this.pausedOffsetSec = 0;
         this.currentTrackOutroFired = false;
         this.outroFiredForTrackId = null;
@@ -1674,9 +1912,11 @@ class LiveBroadcastController {
     if (!normalized.length) return this.getSnapshot();
 
     this._controlEpoch += 1;
+    const prevQueue = this.queue.slice();
+    const prevCurrent = this.currentTrack;
     const preservedHotlines = [];
     const droppedHotlineIds = new Set();
-    for (const item of this.queue) {
+    for (const item of prevQueue) {
       if (!item) continue;
       if (preserveHotlines && isProtectedQueueItem(item)) {
         preservedHotlines.push(item);
@@ -1698,10 +1938,13 @@ class LiveBroadcastController {
       this.outroFiredForTrackId = null;
       this.deps.radioEngine.setNowPlaying(first);
       seen.add(String(first.id));
+    } else if (this.currentTrack?.id) {
+      seen.add(String(this.currentTrack.id));
     }
 
     const tail = normalized.filter((t) => !seen.has(String(t.id)));
     this.queue = [...preservedHotlines, ...tail];
+    this.clearStalePendingBridges(prevQueue, prevCurrent);
 
     if (droppedHotlineIds.size > 0) {
       const remainingHotlineIds = new Set(this.queue.map((t) => t?.hotlineId).filter(Boolean));
@@ -1931,14 +2174,22 @@ class LiveBroadcastController {
     return playable;
   }
 
-  async _synthesizePartsSafe(parts, host, settings) {
+  async _synthesizePartsSafe(parts, host, settings, { track = null, segmentType = 'bridge', delivery = null } = {}) {
     if (!this.deps.tts.hasApiKey() || !settings.ttsEnabled || !parts.length) return [];
     try {
       const hostId = host?.id || settings.pinnedHost || settings.persona || 'hean';
-      const res = await this.deps.tts.synthesizeParts(parts, hostId, {
+      const re = this.deps.radioEngine;
+      const resolvedDelivery =
+        delivery ||
+        (re && typeof re.buildDeliveryMeta === 'function'
+          ? re.buildDeliveryMeta({ track, segmentType })
+          : null);
+      const synthOpts = {
         customSpeaker: settings.customSpeaker || '',
         ttsEnabled: settings.ttsEnabled !== false,
-      });
+        ...(resolvedDelivery ? { delivery: resolvedDelivery } : {}),
+      };
+      const res = await this.deps.tts.synthesizeParts(parts, hostId, synthOpts);
       if (Array.isArray(res)) {
         return res.map((item) => (typeof item === 'string' ? item : String(item?.ttsUrl || '').trim()));
       }
@@ -2033,7 +2284,10 @@ class LiveBroadcastController {
         // Keep clean deterministic host copy above
       }
 
-      const audioUrls = await this._synthesizePartsSafe(parts, activeHost, settings);
+      const audioUrls = await this._synthesizePartsSafe(parts, activeHost, settings, {
+        track: firstTrack,
+        segmentType: 'hotline',
+      });
       const { outro, intro } = splitBroadcastIntoOutroAndIntro({
         host: publicHost,
         segmentTitle: `${featureLabel} · ${entry.username} 点播`,
@@ -2074,8 +2328,10 @@ class LiveBroadcastController {
       }
 
       // Strictly append AFTER any existing protected hotlines / band features
+      const prevQueue = this.queue.slice();
       const insertAt = findHotlineInsertIndex(this.queue);
       this.queue.splice(insertAt, 0, ...preparedTracks);
+      this.clearStalePendingBridges(prevQueue, this.currentTrack);
       entry.status = 'queued';
       entry.updatedAt = this._now();
       this._preloadAhead();
@@ -2214,7 +2470,10 @@ class LiveBroadcastController {
       }
     }
 
-    const audioUrls = await this._synthesizePartsSafe(aiParts, activeHost, settings);
+    const audioUrls = await this._synthesizePartsSafe(aiParts, activeHost, settings, {
+      track: chosenTrack,
+      segmentType: 'hotline',
+    });
     const { outro, intro } = splitBroadcastIntoOutroAndIntro({
       host: publicHost,
       segmentTitle: `观众热线 · ${entry.username}`,
@@ -2226,6 +2485,7 @@ class LiveBroadcastController {
       hotlineId: entry.id,
     });
 
+    const prevQueue = this.queue.slice();
     const insertAt = findHotlineInsertIndex(this.queue);
     if (chosenTrack) {
       entry.kind = 'request';
@@ -2238,6 +2498,7 @@ class LiveBroadcastController {
         pendingIntro: intro,
       });
       this.queue.splice(insertAt, 0, liveTrack);
+      this.clearStalePendingBridges(prevQueue, this.currentTrack);
       entry.status = 'queued';
     } else if (this.queue[insertAt]) {
       entry.kind = 'chat';

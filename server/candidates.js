@@ -1,10 +1,11 @@
 /**
- * [INPUT]: 依赖 server/rotation.js 冷却与加权抽样、server/stations.js 七站模型、server/artist-bio.js 垃圾曲目过滤、曲库 songs/playlists、trackTags 与新歌池 discoveryPool
+ * [INPUT]: 依赖 server/state.js 数值解析、server/rotation.js 冷却与加权抽样、server/stations.js 七站模型、server/artist-bio.js 垃圾曲目过滤、曲库 songs/playlists、trackTags 与新歌池 discoveryPool
  * [OUTPUT]: 提供 DEFAULT_LIBRARY_LIMIT / STATION_MATCH_RATIO / FRESH_DISCOVERY_LIMIT / MAX_PER_ARTIST / MAX_ROUTINE_DURATION_MS / TRASH_DJ_PLAYLIST_RE / isNonMusicSong / isExceedingRoutineDuration / normTitleArtistKey / formatLibraryLine / resolveTargetEnergyForNow / filterStationMatchedSongs / computeTimeWeatherMultiplier / buildCandidateSet
  * [POS]: 1D 七站选曲候选名单唯一构造器（88.5 此刻时段天气加权 / s1..s5 82% 频点绑定且隔离收藏土嗨 / 108.0 新声 100% 歌单外零重复 / 常规 12 分钟时长护栏）
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
+const state = require('./state');
 const rotation = require('./rotation');
 const netease = require('./netease');
 const stations = require('./stations');
@@ -46,7 +47,7 @@ function isNonMusicSong(song) {
 function isExceedingRoutineDuration(song) {
   if (!song) return false;
   if (typeof stations.isCloudLongMix === 'function') return stations.isCloudLongMix(song);
-  const dur = Number(song.durationMs) || 0;
+  const dur = state.toFiniteOrNull(song.durationMs) ?? 0;
   if (dur > MAX_ROUTINE_DURATION_MS) return true;
   const unknownArtist = /^(未知歌手|unknown|various\s+artists|群星)$/i.test(String(song.artist || '').trim());
   if (dur > UNKNOWN_ARTIST_MAX_DURATION_MS && (!song.artist || unknownArtist)) return true;
@@ -71,7 +72,8 @@ function unwrapTrackTagsMap(trackTags) {
 }
 
 function resolveTargetEnergyForNow({ timeContext = null, weather = null } = {}) {
-  const hour = Number.isFinite(Number(timeContext?.hour)) ? Number(timeContext.hour) : new Date().getHours();
+  const parsedHour = state.toFiniteOrNull(timeContext?.hour);
+  const hour = parsedHour !== null ? parsedHour : new Date().getHours();
   let target = 0.54;
   if (hour >= 22 || hour < 6) target = 0.30;
   else if (hour < 10) target = 0.48;
@@ -90,9 +92,10 @@ function resolveTargetEnergyForNow({ timeContext = null, weather = null } = {}) 
 
 function computeTimeWeatherMultiplier(song, { trackTagsMap = {}, timeContext = null, weather = null } = {}) {
   const tag = trackTagsMap[String(song?.id)] || trackTagsMap[song?.id] || null;
-  if (!tag || !Number.isFinite(Number(tag.energy))) return 1.0;
+  const tagEnergy = state.toFiniteOrNull(tag?.energy);
+  if (tagEnergy === null) return 1.0;
   const target = resolveTargetEnergyForNow({ timeContext, weather });
-  const diff = Math.abs(Number(tag.energy) - target);
+  const diff = Math.abs(tagEnergy - target);
   // Broader Gaussian slope (sigma=0.34, floor=0.72) so high-energy hip-hop/electronic isn't crushed in afternoon/evening
   const sigma = 0.34;
   return Math.max(0.72, Math.min(1.42, 0.72 + 0.68 * Math.exp(-(diff * diff) / (2 * sigma * sigma))));
@@ -112,7 +115,7 @@ function filterStationMatchedSongs(songs, station, trackTags = null, options = {
     (station.genres || []).map((g) => String(g || '').trim().toLowerCase()).filter(Boolean)
   );
   const stationStyle = String(station.clusterStyle || '').trim().toLowerCase();
-  const stationEnergy = Number.isFinite(Number(station.energy)) ? Number(station.energy) : null;
+  const stationEnergy = state.toFiniteOrNull(station.energy);
   const tagsMap = unwrapTrackTagsMap(trackTags);
 
   // When playlists metadata is provided, strictly restrict similar & rest to user's curated pool
@@ -152,8 +155,9 @@ function filterStationMatchedSongs(songs, station, trackTags = null, options = {
           isSimilar = true;
         }
       }
-      if (!isSimilar && stationEnergy !== null && Number.isFinite(Number(tag.energy))) {
-        if (Math.abs(Number(tag.energy) - stationEnergy) <= 0.16) {
+      const tagEnergy = state.toFiniteOrNull(tag.energy);
+      if (!isSimilar && stationEnergy !== null && tagEnergy !== null) {
+        if (Math.abs(tagEnergy - stationEnergy) <= 0.16) {
           isSimilar = true;
         }
       }
@@ -191,7 +195,8 @@ function sampleWithArtistCap(
     eligible.length,
     (s) => {
       const base = Math.max(0.01, rotation.weightOf(s, ctx));
-      const mult = typeof weightMultiplierFn === 'function' ? Math.max(0.1, Number(weightMultiplierFn(s)) || 1) : 1;
+      const rawMult = typeof weightMultiplierFn === 'function' ? state.toFiniteOrNull(weightMultiplierFn(s)) : null;
+      const mult = Math.max(0.1, rawMult !== null && rawMult > 0 ? rawMult : 1);
       return base * mult;
     },
     rng
@@ -214,15 +219,16 @@ function sampleWithArtistCap(
 }
 
 function resolveDiscoveryLimit(discoveryMode, limits, isFresh = false) {
+  const limitDisc = state.toFiniteOrNull(limits?.discovery);
   if (isFresh) {
-    if (limits && Number.isFinite(Number(limits.discovery))) {
-      return Math.max(1, Math.floor(Number(limits.discovery)));
+    if (limitDisc !== null) {
+      return Math.max(1, Math.floor(limitDisc));
     }
     return FRESH_DISCOVERY_LIMIT;
   }
   if (discoveryMode === 'library_only') return 0;
-  if (limits && Number.isFinite(Number(limits.discovery))) {
-    return Math.max(0, Math.floor(Number(limits.discovery)));
+  if (limitDisc !== null) {
+    return Math.max(0, Math.floor(limitDisc));
   }
   if (discoveryMode === 'explore') return 30;
   return 20;
@@ -233,8 +239,8 @@ function padRef(prefix, idx) {
 }
 
 function extractTrackYear(track) {
-  const ts = Number(track?.publishTime);
-  if (!Number.isFinite(ts) || ts === 0 || ts < -2208988800000) return null;
+  const ts = state.toFiniteOrNull(track?.publishTime);
+  if (ts === null || ts === 0 || ts < -2208988800000) return null;
   const year = new Date(ts).getUTCFullYear();
   const maxYear = new Date().getUTCFullYear() + 1;
   if (year < 1900 || year > maxYear) return null;
@@ -249,10 +255,10 @@ function formatLibraryLine(ref, track, ctx, trackTagsMap = {}) {
   const parts = [`${ref}`, `${track.name} - ${track.artist}`, pl];
 
   const acousticBits = [];
-  const bpm = Number(tag?.bpm);
-  if (Number.isFinite(bpm) && bpm > 0) acousticBits.push(`${Math.round(bpm)}BPM`);
-  const energy = tag && tag.energy !== undefined && tag.energy !== null ? Number(tag.energy) : NaN;
-  if (Number.isFinite(energy) && energy >= 0 && energy <= 1) acousticBits.push(`E${energy.toFixed(2)}`);
+  const bpm = state.toFiniteOrNull(tag?.bpm);
+  if (bpm !== null && bpm > 0) acousticBits.push(`${Math.round(bpm)}BPM`);
+  const energy = state.toFiniteOrNull(tag?.energy);
+  if (energy !== null && energy >= 0 && energy <= 1) acousticBits.push(`E${energy.toFixed(2)}`);
   if (acousticBits.length) parts.push(acousticBits.join(' '));
 
   const scenes = Array.isArray(tag?.sceneTags)
@@ -264,7 +270,8 @@ function formatLibraryLine(ref, track, ctx, trackTagsMap = {}) {
   if (yr !== null) parts.push(String(yr));
 
   const rec = ctx?.stats?.[String(track.id)];
-  if (!rec || !Number(rec.c)) parts.push('未播');
+  const playCount = state.toFiniteOrNull(rec?.c);
+  if (!rec || !playCount) parts.push('未播');
 
   return parts.join(' | ');
 }
@@ -287,7 +294,8 @@ function collectAllPlayedIds(rotationCtx, plays = []) {
   }
   if (rotationCtx?.stats && typeof rotationCtx.stats === 'object') {
     for (const [id, rec] of Object.entries(rotationCtx.stats)) {
-      if (rec && Number(rec.c) > 0) set.add(String(id));
+      const cVal = state.toFiniteOrNull(rec?.c);
+      if (rec && cVal !== null && cVal > 0) set.add(String(id));
     }
   }
   for (const p of Array.isArray(plays) ? plays : []) {
@@ -346,11 +354,12 @@ function buildCandidateSet({
   const effectiveStation = station || stations.findStationById(stationsArg, effectiveStationId);
   const isFresh = effectiveStationId === 'fresh';
 
+  const limitLib = state.toFiniteOrNull(limits?.library);
   const libLimit = isFresh
     ? 0
     : Math.max(
         0,
-        Math.floor(Number.isFinite(Number(limits.library)) ? Number(limits.library) : DEFAULT_LIBRARY_LIMIT)
+        Math.floor(limitLib !== null ? limitLib : DEFAULT_LIBRARY_LIMIT)
       );
   const discLimit = resolveDiscoveryLimit(discoveryMode, limits, isFresh);
 
@@ -386,13 +395,14 @@ function buildCandidateSet({
       const fromBound = sampleWithArtistCap(bound, boundTarget, ctx, artistCounts, pickedIds, rng);
 
       const needAfterBound = Math.max(0, libLimit - fromBound.length);
-      const stationEnergy = Number.isFinite(Number(effectiveStation.energy)) ? Number(effectiveStation.energy) : null;
+      const stationEnergy = state.toFiniteOrNull(effectiveStation.energy);
       const similarWeightFn =
         stationEnergy !== null
           ? (s) => {
               const t = trackTagsMap[String(s.id)] || trackTagsMap[s.id];
-              if (!t || !Number.isFinite(Number(t.energy))) return 1.0;
-              return Math.max(0.5, 1.35 - Math.abs(Number(t.energy) - stationEnergy));
+              const tEnergy = state.toFiniteOrNull(t?.energy);
+              if (tEnergy === null) return 1.0;
+              return Math.max(0.5, 1.35 - Math.abs(tEnergy - stationEnergy));
             }
           : null;
       const fromSimilar =

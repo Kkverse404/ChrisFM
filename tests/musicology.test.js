@@ -620,10 +620,11 @@ async function runTests() {
         prevContextText: '刚才那段鼓点像窗外刚停下来的小雨。',
         language: 'zh',
       });
-      assert.deepStrictEqual(addWithCtx.context_texts, [
-        'BASE_STYLE',
-        '刚才那段鼓点像窗外刚停下来的小雨。',
-      ]);
+      assert.strictEqual(addWithCtx.context_texts.length, 1, 'Doubao 2.0 context_texts must contain strictly 1 merged string');
+      assert.strictEqual(
+        addWithCtx.context_texts[0],
+        'BASE_STYLE\n前句语境参考：刚才那段鼓点像窗外刚停下来的小雨。'
+      );
 
       // 6. synthesizeParts with mocked fetch: parallel workers, context_texts for idx > 0, MD5 includes prevContextText, delivery applied & overridable
       process.env.DOUBAO_API_KEY = 'offline-test-doubao-key';
@@ -671,8 +672,12 @@ async function runTests() {
         assert.ok(req0 && req1);
         assert.ok(req0.speechRate >= 0 && req0.speechRate <= 2, `Dynamic upbeat rate not applied: ${req0.speechRate}`);
         assert.strictEqual(req0.additions.context_texts.length, 1, 'Part 0 should only have stylePrompt in context_texts');
-        assert.strictEqual(req1.additions.context_texts.length, 2, 'Part 1 must carry stylePrompt + Part 0 in context_texts');
-        assert.strictEqual(req1.additions.context_texts[1], '第一句介绍布里斯托的夜色和旧磁带。');
+        assert.strictEqual(req1.additions.context_texts.length, 1, 'Part 1 must merge stylePrompt + Part 0 into context_texts[0]');
+        assert.ok(
+          req1.additions.context_texts[0].includes(req0.additions.context_texts[0]) &&
+            req1.additions.context_texts[0].includes('第一句介绍布里斯托的夜色和旧磁带。'),
+          `Expected merged context_texts[0] to carry both stylePrompt and Part 0, got ${req1.additions.context_texts[0]}`
+        );
 
         // Same 2nd sentence preceded by a DIFFERENT 1st sentence must produce a DIFFERENT cached filename (prevContextText in MD5)
         const partsDiffCtx = await tts.synthesizeParts(
@@ -687,6 +692,19 @@ async function runTests() {
           partsRes[1].file,
           'Different prevContextText must produce distinct cache MD5 file keys'
         );
+
+        // Identical merged context_texts[0] & text must reuse cache with 0 fetch calls
+        const reqsBeforeReplay = requests.length;
+        const partsReplay = await tts.synthesizeParts(
+          ['第一句介绍布里斯托的夜色和旧磁带。', '第二句顺着吉他泛音把下一首歌接上来。'],
+          'hean',
+          {
+            concurrency: 2,
+            delivery: { trackEnergy: 0.85, segmentType: 'bridge', slotId: 'afternoon' },
+          }
+        );
+        assert.strictEqual(requests.length, reqsBeforeReplay, 'Identical merged context_texts[0] must hit cache without re-fetching');
+        assert.strictEqual(partsReplay[1].file, partsRes[1].file);
 
         // contextualParts: false disables prevContextText injection
         requests.length = 0;
@@ -779,6 +797,154 @@ async function runTests() {
         /mySeq\s*!==\s*playSeq[\s\S]{0,80}cleanupIntroPost/.test(appSrc),
         'public/app.js Talk-to-the-Post listener must cancel cleanly on playSeq change'
       );
+    });
+
+    await test('M8 (#25): MusicBrainz 10m error cooldown + artist-bio single-flight, non-clobbering persist & no 14d miss on network error', async () => {
+      const musicology = require(path.join(ROOT, 'server', 'musicology'));
+      const artistBio = require(path.join(ROOT, 'server', 'artist-bio'));
+      const state = require(path.join(ROOT, 'server', 'state'));
+
+      // 1) MusicBrainz mbStatus === 'error' sets 10-minute cooldown (no retry storm before 10m, retries after 10m)
+      let mbFetchCalls = 0;
+      const mbErrFetch = async (url) => {
+        if (String(url).includes('musicbrainz.org')) {
+          mbFetchCalls += 1;
+          return { ok: false, status: 503, json: async () => ({}) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+      const t0 = 1_750_000_000_000;
+      const r1 = await musicology.getArtistMusicology('Cooldown Band', 9101, {
+        stateApi: state,
+        fetchFn: mbErrFetch,
+        neteaseApi: {
+          getArtistDesc: async () => ({ briefDesc: 'Cooldown Band 是一支来自北京的后摇滚乐队。', introduction: [] }),
+        },
+        now: t0,
+        mbMinIntervalMs: 0,
+      });
+      assert.strictEqual(r1.mbStatus, 'error');
+      assert.strictEqual(mbFetchCalls, 1);
+
+      // Within 10 minutes (e.g., +2m), MB must stay in cooldown even with force: false
+      await musicology.getArtistMusicology('Cooldown Band', 9101, {
+        stateApi: state,
+        fetchFn: mbErrFetch,
+        neteaseApi: {
+          getArtistDesc: async () => ({ briefDesc: 'Cooldown Band 是一支来自北京的后摇滚乐队。', introduction: [] }),
+        },
+        now: t0 + 2 * 60 * 1000,
+        mbMinIntervalMs: 0,
+      });
+      assert.strictEqual(mbFetchCalls, 1, 'MB error cooldown must suppress retries within 10 minutes');
+
+      // 2) artist-bio: non-timeout network error must NOT cache 14-day source:'none' miss
+      let bioFailCalls = 0;
+      const errRes = await artistBio.getArtistBio('Network Flake Band', {
+        stateApi: state,
+        now: t0,
+        timeoutMs: 1000,
+        fetchFn: async () => {
+          bioFailCalls += 1;
+          throw new Error('ECONNRESET');
+        },
+      });
+      assert.strictEqual(errRes, null);
+      assert.ok(bioFailCalls >= 1);
+      const bioStoreAfterErr = state.getArtistBios();
+      assert.strictEqual(
+        bioStoreAfterErr.artists['network flake band'],
+        undefined,
+        'Non-timeout network error must NOT write a 14-day source:none miss record'
+      );
+
+      // Immediate retry when network recovers must hit fetchFn and succeed
+      const recovered = await artistBio.getArtistBio('Network Flake Band', {
+        stateApi: state,
+        now: t0 + 1000,
+        timeoutMs: 1000,
+        fetchFn: async (url) => {
+          const u = String(url);
+          if (u.includes('en.wikipedia.org') && u.includes('list=search')) {
+            return { ok: true, json: async () => ({ query: { search: [{ title: 'Network Flake Band' }] } }) };
+          }
+          if (u.includes('en.wikipedia.org') && u.includes('prop=extracts')) {
+            return {
+              ok: true,
+              json: async () => ({
+                query: {
+                  pages: {
+                    1: {
+                      title: 'Network Flake Band',
+                      extract: 'Network Flake Band is an indie rock band formed in 2016 with two studio albums.',
+                    },
+                  },
+                },
+              }),
+            };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        },
+      });
+      assert.ok(recovered && recovered.source === 'enwiki', 'Recovered network call must succeed cleanly');
+
+      // 3) artist-bio: concurrent calls for SAME artist deduplicate via single-flight;
+      //    concurrent calls for DIFFERENT artists do not clobber each other in store
+      let slowSameCalls = 0;
+      const sfFetch = async (url) => {
+        const u = String(url);
+        if (u.includes('Same%20Flight%20Band') && u.includes('list=search')) {
+          slowSameCalls += 1;
+          await new Promise((r) => setTimeout(r, 30));
+          return { ok: true, json: async () => ({ query: { search: [{ title: 'Same Flight Band' }] } }) };
+        }
+        if (u.includes('Same%20Flight%20Band') && u.includes('prop=extracts')) {
+          return {
+            ok: true,
+            json: async () => ({
+              query: {
+                pages: {
+                  2: {
+                    title: 'Same Flight Band',
+                    extract: 'Same Flight Band is an ambient electronic duo known for tape loops.',
+                  },
+                },
+              },
+            }),
+          };
+        }
+        if (u.includes('Parallel%20Artist%20Two') && u.includes('list=search')) {
+          await new Promise((r) => setTimeout(r, 15));
+          return { ok: true, json: async () => ({ query: { search: [{ title: 'Parallel Artist Two' }] } }) };
+        }
+        if (u.includes('Parallel%20Artist%20Two') && u.includes('prop=extracts')) {
+          return {
+            ok: true,
+            json: async () => ({
+              query: {
+                pages: {
+                  3: {
+                    title: 'Parallel Artist Two',
+                    extract: 'Parallel Artist Two is a post-punk indie rock band releasing three studio albums.',
+                  },
+                },
+              },
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      };
+      const [sfA, sfB, parTwo] = await Promise.all([
+        artistBio.getArtistBio('Same Flight Band', { stateApi: state, fetchFn: sfFetch, now: t0, timeoutMs: 2000 }),
+        artistBio.getArtistBio('Same Flight Band', { stateApi: state, fetchFn: sfFetch, now: t0, timeoutMs: 2000 }),
+        artistBio.getArtistBio('Parallel Artist Two', { stateApi: state, fetchFn: sfFetch, now: t0, timeoutMs: 2000 }),
+      ]);
+      assert.strictEqual(slowSameCalls, 1, 'Concurrent calls for same artist must deduplicate inFlight');
+      assert.ok(sfA && sfB && sfA.title === sfB.title);
+      assert.ok(parTwo && parTwo.title === 'Parallel Artist Two');
+      const finalBios = state.getArtistBios();
+      assert.ok(finalBios.artists['same flight band'], 'Re-read before persist must preserve first concurrent writer');
+      assert.ok(finalBios.artists['parallel artist two'], 'Re-read before persist must preserve second concurrent writer');
     });
 
     console.log(`\nAll ${passed} musicology/prosody/Talk-to-the-Post tests passed!`);

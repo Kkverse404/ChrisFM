@@ -340,6 +340,67 @@ async function run() {
     g.destroy();
   });
 
+  await test('#19: estimateSpeechDurationSec uses words/2.6 for English and chars/4.2 for Chinese across playback-director & brain', () => {
+    const brain = require('../server/brain');
+    const en20Words =
+      'Late night rain falls softly outside the studio window while warm analog guitars carry us gently into this midnight track';
+    assert.strictEqual(en20Words.trim().split(/\s+/).length, 20);
+
+    // 20 / 2.6 = 7.69s (must NEVER estimate ~28s using chars / 4.2)
+    const pdEn = director.estimateSpeechDurationSec(en20Words);
+    const brEn = brain.estimateSpeechDurationSec(en20Words);
+    assert.ok(pdEn >= 7.0 && pdEn <= 8.5, `playbackDirector EN estimate must be ~7.7s (words/2.6), got ${pdEn}`);
+    assert.ok(brEn >= 7.0 && brEn <= 8.5, `brain EN estimate must be ~7.7s (words/2.6), got ${brEn}`);
+
+    // Parts array auto-detects EN
+    const pdPartsEn = director.estimateSpeechDurationSec([
+      { text: 'Ten words in the first sentence right here on air.' },
+      { text: 'Ten more words in the second sentence right here now.' },
+    ]);
+    assert.ok(pdPartsEn >= 7.0 && pdPartsEn <= 8.5, `Expected ~7.7s for 20 EN words in parts, got ${pdPartsEn}`);
+
+    // Chinese text: 21 chars / 4.2 = 5.0s
+    const zh21Chars = '今夜窗外飘着微凉的细雨，我们先听这一段温柔木吉他。';
+    const pdZh = director.estimateSpeechDurationSec(zh21Chars);
+    const brZh = brain.estimateSpeechDurationSec(zh21Chars);
+    assert.ok(pdZh >= 5.0 && pdZh <= 7.0, `playbackDirector ZH estimate must use chars/4.2, got ${pdZh}`);
+    assert.ok(brZh >= 5.0 && brZh <= 7.0, `brain ZH estimate must use chars/4.2, got ${brZh}`);
+  });
+
+  await test('#5 (Gate 2): estimateSpeechDurationSec and planSegue ignore null and whitespace without coercing to 0', () => {
+    const estNullBounds = director.estimateSpeechDurationSec('这是一句测试文本用来验证空边界不会归零。', {
+      minSec: null,
+      maxSec: null,
+    });
+    assert.ok(estNullBounds >= 2.5, `Expected default minSec>=2.5 instead of 0, got ${estNullBounds}`);
+
+    const estBlankBounds = director.estimateSpeechDurationSec('A normal English sentence right here on air.', {
+      minSec: '  ',
+      maxSec: '',
+    });
+    assert.ok(estBlankBounds >= 2.5, `Expected blank min/max bounds to fall back to defaults, got ${estBlankBounds}`);
+
+    // planSegue with speechSec: '' / '  ', prevRemainingSec: null, nextIntroSec: null -> must fall back to defaults (speech=8, prevRem=60, intro=0)
+    const segTail = director.planSegue({
+      style: 'tail',
+      speechSec: '  ',
+      prevRemainingSec: null,
+      nextIntroSec: null,
+      nextInstrumental: false,
+    });
+    assert.strictEqual(segTail.style, 'tail', 'prevRemainingSec: null must default to 60 (valid tail), not 0');
+    assert.strictEqual(segTail.trigger.atRemainingSec, 10);
+
+    const segCross = director.planSegue({
+      style: 'cross',
+      speechSec: '',
+      prevRemainingSec: '  ',
+      nextIntroSec: '  ',
+    });
+    assert.strictEqual(segCross.style, 'cross');
+    assert.strictEqual(segCross.trigger.atRemainingSec, 4);
+  });
+
   console.log(`\nAll ${passed} playback-director tests passed!`);
 }
 

@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 server/schedule.js、server/state.js、server/hosts.js、server/brain.js、server/rotation.js、server/candidates.js、server/discovery.js、server/selection.js、server/tts.js、server/netease.js、server/artist-bio.js、server/radio-engine.js
+ * [INPUT]: 依赖 server/schedule.js、server/state.js、server/hosts.js、server/brain.js、server/rotation.js、server/candidates.js、server/discovery.js、server/selection.js、server/tts.js、server/netease.js、server/artist-bio.js、server/radio-engine.js、server/memory.js、server/stations.js、server/account-signals.js、server/audio-cache.js
  * [OUTPUT]: 提供 PLAN_VERSION / isPlaceholderText / isPlanValidForToday / extractRoutineExcerpt / ensureToday / generateDay / rerollSlot / listenSlot / handoverTick / getCurrentSlotTracks / getPendingHandoverSlotId
  * [POS]: 24 小时 5 档今日节目表（version 2）唯一服务层，掌管单飞生成、单档重排、延迟合成开场语音与整点时段交接
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -21,6 +21,40 @@ const artistBio = require('./artist-bio');
 const radioEngine = require('./radio-engine');
 const memory = require('./memory');
 const stationsMod = require('./stations');
+const accountSignals = require('./account-signals');
+const audioCache = require('./audio-cache');
+
+function resolveEffectiveBlocklist({ stateApi = state, deps = {} } = {}) {
+  if (deps.blocklist) return deps.blocklist;
+  const base = memory.getBlocklist(stateApi);
+  const acctMod = deps.accountSignals || accountSignals;
+  if (!acctMod) return base;
+  try {
+    if (typeof acctMod.getEffectiveBlocklist === 'function') {
+      return acctMod.getEffectiveBlocklist({ stateApi, baseBlocklist: base, signals: deps.signals });
+    }
+    if (typeof acctMod.getDislikedTrackIds === 'function') {
+      const rawDisliked = acctMod.getDislikedTrackIds({ stateApi, signals: deps.signals });
+      const dislikedArr =
+        rawDisliked instanceof Set
+          ? Array.from(rawDisliked)
+          : Array.isArray(rawDisliked)
+            ? rawDisliked
+            : [];
+      if (dislikedArr.length) {
+        return {
+          ...base,
+          trackIds: Array.from(
+            new Set([...(Array.isArray(base?.trackIds) ? base.trackIds : []), ...dislikedArr.map(String)])
+          ),
+        };
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+  return base;
+}
 
 const PLAN_VERSION = 2;
 const MANUAL_COURTESY_MS = 20 * 60 * 1000;
@@ -32,6 +66,14 @@ let ensureInFlight = null;
 let ensureInFlightTone = null;
 let lastSeenSlotId = '';
 let pendingHandoverSlotId = '';
+
+function emitPlanEvent(type, payload, deps = {}) {
+  const fn = typeof deps.emitEvent === 'function' ? deps.emitEvent : radioEngine.emitEvent;
+  if (typeof fn === 'function') {
+    return fn(type, payload, { adminOnly: true });
+  }
+  return 0;
+}
 
 function localDateStr(date = new Date()) {
   const d = date instanceof Date ? date : new Date(date);
@@ -287,7 +329,7 @@ async function buildSingleSlot({
   const neteaseApi = deps.netease || netease;
   const isPlayableFn = deps.isPlayableFn;
   const rng = deps.rng || Math.random;
-  const blocklist = deps.blocklist || memory.getBlocklist(stateApi);
+  const blocklist = resolveEffectiveBlocklist({ stateApi, deps });
   const isEn = host?.language === 'en';
 
   const resolvedPlaylists = Array.isArray(playlists)
@@ -471,7 +513,7 @@ async function generateDayInternal({ dayTone = '', date = new Date() } = {}, dep
   };
 
   stateApi.setPlan(plan);
-  radioEngine.emitEvent('plan-updated', { plan });
+  emitPlanEvent('plan-updated', { plan }, deps);
 
   const usedAcrossSlots = [];
   let eveningSpecialArtist = '';
@@ -507,7 +549,7 @@ async function generateDayInternal({ dayTone = '', date = new Date() } = {}, dep
     plan.slots[i] = built;
     plan.generatedAt = Date.now();
     stateApi.setPlan(plan);
-    radioEngine.emitEvent('plan-updated', { plan, updatedSlotId: def.id });
+    emitPlanEvent('plan-updated', { plan, updatedSlotId: def.id }, deps);
   }
 
   // Silently preload 1-2 artist bios (tonight's special priority + top library artists)
@@ -590,8 +632,20 @@ async function rerollSlot(slotId, deps = {}) {
   }
 
   const songs = stateApi.getSongs();
+  const playlists = typeof stateApi.getPlaylists === 'function' ? stateApi.getPlaylists() : [];
+  const trackTags = typeof stateApi.getTrackTags === 'function' ? stateApi.getTrackTags() : null;
+  const stationsData =
+    typeof stationsMod.getEffectiveStations === 'function' ? stationsMod.getEffectiveStations({ stateApi }) : null;
   const plays = stateApi.getPlays();
   const playStats = stateApi.getPlayStats();
+  const blocklist = resolveEffectiveBlocklist({ stateApi, deps });
+  const unblockedSongs = memory.filterBlockedTracks(songs, blocklist);
+  const rotationCtx = rotation.buildRotationContext({
+    plays,
+    stats: playStats,
+    queueIds: otherTrackIds,
+    librarySize: unblockedSongs.length,
+  });
   const weather = deps.weather !== undefined ? deps.weather : await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3000 });
   const prevSlotHost = slotIdx > 0 ? plan.slots[slotIdx - 1]?.hostId : '';
   const host = hosts.pickHost({
@@ -605,11 +659,16 @@ async function rerollSlot(slotId, deps = {}) {
   if (!discoveryPool.length && settings.discoveryMode !== 'library_only' && deps.discoveryPool === undefined) {
     try {
       const disc = await discovery.getDiscoveryPool({
-        moodKey: 'center',
-        songs,
+        stationId: 'now',
+        stations: stationsData,
+        playlists,
+        songs: unblockedSongs,
         plays,
+        rotationCtx,
+        blocklist,
         api: deps.netease || netease,
         stateApi,
+        audioCacheApi: deps.audioCacheApi || audioCache,
       });
       discoveryPool = disc.tracks || [];
     } catch {
@@ -624,6 +683,9 @@ async function rerollSlot(slotId, deps = {}) {
     dayTone: plan.dayTone || '',
     excludeIds: otherTrackIds,
     songs,
+    playlists,
+    trackTags,
+    stationsData,
     plays,
     playStats,
     settings,
@@ -643,7 +705,7 @@ async function rerollSlot(slotId, deps = {}) {
   targetPlan.slots[slotIdx] = rebuilt;
   targetPlan.generatedAt = Date.now();
   stateApi.setPlan(targetPlan);
-  radioEngine.emitEvent('plan-updated', { plan: targetPlan, updatedSlotId: def.id });
+  emitPlanEvent('plan-updated', { plan: targetPlan, updatedSlotId: def.id }, deps);
 
   return { plan: targetPlan, slot: rebuilt };
 }
@@ -657,7 +719,7 @@ async function listenSlot(slotId, { queueIds = [] } = {}, deps = {}) {
   const slotIdx = plan.slots.findIndex((s) => s.id === def.id);
   const slot = plan.slots[slotIdx];
   const settings = stateApi.getSettings();
-  const blocklist = deps.blocklist || memory.getBlocklist(stateApi);
+  const blocklist = resolveEffectiveBlocklist({ stateApi, deps });
   const songs = memory.filterBlockedTracks(stateApi.getSongs(), blocklist);
   const plays = stateApi.getPlays();
   const playStats = stateApi.getPlayStats();
@@ -884,12 +946,16 @@ async function handoverTick(
       radioEngine.storeBridge(key, pendingBridge);
     }
 
-    radioEngine.emitEvent('slot-handover', {
-      slot: listened.slot,
-      tracks: listened.tracks,
-      pendingBridge,
-      host: listened.host,
-    });
+    emitPlanEvent(
+      'slot-handover',
+      {
+        slot: listened.slot,
+        tracks: listened.tracks,
+        pendingBridge,
+        host: listened.host,
+      },
+      deps
+    );
 
     return {
       action: 'handed_over',

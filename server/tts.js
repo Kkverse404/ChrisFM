@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { TTS_DIR } = require('./state');
+const { TTS_DIR, toFiniteOrNull } = require('./state');
 const hosts = require('./hosts');
 
 const REPO_ENV_PATH = path.join(__dirname, '..', '.env');
@@ -112,16 +112,22 @@ function resolveDeliveryProfile(params = {}) {
   return hosts.resolveDeliveryProfile(params);
 }
 
-function buildDoubaoAdditions({ cleanText, stylePrompt, prevContextText = '', language = 'zh' }) {
-  const useDetector = needsLanguageDetector(cleanText, language);
-  const contextTexts = [];
+function buildMergedContextText(stylePrompt, prevContextText = '', language = 'zh') {
   const cleanStyle = String(stylePrompt || '').trim();
   const cleanPrev = String(prevContextText || '').trim().slice(-240);
-  if (cleanStyle) contextTexts.push(cleanStyle);
-  if (cleanPrev) contextTexts.push(cleanPrev);
+  if (cleanStyle && cleanPrev) {
+    const prefix = language === 'en' ? 'Previous line context: ' : '前句语境参考：';
+    return `${cleanStyle}\n${prefix}${cleanPrev}`;
+  }
+  return cleanStyle || cleanPrev || '';
+}
+
+function buildDoubaoAdditions({ cleanText, stylePrompt, prevContextText = '', language = 'zh' }) {
+  const useDetector = needsLanguageDetector(cleanText, language);
+  const mergedContext = buildMergedContextText(stylePrompt, prevContextText, language);
   return {
     disable_markdown_filter: true,
-    context_texts: contextTexts,
+    context_texts: mergedContext ? [mergedContext] : [],
     ...(useDetector ? { enable_language_detector: true } : { explicit_language: 'zh-cn' }),
   };
 }
@@ -408,7 +414,8 @@ function splitSpeechParts(text, { maxParts = 5 } = {}) {
   }
 
   // Cap total breath units to maxParts (default 5) by merging shortest adjacent pairs
-  const cap = Math.max(1, Number(maxParts) || 5);
+  const parsedCap = toFiniteOrNull(maxParts);
+  const cap = Math.max(1, parsedCap !== null && parsedCap > 0 ? Math.floor(parsedCap) : 5);
   while (merged.length > cap) {
     let bestIdx = 0;
     let bestLen = Infinity;
@@ -427,7 +434,11 @@ function splitSpeechParts(text, { maxParts = 5 } = {}) {
 
 async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, additions, resourceId, timeoutMs = 15000 }) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(3000, Number(timeoutMs) || 15000));
+  const parsedTimeout = toFiniteOrNull(timeoutMs);
+  const timer = setTimeout(
+    () => controller.abort(),
+    Math.max(3000, parsedTimeout !== null && parsedTimeout > 0 ? parsedTimeout : 15000)
+  );
   let raw = '';
   try {
     const res = await fetch(VOLCENGINE_ENDPOINT, {
@@ -469,8 +480,8 @@ async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, addi
   for (const frame of jsonFrames) {
     try {
       const obj = JSON.parse(frame);
-      const code = Number(obj.code);
-      if (Number.isFinite(code) && code !== 0 && code !== 20000000) {
+      const code = toFiniteOrNull(obj.code);
+      if (code !== null && code !== 0 && code !== 20000000) {
         lastError = `豆包语音返回错误 (${code}): ${obj.message || '未知错误'}`;
       }
       if (obj.data) {
@@ -516,10 +527,9 @@ async function synthesizeCore({
   if (!cleanText) return null;
 
   const cleanPrevContext = String(prevContextText || '').trim().slice(-240);
+  const mergedContextText = buildMergedContextText(stylePrompt, cleanPrevContext, language);
   const useLangDetector = needsLanguageDetector(cleanText, language);
-  const hashInput = cleanPrevContext
-    ? `${cachePrefix}:${speaker}:${speechRate}:${useLangDetector ? 'auto' : 'zh'}:${stylePrompt}:ctx=${cleanPrevContext}:${cleanText}`
-    : `${cachePrefix}:${speaker}:${speechRate}:${useLangDetector ? 'auto' : 'zh'}:${stylePrompt}:${cleanText}`;
+  const hashInput = `${cachePrefix}:${speaker}:${speechRate}:${useLangDetector ? 'auto' : 'zh'}:${mergedContextText}:${cleanText}`;
   const hash = crypto
     .createHash('md5')
     .update(hashInput)
@@ -572,7 +582,11 @@ async function synthesizeCore({
     return inFlight.get(inFlightKey);
   }
 
-  const effectiveTimeoutMs = Math.max(3000, Math.min(30000, Number(timeoutMs) || DEFAULT_SINGLE_TIMEOUT_MS));
+  const parsedTimeout = toFiniteOrNull(timeoutMs);
+  const effectiveTimeoutMs = Math.max(
+    3000,
+    Math.min(30000, parsedTimeout !== null && parsedTimeout > 0 ? parsedTimeout : DEFAULT_SINGLE_TIMEOUT_MS)
+  );
 
   const work = (async () => {
     const additions = buildDoubaoAdditions({
@@ -690,16 +704,13 @@ async function synthesize(text, personaId = 'hean', options = {}) {
 
   const customSpeaker = typeof options.customSpeaker === 'string' ? options.customSpeaker.trim() : '';
   const effectiveSpeaker = customSpeaker || preset.speaker;
-  const hasExplicitRate =
-    options.speechRate !== undefined &&
-    options.speechRate !== null &&
-    options.speechRate !== '' &&
-    Number.isFinite(Number(options.speechRate));
-  const effectiveSpeechRate = hasExplicitRate
-    ? Number(options.speechRate)
-    : deliveryProfile
-      ? deliveryProfile.speechRate
-      : preset.speechRate;
+  const explicitRate = toFiniteOrNull(options.speechRate);
+  const effectiveSpeechRate =
+    explicitRate !== null
+      ? explicitRate
+      : deliveryProfile
+        ? deliveryProfile.speechRate
+        : preset.speechRate;
   const effectiveStyle =
     typeof options.stylePrompt === 'string' && options.stylePrompt.trim()
       ? options.stylePrompt.trim()
@@ -757,11 +768,17 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
     }));
   }
 
-  const concurrency = Math.max(1, Math.min(3, Number(opts.concurrency) || 2));
-  const perPartTimeoutMs = Math.max(3000, Math.min(20000, Number(opts.timeoutMs) || DEFAULT_SINGLE_TIMEOUT_MS));
+  const parsedConc = toFiniteOrNull(opts.concurrency);
+  const concurrency = Math.max(1, Math.min(3, parsedConc !== null && parsedConc > 0 ? Math.floor(parsedConc) : 2));
+  const parsedPerPart = toFiniteOrNull(opts.timeoutMs);
+  const perPartTimeoutMs = Math.max(
+    3000,
+    Math.min(20000, parsedPerPart !== null && parsedPerPart > 0 ? parsedPerPart : DEFAULT_SINGLE_TIMEOUT_MS)
+  );
+  const parsedBudget = toFiniteOrNull(opts.totalBudgetMs ?? opts.budgetMs);
   const totalBudgetMs = Math.max(
     perPartTimeoutMs,
-    Number(opts.totalBudgetMs ?? opts.budgetMs) || DEFAULT_PARTS_BUDGET_MS
+    parsedBudget !== null && parsedBudget > 0 ? parsedBudget : DEFAULT_PARTS_BUDGET_MS
   );
   const deadline = Date.now() + totalBudgetMs;
 
@@ -769,16 +786,13 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
     opts.delivery && typeof opts.delivery === 'object'
       ? resolveDeliveryProfile({ host, ...opts.delivery })
       : null;
-  const hasExplicitRate =
-    opts.speechRate !== undefined &&
-    opts.speechRate !== null &&
-    opts.speechRate !== '' &&
-    Number.isFinite(Number(opts.speechRate));
-  const resolvedSpeechRate = hasExplicitRate
-    ? Number(opts.speechRate)
-    : deliveryProfile
-      ? deliveryProfile.speechRate
-      : undefined;
+  const explicitRate = toFiniteOrNull(opts.speechRate);
+  const resolvedSpeechRate =
+    explicitRate !== null
+      ? explicitRate
+      : deliveryProfile
+        ? deliveryProfile.speechRate
+        : undefined;
   const resolvedStylePrompt =
     typeof opts.stylePrompt === 'string' && opts.stylePrompt.trim()
       ? opts.stylePrompt.trim()
@@ -830,7 +844,7 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
         text,
         ttsUrl: synth?.url || '',
         file: synth?.file || '',
-        bytes: Number(synth?.bytes) || 0,
+        bytes: toFiniteOrNull(synth?.bytes) ?? 0,
         voice: synth?.voice || defaultVoiceLabel,
         hostId: host.id,
         hostName: host.name,
@@ -852,13 +866,12 @@ async function synthesizeCaller(text, djLanguage = 'zh', options = {}) {
 
   const lang = hosts.normalizeLanguage(djLanguage);
   const profile = CALLER_VOICES[lang] || CALLER_VOICES.zh;
+  const explicitCallerRate = toFiniteOrNull(options.speechRate);
   const res = await synthesizeCore({
     cachePrefix: profile.id,
     cleanText,
     speaker: options.speaker || profile.speaker,
-    speechRate: Number.isFinite(Number(options.speechRate))
-      ? Number(options.speechRate)
-      : profile.speechRate,
+    speechRate: explicitCallerRate !== null ? explicitCallerRate : profile.speechRate,
     stylePrompt: options.stylePrompt || profile.stylePrompt,
     language: profile.language,
     voiceLabel: profile.label,
@@ -887,6 +900,7 @@ module.exports = {
   clearEnvCache,
   resolveDeliveryProfile,
   needsLanguageDetector,
+  buildMergedContextText,
   buildDoubaoAdditions,
   cleanupTtsCache,
   extractJsonObjects,

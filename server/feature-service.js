@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 server/netease.js、server/artist-bio.js、server/audio-cache.js、server/brain.js、server/tts.js、server/radio-engine.js、server/selection.js、server/voice-assets.js、server/sequencer.js、server/musicology.js、server/account-signals.js
- * [OUTPUT]: 提供 buildAlbumChapters / buildArtistChapters / buildTimeMachineChapters / buildLineageChapters / planShowBible / scheduleThemeWaypoints / sampleThemeRelevantLibrary / factGuard / sanitizeWithFactGuard / generateChapterNarration / startFeature / exitFeature / endActive / getActiveSnapshot / getThemeAnchor / refillThemeSet / nudgeThemeSet / onTrackPlayed / prepareRemainingChaptersInBackground
+ * [OUTPUT]: 提供 buildAlbumChapters / buildArtistChapters / buildTimeMachineChapters / buildLineageChapters / planShowBible / scheduleThemeWaypoints / sampleThemeRelevantLibrary / factGuard / sanitizeWithFactGuard / generateChapterNarration / startFeature / exitFeature / endActive / getActiveSnapshot / getThemeAnchor / isFeatureActive / getActiveProtectedAssetFiles / refillThemeSet / nudgeThemeSet / onTrackPlayed / prepareRemainingChaptersInBackground
  * [POS]: 统一承载六类深度专场（artist 艺人时间线 / album 专辑精听 / album_vinyl 增强整专精听 / theme_set 主题场景长专场 / time_machine 红心时光机 / lineage 音乐血脉对照）的状态机、两阶段 Show Bible、事实校验、防穿帮持久化缓存复用与后台章节预备
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -311,6 +311,13 @@ function buildPublicSnapshot(session) {
     id: session.id,
     kind: session.kind,
     title: session.title,
+    artist: String(
+      session.artist ||
+        session.album?.artist ||
+        session.albumDetail?.album?.artist ||
+        session.artistInfo?.artist?.name ||
+        ''
+    ).trim(),
     status: session.status,
     hostId: session.host?.id || '',
     hostName: session.host?.name || '',
@@ -339,11 +346,68 @@ function isFeatureActive() {
   return Boolean(activeSession && !activeSession.aborted);
 }
 
+function getActiveProtectedAssetFiles() {
+  if (!activeSession || activeSession.aborted) return [];
+  const files = [];
+  const addPart = (p) => {
+    if (!p) return;
+    if (typeof p === 'string') {
+      if (p.trim()) files.push(p.trim());
+      return;
+    }
+    if (typeof p === 'object') {
+      if (p.file) files.push(p.file);
+      if (p.ttsUrl) files.push(p.ttsUrl);
+      if (p.url) files.push(p.url);
+      if (p.relPath) files.push(p.relPath);
+    }
+  };
+  const addPartsList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const p of list) addPart(p);
+  };
+
+  addPartsList(activeSession.openingParts);
+  if (Array.isArray(activeSession.chapters)) {
+    for (const ch of activeSession.chapters) {
+      if (ch) addPartsList(ch.parts);
+    }
+  }
+  addPartsList(activeSession.closingParts);
+
+  const run = activeSession.assetCacheRun;
+  if (run) {
+    if (Array.isArray(run.createdFiles)) {
+      for (const f of run.createdFiles) addPart(f);
+    }
+    if (Array.isArray(run.chapters)) {
+      for (const ch of run.chapters) {
+        if (ch) addPartsList(ch.parts);
+      }
+    }
+    if (run.closing) {
+      addPartsList(run.closing.parts);
+    }
+  }
+  return Array.from(new Set(files.filter(Boolean)));
+}
+
 function abortAssetCacheRun(session, extraFiles = []) {
+  const run = session?.assetCacheRun;
+  const isStillActive = Boolean(session && activeSession === session && !session.aborted);
+  if (isStillActive) {
+    if (run && !run.saved) {
+      run.failed = true;
+      if (Array.isArray(extraFiles) && extraFiles.length) {
+        if (!Array.isArray(run.createdFiles)) run.createdFiles = [];
+        run.createdFiles.push(...extraFiles);
+      }
+    }
+    return;
+  }
   if (Array.isArray(extraFiles) && extraFiles.length) {
     voiceAssets.cleanupTempAssetFiles(extraFiles, 'features');
   }
-  const run = session?.assetCacheRun;
   if (!run || run.saved) return;
   run.failed = true;
   if (Array.isArray(run.createdFiles) && run.createdFiles.length) {
@@ -359,11 +423,11 @@ function endActive(reason = 'exited') {
   prev.status = 'idle';
   activeSession = null;
 
-  abortAssetCacheRun(prev);
-
   if (typeof radioEngine.removeBridgesByFeatureId === 'function') {
     radioEngine.removeBridgesByFeatureId(prev.id);
   }
+
+  abortAssetCacheRun(prev);
 
   radioEngine.emitEvent('feature-ended', {
     featureId: prev.id,
@@ -377,8 +441,9 @@ function endActive(reason = 'exited') {
 
 function onTrackPlayed(track) {
   if (!activeSession || activeSession.aborted) return;
-  if (track && track.featureId === activeSession.id && Number.isFinite(Number(track.chapterIndex))) {
-    activeSession.currentChapterIndex = Math.max(0, Math.floor(Number(track.chapterIndex)));
+  const chapterIdx = state.toFiniteOrNull(track?.chapterIndex);
+  if (track && track.featureId === activeSession.id && chapterIdx !== null) {
+    activeSession.currentChapterIndex = Math.max(0, Math.floor(chapterIdx));
   }
   if (activeSession.kind === 'theme_set' && activeSession.themeAnchor && track?.id) {
     if (!activeSession.themeAnchor.playedIds.includes(String(track.id))) {
@@ -448,10 +513,13 @@ function buildFactSheet({
 
   const ingestCard = (card) => {
     if (!card || typeof card !== 'object') return;
-    if (Number.isFinite(Number(card.beginYear))) years.add(Number(card.beginYear));
-    if (Number.isFinite(Number(card.year))) years.add(Number(card.year));
+    const beginYear = state.toFiniteOrNull(card.beginYear);
+    if (beginYear !== null && beginYear > 0) years.add(beginYear);
+    const cardYear = state.toFiniteOrNull(card.year);
+    if (cardYear !== null && cardYear > 0) years.add(cardYear);
     for (const y of card.years || []) {
-      if (Number.isFinite(Number(y))) years.add(Number(y));
+      const yr = state.toFiniteOrNull(y);
+      if (yr !== null && yr > 0) years.add(yr);
     }
     for (const txt of [card.neteaseStory, card.wikiBio, card.albumNote, card.summary]) {
       if (!txt) continue;
@@ -690,6 +758,52 @@ ${chapterPlanList}
   }
 }
 
+function hasNonEmptyMusicologyCard(card) {
+  if (!card) return false;
+  if (typeof card === 'string') return Boolean(card.trim());
+  if (typeof card !== 'object') return false;
+  return Boolean(
+    String(card.wikiBio || '').trim() ||
+    String(card.neteaseStory || '').trim() ||
+    String(card.summary || '').trim() ||
+    String(card.origin || '').trim() ||
+    card.beginYear != null ||
+    (Array.isArray(card.tags) && card.tags.length > 0)
+  );
+}
+
+function resolveEffectiveBlocklist({ stateApi = state, baseBlocklist = null, deps = {} } = {}) {
+  if (deps.blocklist) return deps.blocklist;
+  const base = baseBlocklist || memory.getBlocklist(stateApi);
+  const acctMod = deps.accountSignalsMod || accountSignals;
+  if (!acctMod) return base;
+  try {
+    if (typeof acctMod.getEffectiveBlocklist === 'function') {
+      return acctMod.getEffectiveBlocklist({ stateApi, baseBlocklist: base, signals: deps.accountSignals });
+    }
+    if (typeof acctMod.getDislikedTrackIds === 'function') {
+      const rawDisliked = acctMod.getDislikedTrackIds({ stateApi, signals: deps.accountSignals });
+      const dislikedArr =
+        rawDisliked instanceof Set
+          ? Array.from(rawDisliked)
+          : Array.isArray(rawDisliked)
+            ? rawDisliked
+            : [];
+      if (dislikedArr.length) {
+        return {
+          ...base,
+          trackIds: Array.from(
+            new Set([...(Array.isArray(base?.trackIds) ? base.trackIds : []), ...dislikedArr.map(String)])
+          ),
+        };
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+  return base;
+}
+
 function formatFactsForPrompt({
   kind,
   title,
@@ -730,11 +844,12 @@ function formatFactsForPrompt({
       .map((a) => `${yearFromTs(a.publishTime) || '未知年'}《${a.name}》`)
       .join('、');
     if (timeline) lines.push(`专辑年表：${timeline}`);
-    if (!artistInfo.desc?.briefDesc && !bioRecord?.summary && !musicologyCard) {
+    const hasMusicologyFacts = hasNonEmptyMusicologyCard(musicologyCard);
+    if (!artistInfo.desc?.briefDesc && !bioRecord?.summary && !hasMusicologyFacts) {
       lines.push('【资料稀缺提醒】仅讲述声音质感、编曲与听感，严禁编造生平年代细节。');
     }
   }
-  if (musicologyCard) {
+  if (hasNonEmptyMusicologyCard(musicologyCard)) {
     const mcText =
       typeof musicologyCard === 'string'
         ? musicologyCard.slice(0, 320)
@@ -1163,7 +1278,7 @@ ${taskText}
 }
 
 function getReturnToDailyTracks({ songs, planService, stateApi = state, blocklist = null, excludeIds = [] }) {
-  const bl = blocklist || memory.getBlocklist(stateApi);
+  const bl = blocklist || resolveEffectiveBlocklist({ stateApi });
   const excludeSet = new Set((Array.isArray(excludeIds) ? excludeIds : []).map((id) => String(id)));
   const isCleanDaily = (t) =>
     Boolean(t && t.id) &&
@@ -1214,7 +1329,7 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
     run && (session.kind === 'album' || session.kind === 'album_vinyl' || session.kind === 'artist')
   );
   const stateApi = session.stateApi || state;
-  const blocklist = session.blocklist || memory.getBlocklist(stateApi);
+  const blocklist = session.blocklist || resolveEffectiveBlocklist({ stateApi });
 
   for (let i = 1; i < chapters.length; i++) {
     if (!canContinue()) {
@@ -1248,6 +1363,7 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
         abortAssetCacheRun(session, narration?.createdFiles);
         return;
       }
+      currChapter.parts = Array.isArray(narration.parts) ? narration.parts : [];
 
       if (isEvergreenFeature && run && !run.failed) {
         if (Array.isArray(narration.createdFiles) && narration.createdFiles.length) {
@@ -1297,6 +1413,7 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
         featureId: session.id,
         chapterIndex: i,
         chapterTitle: currChapter.title,
+        feature: buildPublicSnapshot(session),
         bridge,
         tracks: currChapter.tracks,
       });
@@ -1346,6 +1463,7 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
         abortAssetCacheRun(session, closing?.createdFiles);
         return;
       }
+      session.closingParts = Array.isArray(closing.parts) ? closing.parts : [];
 
       if (isEvergreenFeature && run && !run.failed) {
         if (Array.isArray(closing.createdFiles) && closing.createdFiles.length) {
@@ -1387,6 +1505,7 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
         session.returnTracks = dailyTracks;
         radioEngine.emitEvent('feature-final', {
           featureId: session.id,
+          feature: buildPublicSnapshot(session),
           bridge,
           outroBridge: bridge,
           returnTracks: dailyTracks,
@@ -1744,12 +1863,25 @@ function scheduleThemeWaypoints(
       !(typeof radioEngine.isSleepStopped === 'function' && radioEngine.isSleepStopped())
   );
 
+  const playedSet = new Set((session.themeAnchor?.playedIds || []).map(String));
+  const prevWaypoints = Array.isArray(session.themeAnchor?.waypoints) ? session.themeAnchor.waypoints : [];
+  const prevById = new Map(prevWaypoints.map((w) => [w.id, w]));
+
   const waypoints = [];
+  const newBridgeKeys = new Set();
   for (const def of defs) {
+    const prevWp = prevById.get(def.id);
+    if (prevWp && prevWp.nextTrackId && playedSet.has(String(prevWp.nextTrackId))) {
+      waypoints.push(prevWp);
+      if (prevWp.bridgeKey) newBridgeKeys.add(prevWp.bridgeKey);
+      continue;
+    }
     const prev = list[def.idx - 1];
     const next = list[def.idx];
     if (!prev?.id || !next?.id || String(prev.id) === String(next.id)) continue;
+    if (playedSet.has(String(next.id))) continue;
     const key = `${prev.id}->${next.id}`;
+    newBridgeKeys.add(key);
     const say = def.buildSay(prev, next);
     const bridge = {
       key,
@@ -1786,6 +1918,10 @@ function scheduleThemeWaypoints(
       )
         .then((synthParts) => {
           if (activeSession !== session || session.aborted) return;
+          const stillActive =
+            Array.isArray(session.themeAnchor?.waypoints) &&
+            session.themeAnchor.waypoints.some((w) => w.bridgeKey === key && w.id === def.id);
+          if (!stillActive) return;
           if (!Array.isArray(synthParts) || !synthParts.length || !synthParts[0]?.ttsUrl) return;
           const updated = {
             ...bridge,
@@ -1808,6 +1944,14 @@ function scheduleThemeWaypoints(
       nextTrackId: next.id,
       bridgeKey: key,
     });
+  }
+
+  if (typeof radioEngine.deleteBridge === 'function') {
+    for (const oldWp of prevWaypoints) {
+      if (oldWp?.bridgeKey && !newBridgeKeys.has(oldWp.bridgeKey)) {
+        radioEngine.deleteBridge(oldWp.bridgeKey);
+      }
+    }
   }
 
   if (session.themeAnchor) {
@@ -1969,6 +2113,7 @@ async function runPersistentFeatureSession({
     kind,
     featureKey,
     title,
+    artist: String(artistName || albumDetail?.album?.artist || artistInfo?.artist?.name || '').trim(),
     status: 'preparing',
     aborted: false,
     host,
@@ -2016,6 +2161,8 @@ async function runPersistentFeatureSession({
     const cachedCh0 = cachedFeature.chapters[0];
     const cachedCh0Parts = hydrateCachedPartsForHost(cachedCh0.parts, host, settings);
     const openingParts = stingerPart ? [stingerPart, ...cachedCh0Parts] : [...cachedCh0Parts];
+    session.openingParts = openingParts;
+    session.chapters[0].parts = cachedCh0Parts;
     const openingSay = stingerPart
       ? brain.joinSpeechParts(
           openingParts.map((p) => p.text),
@@ -2042,6 +2189,7 @@ async function runPersistentFeatureSession({
       if (!prevLast?.id || !currFirst?.id || !cachedCh) continue;
 
       const chParts = hydrateCachedPartsForHost(cachedCh.parts, host, settings);
+      currChapter.parts = chParts;
       const chSay = String(
         cachedCh.say ||
           brain.joinSpeechParts(
@@ -2084,6 +2232,7 @@ async function runPersistentFeatureSession({
     const firstDaily = returnTracks[0] || null;
     if (lastTrack?.id && firstDaily?.id && cachedFeature.closing) {
       const closingParts = hydrateCachedPartsForHost(cachedFeature.closing.parts, host, settings);
+      session.closingParts = closingParts;
       const closingSay = String(
         cachedFeature.closing.say ||
           brain.joinSpeechParts(
@@ -2210,6 +2359,7 @@ async function runPersistentFeatureSession({
     abortAssetCacheRun(session, opening?.createdFiles);
     return { aborted: true, tracks: [], feature: null };
   }
+  session.openingParts = Array.isArray(opening?.parts) ? opening.parts : [];
 
   if (Array.isArray(opening.createdFiles) && opening.createdFiles.length) {
     session.assetCacheRun.createdFiles.push(...opening.createdFiles);
@@ -2242,6 +2392,7 @@ async function runPersistentFeatureSession({
   }
 
   const openingParts = stingerPart ? [stingerPart, ...opening.parts] : [...opening.parts];
+  session.openingParts = openingParts;
   const openingSay = stingerPart
     ? brain.joinSpeechParts(
         openingParts.map((p) => p.text),
@@ -2395,26 +2546,34 @@ async function buildTimeMachineChapters({
   }));
 }
 
+function cleanLineageAnchor(raw = '') {
+  return String(raw || '')
+    .trim()
+    .replace(/(?:的音乐|的歌|的曲|的)$/, '')
+    .trim();
+}
+
 function parseLineageAnchors(query = '') {
   const clean = String(query || '').trim();
   if (!clean) return [];
 
-  const fromTo = /从\s*[《「]?([^《》「」，。！？\n]{1,24}?)[》」]?\s*到\s*[《「]?([^《》「」，。！？\n]{1,24}?)[》」]?(?:的(?:音乐)?脉络|血脉|对照|特辑|专场|$)/.exec(clean);
+  const fromTo = /从\s*[《「]?([^《》「」，。！？\n]{1,24}?)[》」]?\s*到\s*[《「]?([^《》「」，。！？\n]{1,24}?)[》」]?(?:(?:的(?:音乐)?)?(?:脉络|血脉对照|血脉|对照|特辑|专场)|$)/.exec(clean);
   if (fromTo && fromTo[1] && fromTo[2]) {
-    return [fromTo[1].trim(), fromTo[2].trim()].filter(Boolean);
+    return [cleanLineageAnchor(fromTo[1]), cleanLineageAnchor(fromTo[2])].filter(Boolean);
   }
 
   const pairMatch = /([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff .&'-]{0,20}?)\s*(?:和|与|跟|vs\.?|VS\.?|到|->|→)\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff .&'-]{0,20}?)(?:的)?(?:音乐)?(?:血脉|对照|脉络|特辑|专场)/.exec(clean);
   if (pairMatch && pairMatch[1] && pairMatch[2]) {
-    const a = pairMatch[1].replace(/^(?:来一期|做一期|听一期|帮我做|关于|聊聊)\s*/, '').trim();
-    const b = pairMatch[2].trim();
+    const a = cleanLineageAnchor(pairMatch[1].replace(/^(?:来一期|做一期|听一期|帮我做|关于|聊聊)\s*/, ''));
+    const b = cleanLineageAnchor(pairMatch[2]);
     if (a && b) return [a, b];
   }
 
-  const stripped = clean
-    .replace(/^(?:来一期|做一期|听一期|开一期|聊聊|听听|放一期)\s*/, '')
-    .replace(/(?:的)?(?:音乐)?(?:血脉对照|血脉特辑|血脉专场|血脉|对照特辑|脉络特辑|脉络).*$/, '')
-    .trim();
+  const stripped = cleanLineageAnchor(
+    clean
+      .replace(/^(?:来一期|做一期|听一期|开一期|聊聊|听听|放一期)\s*/, '')
+      .replace(/(?:的)?(?:音乐)?(?:血脉对照|血脉特辑|血脉专场|血脉|对照特辑|脉络特辑|脉络).*$/, '')
+  );
   return stripped ? [stripped] : [];
 }
 
@@ -2689,6 +2848,7 @@ async function runDynamicChapteredFeatureSession({
   if (session.aborted || activeSession !== session) {
     return { aborted: true, tracks: [], feature: null };
   }
+  session.openingParts = Array.isArray(opening?.parts) ? opening.parts : [];
 
   session.chapters[0].status = 'ready';
   session.status = 'playing';
@@ -2697,7 +2857,7 @@ async function runDynamicChapteredFeatureSession({
     audioCache.preloadTracks(allTracks.slice(0, 3), 2);
   }
 
-  if (runBackground && session.chapters.length > 1) {
+  if (runBackground && session.chapters.length >= 1) {
     prepareRemainingChaptersInBackground(session, { callModel, planService }).catch(() => {});
   }
 
@@ -2756,9 +2916,13 @@ async function startFeature(
   endActive('preempted');
 
   const settings = stateApi.getSettings();
-  const blocklist = deps.blocklist || memory.getBlocklist(stateApi);
+  const blocklist = resolveEffectiveBlocklist({ stateApi, deps });
   const songs = memory.filterBlockedTracks(stateApi.getSongs(), blocklist);
   const time = brain.getTimeContext();
+  const allowMusicologyNetwork =
+    typeof deps.allowMusicologyNetwork === 'boolean'
+      ? deps.allowMusicologyNetwork
+      : process.env.NODE_ENV !== 'test' && process.env.CHRISFM_DISABLE_BACKGROUND !== '1';
 
   let effectiveKind = String(kind || '').trim().toLowerCase();
   let effectiveQuery = String(query || '').trim();
@@ -2786,6 +2950,8 @@ async function startFeature(
       aborted: false,
       host,
       settings,
+      stateApi,
+      blocklist,
       chapters: [],
       themeAnchor: {
         title: seriesOption?.title || effectiveQuery || '主题长专场',
@@ -2844,6 +3010,10 @@ async function startFeature(
         liveScene: typeof radioEngine.getActiveUserScene === 'function' ? radioEngine.getActiveUserScene()?.text || '' : '',
       },
     });
+    if (session.aborted || activeSession !== session) {
+      return { aborted: true, tracks: [], feature: null };
+    }
+    session.openingParts = Array.isArray(synthParts) ? synthParts : [];
 
     const djMsg = {
       role: 'dj',
@@ -2876,6 +3046,7 @@ async function startFeature(
             featureId: session.id,
             chapterIndex: 1,
             chapterTitle: `${session.title} · 后续曲目`,
+            feature: buildPublicSnapshot(session),
             tracks: taggedMore,
             waypoints: session.themeAnchor.waypoints || [],
           });
@@ -2935,7 +3106,7 @@ async function startFeature(
       isPlayableFn,
       blocklist,
       stateApi,
-      allowNetwork: Boolean(deps.allowMusicologyNetwork),
+      allowNetwork: allowMusicologyNetwork,
     });
     if (!built.chapters.length) {
       return { notFound: true, message: `暂未找到与「${effectiveQuery || '该风格'}」匹配的可播血脉对照曲目` };
@@ -3013,13 +3184,13 @@ async function startFeature(
     const resolvedAlbumId = albumDetail?.album?.id ?? albumId;
     return runPersistentFeatureSession({
       kind: effectiveKind,
-      featureKey: `album:${resolvedAlbumId}`,
+      featureKey: `${effectiveKind}:${resolvedAlbumId}`,
       title: `《${albumDetail.album.name}》${effectiveKind === 'album_vinyl' ? '黑胶精听' : '精听'}`,
       artistName: String(albumDetail.album.artist || ''),
       rawChapters: chapters,
       albumDetail,
       enableShowBible: deps.enableShowBible,
-      allowMusicologyNetwork: Boolean(deps.allowMusicologyNetwork),
+      allowMusicologyNetwork,
       settings,
       time,
       blocklist,
@@ -3095,7 +3266,7 @@ async function startFeature(
     artistInfo: { artist: artistObj, desc, albums, topSongs },
     bioRecord,
     enableShowBible: deps.enableShowBible,
-    allowMusicologyNetwork: Boolean(deps.allowMusicologyNetwork),
+    allowMusicologyNetwork,
     settings,
     time,
     blocklist,
@@ -3112,7 +3283,7 @@ async function refillThemeSet({ queueIds = [], count = 4 } = {}, deps = {}) {
   }
   const session = activeSession;
   const stateApi = deps.stateApi || state;
-  const blocklist = deps.blocklist || memory.getBlocklist(stateApi);
+  const blocklist = deps.blocklist || session.blocklist || resolveEffectiveBlocklist({ stateApi });
   const exclude = new Set([...(queueIds || []).map(String), ...(session.themeAnchor.playedIds || [])]);
 
   // Drain pre-resolved background theme pool first (hard-filtering permanent blocklist)
@@ -3158,7 +3329,7 @@ async function nudgeThemeSet(userMessage, { queueIds = [] } = {}, deps = {}) {
   }
   const session = activeSession;
   const stateApi = deps.stateApi || state;
-  const blocklist = deps.blocklist || memory.getBlocklist(stateApi);
+  const blocklist = deps.blocklist || session.blocklist || resolveEffectiveBlocklist({ stateApi });
   session.themeAnchor.query = `${session.themeAnchor.query}；听众刚刚微调：${String(userMessage || '').trim()}`;
   session.pendingPool = [];
   const planned = await planThemeSetTracks({
@@ -3187,11 +3358,15 @@ async function nudgeThemeSet(userMessage, { queueIds = [] } = {}, deps = {}) {
   };
 }
 
-async function exitFeature({ queueIds = [], planService = null } = {}) {
+async function exitFeature({ queueIds = [], planService = null, stateApi = state } = {}) {
   const ended = endActive('exited');
-  const tracks = getReturnToDailyTracks({ songs: state.getSongs(), planService }).filter(
-    (t) => !(queueIds || []).map(String).includes(String(t.id))
-  );
+  const blocklist = resolveEffectiveBlocklist({ stateApi });
+  const tracks = getReturnToDailyTracks({
+    songs: stateApi.getSongs(),
+    planService,
+    stateApi,
+    blocklist,
+  }).filter((t) => !(queueIds || []).map(String).includes(String(t.id)));
   return {
     ended: true,
     featureId: ended.featureId,
@@ -3216,6 +3391,7 @@ module.exports = {
   getActiveSnapshot,
   getThemeAnchor,
   isFeatureActive,
+  getActiveProtectedAssetFiles,
   refillThemeSet,
   nudgeThemeSet,
   onTrackPlayed,

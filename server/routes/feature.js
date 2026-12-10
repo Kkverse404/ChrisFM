@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 Express Router、server/feature-service.js、server/state.js、server/radio-engine.js、server/access.js、server/broadcast.js
+ * [INPUT]: 依赖 Express Router、server/feature-service.js、server/state.js、server/radio-engine.js、server/access.js、server/broadcast.js、server/hosts.js、server/brain.js、server/agent-memory.js
  * [OUTPUT]: 提供 createFeatureRouter({ planService })，挂载 GET /api/feature、POST /api/feature/start、POST /api/feature/exit
  * [POS]: 深度特辑与主题长专场独立路由层，保持 server/index.js 精简，并同步共享直播队列
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -12,6 +12,8 @@ const featureService = require('../feature-service');
 const access = require('../access');
 const broadcast = require('../broadcast');
 const hosts = require('../hosts');
+const brain = require('../brain');
+const agentMemory = require('../agent-memory');
 
 function buildFeatureBroadcast(dj, host) {
   if (!dj || !dj.say) return null;
@@ -22,15 +24,21 @@ function buildFeatureBroadcast(dj, host) {
     ? dj.parts.map((p) => (typeof p === 'object' ? String(p?.ttsUrl || '').trim() : ''))
     : [String(dj.ttsUrl || '').trim()];
   if (!partsList.length) return null;
+  const hostObj = host ? hosts.toPublicHost(hosts.getHost(host.id || host)) : null;
+  const isEn = hostObj?.language ? hostObj.language === 'en' : undefined;
+  const durationSec =
+    typeof brain.estimateSpeechDurationSec === 'function'
+      ? brain.estimateSpeechDurationSec(dj.say, { isEn, minSec: 5 })
+      : Math.max(5, Math.ceil(String(dj.say).length / 4.2));
   return {
     kind: 'intro',
-    host: host ? hosts.toPublicHost(hosts.getHost(host.id || host)) : null,
+    host: hostObj,
     segmentTitle: dj.segmentTitle || '',
     text: String(dj.say).trim(),
     parts: partsList,
     audioUrls,
     skipAppendMessage: true,
-    durationSec: Math.max(5, Math.ceil(String(dj.say).length / 4.2)),
+    durationSec,
   };
 }
 
@@ -44,6 +52,10 @@ function createFeatureRouter({ planService = null } = {}) {
   router.post('/api/feature/start', async (req, res) => {
     try {
       const body = req.body || {};
+      const allowMusicologyNetwork =
+        typeof body.allowMusicologyNetwork === 'boolean'
+          ? body.allowMusicologyNetwork
+          : process.env.NODE_ENV !== 'test' && process.env.CHRISFM_DISABLE_BACKGROUND !== '1';
       const result = await featureService.startFeature(
         {
           random: Boolean(body.random),
@@ -53,7 +65,7 @@ function createFeatureRouter({ planService = null } = {}) {
           seriesOption: body.seriesOption || null,
           nowPlaying: body.nowPlaying || radioEngine.getNowPlaying(),
         },
-        { planService }
+        { planService, allowMusicologyNetwork }
       );
 
       if (result.notFound) {
@@ -75,6 +87,17 @@ function createFeatureRouter({ planService = null } = {}) {
           segmentType: result.dj.segmentType || 'cold_open',
           textLength: String(result.dj.say || '').length,
         });
+        if (
+          result.dj.say &&
+          result.dj.segmentType !== 'silence' &&
+          typeof agentMemory?.recordAiredBroadcast === 'function'
+        ) {
+          agentMemory.recordAiredBroadcast({
+            text: result.dj.say,
+            segmentTitle: result.dj.segmentTitle || '',
+            segmentType: result.dj.segmentType || 'cold_open',
+          });
+        }
       }
 
       if (access.isPublicModeEnabled() && Array.isArray(result.tracks) && result.tracks.length) {
@@ -95,6 +118,9 @@ function createFeatureRouter({ planService = null } = {}) {
         returnTracks: result.returnTracks || [],
         cachedFeature: Boolean(result.cachedFeature),
         messages,
+        ...(access.isPublicModeEnabled()
+          ? { live: broadcast.defaultBroadcast.getSnapshot(Date.now(), { isListener: false }) }
+          : {}),
       });
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -135,6 +161,9 @@ function createFeatureRouter({ planService = null } = {}) {
         featureId: result.featureId,
         tracks: result.tracks,
         readyBridges,
+        ...(access.isPublicModeEnabled()
+          ? { live: broadcast.defaultBroadcast.getSnapshot(Date.now(), { isListener: false }) }
+          : {}),
       });
     } catch (err) {
       res.status(500).json({ error: err.message });

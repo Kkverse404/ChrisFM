@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 Express Router、server/plan-service.js、server/feature-service.js、server/state.js、server/radio-engine.js、server/access.js、server/broadcast.js
+ * [INPUT]: 依赖 Express Router、server/plan-service.js、server/feature-service.js、server/state.js、server/radio-engine.js、server/access.js、server/broadcast.js、server/hosts.js、server/brain.js、server/agent-memory.js
  * [OUTPUT]: 提供 createPlanRouter({ planService, featureService, onSlotListen })，挂载 GET /api/plan、POST /api/plan/generate、POST /api/plan/slots/:id/reroll、POST /api/plan/slots/:id/listen
  * [POS]: 24 小时今日节目表独立路由层，保持 server/index.js 精简，严格遵守公网只读缓存与共享直播同步
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -11,6 +11,8 @@ const radioEngine = require('../radio-engine');
 const access = require('../access');
 const broadcast = require('../broadcast');
 const hosts = require('../hosts');
+const brain = require('../brain');
+const agentMemory = require('../agent-memory');
 
 function buildBroadcastFromDj(dj, host) {
   if (!dj || !dj.say) return null;
@@ -21,15 +23,21 @@ function buildBroadcastFromDj(dj, host) {
     ? dj.parts.map((p) => (typeof p === 'object' ? String(p?.ttsUrl || '').trim() : ''))
     : [String(dj.ttsUrl || '').trim()];
   if (!partsList.length) return null;
+  const hostObj = host ? hosts.toPublicHost(hosts.getHost(host.id || host)) : null;
+  const isEn = hostObj?.language ? hostObj.language === 'en' : undefined;
+  const durationSec =
+    typeof brain.estimateSpeechDurationSec === 'function'
+      ? brain.estimateSpeechDurationSec(dj.say, { isEn, minSec: 5 })
+      : Math.max(5, Math.ceil(String(dj.say).length / 4.2));
   return {
     kind: 'intro',
-    host: host ? hosts.toPublicHost(hosts.getHost(host.id || host)) : null,
+    host: hostObj,
     segmentTitle: dj.segmentTitle || '',
     text: String(dj.say).trim(),
     parts: partsList,
     audioUrls,
     skipAppendMessage: true,
-    durationSec: Math.max(5, Math.ceil(String(dj.say).length / 4.2)),
+    durationSec,
   };
 }
 
@@ -109,6 +117,17 @@ function createPlanRouter({ planService, featureService = null, onSlotListen = n
         segmentType: result.dj.segmentType,
         textLength: String(result.dj.say || '').length,
       });
+      if (
+        result.dj?.say &&
+        result.dj.segmentType !== 'silence' &&
+        typeof agentMemory?.recordAiredBroadcast === 'function'
+      ) {
+        agentMemory.recordAiredBroadcast({
+          text: result.dj.say,
+          segmentTitle: result.dj.segmentTitle || '',
+          segmentType: result.dj.segmentType || 'cold_open',
+        });
+      }
 
       let readyBridges = {};
       if (result.tracks.length) {
@@ -139,6 +158,9 @@ function createPlanRouter({ planService, featureService = null, onSlotListen = n
         readyBridges,
         messages,
         ...(featureEnded.ended ? { featureEnded } : {}),
+        ...(access.isPublicModeEnabled()
+          ? { live: broadcast.defaultBroadcast.getSnapshot(Date.now(), { isListener: false }) }
+          : {}),
       });
     } catch (err) {
       res.status(500).json({ error: err.message });

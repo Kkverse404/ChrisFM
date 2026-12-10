@@ -35,6 +35,91 @@ const MAX_RECENT_SKIPS = 10;
 const SSE_HEARTBEAT_MS = 25 * 1000;
 const SSE_MAX_BUFFER_BYTES = 512 * 1024;
 const SSE_MAX_STALLED_WRITES = 3;
+const ADMIN_ONLY_SSE_EVENTS = new Set([
+  'prewarm-ready',
+  'enrichment-progress',
+  'sleep-timer-updated',
+  'blocklist-updated',
+  'plan-updated',
+  'slot-handover',
+  'station-drifted',
+  'bridge-ready',
+  'station-tuned',
+  'playlist-session-started',
+  'playlist-session-ended',
+]);
+
+const toFiniteOrNull =
+  typeof state.toFiniteOrNull === 'function'
+    ? state.toFiniteOrNull
+    : (val) => {
+        if (
+          val === null ||
+          val === undefined ||
+          (typeof val === 'string' && !val.trim()) ||
+          typeof val === 'boolean' ||
+          Array.isArray(val)
+        ) {
+          return null;
+        }
+        const n = Number(val);
+        return Number.isFinite(n) ? n : null;
+      };
+
+function sanitizeWeatherForListener(weather) {
+  if (!weather || typeof weather !== 'object') return weather;
+  const { lat: _lat, lon: _lon, ...safe } = weather;
+  return safe;
+}
+
+function slimStationForListener(st) {
+  if (!st || typeof st !== 'object') return st;
+  const stationsMod = getStationsModule();
+  if (stationsMod && typeof stationsMod.slimStation === 'function') {
+    return stationsMod.slimStation(st);
+  }
+  const trackCount = Array.isArray(st.trackIds)
+    ? st.trackIds.length
+    : toFiniteOrNull(st.trackCount) ?? 0;
+  const rawStrength = toFiniteOrNull(st.strength);
+  const strength =
+    rawStrength !== null
+      ? rawStrength
+      : trackCount > 0
+        ? Math.max(0.74, Math.min(0.96, 0.74 + Math.min(1, trackCount / 120) * 0.22))
+        : 0.85;
+  const { trackIds: _trackIds, ...rest } = st;
+  return {
+    ...rest,
+    trackCount,
+    strength,
+  };
+}
+
+function sanitizeEventPayloadForListener(type, payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  if (type === 'weather-update') {
+    return sanitizeWeatherForListener(payload);
+  }
+  if (type === 'stations-updated') {
+    return {
+      ...payload,
+      ...(Array.isArray(payload.stations)
+        ? { stations: payload.stations.map(slimStationForListener) }
+        : {}),
+      ...(payload.activeStation
+        ? { activeStation: slimStationForListener(payload.activeStation) }
+        : {}),
+    };
+  }
+  if (type === 'hourly-check' && payload.weather) {
+    return {
+      ...payload,
+      weather: sanitizeWeatherForListener(payload.weather),
+    };
+  }
+  return payload;
+}
 
 const sseClients = new Set();
 const prewarmCache = new Map();
@@ -510,20 +595,20 @@ function setSleepTimerState(patch = {}) {
   if (patch.active !== undefined) next.active = Boolean(patch.active);
   if (patch.mode !== undefined) next.mode = patch.mode ? String(patch.mode) : null;
   if (patch.deadlineTs !== undefined) {
-    next.deadlineTs =
-      patch.deadlineTs === null || patch.deadlineTs === ''
-        ? null
-        : Number.isFinite(Number(patch.deadlineTs))
-          ? Number(patch.deadlineTs)
-          : next.deadlineTs;
+    const parsedDeadline = toFiniteOrNull(patch.deadlineTs);
+    if (patch.deadlineTs === null || (typeof patch.deadlineTs === 'string' && !patch.deadlineTs.trim())) {
+      next.deadlineTs = null;
+    } else if (parsedDeadline !== null) {
+      next.deadlineTs = parsedDeadline;
+    }
   }
   if (patch.songsLeft !== undefined) {
-    next.songsLeft =
-      patch.songsLeft === null || patch.songsLeft === ''
-        ? null
-        : Number.isFinite(Number(patch.songsLeft))
-          ? Math.max(0, Math.floor(Number(patch.songsLeft)))
-          : next.songsLeft;
+    const parsedSongsLeft = toFiniteOrNull(patch.songsLeft);
+    if (patch.songsLeft === null || (typeof patch.songsLeft === 'string' && !patch.songsLeft.trim())) {
+      next.songsLeft = null;
+    } else if (parsedSongsLeft !== null) {
+      next.songsLeft = Math.max(0, Math.floor(parsedSongsLeft));
+    }
   }
   if (patch.stopped !== undefined) next.stopped = Boolean(patch.stopped);
   sleepTimerState = next;
@@ -532,36 +617,23 @@ function setSleepTimerState(patch = {}) {
 
 function isSleepStopped(now = Date.now()) {
   if (sleepTimerState.stopped) return true;
-  const nowTs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
-  if (
-    sleepTimerState.active &&
-    sleepTimerState.deadlineTs !== null &&
-    Number.isFinite(Number(sleepTimerState.deadlineTs)) &&
-    Number(sleepTimerState.deadlineTs) > 0 &&
-    nowTs >= Number(sleepTimerState.deadlineTs)
-  ) {
+  const nowParsed = toFiniteOrNull(now);
+  const nowTs = nowParsed !== null ? nowParsed : Date.now();
+  const deadline = toFiniteOrNull(sleepTimerState.deadlineTs);
+  if (sleepTimerState.active && deadline !== null && deadline > 0 && nowTs >= deadline) {
     return true;
   }
-  if (
-    sleepTimerState.active &&
-    sleepTimerState.mode === 'songs' &&
-    sleepTimerState.songsLeft !== null &&
-    Number.isFinite(Number(sleepTimerState.songsLeft)) &&
-    Number(sleepTimerState.songsLeft) <= 0
-  ) {
+  const songsLeft = toFiniteOrNull(sleepTimerState.songsLeft);
+  if (sleepTimerState.active && sleepTimerState.mode === 'songs' && songsLeft !== null && songsLeft <= 0) {
     return true;
   }
   return false;
 }
 
 function decrementSleepSongs() {
-  if (
-    sleepTimerState.active &&
-    sleepTimerState.mode === 'songs' &&
-    sleepTimerState.songsLeft !== null &&
-    Number.isFinite(Number(sleepTimerState.songsLeft))
-  ) {
-    const nextLeft = Math.max(0, Math.floor(Number(sleepTimerState.songsLeft)) - 1);
+  const curSongsLeft = toFiniteOrNull(sleepTimerState.songsLeft);
+  if (sleepTimerState.active && sleepTimerState.mode === 'songs' && curSongsLeft !== null) {
+    const nextLeft = Math.max(0, Math.floor(curSongsLeft) - 1);
     sleepTimerState = {
       ...sleepTimerState,
       songsLeft: nextLeft,
@@ -651,11 +723,18 @@ function writeSseChunk(client, chunk) {
   return true;
 }
 
-function addSseClient(res, { onClose, req } = {}) {
+function addSseClient(res, { onClose, req, role } = {}) {
   const noop = () => {};
   if (!res || res.destroyed || res.writableEnded) {
     return { ok: false, cleanup: noop };
   }
+
+  const resolvedRole =
+    role === 'listener' || role === 'admin'
+      ? role
+      : req?.clientCtx?.publicMode && req?.clientCtx?.role !== 'admin'
+        ? 'listener'
+        : 'admin';
 
   try {
     const sock = req?.socket || res.socket;
@@ -678,6 +757,7 @@ function addSseClient(res, { onClose, req } = {}) {
 
   const client = {
     res,
+    role: resolvedRole === 'listener' ? 'listener' : 'admin',
     heartbeat: null,
     cleanup: null,
     stalledWrites: 0,
@@ -736,13 +816,33 @@ function addSseClient(res, { onClose, req } = {}) {
   return { ok: true, cleanup };
 }
 
-function emitEvent(type, payload) {
+function emitEvent(type, payload, options = {}) {
   if (!sseClients.size) return 0;
-  const serialized = `event: ${type}\ndata: ${JSON.stringify(payload ?? {})}\n\n`;
+  const isAdminOnly = Boolean(options?.adminOnly) || ADMIN_ONLY_SSE_EVENTS.has(type);
+  const suppressHourlyForListener = type === 'hourly-check' && access.isPublicModeEnabled();
+  let adminSerialized = null;
+  let listenerSerialized = null;
   let delivered = 0;
   for (const client of Array.from(sseClients)) {
+    const isListener = client.role === 'listener';
+    if (isListener && (isAdminOnly || suppressHourlyForListener)) {
+      continue;
+    }
     try {
-      if (!writeSseChunk(client, serialized)) {
+      let chunk;
+      if (isListener) {
+        if (listenerSerialized === null) {
+          const safePayload = sanitizeEventPayloadForListener(type, payload);
+          listenerSerialized = `event: ${type}\ndata: ${JSON.stringify(safePayload ?? {})}\n\n`;
+        }
+        chunk = listenerSerialized;
+      } else {
+        if (adminSerialized === null) {
+          adminSerialized = `event: ${type}\ndata: ${JSON.stringify(payload ?? {})}\n\n`;
+        }
+        chunk = adminSerialized;
+      }
+      if (!writeSseChunk(client, chunk)) {
         if (typeof client.cleanup === 'function') client.cleanup();
         continue;
       }
@@ -1363,8 +1463,7 @@ function getTrackEnergy(track) {
   try {
     const tags = typeof state.getTrackTags === 'function' ? state.getTrackTags() : null;
     const rec = tags?.tracks?.[String(track.id)] ?? tags?.tracks?.[track.id];
-    const val = Number(rec?.energy);
-    return Number.isFinite(val) ? val : null;
+    return toFiniteOrNull(rec?.energy);
   } catch {
     return null;
   }
@@ -1406,8 +1505,9 @@ function planMicroSetClock(tracks = [], { trackTagsMap = null, targetSetSize = 2
   const getTag = (t) => (t && t.id != null ? tagsMap[String(t.id)] || tagsMap[t.id] || null : null);
   const getEnergyVal = (t) => {
     const rec = getTag(t);
-    const val = rec?.energy !== undefined ? Number(rec.energy) : Number(t?.energy);
-    return Number.isFinite(val) && val >= 0 && val <= 1 ? val : null;
+    const recEnergy = toFiniteOrNull(rec?.energy);
+    const val = recEnergy !== null ? recEnergy : toFiniteOrNull(t?.energy);
+    return val !== null && val >= 0 && val <= 1 ? val : null;
   };
   const sharesGenre = (a, b) => {
     const ga = Array.isArray(getTag(a)?.genres) ? getTag(a).genres : [];
@@ -1614,7 +1714,7 @@ function decideTransitionStrategy({
       ? state.getMessages()
       : [];
   const pacingInfo = brain.analyzeRecentPacing(msgs, effectivePacing, s);
-  if (pacingInfo.quietMode || (pacingInfo.forceSilence && microSetRole !== 'set_boundary')) {
+  if (pacingInfo.quietMode || pacingInfo.forceSilence) {
     return { mode: 'silence', segueStyle: 'tail', attachStinger: false, reason: 'pacing_silence', pacingInfo };
   }
 
@@ -2128,8 +2228,12 @@ async function getOrCreateTrackLiner({
 
     let musicologyCard = null;
     if (typeof musicology.getMusicologyCard === 'function') {
+      const allowMusicologyNet = isBackgroundAllowed() && !isPublicModeIdle();
       try {
-        musicologyCard = await musicology.getMusicologyCard(track, { allowNetwork: false, timeoutMs: 1200 });
+        musicologyCard = await musicology.getMusicologyCard(track, {
+          allowNetwork: allowMusicologyNet,
+          timeoutMs: allowMusicologyNet ? 2000 : 1200,
+        });
       } catch {
         musicologyCard = null;
       }
@@ -2599,11 +2703,18 @@ async function generateAndStoreSingleBridge({
   const effectivePacing = pacing || getPacingState();
   const effectiveFreq = getEffectiveTalkFrequency(s);
   const lessMode = effectiveFreq === 'less';
+  const intraSetSilenced =
+    microSetRole === 'intra_set' &&
+    !nextTrack?.isDiscovery &&
+    !effectivePacing?.forceSpeak &&
+    (effectivePacing?.consecutiveSilentTracks ?? 0) < 2;
   const mustSpeak = Boolean(featureContext)
     ? true
-    : lessMode
-      ? Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 3)
-      : Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 1);
+    : intraSetSilenced
+      ? false
+      : lessMode
+        ? Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 3)
+        : Boolean(effectivePacing?.forceSpeak || (effectivePacing?.consecutiveSilentTracks ?? 0) >= 1);
 
   if (bridgeCache.has(key)) {
     const existing = bridgeCache.get(key);
@@ -2833,10 +2944,12 @@ async function generateAndStoreSingleBridge({
     let nextCard = null;
     let bridgeConnectionHint = '';
     if (typeof musicology.getMusicologyCard === 'function') {
+      const allowMusicologyNet = isBackgroundAllowed() && !isPublicModeIdle();
+      const cardTimeoutMs = allowMusicologyNet ? 1800 : 1000;
       try {
         [prevCard, nextCard] = await Promise.all([
-          prevTrack ? musicology.getMusicologyCard(prevTrack, { allowNetwork: false, timeoutMs: 1000 }).catch(() => null) : null,
-          nextTrack ? musicology.getMusicologyCard(nextTrack, { allowNetwork: false, timeoutMs: 1000 }).catch(() => null) : null,
+          prevTrack ? musicology.getMusicologyCard(prevTrack, { allowNetwork: allowMusicologyNet, timeoutMs: cardTimeoutMs }).catch(() => null) : null,
+          nextTrack ? musicology.getMusicologyCard(nextTrack, { allowNetwork: allowMusicologyNet, timeoutMs: cardTimeoutMs }).catch(() => null) : null,
         ]);
         if (prevCard && nextCard && typeof musicology.buildBridgeConnectionHint === 'function') {
           bridgeConnectionHint = musicology.buildBridgeConnectionHint(prevCard, nextCard, {
@@ -3061,8 +3174,9 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
   const start = Math.max(0, Number(startIndex) || 0);
   const end = Math.min(tracks.length - 2, start + 2); // Prepare up to 3 upcoming seams
   let simPacing = getPacingState();
+  const initialBatchPacing = { ...simPacing };
   const isLess = getEffectiveTalkFrequency(s) === 'less';
-  const microSeams = planMicroSetClock(tracks.slice(start, end + 2));
+  const microSeams = planMicroSetClock(tracks);
   const seamRoleByOffset = new Map(microSeams.map((sm) => [sm.index, sm.role]));
 
   for (let i = start; i <= end; i++) {
@@ -3076,14 +3190,14 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
       if (bridgeCache.has(fKey)) ready[fKey] = bridgeCache.get(fKey);
       continue;
     }
-    const microSetRole = seamRoleByOffset.get(i - start) || null;
+    const microSetRole = seamRoleByOffset.get(i) || null;
     const key = bridgeKey(prevTrack.id, nextTrack.id);
     if (bridgeCache.has(key)) {
       const cached = bridgeCache.get(key);
       const cachedSilent =
         cached.segmentType === 'silence' ||
         (!(cached.parts && cached.parts.length) && !String(cached.say || '').trim());
-      if (cachedSilent && simPacing.consecutiveSilentTracks >= 1 && !isLess && microSetRole !== 'intra_set') {
+      if (cachedSilent && !isLess && microSetRole === 'set_boundary' && simPacing.consecutiveSilentTracks >= 1) {
         bridgeCache.delete(key);
         if (s.autoDj !== false) {
           pendingPairs.push({
@@ -3106,13 +3220,27 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
           : { ...simPacing, consecutiveSilentTracks: 0, consecutiveSpokenTracks: simPacing.consecutiveSpokenTracks + 1 };
       }
     } else if (s.autoDj !== false) {
+      const elevateSetBoundary =
+        !isLess && microSetRole === 'set_boundary' && simPacing.consecutiveSilentTracks >= 1;
       pendingPairs.push({
         key,
         prevTrack,
         nextTrack,
         microSetRole,
-        ...(microSetRole === 'set_boundary' ? { pacing: { ...simPacing, forceSpeak: true } } : {}),
+        pacing: elevateSetBoundary ? { ...simPacing, forceSpeak: true } : { ...simPacing },
       });
+      const predictedSilent = isLess
+        ? simPacing.consecutiveSilentTracks < 3 &&
+          (simPacing.consecutiveSpokenTracks >= 1 ||
+            simPacing.consecutiveSilentTracks < 2 ||
+            (microSetRole === 'intra_set' && !nextTrack?.isDiscovery))
+        : (microSetRole === 'intra_set' &&
+            !nextTrack?.isDiscovery &&
+            (simPacing.consecutiveSilentTracks ?? 0) < 2) ||
+          (!elevateSetBoundary && simPacing.consecutiveSpokenTracks >= 3);
+      simPacing = predictedSilent
+        ? { ...simPacing, consecutiveSilentTracks: simPacing.consecutiveSilentTracks + 1, consecutiveSpokenTracks: 0 }
+        : { ...simPacing, consecutiveSilentTracks: 0, consecutiveSpokenTracks: simPacing.consecutiveSpokenTracks + 1 };
     }
   }
 
@@ -3124,7 +3252,7 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
       weather,
       station,
       seedHostId: getLastHostId(),
-      initialPacing: simPacing,
+      initialPacing: initialBatchPacing,
     }).catch(() => {});
   }
 

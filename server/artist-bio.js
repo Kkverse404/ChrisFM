@@ -15,6 +15,8 @@ const MAX_SUMMARY_CHARS = 1200;
 const DEFAULT_TIMEOUT_MS = 5000;
 const DAILY_PRELOAD_LIMIT = 2;
 
+const inFlightBios = new Map();
+
 const ZH_MUSIC_CONTEXT_RE =
   /乐队|樂隊|樂團|乐团|歌手|音乐人|音樂人|音乐家|音樂家|专辑|專輯|单曲|單曲|唱片|主唱|吉他手|贝斯手|鼓手|词曲|詞曲|摇滚|搖滾|民谣|民謠|说唱|說唱|嘻哈|爵士|流行音乐|流行音樂|演唱|作曲家|钢琴家|鋼琴家|曲风|曲風|巡演|录音室|錄音室/;
 const EN_MUSIC_CONTEXT_RE =
@@ -211,7 +213,17 @@ async function fetchJsonWithTimeout(url, fetchFn, timeoutMs) {
       ...(controller ? { signal: controller.signal } : {}),
     });
     const res = await Promise.race([reqPromise, timeoutPromise]);
-    if (!res || !res.ok) return null;
+    if (!res) {
+      const err = new Error('wiki_network_error');
+      err.isNetworkError = true;
+      throw err;
+    }
+    if (!res.ok) {
+      const err = new Error(`wiki_http_${res.status || 0}`);
+      err.status = res.status || 0;
+      err.isNetworkError = true;
+      throw err;
+    }
     return await res.json();
   } finally {
     if (timer) clearTimeout(timer);
@@ -323,62 +335,80 @@ async function getArtistBio(
     return null;
   }
 
-  const deadline = Date.now() + Math.max(200, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
-  const isPureLatin = /^[a-z0-9\s.'&\-]+$/i.test(cleanName);
-  const langs = isPureLatin ? ['en', 'zh'] : ['zh', 'en'];
+  const flightKey = `${String(stateApi?.DATA_DIR || 'default')}::${key}`;
+  if (inFlightBios.has(flightKey)) {
+    return inFlightBios.get(flightKey);
+  }
 
-  let found = null;
-  let timedOut = false;
+  const work = (async () => {
+    const deadline = Date.now() + Math.max(200, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
+    const isPureLatin = /^[a-z0-9\s.'&\-]+$/i.test(cleanName);
+    const langs = isPureLatin ? ['en', 'zh'] : ['zh', 'en'];
 
-  for (const lang of langs) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 100) {
-      timedOut = true;
-      break;
-    }
-    try {
-      const hit = await queryWikipedia(cleanName, lang, fetchFn, remaining);
-      if (hit) {
-        found = hit;
+    let found = null;
+    let transientError = false;
+
+    for (const lang of langs) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 100) {
+        transientError = true;
         break;
       }
-    } catch (err) {
-      if (err && (err.message === 'wiki_timeout' || err.name === 'AbortError')) {
-        timedOut = true;
-        break;
+      try {
+        const hit = await queryWikipedia(cleanName, lang, fetchFn, remaining);
+        if (hit) {
+          found = hit;
+          break;
+        }
+      } catch (err) {
+        transientError = true;
+        if (err && (err.message === 'wiki_timeout' || err.name === 'AbortError')) {
+          break;
+        }
       }
     }
+
+    if (transientError && !found) {
+      // Do NOT cache transient timeouts or network/HTTP errors as 14-day misses
+      return null;
+    }
+
+    const record = found
+      ? {
+          name: cleanName,
+          title: found.title,
+          summary: found.summary,
+          years: found.years,
+          source: found.source,
+          fetchedAt: now,
+        }
+      : {
+          name: cleanName,
+          title: '',
+          summary: '',
+          years: [],
+          source: 'none',
+          fetchedAt: now,
+        };
+
+    // Re-read store right before persisting so concurrent writers never clobber each other
+    const latestStore = readBioStore(stateApi);
+    latestStore.artists[key] = record;
+    if (typeof stateApi?.setArtistBios === 'function') {
+      stateApi.setArtistBios(latestStore);
+    }
+
+    return record.source === 'none' ? null : record;
+  })();
+
+  inFlightBios.set(flightKey, work);
+  try {
+    return await work;
+  } finally {
+    if (inFlightBios.get(flightKey) === work) {
+      inFlightBios.delete(flightKey);
+    }
   }
-
-  if (timedOut && !found) {
-    // Do NOT cache transient timeouts as permanent misses
-    return null;
-  }
-
-  const record = found
-    ? {
-        name: cleanName,
-        title: found.title,
-        summary: found.summary,
-        years: found.years,
-        source: found.source,
-        fetchedAt: now,
-      }
-    : {
-        name: cleanName,
-        title: '',
-        summary: '',
-        years: [],
-        source: 'none',
-        fetchedAt: now,
-      };
-
-  store.artists[key] = record;
-  if (typeof stateApi?.setArtistBios === 'function') {
-    stateApi.setArtistBios(store);
-  }
-
-  return record.source === 'none' ? null : record;
 }
 
 function rankTopArtists(songs = [], maxCount = 50, { playlists = null, user = null } = {}) {

@@ -13,6 +13,7 @@ const netease = require('./netease');
 const STORE_FILENAME = 'musicology-cards.json';
 const HIT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MISS_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const MB_ERROR_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 600;
 
 const DEFAULT_TIMEOUT_MS = 4500;
@@ -94,6 +95,7 @@ let mbQueueTail = Promise.resolve();
 const inFlightArtists = new Map();
 const inFlightCards = new Map();
 const albumDetailMemo = new Map();
+const mbErrorCooldowns = new Map();
 
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -108,6 +110,7 @@ function clearRuntimeCachesForTests() {
   inFlightArtists.clear();
   inFlightCards.clear();
   albumDetailMemo.clear();
+  mbErrorCooldowns.clear();
   resetMusicBrainzRateLimiterForTests();
 }
 
@@ -648,10 +651,14 @@ function isArtistCacheFresh(entry, now) {
 
 function isMbSubCacheFresh(entry, now) {
   if (!entry || !entry.mbFetchedAt) return false;
-  if (entry.mbStatus !== 'hit' && entry.mbStatus !== 'miss') return false;
   const age = now - Number(entry.mbFetchedAt);
+  if (age < 0) return false;
+  if (entry.mbStatus === 'error') {
+    return age < MB_ERROR_COOLDOWN_MS;
+  }
+  if (entry.mbStatus !== 'hit' && entry.mbStatus !== 'miss') return false;
   const ttl = entry.mbStatus === 'miss' ? MISS_TTL_MS : HIT_TTL_MS;
-  return age >= 0 && age < ttl;
+  return age < ttl;
 }
 
 async function getArtistMusicology(artistName, artistId = null, opts = {}) {
@@ -701,7 +708,14 @@ async function getArtistMusicology(artistName, artistId = null, opts = {}) {
       !cached.artistId &&
       typeof neteaseApi?.getArtistDesc === 'function'
   );
-  const mbFresh = cached ? isMbSubCacheFresh(cached, now) : false;
+  const mbCooldownKey = `${getStorePath(stateApi)}::${key}`;
+  const mbErrorTs = mbErrorCooldowns.get(mbCooldownKey);
+  const mbInErrorCooldown =
+    !force &&
+    Number.isFinite(mbErrorTs) &&
+    now >= mbErrorTs &&
+    now - mbErrorTs < MB_ERROR_COOLDOWN_MS;
+  const mbFresh = (cached ? isMbSubCacheFresh(cached, now) : false) || mbInErrorCooldown;
 
   if (cached && !force && isArtistCacheFresh(cached, now) && !needsNeteaseBackfill && (mbFresh || !allowNetwork)) {
     const touched = { ...cached, lastUsedAt: now };
@@ -745,12 +759,13 @@ async function getArtistMusicology(artistName, artistId = null, opts = {}) {
             )
           : Promise.resolve(null);
 
+      const mbSubCached = !force && cached && isMbSubCacheFresh(cached, now);
       const mbPromise =
-        !force && cached && isMbSubCacheFresh(cached, now)
+        mbSubCached || mbInErrorCooldown
           ? Promise.resolve({
-              status: cached.mbStatus,
+              status: mbSubCached ? cached.mbStatus : 'error',
               data:
-                cached.mbStatus === 'hit'
+                mbSubCached && cached.mbStatus === 'hit'
                   ? {
                       origin: cached.origin || '',
                       area: cached.area || '',
@@ -774,7 +789,16 @@ async function getArtistMusicology(artistName, artistId = null, opts = {}) {
               nowFn: mbNowFn,
               sleepFn: mbSleepFn,
               fetchRelations,
-            }).catch(() => ({ status: 'error', data: null }));
+            })
+              .catch(() => ({ status: 'error', data: null }))
+              .then((res) => {
+                if (res?.status === 'error') {
+                  mbErrorCooldowns.set(mbCooldownKey, now);
+                } else if (res?.status === 'hit' || res?.status === 'miss') {
+                  mbErrorCooldowns.delete(mbCooldownKey);
+                }
+                return res;
+              });
 
       const [wikiRes, descRes, mbRes] = await Promise.all([wikiPromise, neteaseDescPromise, mbPromise]);
 
@@ -836,13 +860,8 @@ async function getArtistMusicology(artistName, artistId = null, opts = {}) {
         relatedArtists,
         years,
         sources,
-        mbStatus: mbStatus === 'hit' || mbStatus === 'miss' ? mbStatus : cached?.mbStatus || 'error',
-        mbFetchedAt:
-          mbStatus === 'hit' || mbStatus === 'miss'
-            ? mbRes.fromCache
-              ? cached?.mbFetchedAt || now
-              : now
-            : cached?.mbFetchedAt || 0,
+        mbStatus: mbStatus === 'hit' || mbStatus === 'miss' ? mbStatus : 'error',
+        mbFetchedAt: mbRes?.fromCache ? cached?.mbFetchedAt || now : now,
         fetchedAt: now,
         lastUsedAt: now,
         degraded: allTransientFailed,

@@ -1,11 +1,12 @@
 /**
- * [INPUT]: 依赖 server/state.js 原子落盘、server/netease.js 音乐百科/艺人简介/歌词抽样，以及可选的 server/brain.js 大模型复核与 radio-engine.js SSE 广播
+ * [INPUT]: 依赖 server/state.js 原子落盘、server/netease.js 音乐百科/艺人简介/歌词抽样、server/stations.js 长混音与蒸馏池过滤，以及可选的 server/brain.js 大模型复核与 radio-engine.js SSE 广播
  * [OUTPUT]: 提供 classifyTrackRule / reviewAmbiguousBatch / startBackgroundEnrichment / stopBackgroundEnrichment / getEnrichStatus 等单曲档案补全与两级打标能力
  * [POS]: Phase 1 曲库档案引擎，负责温和限速补齐单曲百科与去重艺人简介，以「明确曲风规则直出 + 模糊/散歌分批复核」持久化写入 data/track-tags.json
  */
 
 const state = require('./state');
 const netease = require('./netease');
+const stations = require('./stations');
 
 const LLM_BATCH_SIZE = 35;
 const CHECKPOINT_INTERVAL = 15;
@@ -189,6 +190,7 @@ const UNKNOWN_ARTIST_RE = /^(未知歌手|unknown|various\s+artists|群星)$/i;
 let activeJob = null;
 let lastStatus = null;
 let lastStatusStateApi = null;
+let rerunTimer = null;
 
 function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
@@ -743,12 +745,43 @@ function getSongPlaylists(song) {
 
 /**
  * Select tracks for enrichment:
+ * - Excludes non-music tracks and cloud-drive long mixes (`stations.isNonMusicSong` / `stations.isCloudLongMix`)
+ *   so liked enrichment counts stay aligned with `stations.getDistillationPool`.
+ * - When `distillationPool` (or `scope === 'distillation'`) is enabled, returns the exact
+ *   `stations.getDistillationPool(songs, playlists, user)` pool (liked + user-created non-cloud music playlists).
  * - When `likedOnly` is true (default) and liked tracks exist, strictly returns ONLY liked tracks
  *   (preserving any previously saved non-liked entries in track-tags.json untouched).
  * - Falls back to user-created / collected music playlists only when likedOnly is false or liked is empty.
  * - Deduplicates by track ID.
  */
-function orderTracksForEnrichment(songs = [], playlists = [], { likedOnly = true } = {}) {
+function orderTracksForEnrichment(
+  songs = [],
+  playlists = [],
+  { likedOnly = true, distillationPool = false, poolMode = '', scope = '', user = null } = {}
+) {
+  const useDistillationPool = Boolean(
+    distillationPool || scope === 'distillation' || poolMode === 'distillation'
+  );
+  if (useDistillationPool) {
+    const dist = stations.getDistillationPool(songs, playlists, user);
+    const distLiked = stations
+      .getLikedSongs(songs, playlists, user)
+      .filter((s) => !stations.isCloudLongMix(s));
+    const likedArtistFreq = new Map();
+    for (const s of distLiked) {
+      const primary = String(s.artist || '').split(/\s*\/\s*/)[0].trim().toLowerCase();
+      if (primary) likedArtistFreq.set(primary, (likedArtistFreq.get(primary) || 0) + 1);
+    }
+    return {
+      ordered: dist.pool,
+      likedIds: new Set(distLiked.map((s) => String(s.id))),
+      likedArtistFreq,
+      likedCount: dist.likedCount,
+      poolCount: dist.pool.length,
+      sourceKind: dist.sourceKind,
+    };
+  }
+
   const likedNames = new Set(
     (Array.isArray(playlists) ? playlists : [])
       .filter((p) => p && p.isLiked && p.name)
@@ -773,6 +806,10 @@ function orderTracksForEnrichment(songs = [], playlists = [], { likedOnly = true
     const idKey = String(s.id);
     if (seen.has(idKey)) continue;
     seen.add(idKey);
+
+    if (stations.isNonMusicSong(s) || stations.isCloudLongMix(s)) {
+      continue;
+    }
 
     const pls = getSongPlaylists(s);
     const isLikedTrack = Boolean(s.isLiked) || pls.some((name) => likedNames.has(name));
@@ -799,6 +836,9 @@ function orderTracksForEnrichment(songs = [], playlists = [], { likedOnly = true
     ordered,
     likedIds: new Set(liked.map((s) => String(s.id))),
     likedArtistFreq,
+    likedCount: liked.length,
+    poolCount: ordered.length,
+    sourceKind: likedOnly && liked.length > 0 ? 'liked_only' : 'all',
   };
 }
 
@@ -850,7 +890,7 @@ function emitProgressEvent(payload, customEmit) {
   try {
     const radioEngine = require('./radio-engine');
     if (radioEngine && typeof radioEngine.emitEvent === 'function') {
-      radioEngine.emitEvent('enrichment-progress', payload);
+      radioEngine.emitEvent('enrichment-progress', payload, { adminOnly: true });
     }
   } catch {
     // radio-engine may be unavailable in isolated unit tests
@@ -880,6 +920,10 @@ function startBackgroundEnrichment(options = {}) {
     activeJob.rerunOptions = options;
     return activeJob.promise;
   }
+  if (rerunTimer) {
+    clearTimeout(rerunTimer);
+    rerunTimer = null;
+  }
 
   const stateApi = options.stateApi || state;
   const neteaseApi = options.neteaseApi || netease;
@@ -887,7 +931,16 @@ function startBackgroundEnrichment(options = {}) {
   const onComplete = typeof options.onComplete === 'function' ? options.onComplete : null;
   const customEmit = typeof options.emitEvent === 'function' ? options.emitEvent : null;
   const force = Boolean(options.force);
-  const likedOnly = options.likedOnly !== false;
+  const useDistillationPool = Boolean(
+    options.distillationPool || options.scope === 'distillation' || options.poolMode === 'distillation'
+  );
+  const likedOnly = useDistillationPool ? false : options.likedOnly !== false;
+  const user =
+    options.user !== undefined
+      ? options.user
+      : typeof stateApi.getUser === 'function'
+        ? stateApi.getUser()
+        : null;
   const concurrency = Math.max(1, Math.min(6, Math.floor(Number(options.concurrency ?? DEFAULT_CONCURRENCY))));
   const delayRangeMs = Array.isArray(options.delayRangeMs) ? options.delayRangeMs : DEFAULT_DELAY_RANGE_MS;
   const baseBackoffMs = Math.max(0, Number(options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS));
@@ -946,7 +999,15 @@ function startBackgroundEnrichment(options = {}) {
         }
       }
 
-      const { ordered, likedIds, likedArtistFreq } = orderTracksForEnrichment(songs, playlists, { likedOnly });
+      const { ordered, likedIds, likedArtistFreq, likedCount, poolCount, sourceKind } = orderTracksForEnrichment(
+        songs,
+        playlists,
+        {
+          likedOnly,
+          distillationPool: useDistillationPool,
+          user,
+        }
+      );
       const total = ordered.length;
       const isFinalizedTag = (tg) => Boolean(tg && tg.taggedBy !== 'review_failed' && !tg.reviewRetryable);
       const pendingTracks = force
@@ -984,6 +1045,11 @@ function startBackgroundEnrichment(options = {}) {
           status,
           phase,
           likedOnly,
+          distillationPool: useDistillationPool,
+          scope: useDistillationPool ? 'distillation' : likedOnly ? 'liked' : 'all',
+          sourceKind,
+          likedCount,
+          poolCount,
           total,
           done,
           processedThisRun,
@@ -1011,6 +1077,8 @@ function startBackgroundEnrichment(options = {}) {
           version: 1,
           status: snapshot.status,
           likedOnly,
+          distillationPool: useDistillationPool,
+          scope: snapshot.scope,
           total: snapshot.total,
           done: snapshot.done,
           failedIds,
@@ -1093,7 +1161,7 @@ function startBackgroundEnrichment(options = {}) {
       };
 
       const flushAmbiguousSlice = async (slice) => {
-        if (!slice.length) return;
+        if (!slice.length || job.stopRequested) return;
         const reviewRes = await reviewAmbiguousBatch(slice, {
           callModel: options.callModel,
           batchSize,
@@ -1117,7 +1185,7 @@ function startBackgroundEnrichment(options = {}) {
       };
 
       const scheduleAmbiguousBatch = (slice) => {
-        if (!slice.length) return;
+        if (!slice.length || job.stopRequested) return;
         llmChain = llmChain.then(() => flushAmbiguousSlice(slice)).catch(() => {});
       };
 
@@ -1337,10 +1405,18 @@ function startBackgroundEnrichment(options = {}) {
       if (!job.stopRequested && onComplete) {
         onComplete(summary);
       }
-      if (shouldRerun) {
-        setTimeout(() => {
+      if (shouldRerun && !job.stopRequested) {
+        if (rerunTimer) {
+          clearTimeout(rerunTimer);
+          rerunTimer = null;
+        }
+        rerunTimer = setTimeout(() => {
+          rerunTimer = null;
           startBackgroundEnrichment(nextOpts).catch(() => {});
         }, 50);
+        if (typeof rerunTimer.unref === 'function') {
+          rerunTimer.unref();
+        }
       }
       return summary;
     } catch (err) {
@@ -1362,15 +1438,22 @@ function startBackgroundEnrichment(options = {}) {
 }
 
 function stopBackgroundEnrichment() {
+  let clearedTimer = false;
+  if (rerunTimer) {
+    clearTimeout(rerunTimer);
+    rerunTimer = null;
+    clearedTimer = true;
+  }
   if (!activeJob) {
-    return { stopped: false };
+    return { stopped: clearedTimer };
   }
   activeJob.stopRequested = true;
+  activeJob.rerunRequested = false;
   activeJob.cancelSleep();
   return { stopped: true };
 }
 
-function getEnrichStatus(stateApi = state) {
+function getEnrichStatus(stateApi = state, options = {}) {
   if (activeJob && lastStatus && lastStatusStateApi === stateApi) {
     return { ...lastStatus, running: true };
   }
@@ -1378,7 +1461,29 @@ function getEnrichStatus(stateApi = state) {
   const tags = stateApi.getTrackTags();
   const songs = stateApi.getSongs();
   const playlists = stateApi.getPlaylists();
-  const { ordered } = orderTracksForEnrichment(songs, playlists, { likedOnly: true });
+  const hasExplicitScope =
+    options.distillationPool !== undefined || options.scope !== undefined || options.poolMode !== undefined;
+  const useDistillationPool = hasExplicitScope
+    ? Boolean(options.distillationPool || options.scope === 'distillation' || options.poolMode === 'distillation')
+    : Boolean(progress.distillationPool || progress.scope === 'distillation');
+  const likedOnly = useDistillationPool
+    ? false
+    : options.likedOnly !== undefined
+      ? Boolean(options.likedOnly)
+      : progress.likedOnly !== undefined
+        ? Boolean(progress.likedOnly)
+        : true;
+  const user =
+    options.user !== undefined
+      ? options.user
+      : typeof stateApi.getUser === 'function'
+        ? stateApi.getUser()
+        : null;
+  const { ordered, likedCount, poolCount, sourceKind } = orderTracksForEnrichment(songs, playlists, {
+    likedOnly,
+    distillationPool: useDistillationPool,
+    user,
+  });
   const total = ordered.length || progress.total || songs.length;
   const isFinalizedTag = (tg) => Boolean(tg && tg.taggedBy !== 'review_failed' && !tg.reviewRetryable);
   const done = ordered.length
@@ -1395,7 +1500,12 @@ function getEnrichStatus(stateApi = state) {
     version: 1,
     status: effectiveStatus,
     phase: effectiveStatus === 'done' ? 'done' : 'idle',
-    likedOnly: true,
+    likedOnly,
+    distillationPool: useDistillationPool,
+    scope: useDistillationPool ? 'distillation' : likedOnly ? 'liked' : 'all',
+    sourceKind,
+    likedCount,
+    poolCount,
     running: false,
     total,
     done,

@@ -5,6 +5,7 @@ const { pipeline } = require('stream/promises');
 const state = require('./state');
 const netease = require('./netease');
 const rotation = require('./rotation');
+const memory = require('./memory');
 
 const AUDIO_CACHE_DIR = path.join(state.DATA_DIR, 'audio_cache');
 const MIN_AUDIO_BYTES = 16 * 1024;
@@ -681,6 +682,7 @@ async function pickPlayableSubstitute({
   candidatePool = null,
   blockedIds = new Set(),
   blockedArtists = null,
+  blocklist = null,
   targetArtist = '',
   contextSong = null,
   ownNames = null,
@@ -692,6 +694,8 @@ async function pickPlayableSubstitute({
   concurrency = PLAYABILITY_PROBE_CONCURRENCY,
 }) {
   const effectiveBlocked = blockedIds instanceof Set ? blockedIds : new Set(Array.from(blockedIds || []).map(String));
+  const effectiveBlocklist =
+    blocklist && typeof blocklist === 'object' ? blocklist : memory.getBlocklist();
 
   // Discovery-only substitution pool (never leaks library tracks into discovery quota)
   if (pool === 'discovery') {
@@ -700,7 +704,14 @@ async function pickPlayableSubstitute({
     for (const s of discList) {
       if (!s || !s.id) continue;
       const idStr = String(s.id);
-      if (effectiveBlocked.has(idStr) || isMemoizedUnplayable(idStr) || isNonMusicSong(s)) continue;
+      if (
+        effectiveBlocked.has(idStr) ||
+        isMemoizedUnplayable(idStr) ||
+        isNonMusicSong(s) ||
+        memory.isTrackBlocked(s, effectiveBlocklist)
+      ) {
+        continue;
+      }
       if (hasArtistCollision(s, blockedArtists)) continue;
       if (rotationCtx) {
         if (rotation.isBlocked(rotationCtx, s)) continue;
@@ -737,7 +748,8 @@ async function pickPlayableSubstitute({
       effectiveBlocked.has(idStr) ||
       (rotationCtx?.queueIdSet instanceof Set && rotationCtx.queueIdSet.has(idStr)) ||
       isMemoizedUnplayable(idStr) ||
-      isNonMusicSong(s)
+      isNonMusicSong(s) ||
+      memory.isTrackBlocked(s, effectiveBlocklist)
     ) {
       continue;
     }
@@ -797,6 +809,11 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = 
   const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
   const preload = opts.preload !== false;
 
+  const effectiveBlocklist =
+    opts.blocklist && typeof opts.blocklist === 'object'
+      ? opts.blocklist
+      : memory.getBlocklist(opts.stateApi);
+
   const avoidSet = new Set(Array.from(opts.avoidIds || []).map((id) => String(id)));
   if (rotationCtx?.blockedIds instanceof Set) {
     for (const id of rotationCtx.blockedIds) avoidSet.add(String(id));
@@ -820,7 +837,7 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = 
     let contextSong = refHit || null;
 
     // 0. Direct candidate ref resolution (exact track from buildCandidateSet)
-    if (refHit && !currentBlocked.has(String(refHit.id))) {
+    if (refHit && !currentBlocked.has(String(refHit.id)) && !memory.isTrackBlocked(refHit, effectiveBlocklist)) {
       if (await isPlayableFn(refHit)) {
         chosen = refHit;
       }
@@ -837,7 +854,7 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = 
           artist: qArtist || '未知歌手',
           durationMs: Number(item?.durationMs || 0),
         };
-        if (await isPlayableFn(directCand)) {
+        if (!memory.isTrackBlocked(directCand, effectiveBlocklist) && (await isPlayableFn(directCand))) {
           chosen = directCand;
         }
       }
@@ -847,7 +864,11 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = 
       const localMatch = findLocalMatch(qName, qArtist, localSongs, new Set());
       if (localMatch) {
         contextSong = contextSong || localMatch;
-        if (!currentBlocked.has(String(localMatch.id)) && (await isPlayableFn(localMatch))) {
+        if (
+          !currentBlocked.has(String(localMatch.id)) &&
+          !memory.isTrackBlocked(localMatch, effectiveBlocklist) &&
+          (await isPlayableFn(localMatch))
+        ) {
           chosen = localMatch;
         }
       }
@@ -864,7 +885,15 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = 
               Number(artistsOverlap(b.artist, qArtist)) - Number(artistsOverlap(a.artist, qArtist))
           );
         }
-        const topMatches = matching.slice(0, 3).filter((cand) => cand && cand.id && !currentBlocked.has(String(cand.id)));
+        const topMatches = matching
+          .slice(0, 3)
+          .filter(
+            (cand) =>
+              cand &&
+              cand.id &&
+              !currentBlocked.has(String(cand.id)) &&
+              !memory.isTrackBlocked(cand, effectiveBlocklist)
+          );
         chosen = await findFirstPlayable(topMatches, isPlayableFn, PLAYABILITY_PROBE_CONCURRENCY);
       } catch {
         // Fall through to local substitution
@@ -886,6 +915,7 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = 
       localSongs,
       candidatePool,
       blockedIds: blockedIds(),
+      blocklist: effectiveBlocklist,
       targetArtist: qArtist,
       contextSong,
       ownNames,

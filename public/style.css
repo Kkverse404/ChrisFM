@@ -2619,7 +2619,8 @@ body.is-mini #seamStudio,
   display: none !important;
 }
 
-body.is-mini #fullWeatherCanvas {
+body.is-mini #fullWeatherCanvas,
+body.is-mini .full-weather-gl-canvas {
   opacity: 0.45;
 }
 
@@ -2758,6 +2759,7 @@ body.is-desktop.is-slimbar .chassis {
 }
 
 body.is-slimbar #fullWeatherCanvas,
+body.is-slimbar .full-weather-gl-canvas,
 body.is-slimbar #asciiShell {
   display: none !important;
 }
@@ -3061,7 +3063,7 @@ body[data-voice="speaking"] .slimbar-ticker {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  z-index: 120;
+  z-index: 95;
 }
 
 .broadcast-card {

@@ -281,6 +281,50 @@ async function run() {
     assert.strictEqual(subDisc.reason, '', 'Discovery quota substitute must NOT inherit replaced track reason');
   });
 
+  // S9: Batch 3 (#38 & #39): probe matching.slice(0, 4) against queuedBlockedIds/rotation & legacy pickPlayableSubstitute blocklist forwarding
+  await test('S9 (#38 & #39): selection probes top 4 search matches past queued/unplayable hits & pickPlayableSubstitute enforces blocklist', async () => {
+    const songs = [
+      { id: 10, name: 'Local Anchor', artist: 'Local Band', pop: 70 },
+    ];
+    const searchHits = [
+      { id: 901, name: 'Drift Pulse', artist: 'Artist One', duration: 210000 }, // queued!
+      { id: 902, name: 'Drift Pulse', artist: 'Artist Two', duration: 210000 }, // unplayable!
+      { id: 903, name: 'Drift Pulse', artist: 'Artist Three', duration: 210000 }, // clean & playable!
+    ];
+    const ctx = rotation.buildRotationContext({
+      plays: [],
+      queueIds: ['901'],
+      stats: {},
+      librarySize: 200,
+    });
+    const selRes = await selection.resolveSelection({
+      rawTracks: [{ name: 'Drift Pulse', artist: '' }],
+      songs,
+      rotationCtx: ctx,
+      discoveryMode: 'balanced',
+      targetCount: 1,
+      searchSongsFn: async () => searchHits,
+      isPlayableFn: async (t) => Number(t.id) === 903,
+      preload: false,
+    });
+    assert.strictEqual(selRes.tracks.length, 1);
+    assert.strictEqual(String(selRes.tracks[0].id), '903', 'Must skip queued #1 and unplayable #2 to pick playable #3');
+
+    // #39: audio-cache.js pickPlayableSubstitute must forward blocklist
+    const pickedSub = await audioCache.pickPlayableSubstitute({
+      localSongs: [
+        { id: 88001, name: 'Blocked Id Song', artist: 'Allowed Artist', pop: 90 },
+        { id: 88002, name: 'Blocked Artist Song', artist: 'BannedSubArtist', pop: 90 },
+        { id: 88003, name: 'Clean Substitute', artist: 'CleanSubArtist', pop: 60 },
+      ],
+      blockedIds: new Set(),
+      blocklist: { trackIds: ['88001'], artists: ['BannedSubArtist'] },
+      isPlayableFn: async () => true,
+    });
+    assert.ok(pickedSub);
+    assert.strictEqual(String(pickedSub.id), '88003', 'pickPlayableSubstitute must exclude tracks & artists in blocklist');
+  });
+
   console.log(`\nAll ${passed} selection tests passed!`);
 }
 

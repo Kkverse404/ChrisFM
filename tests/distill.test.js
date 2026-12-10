@@ -403,6 +403,46 @@ async function run() {
     assert.strictEqual(seenPrompt.includes('After Hours'), false, 'Non-liked scene playlist track must not appear in prompt');
   });
 
+  await test('#30: NON_MUSIC_PLAYLIST_RE preserves Selected/Curated/United/Haunted while filtering BBC/TED', () => {
+    const playlists = [
+      { id: 1, name: 'Selected Indie', trackCount: 1, isLiked: false, isUserCreated: false },
+      { id: 2, name: 'Curated Electronic', trackCount: 1, isLiked: false, isUserCreated: false },
+      { id: 3, name: 'United Groove', trackCount: 1, isLiked: false, isUserCreated: false },
+      { id: 4, name: 'Haunted Folk', trackCount: 1, isLiked: false, isUserCreated: false },
+      { id: 5, name: 'TED Talks Daily', trackCount: 1, isLiked: false, isUserCreated: false },
+      { id: 6, name: 'BBC Radio 4', trackCount: 1, isLiked: false, isUserCreated: false },
+    ];
+    const songs = [
+      { id: 3001, name: 'Selected Cut', artist: 'Band S', fromPlaylist: 'Selected Indie', fromPlaylists: ['Selected Indie'], pop: 80 },
+      { id: 3002, name: 'Curated Cut', artist: 'Band C', fromPlaylist: 'Curated Electronic', fromPlaylists: ['Curated Electronic'], pop: 80 },
+      { id: 3003, name: 'United Cut', artist: 'Band U', fromPlaylist: 'United Groove', fromPlaylists: ['United Groove'], pop: 80 },
+      { id: 3004, name: 'Haunted Cut', artist: 'Band H', fromPlaylist: 'Haunted Folk', fromPlaylists: ['Haunted Folk'], pop: 80 },
+      { id: 3005, name: 'Speech Episode', artist: 'Speaker T', fromPlaylist: 'TED Talks Daily', fromPlaylists: ['TED Talks Daily'], pop: 40 },
+      { id: 3006, name: 'News Hour', artist: 'Anchor B', fromPlaylist: 'BBC Radio 4', fromPlaylists: ['BBC Radio 4'], pop: 40 },
+    ];
+    const profile = distill.buildLibraryProfile(playlists, songs, { user: { uid: 1 } });
+    const byName = new Map(profile.collectedPlaylists.map((p) => [p.name, p]));
+    for (const expectedMusic of ['Selected Indie', 'Curated Electronic', 'United Groove', 'Haunted Folk']) {
+      assert.strictEqual(
+        byName.get(expectedMusic)?.isNonMusic,
+        false,
+        `Music playlist "${expectedMusic}" must NOT be marked non-music as TED/BBC`
+      );
+    }
+    assert.strictEqual(byName.get('TED Talks Daily')?.isNonMusic, true, 'TED Talks Daily must be flagged non-music');
+    assert.strictEqual(byName.get('BBC Radio 4')?.isNonMusic, true, 'BBC Radio 4 must be flagged non-music');
+
+    const sampleStrata = profile.representativeSample.map((s) => s.stratum);
+    for (const expectedMusic of ['Selected Indie', 'Curated Electronic', 'United Groove', 'Haunted Folk']) {
+      assert.ok(
+        sampleStrata.includes(`collected:${expectedMusic}`),
+        `Collected music playlist "${expectedMusic}" must be sampled`
+      );
+    }
+    assert.strictEqual(sampleStrata.includes('collected:TED Talks Daily'), false, 'TED Talks Daily must not be sampled');
+    assert.strictEqual(sampleStrata.includes('collected:BBC Radio 4'), false, 'BBC Radio 4 must not be sampled');
+  });
+
   console.log(`\nDone: ${passed} passed, ${failed} failed.`);
   if (failed > 0) process.exit(1);
 }
