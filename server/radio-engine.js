@@ -1172,8 +1172,27 @@ function isBackgroundAllowed() {
   return true;
 }
 
+let streamClientCountProvider = null;
+
+function setStreamClientCountProvider(fn) {
+  streamClientCountProvider = typeof fn === 'function' ? fn : null;
+}
+
+function getStreamClientCountSafe() {
+  if (!streamClientCountProvider) return 0;
+  try {
+    return Math.max(0, Number(streamClientCountProvider()) || 0);
+  } catch {
+    return 0;
+  }
+}
+
+function getActiveAudienceCount() {
+  return sseClients.size + getStreamClientCountSafe();
+}
+
 function isPublicModeIdle() {
-  return access.isPublicModeEnabled() && sseClients.size === 0;
+  return access.isPublicModeEnabled() && getActiveAudienceCount() === 0;
 }
 
 function isPublicPausedAdmin() {
@@ -3454,7 +3473,7 @@ async function runHourlyCheck({ force = false } = {}) {
 
   const settings = state.getSettings();
   if (isSleepStopped() || isQuietActive(settings)) return null;
-  if (!force && (!sseClients.size || isPublicModeIdle() || isPublicPausedAdmin())) return null;
+  if (!force && (!getActiveAudienceCount() || isPublicModeIdle() || isPublicPausedAdmin())) return null;
 
   hourlyInFlight = true;
   try {
@@ -3467,7 +3486,7 @@ async function runHourlyCheck({ force = false } = {}) {
     if (isSleepStopped() || isQuietActive(state.getSettings())) {
       return null;
     }
-    if (!force && (!sseClients.size || isPublicModeIdle() || isPublicPausedAdmin())) {
+    if (!force && (!getActiveAudienceCount() || isPublicModeIdle() || isPublicPausedAdmin())) {
       return null;
     }
 
@@ -3488,7 +3507,7 @@ async function runHourlyCheck({ force = false } = {}) {
     if (isSleepStopped() || isQuietActive(state.getSettings())) {
       return null;
     }
-    if (!force && (!sseClients.size || isPublicModeIdle() || isPublicPausedAdmin())) {
+    if (!force && (!getActiveAudienceCount() || isPublicModeIdle() || isPublicPausedAdmin())) {
       return null;
     }
 
@@ -3714,6 +3733,8 @@ module.exports = {
   addSseClient,
   emitEvent,
   getClientCount,
+  setStreamClientCountProvider,
+  getActiveAudienceCount,
   isPublicModeIdle,
   isPublicPausedAdmin,
   getLastHostId,

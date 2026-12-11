@@ -841,6 +841,9 @@ body.queue-open .clock-window {
   display: flex;
   flex-direction: column;
   width: clamp(148px, 34.5vw, 186px);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   background: transparent;
   border: none;
   cursor: pointer;
@@ -871,6 +874,8 @@ body.queue-open .clock-window {
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr) 10px;
   align-items: stretch;
+  width: 100%;
+  min-width: 0;
 }
 
 .cover-frame-side {
@@ -892,6 +897,9 @@ body.queue-open .clock-window {
 
 .cover-matrix-canvas {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
   aspect-ratio: 1 / 1;
   display: block;
   background: rgba(8, 8, 8, 0.36);

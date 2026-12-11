@@ -26,6 +26,7 @@ const featureService = require('./feature-service');
 const planService = require('./plan-service');
 const access = require('./access');
 const broadcast = require('./broadcast');
+const liveMixer = require('./live-mixer');
 const voiceAssets = require('./voice-assets');
 const voiceAssetsSync = require('./voice-assets-sync');
 const accountSignals = require('./account-signals');
@@ -456,6 +457,11 @@ function protectActiveAudioCacheTrack(extraId = null) {
   const ids = [];
   if (extraId !== undefined && extraId !== null && String(extraId).trim()) ids.push(String(extraId).trim());
   if (broadcast.defaultBroadcast.currentTrack?.id) ids.push(String(broadcast.defaultBroadcast.currentTrack.id));
+  if (typeof liveMixer.defaultMixer?.getProtectedTrackIds === 'function') {
+    for (const mid of liveMixer.defaultMixer.getProtectedTrackIds()) {
+      if (mid) ids.push(String(mid));
+    }
+  }
   const np = radioEngine.getNowPlaying();
   if (np?.id) ids.push(String(np.id));
   if (ids.length) {
@@ -1366,6 +1372,7 @@ const PUBLIC_LISTENER_GET_ALLOW = [
   /^\/api\/health$/,
   /^\/api\/state$/,
   /^\/api\/live$/,
+  /^\/api\/live\/stream\.mp3$/,
   /^\/api\/events$/,
   /^\/api\/hotline\/status$/,
   /^\/api\/stations$/,
@@ -1776,6 +1783,20 @@ app.get('/api/live', (req, res) => {
     },
     live: getLiveSnapshotSafe(isListener),
   });
+});
+
+app.get('/api/live/stream.mp3', (req, res) => {
+  const ctx = req.clientCtx || access.resolveClientContext(req);
+  const mixer = broadcast.defaultBroadcast.mixer || liveMixer.defaultMixer;
+  if (!mixer || typeof mixer.isAvailable !== 'function' || !mixer.isAvailable()) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.status(503).json({ ok: false, error: '混音直播流暂不可用，请回退双轨播放' });
+  }
+  const attached = mixer.attachHttpClient(req, res, { clientIp: ctx.clientIp || req.ip || '' });
+  if (!attached.accepted && !res.headersSent) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.status(attached.status || 503).json({ ok: false, error: attached.reason || 'STREAM_UNAVAILABLE' });
+  }
 });
 
 app.post('/api/live/listener-name', (req, res) => {
@@ -3030,6 +3051,11 @@ app.post('/api/settings', (req, res) => {
   }
 
   const next = state.updateSettings(patch);
+  if (patch.musicVolume !== undefined || patch.djVolume !== undefined) {
+    if (typeof broadcast.defaultBroadcast?._syncMixerBalanceFromSettings === 'function') {
+      broadcast.defaultBroadcast._syncMixerBalanceFromSettings();
+    }
+  }
   if (patch.talkFrequency !== undefined) {
     if (typeof radioEngine.setTimedTalkMode === 'function') {
       radioEngine.setTimedTalkMode(null, 0);
@@ -5924,6 +5950,11 @@ function collectProtectedVoiceAssetFiles() {
       if (f) files.push(f);
     }
   }
+  if (typeof liveMixer.defaultMixer?.getActiveFilePaths === 'function') {
+    for (const f of liveMixer.defaultMixer.getActiveFilePaths()) {
+      if (f) files.push(f);
+    }
+  }
   return files;
 }
 
@@ -5941,6 +5972,7 @@ function syncLivePlaylistProvider() {
 
 voiceAssets.setProtectedFilesProvider(collectProtectedVoiceAssetFiles);
 radioEngine.setPlaylistActiveProvider(() => Boolean(activePlaylistSession && activePlaylistSession.active));
+radioEngine.setStreamClientCountProvider(() => liveMixer.defaultMixer.getClientCount());
 syncLivePlaylistProvider();
 
 function resetRuntimeLimitsForTests() {
@@ -5955,6 +5987,7 @@ function resetRuntimeLimitsForTests() {
 function startServer(port = PORT, host = HOST) {
   voiceAssets.setProtectedFilesProvider(collectProtectedVoiceAssetFiles);
   radioEngine.setPlaylistActiveProvider(() => Boolean(activePlaylistSession && activePlaylistSession.active));
+  radioEngine.setStreamClientCountProvider(() => liveMixer.defaultMixer.getClientCount());
   syncLivePlaylistProvider();
   const bindHost = String(host || process.env.CHRISFM_HOST || HOST || '127.0.0.1').trim();
   const server = app.listen(port, bindHost, () => {
@@ -5979,6 +6012,11 @@ function startServer(port = PORT, host = HOST) {
     process.removeListener('message', onIpcMessage);
     process.removeListener('SIGTERM', onSigTerm);
     broadcast.defaultBroadcast.destroy();
+    try {
+      liveMixer.defaultMixer.destroy();
+    } catch {
+      // non-fatal mixer teardown
+    }
     radioEngine.stopBackgroundLoops();
     voiceAssetsSync.stopAutoSync();
     try {

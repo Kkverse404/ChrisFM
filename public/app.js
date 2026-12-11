@@ -261,6 +261,14 @@ const appState = {
   hotlineCooldownTimer: null,
   lastBroadcastId: '',
   liveSyncTrackId: '',
+  liveStreamEpoch: 0,
+  liveStreamConnected: false,
+  mixedStreamFailures: 0,
+  mixedStreamFallback: false,
+  mixedBroadcastDelayTimer: null,
+  mixedBroadcastEndTimer: null,
+  mixedStreamSpeakingUntilMs: 0,
+  mixedStreamLocalMutedForAux: false,
   settings: {
     radioName: 'ChrisFM',
     djLanguage: 'zh',
@@ -438,7 +446,13 @@ function clearNextLivePreload() {
 }
 
 function maybePrefetchNextLiveTrack() {
-  if (!isPublicSharedMode() || appState.listenerMuted || appState.sleepStopped) {
+  if (
+    !isPublicSharedMode() ||
+    appState.listenerMuted ||
+    appState.sleepStopped ||
+    Boolean(audioGraph?.isNativeOnly?.()) ||
+    isLiveMixedStreamActive()
+  ) {
     clearNextLivePreload();
     return;
   }
@@ -581,10 +595,18 @@ const waveformScrubber =
         },
         onSeek: (sec) => {
           if (isPublicListener()) return;
-          if (!musicAudio.duration || !Number.isFinite(musicAudio.duration) || !Number.isFinite(sec)) return;
-          const targetSec = Math.max(0, Math.min(musicAudio.duration, sec));
+          const effDur = getEffectivePlaybackDurationSec();
+          if (!effDur || !Number.isFinite(effDur) || !Number.isFinite(sec)) return;
+          const targetSec = Math.max(0, Math.min(effDur, sec));
           if (isPublicSharedMode() && appState.access.canControl) {
             sendAdminLiveControl('seek', { seconds: targetSec });
+            if (isLiveMixedStreamActive()) {
+              if ($('curTime')) $('curTime').textContent = fmtTimePad(targetSec);
+              appState.lyrics.activeIdx = -1;
+              syncLyricsUI({ forceRebuild: true });
+              syncWaveformUI();
+              return;
+            }
           }
           musicAudio.currentTime = targetSec;
           if ($('curTime')) $('curTime').textContent = fmtTimePad(musicAudio.currentTime);
@@ -700,11 +722,13 @@ document.querySelectorAll('#accentColorSelector [data-accent-opt]').forEach((btn
 function syncWaveformUI() {
   if (!waveformScrubber) return;
   const musicPlaying = !musicAudio.paused && !musicAudio.ended && Boolean(musicAudio.src);
+  const effCur = getEffectivePlaybackTimeSec();
+  const effDur = getEffectivePlaybackDurationSec();
   waveformScrubber.setState({
-    currentTime: Number.isFinite(musicAudio.currentTime) ? musicAudio.currentTime : 0,
-    duration: Number.isFinite(musicAudio.duration) ? musicAudio.duration : 0,
+    currentTime: Number.isFinite(effCur) ? effCur : 0,
+    duration: Number.isFinite(effDur) ? effDur : 0,
     playing: musicPlaying,
-    speaking: isAnyVoicePlaying(),
+    speaking: isAnyVoicePlaying() || isMixedStreamSpeaking(),
     accentColor: appState.settings.accentColor || 'cobalt',
   });
 }
@@ -1134,6 +1158,12 @@ if (typeof document !== 'undefined') {
     ensureEnergyLoop();
     if (!document.hidden) {
       checkSleepTimerDeadline();
+      if (isLiveMixedStreamActive() && appState.live?.status === 'playing' && !appState.listenerMuted && !appState.sleepStopped) {
+        const epochAhead = Number(appState.live.streamEpoch || 0) > Number(appState.liveStreamEpoch || 0);
+        if (musicAudio.paused || Boolean(musicAudio.error) || !musicAudio.src || epochAhead) {
+          connectLiveMixedStream({ forceReconnect: true });
+        }
+      }
     }
   });
 }
@@ -1732,15 +1762,206 @@ function isCallerPlaying() {
   return !callerAudio.paused && !callerAudio.ended && Boolean(callerAudio.src);
 }
 
+function isLiveMixedStreamActive() {
+  return Boolean(
+    isPublicSharedMode() &&
+      appState.live &&
+      appState.live.streamMode === 'mixed' &&
+      appState.live.streamUrl &&
+      !appState.mixedStreamFallback
+  );
+}
+
+function getLiveStreamLatencySec() {
+  const raw = Number(appState.live?.streamLatencySec);
+  if (Number.isFinite(raw) && raw > 0) return Math.max(0.8, Math.min(4.5, raw));
+  return 2.0;
+}
+
+function getEffectivePlaybackDurationSec() {
+  if (isLiveMixedStreamActive() && appState.live) {
+    const dur = Number(appState.live.durationSec || appState.live.currentTrack?.durationSec) || 0;
+    if (Number.isFinite(dur) && dur > 0) return dur;
+  }
+  return Number.isFinite(musicAudio.duration) && musicAudio.duration > 0 ? musicAudio.duration : 0;
+}
+
+function getEffectivePlaybackTimeSec() {
+  if (isLiveMixedStreamActive() && appState.live) {
+    const dur = getEffectivePlaybackDurationSec();
+    const raw = computeLiveTargetSec(appState.live) - getLiveStreamLatencySec();
+    const clamped = Math.max(0, raw);
+    return dur > 0 ? Math.min(dur, clamped) : clamped;
+  }
+  return Number.isFinite(musicAudio.currentTime) ? musicAudio.currentTime : 0;
+}
+
+function isMixedStreamSpeaking() {
+  return Boolean(isLiveMixedStreamActive() && Date.now() < (Number(appState.mixedStreamSpeakingUntilMs) || 0));
+}
+
+function clearMixedBroadcastTimers() {
+  if (appState.mixedBroadcastDelayTimer) {
+    clearTimeout(appState.mixedBroadcastDelayTimer);
+    appState.mixedBroadcastDelayTimer = null;
+  }
+  if (appState.mixedBroadcastEndTimer) {
+    clearTimeout(appState.mixedBroadcastEndTimer);
+    appState.mixedBroadcastEndTimer = null;
+  }
+  appState.mixedStreamSpeakingUntilMs = 0;
+}
+
+function disconnectLiveMixedStream() {
+  clearMixedBroadcastTimers();
+  muteMixedStreamForLocalAux(false);
+  appState.liveStreamConnected = false;
+  try {
+    if (!musicAudio.paused) musicAudio.pause();
+    if (musicAudio.src && musicAudio.src.includes('/api/live/stream')) {
+      musicAudio.removeAttribute('src');
+      musicAudio.load();
+    }
+  } catch {}
+}
+
+function connectLiveMixedStream({ forceReconnect = false } = {}) {
+  if (!isLiveMixedStreamActive() || appState.listenerMuted || appState.sleepStopped) return;
+  const streamUrl = String(appState.live?.streamUrl || '/api/live/stream.mp3').trim();
+  const epoch = Number(appState.live?.streamEpoch) || 1;
+  const alreadyOnMixed = Boolean(musicAudio.src && musicAudio.src.includes('/api/live/stream'));
+
+  // On locked/hidden iOS Safari, NEVER swap musicAudio.src on admin skip or background playback drops
+  if (alreadyOnMixed && !musicAudio.paused && !musicAudio.error && !forceReconnect) {
+    if (epoch === appState.liveStreamEpoch || (typeof document !== 'undefined' && document.hidden)) {
+      return;
+    }
+  }
+
+  clearMusicStallTimer();
+  clearLiveResyncTimer();
+  appState.liveStreamEpoch = epoch;
+  appState.liveStreamConnected = true;
+  musicAudio.playbackRate = 1;
+  const sep = streamUrl.includes('?') ? '&' : '?';
+  musicAudio.src = `${streamUrl}${sep}ep=${encodeURIComponent(epoch)}&sid=${Date.now()}`;
+  setMusicLevel(getMusicTargetVol());
+  setMusicFade(1);
+  musicAudio
+    .play()
+    .then(() => {
+      appState.mixedStreamFailures = 0;
+      renderStation();
+    })
+    .catch((err) => {
+      if (err && err.name === 'NotAllowedError') {
+        armAutoplayUnlock({ music: true });
+      }
+    });
+}
+
+function scheduleLiveMixedBroadcastVisuals(bc, parts) {
+  clearMixedBroadcastTimers();
+  const matchedHost = resolveHostById(bc.host?.id);
+  const hostId = bc.host?.id || matchedHost?.id || appState.activeHost?.id || 'hean';
+  const hostName = bc.host?.name || matchedHost?.name || appState.activeHost?.name || '何安';
+  const fullText = parts.map((p) => p.text).join(' ').trim() || String(bc.text || '').trim();
+  const segmentTitle = String(bc.segmentTitle || '').trim();
+  const segmentType = bc.isHotline ? 'hotline' : bc.segmentType || 'bridge';
+  const estPartsSec =
+    parts.reduce((acc, p) => acc + estimatePartDurationSec(p.text), 0) +
+    Math.max(0, parts.length - 1) * (BREATHING_GAP_MS / 1000);
+  const totalDurSec = Math.max(2.5, Number(bc.durationSec) || estPartsSec || 5);
+
+  appState.lastSpokenBroadcastText = normalizeBroadcastCompareText(fullText);
+  appState.lastSpokenBroadcastAt = Date.now();
+  if (bc.id) appState.lastSpokenBroadcastId = String(bc.id);
+
+  appState.activeBroadcast = {
+    id: bc.id ? String(bc.id) : '',
+    parts,
+    text: fullText,
+    hostId,
+    hostName,
+    voiceLabel: hostName,
+    segmentTitle,
+    segmentType,
+    isFeatureStart: segmentType === 'feature_start',
+    featureId: bc.featureId ? String(bc.featureId) : '',
+    totalDurationSec: totalDurSec,
+  };
+  updateBroadcastMeta();
+  $('reopenCardBtn')?.classList.remove('hidden');
+
+  const elapsedSec = Math.max(0, Number(bc.elapsedSec) || 0);
+  const delayMs = Math.max(0, Math.round((getLiveStreamLatencySec() - elapsedSec) * 1000));
+  const remSpeakMs = Math.max(1800, Math.round((totalDurSec - Math.max(0, elapsedSec - getLiveStreamLatencySec())) * 1000));
+
+  const startVisuals = () => {
+    appState.mixedBroadcastDelayTimer = null;
+    if (appState.listenerMuted || appState.sleepStopped || !isLiveMixedStreamActive()) return;
+    appState.mixedStreamSpeakingUntilMs = Date.now() + remSpeakMs;
+    if (appState.stripFlashTimer && !appState.stripUndoFn && !appState.stripActionFn) {
+      clearStripFlash({ restore: false });
+    }
+    updateLiveTicker(fullText, hostName, {
+      preserveBase: true,
+      timedCps: window.ChrisAsciiType?.DEFAULT_TIMED_CPS || 6.45,
+    });
+    pulseBroadcastCardPill();
+    if (isBroadcastCardOpen()) {
+      renderBroadcastTranscript(parts, parts.length, { allComplete: true });
+    }
+    renderStation();
+    if (appState.isSlimbar) syncSlimbarUI();
+
+    appState.mixedBroadcastEndTimer = setTimeout(() => {
+      appState.mixedBroadcastEndTimer = null;
+      appState.mixedStreamSpeakingUntilMs = 0;
+      renderStation();
+      if (appState.isSlimbar) syncSlimbarUI({ force: true });
+    }, remSpeakMs);
+  };
+
+  if (delayMs <= 40) {
+    startVisuals();
+  } else {
+    appState.mixedBroadcastDelayTimer = setTimeout(startVisuals, delayMs);
+  }
+}
+
+function muteMixedStreamForLocalAux(muted) {
+  if (muted) {
+    if (!isLiveMixedStreamActive()) return;
+    if (!musicAudio.muted) {
+      musicAudio.muted = true;
+      appState.mixedStreamLocalMutedForAux = true;
+    }
+  } else if (appState.mixedStreamLocalMutedForAux) {
+    musicAudio.muted = false;
+    appState.mixedStreamLocalMutedForAux = false;
+  }
+}
+
+function isVoiceDuckHoldActive() {
+  if (isTtsPlaying() || isPreviewPlaying() || isCallerPlaying()) return true;
+  const s = appState.speechSession;
+  return Boolean(s && !s.paused && (s.loadingPart || s.gapTimer));
+}
+
 function isAnyVoicePlaying() {
   return isTtsPlaying() || isPreviewPlaying() || isCallerPlaying();
 }
 
 function currentMusicLevel() {
-  return isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol();
+  return isVoiceDuckHoldActive() ? getMusicDuckedVol() : getMusicTargetVol();
 }
 
 function duckMusicSmooth() {
+  if (isLiveMixedStreamActive() && (isPreviewPlaying() || isTtsPlaying() || isCallerPlaying())) {
+    muteMixedStreamForLocalAux(true);
+    return;
+  }
   const target = getMusicDuckedVol();
   const inMs = (playbackDirector?.DUCK_IN_SEC ?? 0.8) * 1000;
   if (isMusicPlaying()) rampMusicLevel(target, inMs);
@@ -1749,7 +1970,8 @@ function duckMusicSmooth() {
 
 function restoreMusicSmooth() {
   if (appState.sleepStopped) return;
-  if (isAnyVoicePlaying() || appState.previewState.loading) return;
+  if (isVoiceDuckHoldActive() || appState.previewState.loading) return;
+  muteMixedStreamForLocalAux(false);
   const target = getMusicTargetVol();
   const outSec = playbackDirector?.DUCK_OUT_SEC ?? 1.0;
   if (isMusicPlaying()) {
@@ -1951,7 +2173,15 @@ function triggerSleepStop({ immediate = false, syncServer = true } = {}) {
   const finalizeSleepPause = () => {
     appState.sleepFadeTimerId = null;
     if (!appState.sleepStopped) return;
-    if (!musicAudio.paused) musicAudio.pause();
+    if (
+      typeof disconnectLiveMixedStream === 'function' &&
+      ((typeof isLiveMixedStreamActive === 'function' && isLiveMixedStreamActive()) ||
+        (musicAudio.src && musicAudio.src.includes('/api/live/stream')))
+    ) {
+      disconnectLiveMixedStream();
+    } else if (!musicAudio.paused) {
+      musicAudio.pause();
+    }
     if (!ttsAudio.paused) ttsAudio.pause();
     stopDjSpeech({ restoreMusic: false });
     stopCallerAudio();
@@ -3249,7 +3479,8 @@ function getActiveLyricSnapshot() {
   if (!lyr || lyr.loading || lyr.instrumental || !Array.isArray(lyr.lines) || !lyr.lines.length) {
     return null;
   }
-  const curSec = Number.isFinite(musicAudio.currentTime) ? musicAudio.currentTime : 0;
+  const curSec = getEffectivePlaybackTimeSec();
+  const effDur = getEffectivePlaybackDurationSec();
   const lines = lyr.lines;
   let idx = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -3260,8 +3491,8 @@ function getActiveLyricSnapshot() {
   const nextT =
     idx + 1 < lines.length
       ? lines[idx + 1].t
-      : Number.isFinite(musicAudio.duration) && musicAudio.duration > line.t
-        ? musicAudio.duration
+      : effDur > line.t
+        ? effDur
         : line.t + 4;
   const span = Math.max(1.2, (nextT - line.t) * 0.85);
   const prog = curSec < line.t ? 0 : clamp01((curSec - line.t) / span);
@@ -3974,12 +4205,15 @@ function isInteractiveActivationTarget(el) {
 
 function seekByDelta(deltaSec) {
   if (isPublicListener()) return;
-  if (!musicAudio.src || !Number.isFinite(musicAudio.duration) || musicAudio.duration <= 0) return;
-  const next = Math.max(0, Math.min(musicAudio.duration, (musicAudio.currentTime || 0) + deltaSec));
+  const effDur = getEffectivePlaybackDurationSec();
+  if (!musicAudio.src || !Number.isFinite(effDur) || effDur <= 0) return;
+  const next = Math.max(0, Math.min(effDur, getEffectivePlaybackTimeSec() + deltaSec));
   if (isPublicSharedMode() && appState.access.canControl) {
     sendAdminLiveControl('seek', { seconds: next });
   }
-  musicAudio.currentTime = next;
+  if (!isLiveMixedStreamActive()) {
+    musicAudio.currentTime = next;
+  }
   if ($('curTime')) $('curTime').textContent = fmtTimePad(next);
   appState.lyrics.activeIdx = -1;
   syncLyricsUI({ forceRebuild: true });
@@ -4484,7 +4718,7 @@ function armAutoplayUnlock({ music = false, dj = false } = {}) {
       disarmAutoplayUnlock({ restoreTicker: true });
     }
     if (!appState.sleepStopped) {
-      setMusicLevel(isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol());
+      setMusicLevel(isVoiceDuckHoldActive() ? getMusicDuckedVol() : getMusicTargetVol());
     }
     renderStation();
   };
@@ -4525,7 +4759,16 @@ function armAutoplayUnlock({ music = false, dj = false } = {}) {
       appState.live?.currentTrack?.id &&
       (!musicAudio.src || musicAudio.error || musicAudio.networkState === 3)
     ) {
-      musicAudio.src = `/api/music/stream/${encodeURIComponent(appState.live.currentTrack.id)}`;
+      if (isLiveMixedStreamActive()) {
+        const base = String(appState.live.streamUrl || '/api/live/stream.mp3').trim();
+        const ep = Number(appState.live.streamEpoch) || 1;
+        const sep = base.includes('?') ? '&' : '?';
+        appState.liveStreamEpoch = ep;
+        appState.liveStreamConnected = true;
+        musicAudio.src = `${base}${sep}ep=${encodeURIComponent(ep)}&sid=${Date.now()}`;
+      } else {
+        musicAudio.src = `/api/music/stream/${encodeURIComponent(appState.live.currentTrack.id)}`;
+      }
     }
 
     const wantMusic = Boolean(appState.pendingAutoplay.music && musicAudio.src && musicAudio.paused);
@@ -4670,14 +4913,11 @@ function updateMediaSessionPlaybackState() {
       : musicAudio.src
         ? 'paused'
         : 'none';
-    if (
-      typeof navigator.mediaSession.setPositionState === 'function' &&
-      Number.isFinite(musicAudio.duration) &&
-      musicAudio.duration > 0
-    ) {
-      const pos = Math.max(0, Math.min(musicAudio.duration, Number(musicAudio.currentTime) || 0));
+    const effDur = getEffectivePlaybackDurationSec();
+    if (typeof navigator.mediaSession.setPositionState === 'function' && effDur > 0) {
+      const pos = Math.max(0, Math.min(effDur, getEffectivePlaybackTimeSec()));
       navigator.mediaSession.setPositionState({
-        duration: musicAudio.duration,
+        duration: effDur,
         playbackRate: Number(musicAudio.playbackRate) || 1,
         position: pos,
       });
@@ -4725,7 +4965,11 @@ function syncMediaSessionHandlers() {
     if (isPublicListener()) {
       appState.listenerMuted = true;
       disarmAutoplayUnlock();
-      if (!musicAudio.paused) musicAudio.pause();
+      if (isLiveMixedStreamActive() || (musicAudio.src && musicAudio.src.includes('/api/live/stream'))) {
+        disconnectLiveMixedStream();
+      } else if (!musicAudio.paused) {
+        musicAudio.pause();
+      }
       if (!ttsAudio.paused) ttsAudio.pause();
       stopDjSpeech({ restoreMusic: false });
       renderStation();
@@ -4752,12 +4996,15 @@ function syncMediaSessionHandlers() {
     setHandler('previoustrack', () => $('prevBtn')?.click());
     setHandler('seekto', (details) => {
       if (!details || !Number.isFinite(details.seekTime)) return;
-      if (!musicAudio.duration || !Number.isFinite(musicAudio.duration)) return;
-      const target = Math.max(0, Math.min(musicAudio.duration, details.seekTime));
+      const effDur = getEffectivePlaybackDurationSec();
+      if (!effDur || !Number.isFinite(effDur)) return;
+      const target = Math.max(0, Math.min(effDur, details.seekTime));
       if (isPublicSharedMode() && appState.access.canControl) {
         sendAdminLiveControl('seek', { seconds: target });
       }
-      musicAudio.currentTime = target;
+      if (!isLiveMixedStreamActive()) {
+        musicAudio.currentTime = target;
+      }
       if ($('curTime')) $('curTime').textContent = fmtTimePad(target);
       appState.lyrics.activeIdx = -1;
       syncLyricsUI({ forceRebuild: true });
@@ -4782,13 +5029,14 @@ function syncPrevBtnState() {
   const hasHistory = isAdminPublicShared()
     ? Array.isArray(appState.live?.history) && appState.live.history.length > 0
     : appState.currentIndex > 0;
-  const disabled = !hasHistory && (musicAudio.currentTime || 0) <= 3;
+  const curPos = typeof getEffectivePlaybackTimeSec === 'function' ? getEffectivePlaybackTimeSec() : musicAudio.currentTime || 0;
+  const disabled = !hasHistory && curPos <= 3;
   if ($('prevBtn')) $('prevBtn').disabled = disabled;
 }
 
 function renderStation() {
   const musicPlaying = isMusicPlaying();
-  const voiceSpeaking = isAnyVoicePlaying() || isSlimbarTimedSpeechActive();
+  const voiceSpeaking = isAnyVoicePlaying() || isSlimbarTimedSpeechActive() || isMixedStreamSpeaking();
   const ttsPlaying = isTtsPlaying();
 
   let phase = 'paused';
@@ -5431,12 +5679,14 @@ function playDjParts(rawParts, meta = {}) {
 
     resumeAudioGraph();
     setVoiceLevel(getDjTargetVol());
+    session.loadingPart = true;
     ttsAudio.src = part.ttsUrl;
 
     let partSettled = false;
     const settleOnce = (dur) => {
       if (partSettled) return;
       partSettled = true;
+      session.loadingPart = false;
       ttsAudio.onended = null;
       ttsAudio.onerror = null;
       advanceAfterPart(idx, dur);
@@ -5454,6 +5704,7 @@ function playDjParts(rawParts, meta = {}) {
       .play()
       .then(() => {
         if (mySeq !== speechSeq) return;
+        session.loadingPart = false;
         session.partStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
         duckMusicSmooth();
         renderStation();
@@ -5461,6 +5712,7 @@ function playDjParts(rawParts, meta = {}) {
       })
       .catch((err) => {
         if (mySeq !== speechSeq) return;
+        session.loadingPart = false;
         if (err && err.name === 'NotAllowedError') {
           armAutoplayUnlock({ dj: true });
           if (!appState.stripFlashTimer) {
@@ -5547,8 +5799,14 @@ function playDjVoice(ttsUrl, text, voiceLabel, opts = {}) {
   );
 }
 
+ttsAudio.addEventListener('playing', () => {
+  if (!appState.sleepStopped) {
+    duckMusicSmooth();
+  }
+});
+
 ttsAudio.addEventListener('pause', () => {
-  if (!ttsAudio.ended && !isAnyVoicePlaying() && !appState.previewState.loading) {
+  if (!ttsAudio.ended && !isVoiceDuckHoldActive() && !appState.previewState.loading) {
     restoreMusicSmooth();
     renderStation();
   }
@@ -6326,7 +6584,7 @@ async function playTrackAt(
     await musicAudio.play();
     if (mySeq !== playSeq || myEpoch !== trackActionEpoch) return;
 
-    const voiceStillActive = isAnyVoicePlaying();
+    const voiceStillActive = isAnyVoicePlaying() || isVoiceDuckHoldActive();
     const rawEndFade = clamp01(targetFade);
     const endFade = !voiceStillActive && rawEndFade < 0.99 ? 1 : rawEndFade;
     const durSec = fadeInSec !== null ? Number(fadeInSec) : playbackDirector?.FADE_IN_SEC ?? 0.8;
@@ -6526,7 +6784,11 @@ $('playPauseBtn')?.addEventListener('click', () => {
       clearMusicStallTimer();
       clearLiveResyncTimer();
       clearNextLivePreload();
-      musicAudio.pause();
+      if (isLiveMixedStreamActive() || (musicAudio.src && musicAudio.src.includes('/api/live/stream'))) {
+        disconnectLiveMixedStream();
+      } else {
+        musicAudio.pause();
+      }
       ttsAudio.pause();
       stopDjSpeech({ restoreMusic: false });
       setStatus('已静音（直播仍在继续，再点恢复收听）');
@@ -6558,7 +6820,9 @@ $('playPauseBtn')?.addEventListener('click', () => {
         clearSleepStop({ syncServer: false });
       }
       disarmAutoplayUnlock({ restoreTicker: true });
-      if (musicAudio.src && musicAudio.paused) {
+      if (isLiveMixedStreamActive()) {
+        connectLiveMixedStream({ forceReconnect: false });
+      } else if (musicAudio.src && musicAudio.paused) {
         setMusicLevel(currentMusicLevel());
         setMusicFade(1);
         musicAudio.play().catch(() => {});
@@ -6601,7 +6865,7 @@ $('playPauseBtn')?.addEventListener('click', () => {
 $('prevBtn')?.addEventListener('click', () => {
   if (isPublicListener()) return;
   if (isPublicSharedMode() && appState.access.canControl) {
-    if (musicAudio.src && (musicAudio.currentTime || 0) > 3) {
+    if (musicAudio.src && getEffectivePlaybackTimeSec() > 3) {
       sendAdminLiveControl('seek', { seconds: 0 });
     } else {
       sendAdminLiveControl('prev');
@@ -6733,6 +6997,11 @@ function scheduleMusicStallRecovery() {
       return;
     }
     musicStallRetries += 1;
+    if (isLiveMixedStreamActive()) {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      connectLiveMixedStream({ forceReconnect: true });
+      return;
+    }
     const myLoadSeq = ++liveLoadSeq;
     const curPos = nowPos;
     const baseSrc = musicAudio.src.replace(/([?&])_r=\d+&?/g, '$1').replace(/[?&]$/, '');
@@ -6758,6 +7027,7 @@ function scheduleMusicStallRecovery() {
 
 musicAudio.addEventListener('playing', () => {
   consecutiveMusicErrors = 0;
+  appState.mixedStreamFailures = 0;
   musicStallRetries = 0;
   liveResyncAttempts = 0;
   clearMusicStallTimer();
@@ -6786,10 +7056,34 @@ musicAudio.addEventListener('pause', () => {
 musicAudio.addEventListener('error', () => {
   clearMusicStallTimer();
   if (appState.sleepStopped) return;
-  if (!musicAudio.src || appState.currentIndex < 0) return;
+  if (!musicAudio.src || (!isLiveMixedStreamActive() && appState.currentIndex < 0)) return;
   const mySeq = playSeq;
   consecutiveMusicErrors += 1;
   renderStation();
+
+  if (isLiveMixedStreamActive()) {
+    appState.mixedStreamFailures += 1;
+    if (appState.mixedStreamFailures >= 3) {
+      appState.mixedStreamFallback = true;
+      appState.liveStreamConnected = false;
+      clearMixedBroadcastTimers();
+      setStatus('直播单流受阻，已自动切回标准同步模式');
+      if (appState.live && appState.live.status === 'playing' && !appState.listenerMuted) {
+        applyLiveSnapshot(appState.live, { forceAudioSync: true });
+      }
+      return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+      return;
+    }
+    const delayMs = 1000 * appState.mixedStreamFailures;
+    setTimeout(() => {
+      if (appState.sleepStopped || appState.listenerMuted || !isLiveMixedStreamActive()) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      connectLiveMixedStream({ forceReconnect: true });
+    }, delayMs);
+    return;
+  }
 
   if (isPublicSharedMode()) {
     if (consecutiveMusicErrors > 3) {
@@ -6841,10 +7135,24 @@ musicAudio.addEventListener('error', () => {
 // Timeupdate: scrub UI + Dynamic 3-Mode Natural Segue (`tail` / `cross` / `intro`) + Watermark Refill
 let lastPrevThresholdPast3s = null;
 musicAudio.addEventListener('timeupdate', () => {
-  const past3s = (musicAudio.currentTime || 0) > 3;
+  const effTime = getEffectivePlaybackTimeSec();
+  const effDur = getEffectivePlaybackDurationSec();
+  const past3s = effTime > 3;
   if (past3s !== lastPrevThresholdPast3s) {
     lastPrevThresholdPast3s = past3s;
     syncPrevBtnState();
+  }
+  if (isLiveMixedStreamActive()) {
+    clearMusicStallTimer();
+    if (effDur > 0) {
+      if ($('curTime')) $('curTime').textContent = fmtTimePad(effTime);
+      if ($('durTime')) $('durTime').textContent = fmtTimePad(effDur);
+    }
+    syncLyricsUI();
+    syncWaveformUI();
+    syncPrevBtnState();
+    updateMediaSessionPlaybackState();
+    return;
   }
   if (!musicAudio.duration || !Number.isFinite(musicAudio.duration)) return;
   const cur = fmtTimePad(musicAudio.currentTime);
@@ -6972,6 +7280,21 @@ musicAudio.addEventListener('timeupdate', () => {
 
 async function handleTrackEnded() {
   if (isPublicSharedMode()) {
+    if (isLiveMixedStreamActive() && appState.live?.status === 'playing' && !appState.listenerMuted && !appState.sleepStopped) {
+      if (!(typeof document !== 'undefined' && document.hidden)) {
+        setTimeout(() => {
+          if (
+            isLiveMixedStreamActive() &&
+            appState.live?.status === 'playing' &&
+            !appState.listenerMuted &&
+            !appState.sleepStopped &&
+            !(typeof document !== 'undefined' && document.hidden)
+          ) {
+            connectLiveMixedStream({ forceReconnect: true });
+          }
+        }, 1200);
+      }
+    }
     // In shared live broadcast mode, server authoritative live-state drives track switches
     return;
   }
@@ -9091,6 +9414,7 @@ function computeLiveTargetSec(live) {
 
 function reconcileLivePlaybackDrift({ forceSeek = false } = {}) {
   if (!isPublicSharedMode() || appState.listenerMuted || !appState.live) return;
+  if (isLiveMixedStreamActive()) return;
   if (appState.live.status !== 'playing') return;
   if (!musicAudio.src || musicAudio.paused || musicAudio.seeking) return;
   if (!Number.isFinite(musicAudio.duration) || musicAudio.duration <= 2) return;
@@ -9098,16 +9422,20 @@ function reconcileLivePlaybackDrift({ forceSeek = false } = {}) {
   if (targetSec >= musicAudio.duration - 1) return;
   const signedDrift = (musicAudio.currentTime || 0) - targetSec;
   const absDrift = Math.abs(signedDrift);
-  if (forceSeek || absDrift > 4.0) {
+  const isNativeIos = Boolean(audioGraph?.isNativeOnly?.());
+  const hardThreshold = isNativeIos ? 5.5 : 4.0;
+  const softThreshold = isNativeIos ? 2.8 : 0.8;
+  const settleThreshold = isNativeIos ? 1.0 : 0.45;
+  if (forceSeek || absDrift > hardThreshold) {
     if (isTimeSeekable(musicAudio, targetSec)) {
       try {
         musicAudio.playbackRate = 1;
         musicAudio.currentTime = targetSec;
       } catch {}
     }
-  } else if (absDrift > 0.8) {
+  } else if (absDrift > softThreshold) {
     musicAudio.playbackRate = signedDrift > 0 ? 0.96 : 1.04;
-  } else if (musicAudio.playbackRate !== 1 && absDrift <= 0.45) {
+  } else if (musicAudio.playbackRate !== 1 && absDrift <= settleThreshold) {
     musicAudio.playbackRate = 1;
   }
 }
@@ -9120,6 +9448,9 @@ function handleLiveSync(sync) {
     appState.liveRevision = -1;
     appState.liveSyncTrackId = '';
     appState.lastBroadcastId = '';
+    appState.liveStreamEpoch = 0;
+    appState.mixedStreamFailures = 0;
+    appState.mixedStreamFallback = false;
     resyncLiveFromServer({ forceAudioSync: true, silent: true });
     return;
   }
@@ -9143,6 +9474,8 @@ function handleLiveSync(sync) {
   const syncPos = toFiniteOrNull(sync.positionSec);
   const syncDur = toFiniteOrNull(sync.durationSec);
   const syncSrvNow = toFiniteOrNull(sync.serverNowMs);
+  const syncEpoch = toFiniteOrNull(sync.streamEpoch);
+  const syncLatency = toFiniteOrNull(sync.streamLatencySec);
   appState.live = {
     ...appState.live,
     bootId: incomingBootId || appState.live.bootId,
@@ -9150,10 +9483,26 @@ function handleLiveSync(sync) {
     positionSec: syncPos !== null && syncPos >= 0 ? syncPos : appState.live.positionSec,
     durationSec: syncDur !== null && syncDur > 0 ? syncDur : appState.live.durationSec,
     serverNowMs: syncSrvNow !== null && syncSrvNow > 0 ? syncSrvNow : Date.now(),
+    streamMode: sync.streamMode || appState.live.streamMode,
+    streamUrl: sync.streamUrl !== undefined ? sync.streamUrl : appState.live.streamUrl,
+    streamEpoch: syncEpoch !== null ? syncEpoch : appState.live.streamEpoch,
+    streamLatencySec: syncLatency !== null ? syncLatency : appState.live.streamLatencySec,
     _receivedMonoMs: monoNowMs(),
     _receivedAtMs: Date.now(),
   };
   appState.lastLiveDriftCheckTs = monoNowMs();
+  if (isLiveMixedStreamActive()) {
+    if (
+      !appState.listenerMuted &&
+      !appState.sleepStopped &&
+      appState.live.status === 'playing' &&
+      !(typeof document !== 'undefined' && document.hidden) &&
+      Number(appState.live.streamEpoch || 0) > Number(appState.liveStreamEpoch || 0)
+    ) {
+      connectLiveMixedStream({ forceReconnect: false });
+    }
+    return;
+  }
   reconcileLivePlaybackDrift();
 }
 
@@ -9298,6 +9647,10 @@ function handleLiveBroadcast(bc) {
     updateLiveTicker(bc.text, bc.host?.name || appState.activeHost?.name);
     return;
   }
+  if (isLiveMixedStreamActive()) {
+    scheduleLiveMixedBroadcastVisuals(bc, parts);
+    return;
+  }
   playDjParts(parts, {
     broadcastId: bcId,
     text: bc.text,
@@ -9318,6 +9671,9 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
     appState.liveRevision = -1;
     appState.liveSyncTrackId = '';
     appState.lastBroadcastId = '';
+    appState.liveStreamEpoch = 0;
+    appState.mixedStreamFailures = 0;
+    appState.mixedStreamFallback = false;
   }
   if (incomingBootId) {
     appState.liveBootId = incomingBootId;
@@ -9380,6 +9736,7 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
       disarmAutoplayUnlock({ restoreTicker: false });
     }
     restoreMusicSmooth();
+    if (isLiveMixedStreamActive() || musicAudio.src?.includes('/api/live/stream')) disconnectLiveMixedStream();
     if (cur) updateTrackDisplay(cur);
     if (!isAnyVoicePlaying()) {
       updateLiveTicker(formatIdleLiveTickerText(cur, live.status), appState.activeHost?.name);
@@ -9397,6 +9754,7 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
       disarmAutoplayUnlock({ restoreTicker: false });
     }
     restoreMusicSmooth();
+    if (isLiveMixedStreamActive() || musicAudio.src?.includes('/api/live/stream')) disconnectLiveMixedStream();
     if (cur) updateTrackDisplay(cur);
     if (!isAnyVoicePlaying()) {
       updateLiveTicker(formatIdleLiveTickerText(cur, live.status), appState.activeHost?.name);
@@ -9412,126 +9770,148 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
       clearNextLivePreload();
       updateTrackDisplay(cur);
       coverMatrix?.triggerTrackChange?.();
-      if (!live.activeBroadcast && !isAnyVoicePlaying() && !appState.speechSession) {
+      if (!live.activeBroadcast && !isAnyVoicePlaying() && !appState.speechSession && !isMixedStreamSpeaking()) {
         updateLiveTicker(formatIdleLiveTickerText(cur, live.status), appState.activeHost?.name);
       }
     }
     if (!appState.listenerMuted) {
-      const streamUrl = `/api/music/stream/${encodeURIComponent(cur.id)}`;
-      const needsLoad =
-        trackChanged ||
-        !musicAudio.src ||
-        Boolean(musicAudio.error) ||
-        musicAudio.networkState === 3 ||
-        !musicAudio.src.includes(`/api/music/stream/${encodeURIComponent(cur.id)}`);
-      if (needsLoad) {
-        clearMusicStallTimer();
-        clearLiveResyncTimer();
-        musicStallRetries = 0;
-        const myLoadSeq = ++liveLoadSeq;
-        musicAudio.playbackRate = 1;
-        musicAudio.src = streamUrl;
-        let didInitialSeek = false;
-        const detachSeekListeners = () => {
-          musicAudio.removeEventListener('loadedmetadata', seekOnce);
-          musicAudio.removeEventListener('canplay', seekOnce);
-          musicAudio.removeEventListener('progress', seekOnce);
-        };
-        const seekOnce = () => {
-          if (didInitialSeek || myLoadSeq !== liveLoadSeq) {
-            detachSeekListeners();
-            return;
-          }
-          if (!Number.isFinite(musicAudio.duration) || musicAudio.duration <= 0) return;
-          const compensated = computeLiveTargetSec(appState.live || stampedLive);
-          if (compensated <= 1 || compensated >= musicAudio.duration - 2) {
-            didInitialSeek = true;
-            detachSeekListeners();
-            return;
-          }
-          // On iOS Safari, loadedmetadata often fires before `seekable` ranges populate;
-          // do NOT mark didInitialSeek until the target time is actually seekable.
-          if (!isTimeSeekable(musicAudio, compensated)) return;
-          try {
-            musicAudio.currentTime = compensated;
-            didInitialSeek = true;
-            detachSeekListeners();
-          } catch {}
-        };
-        musicAudio.addEventListener('loadedmetadata', seekOnce);
-        musicAudio.addEventListener('canplay', seekOnce);
-        musicAudio.addEventListener('progress', seekOnce);
-        setMusicLevel(currentMusicLevel());
-        setMusicFade(1);
-        musicAudio
-          .play()
-          .then(() => {
-            if (!didInitialSeek) seekOnce();
-            if (!appState.sleepStopped) {
-              setMusicLevel(isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol());
-            }
-            renderStation();
-          })
-          .catch((err) => {
-            if (err && err.name === 'NotAllowedError') {
-              armAutoplayUnlock({ music: true });
-            }
+      if (isLiveMixedStreamActive()) {
+        const epochAhead = Number(stampedLive.streamEpoch || 0) > Number(appState.liveStreamEpoch || 0);
+        const notOnMixed =
+          !musicAudio.src ||
+          !musicAudio.src.includes('/api/live/stream') ||
+          Boolean(musicAudio.error) ||
+          musicAudio.networkState === 3;
+        if (notOnMixed || musicAudio.paused || epochAhead || forceAudioSync) {
+          connectLiveMixedStream({
+            forceReconnect: notOnMixed || (forceAudioSync && (musicAudio.paused || !musicAudio.src || Boolean(musicAudio.error))),
           });
+        }
+        const effDur = getEffectivePlaybackDurationSec();
+        if (effDur > 0) {
+          if ($('curTime')) $('curTime').textContent = fmtTimePad(getEffectivePlaybackTimeSec());
+          if ($('durTime')) $('durTime').textContent = fmtTimePad(effDur);
+        }
       } else {
-        const targetSec = computeLiveTargetSec(stampedLive);
-        const signedDrift = (musicAudio.currentTime || 0) - targetSec;
-        const absDrift = Math.abs(signedDrift);
-        const dur = musicAudio.duration;
-        const nearEndEnded =
-          Boolean(musicAudio.ended) &&
-          (!Number.isFinite(dur) || dur <= 0 || targetSec >= Math.max(0, dur - 8));
-        if (nearEndEnded) {
+        const streamUrl = `/api/music/stream/${encodeURIComponent(cur.id)}`;
+        const needsLoad =
+          trackChanged ||
+          !musicAudio.src ||
+          Boolean(musicAudio.error) ||
+          musicAudio.networkState === 3 ||
+          !musicAudio.src.includes(`/api/music/stream/${encodeURIComponent(cur.id)}`);
+        if (needsLoad) {
+          clearMusicStallTimer();
+          clearLiveResyncTimer();
+          musicStallRetries = 0;
+          const myLoadSeq = ++liveLoadSeq;
           musicAudio.playbackRate = 1;
-        } else {
-          if (((forceAudioSync && absDrift > 1.5) || absDrift > 4.0) && Number.isFinite(dur) && targetSec < dur - 1) {
-            if (isTimeSeekable(musicAudio, targetSec)) {
-              try {
-                musicAudio.playbackRate = 1;
-                musicAudio.currentTime = targetSec;
-              } catch {}
+          musicAudio.src = streamUrl;
+          let didInitialSeek = false;
+          const detachSeekListeners = () => {
+            musicAudio.removeEventListener('loadedmetadata', seekOnce);
+            musicAudio.removeEventListener('canplay', seekOnce);
+            musicAudio.removeEventListener('progress', seekOnce);
+          };
+          const seekOnce = () => {
+            if (didInitialSeek || myLoadSeq !== liveLoadSeq) {
+              detachSeekListeners();
+              return;
             }
-          } else if (absDrift > 0.8 && Number.isFinite(dur)) {
-            // Smooth inaudible playbackRate catch-up instead of harsh hard-seek stutter
-            musicAudio.playbackRate = signedDrift > 0 ? 0.96 : 1.04;
-          } else if (musicAudio.playbackRate !== 1) {
+            if (!Number.isFinite(musicAudio.duration) || musicAudio.duration <= 0) return;
+            const compensated = computeLiveTargetSec(appState.live || stampedLive);
+            if (compensated <= 1 || compensated >= musicAudio.duration - 2) {
+              didInitialSeek = true;
+              detachSeekListeners();
+              return;
+            }
+            // On iOS Safari, loadedmetadata often fires before `seekable` ranges populate;
+            // do NOT mark didInitialSeek until the target time is actually seekable.
+            if (!isTimeSeekable(musicAudio, compensated)) return;
+            try {
+              musicAudio.currentTime = compensated;
+              didInitialSeek = true;
+              detachSeekListeners();
+            } catch {}
+          };
+          musicAudio.addEventListener('loadedmetadata', seekOnce);
+          musicAudio.addEventListener('canplay', seekOnce);
+          musicAudio.addEventListener('progress', seekOnce);
+          setMusicLevel(currentMusicLevel());
+          setMusicFade(1);
+          musicAudio
+            .play()
+            .then(() => {
+              if (!didInitialSeek) seekOnce();
+              if (!appState.sleepStopped) {
+                setMusicLevel(isVoiceDuckHoldActive() ? getMusicDuckedVol() : getMusicTargetVol());
+              }
+              renderStation();
+            })
+            .catch((err) => {
+              if (err && err.name === 'NotAllowedError') {
+                armAutoplayUnlock({ music: true });
+              }
+            });
+        } else {
+          const targetSec = computeLiveTargetSec(stampedLive);
+          const signedDrift = (musicAudio.currentTime || 0) - targetSec;
+          const absDrift = Math.abs(signedDrift);
+          const dur = musicAudio.duration;
+          const nearEndEnded =
+            Boolean(musicAudio.ended) &&
+            (!Number.isFinite(dur) || dur <= 0 || targetSec >= Math.max(0, dur - 8));
+          if (nearEndEnded) {
             musicAudio.playbackRate = 1;
-          }
-          if (musicAudio.paused && !musicAudio.ended) {
-            setMusicLevel(currentMusicLevel());
-            setMusicFade(1);
-            musicAudio
-              .play()
-              .then(() => {
-                if (forceAudioSync) reconcileLivePlaybackDrift({ forceSeek: false });
-                if (!appState.sleepStopped) {
-                  setMusicLevel(isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol());
-                }
-                renderStation();
-              })
-              .catch((err) => {
-                if (err && err.name === 'NotAllowedError') {
-                  armAutoplayUnlock({ music: true });
-                }
-              });
+          } else {
+            const isNativeIosSnap = Boolean(audioGraph?.isNativeOnly?.());
+            const hardDriftLimit = isNativeIosSnap ? 5.5 : 4.0;
+            const softDriftLimit = isNativeIosSnap ? 2.8 : 0.8;
+            if (((forceAudioSync && absDrift > 1.5) || absDrift > hardDriftLimit) && Number.isFinite(dur) && targetSec < dur - 1) {
+              if (isTimeSeekable(musicAudio, targetSec)) {
+                try {
+                  musicAudio.playbackRate = 1;
+                  musicAudio.currentTime = targetSec;
+                } catch {}
+              }
+            } else if (absDrift > softDriftLimit && Number.isFinite(dur)) {
+              // Smooth inaudible playbackRate catch-up instead of harsh hard-seek stutter
+              musicAudio.playbackRate = signedDrift > 0 ? 0.96 : 1.04;
+            } else if (musicAudio.playbackRate !== 1) {
+              musicAudio.playbackRate = 1;
+            }
+            if (musicAudio.paused && !musicAudio.ended) {
+              setMusicLevel(currentMusicLevel());
+              setMusicFade(1);
+              musicAudio
+                .play()
+                .then(() => {
+                  if (forceAudioSync) reconcileLivePlaybackDrift({ forceSeek: false });
+                  if (!appState.sleepStopped) {
+                    setMusicLevel(isVoiceDuckHoldActive() ? getMusicDuckedVol() : getMusicTargetVol());
+                  }
+                  renderStation();
+                })
+                .catch((err) => {
+                  if (err && err.name === 'NotAllowedError') {
+                    armAutoplayUnlock({ music: true });
+                  }
+                });
+            }
           }
         }
-      }
-      // If a DJ broadcast was queued before autoplay unlocked, resume ttsAudio now
-      if (forceAudioSync && appState.speechSession && ttsAudio.src && ttsAudio.paused) {
-        ttsAudio
-          .play()
-          .then(() => {
-            duckMusicSmooth();
-          })
-          .catch(() => {
-            restoreMusicSmooth();
-            setMusicLevel(currentMusicLevel());
-          });
+        // If a DJ broadcast was queued before autoplay unlocked, resume ttsAudio now
+        if (forceAudioSync && appState.speechSession && ttsAudio.src && ttsAudio.paused) {
+          ttsAudio
+            .play()
+            .then(() => {
+              duckMusicSmooth();
+            })
+            .catch(() => {
+              restoreMusicSmooth();
+              setMusicLevel(currentMusicLevel());
+            });
+        }
       }
     }
     if (live.activeBroadcast && live.activeBroadcast.id && live.activeBroadcast.id !== appState.lastBroadcastId) {
@@ -9566,6 +9946,9 @@ $('listenerJoinSilentBtn')?.addEventListener('click', () => {
   clearNextLivePreload();
   if (!musicAudio.paused) musicAudio.pause();
   if (!ttsAudio.paused) ttsAudio.pause();
+  if (isLiveMixedStreamActive() || (musicAudio.src && musicAudio.src.includes('/api/live/stream'))) {
+    disconnectLiveMixedStream();
+  }
   stopDjSpeech({ restoreMusic: false });
   closeModal('listenerJoinModal');
   renderStation();

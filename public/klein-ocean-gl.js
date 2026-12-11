@@ -362,11 +362,32 @@
     return prog;
   }
 
-  function clampBackingDims(cssW, cssH) {
+  function isMobileGpuProfile() {
+    const nav = globalScope && globalScope.navigator;
+    const ua = String(nav?.userAgent || '');
+    const platform = String(nav?.platform || '');
+    const maxTouch = Number(nav?.maxTouchPoints) || 0;
+    const isIOS = /iP(?:hone|od|ad)/i.test(ua) || (platform === 'MacIntel' && maxTouch > 1);
+    const isMobileUa = isIOS || /Android|Mobile|MicroMessenger/i.test(ua);
+    if (isMobileUa) return true;
+    try {
+      if (typeof globalScope?.matchMedia === 'function') {
+        return Boolean(
+          globalScope.matchMedia('(pointer: coarse)').matches &&
+            (globalScope.innerWidth || 999) <= 580
+        );
+      }
+    } catch {}
+    return false;
+  }
+
+  function clampBackingDims(cssW, cssH, { mobile = false } = {}) {
     const rawW = Math.max(120, Math.round(Number(cssW) || 520));
     const rawH = Math.max(120, Math.round(Number(cssH) || 700));
-    const scale = Math.min(1, 540 / rawW, 740 / rawH);
-    const W = Math.max(180, Math.round(rawW * scale));
+    const maxW = mobile ? 320 : 540;
+    const maxH = mobile ? 480 : 740;
+    const scale = Math.min(1, maxW / rawW, maxH / rawH);
+    const W = Math.max(160, Math.round(rawW * scale));
     const H = Math.max(160, Math.round(rawH * scale));
     return { W, H };
   }
@@ -398,12 +419,15 @@
       this.canvas = canvas;
       this.destroyed = false;
       this.lost = false;
-      this.density = clamp(Number(opts.density) || 1.0, 0.5, 1.4);
+      this.mobile = opts.mobile !== undefined ? Boolean(opts.mobile) : isMobileGpuProfile();
+      this.density = clamp(Number(opts.density) || (this.mobile ? 0.42 : 1.0), 0.3, 1.4);
       this.glyphScale = 1.0;
       this.cellW = CELL_W;
       this.cellH = CELL_H;
 
-      const dims = clampBackingDims(opts.width || canvas.clientWidth || 520, opts.height || canvas.clientHeight || 700);
+      const dims = clampBackingDims(opts.width || canvas.clientWidth || 520, opts.height || canvas.clientHeight || 700, {
+        mobile: this.mobile,
+      });
       this.W = dims.W;
       this.H = dims.H;
       this.canvas.width = this.W;
@@ -413,8 +437,8 @@
         antialias: false,
         alpha: false,
         depth: true,
-        preserveDrawingBuffer: true,
-        powerPreference: 'high-performance',
+        preserveDrawingBuffer: false,
+        powerPreference: this.mobile ? 'default' : 'high-performance',
       });
       if (!gl) throw new Error('WebGL2 unavailable');
       this.gl = gl;
@@ -468,8 +492,8 @@
 
       const extFloat = gl.getExtension('EXT_color_buffer_float');
       const extHalf = gl.getExtension('EXT_color_buffer_half_float');
-      this.useHalfFloat = this._probeHalfFloat(Boolean(extFloat || extHalf));
-      this.maxSamples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES) || 0);
+      this.useHalfFloat = this.mobile ? false : this._probeHalfFloat(Boolean(extFloat || extHalf));
+      this.maxSamples = this.mobile ? 0 : Math.min(4, gl.getParameter(gl.MAX_SAMPLES) || 0);
 
       this._initAtlasTexture();
       this._initPrograms();
@@ -1233,7 +1257,8 @@
       const gl = this.gl;
       const W = this.W;
       const H = this.H;
-      const count = Math.max(14000, Math.round((REF_STRANDS * this.density * (W * H)) / (REF_W * REF_H)));
+      const minStrands = this.mobile ? 4500 : 14000;
+      const count = Math.max(minStrands, Math.round((REF_STRANDS * this.density * (W * H)) / (REF_W * REF_H)));
       const scale = Math.sqrt((W * H) / (REF_W * REF_H));
       this.strandCount = count;
 
@@ -1425,7 +1450,7 @@
 
     resize(cssW, cssH) {
       if (this.destroyed || this.lost) return false;
-      const dims = clampBackingDims(cssW, cssH);
+      const dims = clampBackingDims(cssW, cssH, { mobile: this.mobile });
       if (Math.abs(dims.W - this.W) < 8 && Math.abs(dims.H - this.H) < 8) return false;
       this.W = dims.W;
       this.H = dims.H;

@@ -1,11 +1,13 @@
 /**
- * [INPUT]: server/state.js, server/hosts.js, server/brain.js, server/tts.js, server/router.js, server/netease.js, server/memory.js, server/radio-engine.js, server/stations.js, server/candidates.js, server/selection.js, server/discovery.js, server/agent-memory.js, server/account-signals.js, server/musicology.js, server/feature-service.js
- * [OUTPUT]: Authoritative shared live broadcast controller (listener presence auto-pause, non-preempting FIFO hotline & band-feature queue, outro+intro timed announcements, stale-bridge invalidation, admin-only transport sync)
+ * [INPUT]: server/state.js, server/hosts.js, server/brain.js, server/tts.js, server/router.js, server/netease.js, server/memory.js, server/radio-engine.js, server/stations.js, server/candidates.js, server/selection.js, server/discovery.js, server/agent-memory.js, server/account-signals.js, server/musicology.js, server/feature-service.js, server/voice-assets.js, server/live-mixer.js
+ * [OUTPUT]: Authoritative shared live broadcast controller (listener presence auto-pause, non-preempting FIFO hotline & band-feature queue, outro+intro timed announcements, stale-bridge invalidation, admin-only transport sync, server-side single-stream PCM mixer coordination)
  * [POS]: Core server-driven shared FM station runtime for public H5 deployment (fm.kverse.cc)
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const state = require('./state');
 const hosts = require('./hosts');
 const brain = require('./brain');
@@ -22,6 +24,8 @@ const discovery = require('./discovery');
 const agentMemory = require('./agent-memory');
 const accountSignals = require('./account-signals');
 const musicology = require('./musicology');
+const voiceAssets = require('./voice-assets');
+const liveMixer = require('./live-mixer');
 const artistBio = require('./artist-bio');
 const autoDrift = require('./auto-drift');
 
@@ -595,6 +599,213 @@ class LiveBroadcastController {
       typeof deps.autoStationDj === 'boolean'
         ? deps.autoStationDj
         : process.env.CHRISFM_DISABLE_BACKGROUND !== '1' && process.env.NODE_ENV !== 'test';
+    this.mixer = deps.liveMixer !== undefined ? deps.liveMixer : liveMixer.defaultMixer;
+    this._mixerSyncSeq = 0;
+    this._onMixerClientsChanged = (streamCount) => this._handleStreamClientCountChange(streamCount);
+    this._onMixerTrackEnded = ({ trackId } = {}) => {
+      if (this._destroyed || this.status !== 'playing' || !this.currentTrack) return;
+      if (String(this.currentTrack.id) !== String(trackId || '')) return;
+      this.advanceToNextTrack({ reason: 'mixer_eof' }).catch(() => {});
+    };
+    this._onMixerFatalFallback = () => {
+      if (!this._destroyed) this._broadcastState();
+    };
+    if (this.mixer && typeof this.mixer.on === 'function' && (deps.liveMixer !== undefined || this.mixer.isAvailable())) {
+      this._mixerListenersAttached = true;
+      this.mixer.on('clients-changed', this._onMixerClientsChanged);
+      this.mixer.on('track-ended', this._onMixerTrackEnded);
+      this.mixer.on('fatal-fallback', this._onMixerFatalFallback);
+    } else {
+      this._mixerListenersAttached = false;
+    }
+  }
+
+  _isMixedStreamActive() {
+    return Boolean(this.mixer && typeof this.mixer.isAvailable === 'function' && this.mixer.isAvailable());
+  }
+
+  _getStreamClientCount() {
+    if (!this.mixer || typeof this.mixer.getClientCount !== 'function') return 0;
+    return Math.max(0, Number(this.mixer.getClientCount()) || 0);
+  }
+
+  _hasActiveAudience() {
+    return this.listeners.size > 0 || this._getStreamClientCount() > 0;
+  }
+
+  _resolveTtsUrlToLocalPath(rawUrl) {
+    const clean = String(rawUrl || '')
+      .trim()
+      .split('?')[0];
+    if (!clean) return '';
+    const assetMatch = /^\/api\/tts\/assets\/(tracks|features|stingers)\/([A-Za-z0-9_-]+\.mp3)$/.exec(clean);
+    if (assetMatch) {
+      const bucketDir =
+        typeof voiceAssets.getBucketDir === 'function'
+          ? voiceAssets.getBucketDir(assetMatch[1])
+          : path.join(state.DATA_DIR, 'voice_assets', assetMatch[1]);
+      return path.join(bucketDir, path.basename(assetMatch[2]));
+    }
+    const ttsMatch = /^\/api\/tts\/([A-Za-z0-9_-]+\.mp3)$/.exec(clean);
+    if (ttsMatch) {
+      return path.join(state.TTS_DIR, path.basename(ttsMatch[1]));
+    }
+    if (path.isAbsolute(clean) && clean.endsWith('.mp3')) {
+      return clean;
+    }
+    return '';
+  }
+
+  _syncMixerBalanceFromSettings() {
+    if (!this._isMixedStreamActive() || typeof this.mixer.setMixBalance !== 'function') return;
+    try {
+      const s = typeof this.deps.state?.getSettings === 'function' ? this.deps.state.getSettings() : {};
+      this.mixer.setMixBalance({
+        musicVolume: s.musicVolume !== undefined ? s.musicVolume : 80,
+        djVolume: s.djVolume !== undefined ? s.djVolume : 92,
+      });
+    } catch {
+      // non-fatal mix balance sync
+    }
+  }
+
+  _syncMixerTrack(track, { offsetSec = 0, crossfade = false, manual = false } = {}) {
+    if (!this._isMixedStreamActive() || !track || !track.id) return;
+    const seq = ++this._mixerSyncSeq;
+    this._syncMixerBalanceFromSettings();
+
+    const audioCache =
+      this.deps.radioEngine && typeof this.deps.radioEngine.getAudioCacheModule === 'function'
+        ? this.deps.radioEngine.getAudioCacheModule()
+        : null;
+    const cachedPath =
+      audioCache && typeof audioCache.getCachedFile === 'function' ? audioCache.getCachedFile(track.id) : null;
+
+    if (cachedPath) {
+      this.mixer.setTrack({
+        trackId: String(track.id),
+        filePath: cachedPath,
+        offsetSec: Math.max(0, Number(offsetSec) || 0),
+        durationSec: Number(track.durationSec) || 0,
+        crossfade: Boolean(crossfade),
+        manual: Boolean(manual),
+      });
+      return true;
+    }
+
+    if (manual && typeof this.mixer.fadeOutTrack === 'function') {
+      this.mixer.fadeOutTrack();
+    }
+
+    if (audioCache && typeof audioCache.preloadTrack === 'function') {
+      Promise.resolve(audioCache.preloadTrack(track))
+        .then((res) => {
+          if (this._destroyed || seq !== this._mixerSyncSeq || this.status !== 'playing') return;
+          if (!this.currentTrack || String(this.currentTrack.id) !== String(track.id)) return;
+          const filePath = res && res.ok && res.cachedPath ? res.cachedPath : null;
+          if (!filePath || !this._isMixedStreamActive()) return;
+          const liveOffset = Math.max(0, this.getCurrentPositionSec());
+          this.mixer.setTrack({
+            trackId: String(track.id),
+            filePath,
+            offsetSec: liveOffset,
+            durationSec: Number(track.durationSec) || 0,
+            crossfade: Boolean(crossfade),
+            manual: Boolean(manual),
+          });
+        })
+        .catch(() => {});
+    }
+    return false;
+  }
+
+  _enqueueMixerVoice(payload) {
+    if (!this._isMixedStreamActive() || !payload) return;
+    const rawUrls = [];
+    if (Array.isArray(payload.audioUrls) && payload.audioUrls.length) {
+      for (const u of payload.audioUrls) {
+        if (u) rawUrls.push(u);
+      }
+    }
+    if (!rawUrls.length && Array.isArray(payload.parts)) {
+      for (const p of payload.parts) {
+        if (p && typeof p === 'object' && p.ttsUrl) rawUrls.push(p.ttsUrl);
+      }
+    }
+    const filePaths = rawUrls
+      .map((u) => this._resolveTtsUrlToLocalPath(u))
+      .filter((p) => {
+        if (!p) return false;
+        if (this.mixer._voicePcmFactory) return true;
+        try {
+          return fs.existsSync(p);
+        } catch {
+          return false;
+        }
+      });
+    if (!filePaths.length) return;
+    this._syncMixerBalanceFromSettings();
+    this.mixer.enqueueVoice({
+      id: payload.id,
+      filePaths,
+      replace: payload.kind !== 'outro',
+    });
+  }
+
+  _scheduleIdlePauseIfEmpty() {
+    if (this._hasActiveAudience() || this.status !== 'playing') return;
+    this._clearIdleTimer();
+    const doIdlePause = () => {
+      this._idleTimer = null;
+      if (this._hasActiveAudience() || this.status !== 'playing') return;
+      const now = this._now();
+      this.pausedOffsetSec = this.getCurrentPositionSec(now);
+      this.status = 'paused_idle';
+      this.idlePausedAtMs = now;
+      this.idlePausedSlotId = this._currentSlotId(now);
+      this.activeBroadcast = null;
+      this._stopTickLoop();
+      if (this.mixer && typeof this.mixer.setIdle === 'function') {
+        this.mixer.setIdle(true);
+      }
+      this._broadcastState();
+    };
+    if (this.idleGraceMs <= 0) {
+      doIdlePause();
+    } else {
+      this._idleTimer = setTimeout(doIdlePause, this.idleGraceMs);
+      if (typeof this._idleTimer.unref === 'function') this._idleTimer.unref();
+    }
+  }
+
+  _handleStreamClientCountChange(streamCount) {
+    if (this._destroyed) return;
+    if (streamCount > 0) {
+      this._clearIdleTimer();
+      const sleepStopped = Boolean(
+        typeof this.deps.radioEngine?.isSleepStopped === 'function' &&
+          this.deps.radioEngine.isSleepStopped(this._now())
+      );
+      const adminPaused =
+        this.status === 'paused_admin' ||
+        (typeof this.deps.radioEngine?.isPublicPausedAdmin === 'function' &&
+          this.deps.radioEngine.isPublicPausedAdmin());
+      if (this.status === 'paused_idle' && !sleepStopped && !adminPaused) {
+        if (this.currentTrack) {
+          this._resumeInternal('stream_client_joined');
+        } else {
+          this.ensureInitialPlayback().catch(() => {});
+        }
+      } else if (this.status === 'playing') {
+        this._ensureTickLoop();
+      }
+    } else if (!this._hasActiveAudience() && this.status === 'playing') {
+      this._scheduleIdlePauseIfEmpty();
+    } else if (!this._hasActiveAudience() && this.status === 'paused_admin') {
+      if (this.mixer && typeof this.mixer.setIdle === 'function') {
+        this.mixer.setIdle(true);
+      }
+    }
   }
 
   _now() {
@@ -780,13 +991,20 @@ class LiveBroadcastController {
           }
         : null;
 
+    const mixerStatus = this._isMixedStreamActive() ? this.mixer.getStatus() : null;
+    const effectiveListenerCount = Math.max(this.listeners.size, this._getStreamClientCount());
+
     return {
       bootId: this.bootId,
       revision: this.stateRevision,
       serverNowMs: now,
       status: this.status,
-      listenerCount: this.listeners.size,
+      listenerCount: effectiveListenerCount,
       listeners: this.getListenersSummary({ maskIds }).listeners,
+      streamMode: mixerStatus ? 'mixed' : 'dual',
+      streamUrl: mixerStatus ? mixerStatus.streamUrl : '',
+      streamEpoch: mixerStatus ? mixerStatus.streamEpoch : 0,
+      streamLatencySec: mixerStatus ? mixerStatus.estimatedLatencySec : 0,
       currentTrack: toPublicTrack(this.currentTrack),
       positionSec: Number(this.getCurrentPositionSec(now).toFixed(2)),
       durationSec: this.currentTrack ? this.currentTrack.durationSec : 0,
@@ -861,6 +1079,7 @@ class LiveBroadcastController {
   _emitLiveSync(now = this._now()) {
     if (!this.currentTrack || this.status !== 'playing') return;
     this._lastSyncEmitAtMs = now;
+    const mixerStatus = this._isMixedStreamActive() ? this.mixer.getStatus() : null;
     this._emit('live-sync', {
       bootId: this.bootId,
       revision: this.stateRevision,
@@ -869,6 +1088,10 @@ class LiveBroadcastController {
       trackId: String(this.currentTrack.id),
       positionSec: Number(this.getCurrentPositionSec(now).toFixed(2)),
       durationSec: this.currentTrack.durationSec,
+      streamMode: mixerStatus ? 'mixed' : 'dual',
+      streamUrl: mixerStatus ? mixerStatus.streamUrl : '',
+      streamEpoch: mixerStatus ? mixerStatus.streamEpoch : 0,
+      streamLatencySec: mixerStatus ? mixerStatus.estimatedLatencySec : 0,
     });
   }
 
@@ -890,7 +1113,7 @@ class LiveBroadcastController {
   }
 
   _ensureTickLoop() {
-    if (this.status !== 'playing' || this.listeners.size === 0) {
+    if (this.status !== 'playing' || !this._hasActiveAudience()) {
       this._stopTickLoop();
       return;
     }
@@ -998,25 +1221,11 @@ class LiveBroadcastController {
     this.listeners.delete(clientId);
     this._emit('listeners-updated', this.getListenersSummary({ maskIds: true }));
 
-    if (this.listeners.size === 0 && this.status === 'playing') {
-      this._clearIdleTimer();
-      const doIdlePause = () => {
-        this._idleTimer = null;
-        if (this.listeners.size > 0 || this.status !== 'playing') return;
-        const now = this._now();
-        this.pausedOffsetSec = this.getCurrentPositionSec(now);
-        this.status = 'paused_idle';
-        this.idlePausedAtMs = now;
-        this.idlePausedSlotId = this._currentSlotId(now);
-        this.activeBroadcast = null;
-        this._stopTickLoop();
-        this._broadcastState();
-      };
-      if (this.idleGraceMs <= 0) {
-        doIdlePause();
-      } else {
-        this._idleTimer = setTimeout(doIdlePause, this.idleGraceMs);
-        if (typeof this._idleTimer.unref === 'function') this._idleTimer.unref();
+    if (!this._hasActiveAudience() && this.status === 'playing') {
+      this._scheduleIdlePauseIfEmpty();
+    } else if (!this._hasActiveAudience() && this.status === 'paused_admin') {
+      if (this.mixer && typeof this.mixer.setIdle === 'function') {
+        this.mixer.setIdle(true);
       }
     }
   }
@@ -1044,6 +1253,14 @@ class LiveBroadcastController {
     this.status = 'playing';
     this.trackStartedAtMs = now - this.pausedOffsetSec * 1000;
     this._ensureTickLoop();
+    const syncedDirectly = this._syncMixerTrack(this.currentTrack, {
+      offsetSec: this.pausedOffsetSec,
+      crossfade: false,
+      manual: false,
+    });
+    if (!syncedDirectly && this.mixer && typeof this.mixer.setIdle === 'function') {
+      this.mixer.setIdle(false);
+    }
     this._broadcastState();
     this._prepareNextStationBridge().catch(() => {});
   }
@@ -1305,7 +1522,7 @@ class LiveBroadcastController {
 
   async ensureInitialPlayback() {
     if (this.currentTrack) {
-      if (this.status === 'paused_idle' && this.listeners.size > 0) {
+      if (this.status === 'paused_idle' && this._hasActiveAudience()) {
         this._resumeInternal();
       }
       return this.getSnapshot();
@@ -1349,10 +1566,11 @@ class LiveBroadcastController {
       this.outroFiredForTrackId = null;
       re.setNowPlaying(first);
       this._notifyTrackPlayed(first);
-      if (this.listeners.size > 0) {
+      if (this._hasActiveAudience()) {
         this.status = 'playing';
         this.trackStartedAtMs = this._now();
         this._ensureTickLoop();
+        this._syncMixerTrack(first, { offsetSec: 0, crossfade: false, manual: false });
       } else {
         this.status = 'paused_idle';
       }
@@ -1461,6 +1679,7 @@ class LiveBroadcastController {
     };
     this.activeBroadcast = payload;
     this._emit('live-broadcast', payload);
+    this._enqueueMixerVoice(payload);
     // Record pacing, weather cooldown, recent topic, and lastHostId strictly at AIR TIME
     // (not at prepare time, so skipped/purged bridges never corrupt station pacing).
     const re = this.deps.radioEngine;
@@ -1574,7 +1793,7 @@ class LiveBroadcastController {
   }
 
   handleFeatureChapterReady(data) {
-    if (!data || !this.listeners.size) return false;
+    if (!data || !this._hasActiveAudience()) return false;
     const fsSvc = this._getFeatureService();
     const activeSnap =
       fsSvc && typeof fsSvc.getActiveSnapshot === 'function' ? fsSvc.getActiveSnapshot() : null;
@@ -1652,7 +1871,7 @@ class LiveBroadcastController {
   }
 
   handleFeatureFinal(data) {
-    if (!data || !this.listeners.size) return false;
+    if (!data || !this._hasActiveAudience()) return false;
     const existingIds = new Set(
       [this.currentTrack?.id, ...this.queue.map((t) => t?.id)].filter(Boolean).map(String)
     );
@@ -1696,7 +1915,7 @@ class LiveBroadcastController {
   }
 
   airHourlyCheck(payload) {
-    if (!payload || !this.listeners.size || this.status !== 'playing') return null;
+    if (!payload || !this._hasActiveAudience() || this.status !== 'playing') return null;
 
     const rawParts =
       Array.isArray(payload.parts) && payload.parts.length
@@ -1772,7 +1991,7 @@ class LiveBroadcastController {
 
   async _prepareOpeningBroadcast(firstTrack, prewarmed = null) {
     if (!this.autoStationDj || !firstTrack || this._openingInFlight) return;
-    if (this.listeners.size === 0 || this.status !== 'playing' || this.activeBroadcast) return;
+    if (!this._hasActiveAudience() || this.status !== 'playing' || this.activeBroadcast) return;
     const re = this.deps.radioEngine;
     const st = this.deps.state;
     const hostMod = this.deps.hosts;
@@ -1845,7 +2064,7 @@ class LiveBroadcastController {
           parts = rawList.map((p) => String(p || '').trim()).filter(Boolean);
           sayText = String(ai.say || parts.join(' ')).trim();
           segmentTitle = ai.segmentTitle || '';
-          if (this.listeners.size === 0 || this.status !== 'playing') return;
+          if (!this._hasActiveAudience() || this.status !== 'playing') return;
           audioUrls = await this._synthesizePartsSafe(parts, host, settings, {
             track: firstTrack,
             segmentType: 'cold_open',
@@ -1854,7 +2073,7 @@ class LiveBroadcastController {
       }
 
       if (!parts.length) return;
-      if (this.listeners.size === 0 || this.status !== 'playing') return;
+      if (!this._hasActiveAudience() || this.status !== 'playing') return;
       // Only air if we are still on the opening track within the first 25s and no broadcast aired yet
       if (!this.currentTrack || String(this.currentTrack.id) !== String(firstTrack.id)) return;
       if (this.activeBroadcast || this.getCurrentPositionSec() > 25) return;
@@ -1888,7 +2107,7 @@ class LiveBroadcastController {
 
   async _prepareNextStationBridge() {
     if (!this.autoStationDj || !this.currentTrack || !this.queue.length) return;
-    if (this.listeners.size === 0 || this.status !== 'playing') return;
+    if (!this._hasActiveAudience() || this.status !== 'playing') return;
     const prevTrack = this.currentTrack;
     const nextTrack = this.queue[0];
     if (!prevTrack?.id || !nextTrack?.id) return;
@@ -2066,7 +2285,7 @@ class LiveBroadcastController {
   async tick() {
     if (this._tickInFlight) return;
     if (this.status !== 'playing' || !this.currentTrack) return;
-    if (this.listeners.size === 0) return;
+    if (!this._hasActiveAudience()) return;
 
     this._tickInFlight = true;
     try {
@@ -2078,6 +2297,9 @@ class LiveBroadcastController {
         this.status = 'paused_admin';
         this.activeBroadcast = null;
         this._stopTickLoop();
+        if (this.mixer && typeof this.mixer.setIdle === 'function') {
+          this.mixer.setIdle(true);
+        }
         if (typeof this.deps.radioEngine?.setSleepTimerState === 'function') {
           this.deps.radioEngine.setSleepTimerState({ active: false, stopped: true, preserveStopped: true });
         }
@@ -2343,10 +2565,19 @@ class LiveBroadcastController {
       }
     }
 
-    if (this.listeners.size > 0 && this.status !== 'paused_admin') {
+    if (this._hasActiveAudience() && this.status !== 'paused_admin') {
       this.status = 'playing';
       this.trackStartedAtMs = this._now();
       this._ensureTickLoop();
+      const isManualAdvance = reason === 'admin_next' || reason === 'admin_jump' || reason === 'blocked';
+      if (isManualAdvance && this.mixer && typeof this.mixer.clearVoice === 'function') {
+        this.mixer.clearVoice();
+      }
+      this._syncMixerTrack(next, {
+        offsetSec: 0,
+        crossfade: reason === 'natural' || reason === 'mixer_eof',
+        manual: isManualAdvance,
+      });
     }
 
     // Deliver queued intro broadcast at the start of the new track.
@@ -2463,7 +2694,7 @@ class LiveBroadcastController {
           await this.ensureInitialPlayback();
         }
         if (this.currentTrack) {
-          if (this.listeners.size > 0) {
+          if (this._hasActiveAudience()) {
             if (this.status === 'playing') {
               // Already playing: never reset trackStartedAtMs to stale pausedOffsetSec or disrupt other listeners
               this._ensureTickLoop();
@@ -2474,6 +2705,14 @@ class LiveBroadcastController {
             this.idlePausedSlotId = '';
             this.trackStartedAtMs = this._now() - this.pausedOffsetSec * 1000;
             this._ensureTickLoop();
+            if (this.mixer && typeof this.mixer.resume === 'function') {
+              this.mixer.resume();
+            }
+            this._syncMixerTrack(this.currentTrack, {
+              offsetSec: this.pausedOffsetSec,
+              crossfade: false,
+              manual: false,
+            });
           } else {
             // Release paused_admin into paused_idle without phantom wall-clock drift when 0 listeners are online
             this.status = 'paused_idle';
@@ -2493,6 +2732,10 @@ class LiveBroadcastController {
         this.status = 'paused_admin';
         this.activeBroadcast = null;
         this._stopTickLoop();
+        if (this.mixer) {
+          if (typeof this.mixer.clearVoice === 'function') this.mixer.clearVoice();
+          if (typeof this.mixer.pause === 'function') this.mixer.pause();
+        }
         this._broadcastState();
         return this.getSnapshot();
       }
@@ -2502,7 +2745,13 @@ class LiveBroadcastController {
         if (!prev) {
           // Restart current track from 0
           this.pausedOffsetSec = 0;
-          if (this.status === 'playing') this.trackStartedAtMs = this._now();
+          if (this.status === 'playing') {
+            this.trackStartedAtMs = this._now();
+            if (this.mixer) {
+              if (typeof this.mixer.clearVoice === 'function') this.mixer.clearVoice();
+              if (typeof this.mixer.seekTrack === 'function') this.mixer.seekTrack(0);
+            }
+          }
           this.activeBroadcast = null;
           this._broadcastState();
           return this.getSnapshot();
@@ -2533,7 +2782,11 @@ class LiveBroadcastController {
         this.activeBroadcast = null;
         this.deps.radioEngine.setNowPlaying(prev);
         this._notifyTrackPlayed(prev);
-        if (this.status === 'playing') this.trackStartedAtMs = this._now();
+        if (this.status === 'playing') {
+          this.trackStartedAtMs = this._now();
+          if (this.mixer && typeof this.mixer.clearVoice === 'function') this.mixer.clearVoice();
+          this._syncMixerTrack(prev, { offsetSec: 0, crossfade: false, manual: true });
+        }
         this._preloadAhead();
         this._broadcastState();
         this._ensureQueueBuffer().catch(() => {});
@@ -2578,10 +2831,12 @@ class LiveBroadcastController {
           picked.pendingIntro = null;
           picked.pendingOutro = null;
         } else {
-          if (this.listeners.size > 0) {
+          if (this._hasActiveAudience()) {
             this.status = 'playing';
             this.trackStartedAtMs = this._now();
             this._ensureTickLoop();
+            if (this.mixer && typeof this.mixer.clearVoice === 'function') this.mixer.clearVoice();
+            this._syncMixerTrack(picked, { offsetSec: 0, crossfade: false, manual: true });
           }
           if (picked.hotlineId) {
             this._updateHotlineStatus(picked.hotlineId, 'aired');
@@ -2609,6 +2864,9 @@ class LiveBroadcastController {
         this.pausedOffsetSec = targetSec;
         if (this.status === 'playing') {
           this.trackStartedAtMs = this._now() - targetSec * 1000;
+          if (this.mixer && typeof this.mixer.seekTrack === 'function') {
+            this.mixer.seekTrack(targetSec);
+          }
         }
         if (this.currentTrack.durationSec - targetSec > this.outroLeadSec + 2) {
           this.currentTrackOutroFired = false;
@@ -2716,6 +2974,7 @@ class LiveBroadcastController {
       }
     }
 
+    const wasPlaying = this.status === 'playing';
     const shouldForcePlay = Boolean(forcePlay || resume);
     if (shouldForcePlay) {
       if (
@@ -2727,17 +2986,29 @@ class LiveBroadcastController {
         this._emitSleepTimerUpdated();
       }
       if (this.status === 'paused_admin') {
-        this.status = this.listeners.size > 0 ? 'playing' : 'paused_idle';
+        this.status = this._hasActiveAudience() ? 'playing' : 'paused_idle';
       }
     }
 
-    if (this.listeners.size > 0 && this.status !== 'paused_admin') {
-      const wasPlaying = this.status === 'playing';
+    if (this._hasActiveAudience() && this.status !== 'paused_admin') {
       this.status = 'playing';
       if (replaceCurrent || !wasPlaying) {
         this.trackStartedAtMs = replaceCurrent ? this._now() : this._now() - this.pausedOffsetSec * 1000;
       }
       this._ensureTickLoop();
+      if (this.currentTrack && (replaceCurrent || !wasPlaying)) {
+        if (replaceCurrent && this.mixer && typeof this.mixer.clearVoice === 'function') {
+          this.mixer.clearVoice();
+        }
+        const synced = this._syncMixerTrack(this.currentTrack, {
+          offsetSec: replaceCurrent ? 0 : this.pausedOffsetSec,
+          crossfade: false,
+          manual: Boolean(replaceCurrent),
+        });
+        if (!synced && !wasPlaying && this.mixer && typeof this.mixer.resume === 'function') {
+          this.mixer.resume();
+        }
+      }
     }
 
     const isPausedAdmin = this.status === 'paused_admin';
@@ -3161,7 +3432,7 @@ class LiveBroadcastController {
     const publicHost = hostMod.toPublicHost(activeHost);
 
     // Ensure broadcast has at least started if listeners exist and nothing is playing
-    if (!this.currentTrack && this.listeners.size > 0) {
+    if (!this.currentTrack && this._hasActiveAudience()) {
       await this.ensureInitialPlayback();
     }
 
@@ -3462,7 +3733,7 @@ class LiveBroadcastController {
       entry.kind = 'chat';
       entry.trackCount = 0;
       const immediateSeg = intro?.fullFallback || intro || (outro ? { ...outro, kind: 'intro' } : null);
-      if (immediateSeg && this.listeners.size > 0 && this.status === 'playing') {
+      if (immediateSeg && this._hasActiveAudience() && this.status === 'playing') {
         this._emitBroadcastSegment(immediateSeg, this.currentTrack?.id || null);
       }
       entry.status = 'aired';
@@ -3481,8 +3752,22 @@ class LiveBroadcastController {
   destroy() {
     this._destroyed = true;
     this._controlEpoch += 1;
+    this._mixerSyncSeq += 1;
     this._clearIdleTimer();
     this._stopTickLoop();
+    if (this.mixer) {
+      if (this._mixerListenersAttached && typeof this.mixer.removeListener === 'function') {
+        this.mixer.removeListener('clients-changed', this._onMixerClientsChanged);
+        this.mixer.removeListener('track-ended', this._onMixerTrackEnded);
+        this.mixer.removeListener('fatal-fallback', this._onMixerFatalFallback);
+        this._mixerListenersAttached = false;
+      }
+      if (typeof this.mixer.setIdle === 'function') {
+        try {
+          this.mixer.setIdle(true);
+        } catch {}
+      }
+    }
     this.listeners.clear();
     this.queue = [];
     this.history = [];

@@ -27,8 +27,27 @@
   const GLYPHS = '  .:;-~=+*#%@';
   const OCEAN_BODY_GLYPHS = ' .,:;-~=+≈*';
   const FRAME_INTERVAL_MS = 50; // ~20fps calm cadence when active
-  const KLEIN_FRAME_INTERVAL_MS = 18; // ~55-60fps silky fluid cadence for WebGL2 Klein waves
+  const KLEIN_FRAME_INTERVAL_MS = 18; // ~55-60fps silky fluid cadence for WebGL2 Klein waves (desktop)
+  const KLEIN_MOBILE_FRAME_INTERVAL_MS = 38; // ~26fps battery/thermal-safe cadence on mobile GPU
   const PAUSED_FRAME_INTERVAL_MS = 250; // ~4fps ultra-low CPU cadence while paused/idle
+
+  function isMobileGpuDevice() {
+    const nav = globalScope && globalScope.navigator;
+    const ua = String(nav?.userAgent || '');
+    const platform = String(nav?.platform || '');
+    const maxTouch = Number(nav?.maxTouchPoints) || 0;
+    if (/iP(?:hone|od|ad)/i.test(ua) || (platform === 'MacIntel' && maxTouch > 1)) return true;
+    if (/Android|Mobile|MicroMessenger/i.test(ua)) return true;
+    try {
+      if (typeof globalScope?.matchMedia === 'function') {
+        return Boolean(
+          globalScope.matchMedia('(pointer: coarse)').matches &&
+            (globalScope.innerWidth || 999) <= 580
+        );
+      }
+    } catch {}
+    return false;
+  }
 
   const FONT_PRESETS = {
     fusion: { family: '"Fusion Pixel 12px", Consolas, monospace', size: 12 },
@@ -516,10 +535,14 @@
           }
           this._glCanvas = glCanvas;
         }
+        const mobileGpu = isMobileGpuDevice();
+        this._isMobileGpu = mobileGpu;
+        this._kleinSlowFrames = 0;
         this._kleinGl = new Ctor(this._glCanvas, {
           width: this.width || this.canvas.clientWidth || 520,
           height: this.height || this.canvas.clientHeight || 700,
-          density: 1.0,
+          mobile: mobileGpu,
+          density: mobileGpu ? 0.42 : 1.0,
         });
         return this._kleinGl;
       } catch {
@@ -944,8 +967,9 @@
       this.rafId = null;
       if (!this._shouldRun()) return;
       const now = Number.isFinite(ts) ? ts : nowMs();
+      const kleinCadenceMs = this._isMobileGpu ? KLEIN_MOBILE_FRAME_INTERVAL_MS : KLEIN_FRAME_INTERVAL_MS;
       const activeInterval = isKleinGlMode(this.mode) && this._kleinGl && !this._kleinGl.lost
-        ? KLEIN_FRAME_INTERVAL_MS
+        ? kleinCadenceMs
         : FRAME_INTERVAL_MS;
       const targetInterval = this._isActiveCadence() ? activeInterval : PAUSED_FRAME_INTERVAL_MS;
       const elapsed = now - this.lastFrameTs;
@@ -1014,6 +1038,7 @@
         0.56;
       const duck = this.speaking ? 0.62 : 1.0;
 
+      const renderStartMs = this._isMobileGpu ? nowMs() : 0;
       glEngine.render({
         t: loopPhase,
         swell: preset.swell,
@@ -1034,6 +1059,22 @@
         lumaCap: preset.lumaCap,
         frame: this._kleinFrameCount,
       });
+      if (this._isMobileGpu && renderStartMs > 0) {
+        const frameCostMs = nowMs() - renderStartMs;
+        if (frameCostMs > 36) {
+          this._kleinSlowFrames = (this._kleinSlowFrames || 0) + 1;
+          if (this._kleinSlowFrames >= 8) {
+            this._kleinGlFailed = true;
+            try {
+              this._kleinGl?.destroy?.();
+            } catch {}
+            this._kleinGl = null;
+            this._syncCanvasLayerVisibility(false);
+          }
+        } else {
+          this._kleinSlowFrames = 0;
+        }
+      }
     }
 
     _renderFrame(dt) {

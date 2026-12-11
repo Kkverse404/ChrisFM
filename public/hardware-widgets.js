@@ -552,10 +552,17 @@
       if (this.destroyed || this.suspended || this.reducedMotion || isDocHidden()) return false;
       if (!this.canvas || !this.ctx || !this._img) return false;
       if (!isElementVisible(this.canvas)) return false;
-      if (this.playing) return true;
-      if (this._playFactor > 0.008) return true;
       if (this._getMorphRemaining(ts) > 0.004) return true;
       if (this._pointer.strength > 0.01) return true;
+      const isNativeMobile = Boolean(
+        globalScope &&
+          globalScope.ChrisAudioGraph &&
+          typeof globalScope.ChrisAudioGraph.isNativeMediaPlaybackOnly === 'function' &&
+          globalScope.ChrisAudioGraph.isNativeMediaPlaybackOnly()
+      );
+      if (isNativeMobile) return false;
+      if (this.playing) return true;
+      if (this._playFactor > 0.008) return true;
       return false;
     }
 
