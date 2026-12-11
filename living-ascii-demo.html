@@ -1,0 +1,3353 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-font="maple" data-accent="cobalt" data-scheme="obsidian_tide">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChrisFM × living-ascii · 克莱因蓝潮汐与浪花微结构</title>
+  <style>
+    /* =====================================================================
+       ChrisFM Bundled Fonts (graceful monospace fallback on file://)
+       ===================================================================== */
+    @font-face {
+      font-family: "Fusion Pixel 12px";
+      src: url("./public/fonts/fusion-pixel-12px-monospaced-zh_hans.otf.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "GNU Unifont";
+      src: url("./public/fonts/unifont-18.0.02.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "Maple Mono CN";
+      src: url("./public/fonts/MapleMono-CN-Regular.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "Maple Mono CN";
+      src: url("./public/fonts/MapleMono-CN-Medium.woff2") format("woff2");
+      font-weight: 500;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    /* =====================================================================
+       Obsidian Darkroom + Default Klein Blue Signal Palette (#3B7CFF)
+       ===================================================================== */
+    :root {
+      --viewport-bg: #04060a;
+      --chassis-bg: #070a10;
+      --frame: #525d72;
+      --frame-hot: #a2b4d6;
+      --line: rgba(164, 194, 255, 0.13);
+      --line-strong: rgba(164, 194, 255, 0.28);
+      --text: #f3f6fc;
+      --text-2: #d4dff0;
+      --text-muted: #a6b5ce;
+      --text-dim: #7b8ba6;
+      --bracket-delim: #5e6d86;
+      --sig: #3b7cff;
+      --sig-text: #74acff;
+      --sig-rgb: 59, 124, 255;
+      --mono: "Fusion Pixel 12px", Consolas, "PingFang SC", "Microsoft YaHei", monospace;
+      --ui-clean: "Maple Mono CN", "PingFang SC", "Microsoft YaHei", Consolas, sans-serif;
+    }
+
+    html[data-accent="cobalt"]    { --sig: #3b7cff; --sig-text: #74acff; --sig-rgb: 59, 124, 255; }
+    html[data-accent="vermilion"] { --sig: #ff3b1d; --sig-text: #ff7159; --sig-rgb: 255, 59, 29; }
+    html[data-accent="titanium"]  { --sig: #d9ba73; --sig-text: #e6ce94; --sig-rgb: 217, 186, 115; }
+
+    html[data-font="fusion"]  { --mono: "Fusion Pixel 12px", Consolas, "PingFang SC", "Microsoft YaHei", monospace; }
+    html[data-font="unifont"] { --mono: "GNU Unifont", Consolas, "PingFang SC", "Microsoft YaHei", monospace; }
+    html[data-font="maple"]   { --mono: "Maple Mono CN", "JetBrains Mono", Consolas, "PingFang SC", "Microsoft YaHei", monospace; }
+
+    html[data-font="fusion"] .chassis,
+    html[data-font="unifont"] .chassis {
+      -webkit-font-smoothing: none;
+      text-rendering: optimizeSpeed;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      scrollbar-width: thin;
+      scrollbar-color: #2c3852 #05070c;
+    }
+    *::-webkit-scrollbar { width: 6px; height: 6px; }
+    *::-webkit-scrollbar-track { background: #05070c; }
+    *::-webkit-scrollbar-thumb { background: #29354d; border-radius: 0; }
+    *::-webkit-scrollbar-thumb:hover { background: #3b7cff; }
+
+    html, body {
+      min-height: 100%;
+      background: radial-gradient(circle at 26% 24%, #0d1a38 0%, #060a14 54%, #020307 100%);
+      color: var(--text);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      overflow-x: hidden;
+    }
+
+    body {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 16px 20px;
+      min-height: 100vh;
+    }
+
+    button, input, select { font-family: inherit; font-variant-numeric: inherit; }
+    button:focus:not(:focus-visible) { outline: none; }
+    button:focus-visible { outline: 1px solid rgba(var(--sig-rgb), 0.78); outline-offset: 1px; }
+    .hidden { display: none !important; }
+
+    /* =====================================================================
+       Stage Layout: Authentic 540px ChrisFM Chassis + Klein Tide Studio Panel
+       ===================================================================== */
+    .studio-stage {
+      width: 100%;
+      max-width: 1044px;
+      display: grid;
+      grid-template-columns: minmax(320px, 540px) minmax(290px, 444px);
+      gap: 24px;
+      align-items: stretch;
+      justify-content: center;
+    }
+
+    @media (max-width: 960px) {
+      .studio-stage { grid-template-columns: minmax(0, 540px); gap: 18px; align-items: start; }
+      body { align-items: flex-start; padding: 12px 10px 24px; }
+    }
+
+    /* =====================================================================
+       ChrisFM 540px Hardware Radio Chassis
+       ===================================================================== */
+    .chassis {
+      position: relative;
+      width: 100%;
+      max-width: 540px;
+      min-height: 740px;
+      background-color: var(--chassis-bg);
+      box-shadow: 0 28px 92px rgba(0, 4, 16, 0.92), 0 0 0 1px rgba(90, 146, 255, 0.11);
+      overflow: hidden;
+      isolation: isolate;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .chassis.is-dragover::after {
+      content: "松开即可将封面图注入克莱因蓝潮汐封面引擎";
+      position: absolute;
+      inset: 8px;
+      z-index: 30;
+      background: rgba(5, 8, 16, 0.88);
+      border: 1px dashed var(--sig);
+      color: var(--text);
+      display: grid;
+      place-items: center;
+      font-size: 13px;
+      letter-spacing: 0.06em;
+      pointer-events: none;
+    }
+
+    .full-weather-canvas {
+      position: absolute;
+      inset: 10px 9px 11px 9px;
+      width: calc(100% - 18px);
+      height: calc(100% - 21px);
+      z-index: 1;
+      display: block;
+      pointer-events: none;
+      image-rendering: pixelated;
+    }
+
+    .chassis-content {
+      position: relative;
+      z-index: 2;
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      padding: 6px 6px 8px;
+      font-size: 12px;
+      line-height: 1.46;
+    }
+
+    html[data-font="unifont"] .chassis-content { font-size: 13px; line-height: 1.4; }
+    html[data-font="maple"]   .chassis-content { font-size: 12px; line-height: 1.44; }
+
+    /* Dynamic Box-Drawing ASCII Chrome */
+    .a-section { position: relative; display: flex; flex-direction: column; flex-shrink: 0; }
+    .a-section.hero-window { flex: 1 1 auto; }
+    .a-section.hero-window > .a-band { flex: 1 1 auto; }
+    .a-section.hero-window > .a-band > .a-band-inner { display: flex; align-items: center; }
+    .a-rule {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      white-space: pre;
+      overflow: hidden;
+      color: var(--frame);
+      font-size: 12px;
+      line-height: 1.25;
+      user-select: none;
+      flex-shrink: 0;
+      text-shadow: 0 1px 3px rgba(2, 4, 10, 0.99);
+      transition: color 0.16s ease;
+    }
+    .a-rule .a-fill  { flex: 1 1 auto; overflow: hidden; white-space: pre; color: inherit; }
+    .a-rule .a-label { flex: 0 0 auto; color: var(--text-2); padding: 0 6px; letter-spacing: 0.03em; background: rgba(5, 8, 16, 0.72); }
+    .a-rule .a-right { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; padding: 0 6px; color: var(--text-2); background: rgba(5, 8, 16, 0.72); }
+    .a-corner { flex: 0 0 auto; color: var(--frame); }
+
+    .a-section:hover > .a-rule { color: var(--frame-hot); }
+    .a-section:hover > .a-rule .a-label { color: var(--text); }
+    .a-section.is-voice-lit > .a-rule,
+    .a-section.is-voice-lit .a-rail { color: rgba(var(--sig-rgb), 0.85); }
+    .a-section.is-voice-lit > .a-rule .a-label { color: var(--sig-text); }
+
+    .a-band {
+      position: relative;
+      display: grid;
+      grid-template-columns: 11px minmax(0, 1fr) 11px;
+      align-items: stretch;
+      width: 100%;
+    }
+    .a-rail {
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+      align-items: center;
+      height: 0;
+      min-height: 100%;
+      overflow: hidden;
+      color: var(--frame);
+      font-size: 13px;
+      line-height: 0.92;
+      user-select: none;
+      pointer-events: none;
+      text-shadow: 0 1px 3px rgba(2, 4, 10, 0.99);
+    }
+    .a-band-inner {
+      min-width: 0;
+      padding: 6px 8px;
+      background: rgba(5, 8, 16, 0.24);
+      text-shadow: 0 1px 2px rgba(2, 4, 10, 0.98);
+    }
+    .a-section.is-calm-band > .a-band > .a-band-inner {
+      background: rgba(5, 8, 16, 0.42);
+    }
+
+    /* Topbar */
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 30px; padding: 2px 5px; }
+    .topbar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .brand-btn { display: inline-flex; align-items: center; gap: 5px; background: transparent; border: none; color: var(--text); cursor: pointer; }
+    .brand-glyph { color: var(--sig); font-size: 12px; text-shadow: 0 0 8px rgba(var(--sig-rgb), 0.78); }
+    .brand-wordmark { font-size: 12px; font-weight: 400; letter-spacing: 0.08em; }
+    .topbar-live-pill { display: inline-flex; align-items: center; gap: 4px; }
+    .live-signal-dot {
+      font-size: 12px;
+      color: var(--sig);
+      text-shadow: 0 0 8px rgba(var(--sig-rgb), 0.88);
+      animation: liveBreath 2.2s ease-in-out infinite;
+    }
+    body[data-music="paused"] .live-signal-dot { color: var(--text-dim); text-shadow: none; animation: none; }
+    @keyframes liveBreath { 0%, 100% { opacity: 1; } 50% { opacity: 0.38; } }
+    .topbar-live-label { font-size: 12px; letter-spacing: 0.06em; color: var(--text-2); }
+    .topbar-actions { display: flex; align-items: center; gap: 5px; }
+
+    .bracket-btn {
+      border: none;
+      background: transparent;
+      padding: 2px 1px;
+      color: var(--text-muted);
+      font-size: 12px;
+      letter-spacing: 0.02em;
+      display: inline-flex;
+      align-items: center;
+      gap: 1px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.14s ease;
+    }
+    .bracket-btn::before { content: "["; color: var(--bracket-delim); }
+    .bracket-btn::after  { content: "]"; color: var(--bracket-delim); }
+    .bracket-btn:hover { color: #ffffff; }
+    .bracket-btn:hover::before, .bracket-btn:hover::after { color: var(--frame-hot); }
+    .bracket-btn.is-on { color: #ffffff; }
+    .bracket-btn.is-on::before, .bracket-btn.is-on::after { color: var(--frame-hot); }
+
+    /* 01 NOW PLAYING // COVER + SYNCED LYRICS */
+    .hero-layout {
+      display: grid;
+      grid-template-columns: 184px minmax(0, 1fr);
+      gap: 12px;
+      align-items: center;
+      padding: 4px 2px;
+      width: 100%;
+    }
+    .hero-window[data-hero-layout="center"] .hero-layout {
+      grid-template-columns: minmax(0, 1fr);
+      justify-items: center;
+      padding: 8px 2px;
+    }
+    .hero-window[data-hero-layout="center"] .hero-lyrics-pane { display: none; }
+
+    .cover-ascii-box {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      width: 184px;
+      cursor: pointer;
+      user-select: none;
+      outline: none;
+      transition: width 0.22s ease;
+    }
+    .cover-ascii-box:focus-visible { outline: 1px solid var(--sig); outline-offset: 2px; }
+    .hero-window[data-hero-layout="center"] .cover-ascii-box { width: 248px; }
+    .cover-frame-top, .cover-frame-bot {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      font-size: 12px;
+      line-height: 1;
+      height: 12px;
+      color: var(--frame-hot);
+      white-space: pre;
+      overflow: hidden;
+    }
+    .cover-frame-top .c-corner,
+    .cover-frame-bot .c-corner {
+      flex: 0 0 10px;
+      width: 10px;
+      text-align: center;
+    }
+    .cover-frame-top .c-fill,
+    .cover-frame-bot .c-fill {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      white-space: pre;
+    }
+    .cover-frame-mid {
+      display: grid;
+      grid-template-columns: 10px minmax(0, 1fr) 10px;
+      align-items: stretch;
+    }
+    .cover-frame-side {
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+      align-items: center;
+      height: 0;
+      min-height: 100%;
+      overflow: hidden;
+      font-size: 12px;
+      line-height: 0.92;
+      color: var(--frame-hot);
+    }
+    .cover-ascii-box:hover .cover-frame-top,
+    .cover-ascii-box:hover .cover-frame-bot,
+    .cover-ascii-box:hover .cover-frame-side { color: #ffffff; }
+    .cover-canvas-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      background: #040711;
+      overflow: hidden;
+    }
+    .cover-canvas-wrap canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .hero-lyrics-pane {
+      height: 184px;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 4px 6px;
+      background: rgba(5, 8, 16, 0.32);
+      border-radius: 2px;
+    }
+    .hero-lyrics-head, .hero-lyrics-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 16px;
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    .hero-lyrics-label { letter-spacing: 0.05em; }
+    .hero-lyrics-list {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 4px;
+      overflow: hidden;
+    }
+    .hero-lyric-row {
+      width: 100%;
+      text-align: left;
+      display: flex;
+      align-items: baseline;
+      gap: 5px;
+      padding: 1px 2px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 400;
+      line-height: 1.44;
+      cursor: pointer;
+      text-shadow: 0 1px 0 rgba(2, 4, 10, 0.98), 0 0 5px rgba(2, 4, 10, 0.92);
+    }
+    .hero-lyric-row.is-past   { color: #95a7c6; opacity: 0.86; }
+    .hero-lyric-row.is-future { color: var(--text-2); opacity: 0.94; }
+    .hero-lyric-row.is-active {
+      color: #ffffff;
+      font-weight: 400;
+      text-shadow: 0 1px 0 rgba(2, 4, 10, 0.99), 0 0 6px rgba(var(--sig-rgb), 0.36);
+    }
+    .hero-lyric-prefix { width: 10px; flex-shrink: 0; color: var(--text-dim); }
+    .hero-lyric-row.is-active .hero-lyric-prefix {
+      color: var(--sig-text);
+      text-shadow: 0 0 9px rgba(var(--sig-rgb), 0.92);
+    }
+    .hero-lyric-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* 02 TUNER */
+    .tuner-wrap { display: flex; flex-direction: column; gap: 3px; }
+    .tuner-aperture { display: grid; grid-template-columns: 20px minmax(0, 1fr) 20px; align-items: center; gap: 2px; background: rgba(5, 8, 16, 0.42); border-radius: 2px; }
+    .tuner-step-btn {
+      cursor: pointer;
+      height: 68px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      color: var(--text-muted);
+      background: transparent;
+      border: none;
+      text-shadow: 0 1px 3px rgba(2, 4, 10, 0.99);
+    }
+    .tuner-step-btn:hover { color: var(--sig-text); }
+    .tuner-ascii-canvas {
+      width: 100%;
+      height: 68px;
+      display: block;
+      cursor: grab;
+      filter: drop-shadow(0 0 4px rgba(2, 4, 10, 0.96));
+    }
+    .tuner-ascii-canvas:active { cursor: grabbing; }
+    .tuner-subline { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text-muted); padding: 2px 5px 1px; background: rgba(5, 8, 16, 0.38); border-radius: 2px; }
+    .tuner-source { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tuner-lock-pill { color: var(--sig-text); letter-spacing: 0.04em; flex-shrink: 0; text-shadow: 0 1px 0 rgba(2, 4, 10, 0.98), 0 0 6px rgba(var(--sig-rgb), 0.50); }
+
+    /* 03 DECK */
+    .deck-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 2px 5px; }
+    .deck-meta { min-width: 0; flex: 1; }
+    .deck-title { font-size: 12px; font-weight: 400; letter-spacing: 0.02em; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .deck-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .deck-controls { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+    .keybank-b { display: inline-flex; align-items: center; gap: 3px; }
+    .t-key {
+      background: rgba(5, 8, 16, 0.46);
+      border: none;
+      color: #dbe6fa;
+      cursor: pointer;
+      font-size: 12px;
+      padding: 2px 2px;
+      display: inline-flex;
+      align-items: center;
+      gap: 1px;
+    }
+    .t-key .kb { color: #7a8ba8; }
+    .t-key:hover { color: #ffffff; }
+    .t-key:hover .kb { color: var(--frame-hot); }
+    .t-key.is-primary { color: #ffffff; }
+    .t-key.is-fav .kg { color: var(--sig-text); text-shadow: 0 0 3px rgba(var(--sig-rgb), 0.50); }
+
+    .vol-wrap { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-muted); }
+    .vol-blocks { display: inline-flex; gap: 2px; align-items: center; }
+    .vb-seg { width: 4px; height: 9px; background: rgba(210, 224, 248, 0.22); }
+    .vb-seg.is-on { background: var(--text); }
+
+    .scrub-row { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; align-items: center; gap: 6px; padding: 1px 2px 2px; }
+    .mono-time { font-size: 12px; color: var(--text-2); }
+    .mono-time.right { text-align: right; }
+    .waveform-canvas { width: 100%; height: 18px; display: block; cursor: pointer; }
+
+    /* 04 QUEUE */
+    .queue-strip-btn {
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: var(--text-2);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 2px 2px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .queue-strip-btn:hover { color: #ffffff; }
+    .queue-tree { list-style: none; padding: 4px 2px 2px; display: flex; flex-direction: column; gap: 1px; }
+    .q-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      line-height: 1.25;
+      color: var(--text-2);
+      cursor: pointer;
+      padding: 0 2px;
+    }
+    .q-item:hover { color: #ffffff; }
+    .q-item.is-cur { color: #ffffff; }
+    .q-item .branch { color: var(--frame-hot); flex-shrink: 0; line-height: 1.0; font-size: 12px; }
+    .q-item .q-tag { color: var(--sig-text); font-size: 12px; flex-shrink: 0; }
+    .q-item .q-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .q-item .q-artist { color: var(--text-muted); font-size: 12px; flex-shrink: 0; }
+
+    /* 05 ON-AIR */
+    .live-strip-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+    .live-strip-header .bracket-btn { background: rgba(5, 8, 16, 0.62); padding: 2px 3px; color: var(--text-2); }
+    .live-strip-header .bracket-btn:hover { color: #ffffff; }
+    .live-strip-prefix { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; background: rgba(5, 8, 16, 0.56); padding: 1px 4px; }
+    .live-dot { color: var(--sig); text-shadow: 0 0 8px rgba(var(--sig-rgb), 0.78); }
+    .ascii-voice-meter { color: var(--text-muted); font-size: 12px; }
+    body[data-voice="speaking"] .ascii-voice-meter { color: var(--sig-text); }
+    .live-strip-ticker { min-height: 36px; font-size: 12px; line-height: 1.5; color: var(--text-2); padding: 1px 2px 3px; }
+    .ticker-cursor { display: inline-block; width: 6px; color: var(--sig-text); animation: blink 0.9s steps(1) infinite; }
+    @keyframes blink { 50% { opacity: 0; } }
+
+    .dock-hairline { color: var(--frame); font-size: 12px; line-height: 1; white-space: pre; overflow: hidden; margin: 4px 0 6px; user-select: none; }
+    .prompt-dock { display: flex; align-items: center; gap: 6px; padding: 4px 6px; background: rgba(5, 8, 16, 0.76); border: 1px solid rgba(116, 152, 224, 0.14); }
+    .prompt-input-zone { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; }
+    .prompt-glyph { color: var(--sig-text); font-size: 12px; }
+    .prompt-input { flex: 1; min-width: 0; background: transparent; border: none; color: #f4f7fd; font-size: 12px; padding-right: 6px; outline: none; }
+    .prompt-input::placeholder { color: #9aa9c4; }
+    .dock-sep { color: var(--frame); user-select: none; }
+    .dock-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+
+    /* =====================================================================
+       Right Side: Klein-Blue Tide Director Console (clean 1-screen 900px fit)
+       ===================================================================== */
+    .director-panel {
+      background: rgba(9, 12, 20, 0.95);
+      border: 1px solid rgba(90, 146, 255, 0.16);
+      padding: 9px 14px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      box-shadow: 0 20px 64px rgba(0, 4, 16, 0.72);
+    }
+    .dir-head { display: flex; flex-direction: column; gap: 2px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+    .dir-kicker { font-size: 10px; letter-spacing: 0.10em; color: var(--sig-text); text-transform: uppercase; font-family: var(--ui-clean); }
+    .dir-title { font-size: 14px; font-weight: 500; color: #ffffff; letter-spacing: 0.02em; font-family: var(--ui-clean); }
+    .dir-desc { font-size: 11px; line-height: 1.42; color: var(--text-2); font-family: var(--ui-clean); }
+
+    .ctrl-block { display: flex; flex-direction: column; gap: 4px; }
+    .ctrl-label { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); letter-spacing: 0.02em; font-family: var(--ui-clean); }
+    .ctrl-label strong { color: #e2eaf8; font-weight: 500; }
+    .ctrl-sub-label { font-size: 10px; color: var(--text-muted); margin-top: 1px; letter-spacing: 0.02em; font-family: var(--ui-clean); }
+
+    .scheme-list { display: flex; flex-direction: column; gap: 4px; }
+    .scheme-card {
+      text-align: left;
+      background: rgba(59, 124, 255, 0.03);
+      border: 1px solid var(--line);
+      padding: 5px 9px;
+      color: var(--text-2);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-family: var(--ui-clean);
+      transition: border-color 0.06s ease, background 0.06s ease, color 0.06s ease;
+    }
+    .scheme-card:hover { border-color: var(--line-strong); background: rgba(59, 124, 255, 0.07); color: #ffffff; }
+    .scheme-card.active { border-color: var(--sig); background: rgba(var(--sig-rgb), 0.16); color: #ffffff; }
+    .scheme-card-top { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; font-weight: 500; }
+    .scheme-badge { font-size: 10px; color: var(--sig-text); letter-spacing: 0.03em; font-weight: 400; }
+    .scheme-card-sub { font-size: 10.5px; line-height: 1.38; color: var(--text-muted); }
+    .scheme-card.active .scheme-card-sub { color: var(--text-2); }
+
+    .seg-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+    .seg-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .seg-btn {
+      background: rgba(59, 124, 255, 0.03);
+      border: 1px solid var(--line);
+      color: var(--text-2);
+      padding: 4px 5px;
+      font-size: 11px;
+      font-family: var(--ui-clean);
+      cursor: pointer;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: border-color 0.06s ease, color 0.06s ease, background 0.06s ease;
+    }
+    .seg-btn:hover { color: #ffffff; border-color: var(--line-strong); }
+    .seg-btn.active { color: #ffffff; border-color: var(--sig); background: rgba(var(--sig-rgb), 0.18); }
+    .swatch { display: inline-block; margin-right: 5px; }
+
+    .slider-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; }
+    .slider-item { display: flex; flex-direction: column; gap: 3px; }
+    .slider-head { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--text-muted); font-family: var(--ui-clean); }
+    .slider-head span:last-child { color: var(--text); }
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 4px;
+      background: #2c3c5c;
+      border-radius: 2px;
+      outline: none;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--sig);
+      border: 1px solid #060912;
+      cursor: pointer;
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--sig);
+      border: 1px solid #060912;
+      cursor: pointer;
+    }
+
+    .upload-btn {
+      display: block;
+      width: 100%;
+      background: rgba(59, 124, 255, 0.04);
+      border: 1px dashed var(--line-strong);
+      color: var(--text-2);
+      padding: 5px 10px;
+      font-size: 10.5px;
+      font-family: var(--ui-clean);
+      cursor: pointer;
+      text-align: center;
+      transition: border-color 0.14s ease, color 0.14s ease;
+    }
+    .upload-btn:hover { border-color: var(--sig); color: #ffffff; }
+
+    .telemetry-bar {
+      padding-top: 6px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 10px;
+      font-family: var(--ui-clean);
+      color: var(--text-muted);
+    }
+    .tele-row { display: flex; justify-content: space-between; gap: 8px; }
+    .tele-val { color: var(--text); }
+    .tele-hint { font-size: 10px; color: var(--text-muted); line-height: 1.38; }
+  </style>
+</head>
+<body data-music="playing" data-voice="idle">
+  <div class="studio-stage">
+    <!-- =================================================================
+         LEFT: Authentic 540px ChrisFM Hardware Radio Chassis
+         ================================================================= -->
+    <div class="chassis" id="chassis" title="滑动鼠标可轻拨克莱因蓝海浪">
+      <canvas id="fullLivingCanvas" class="full-weather-canvas" aria-hidden="true"></canvas>
+      <canvas id="fullLegacyCanvas" class="full-weather-canvas hidden" aria-hidden="true"></canvas>
+
+      <div class="chassis-content" id="asciiShell">
+        <!-- TOPBAR -->
+        <div class="a-section">
+          <div class="a-rule" data-rule="top"></div>
+          <div class="a-band">
+            <div class="a-rail" aria-hidden="true"></div>
+            <header class="a-band-inner topbar">
+              <div class="topbar-left">
+                <button class="brand-btn" type="button">
+                  <span class="brand-glyph">◉</span>
+                  <span class="brand-wordmark">CHRIS.FM</span>
+                </button>
+                <span class="topbar-live-pill">
+                  <span class="live-signal-dot">●</span>
+                  <span class="topbar-live-label" id="topStatusText">LIVE</span>
+                </span>
+              </div>
+              <div class="topbar-actions">
+                <button class="bracket-btn" type="button" id="modeQuickBtn" title="快捷键 M 循环切换 5×7笔画 / 原始丝缕 / 浪尖融合">5×7</button>
+                <button class="bracket-btn" type="button" id="coverLayoutBtn" title="快捷键 C 切换分栏 / 居中画廊">SPLIT</button>
+                <button class="bracket-btn is-on" type="button" id="weatherPillBtn">上海 · 14° 夜海潮汐</button>
+              </div>
+            </header>
+            <div class="a-rail" aria-hidden="true"></div>
+          </div>
+        </div>
+
+        <!-- 01 NOW PLAYING // LIVING-TIDE COVER + SYNCED LYRICS -->
+        <section class="a-section hero-window" id="heroSection" data-hero-layout="split">
+          <div class="a-rule" data-rule="mid" id="heroRule" data-title="01 NOW PLAYING // KLEIN TIDE" data-right="5×7 STROKES"></div>
+          <div class="a-band">
+            <div class="a-rail" aria-hidden="true"></div>
+            <div class="a-band-inner">
+              <div class="hero-layout">
+                <div class="cover-ascii-box" id="coverBox" role="button" tabindex="0" title="点击切换居中大画幅 · 鼠标划过拨动浪花">
+                  <div class="cover-frame-top" data-subrule="top" aria-hidden="true"></div>
+                  <div class="cover-frame-mid">
+                    <div class="cover-frame-side" data-subrail="left" aria-hidden="true"></div>
+                    <div class="cover-canvas-wrap">
+                      <canvas id="coverLivingCanvas" aria-label="克莱因蓝潮汐微缩浪花封面"></canvas>
+                    </div>
+                    <div class="cover-frame-side" data-subrail="right" aria-hidden="true"></div>
+                  </div>
+                  <div class="cover-frame-bot" data-subrule="bot" aria-hidden="true"></div>
+                </div>
+
+                <div class="hero-lyrics-pane">
+                  <div class="hero-lyrics-head">
+                    <span class="hero-lyrics-label">LYRICS // SYNC</span>
+                    <span id="lyricCodeTag">LRC:03/08</span>
+                  </div>
+                  <div class="hero-lyrics-list" id="heroLyricsList"></div>
+                  <div class="hero-lyrics-foot">
+                    <span id="albumLine">ALBUM // 潮汐信件 · 夜航磁带</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="a-rail" aria-hidden="true"></div>
+          </div>
+        </section>
+
+        <!-- 02 TUNER // 7-STATION MECHANICAL FM APERTURE -->
+        <section class="a-section">
+          <div class="a-rule" data-rule="mid" id="tunerRule" data-title="02 TUNER // 88.5 MHz · 此刻">
+            <span class="a-right" data-custom-right="true">
+              <button type="button" class="bracket-btn is-on" id="autoDriftBtn">AUTO:ON</button>
+            </span>
+          </div>
+          <div class="a-band">
+            <div class="a-rail" aria-hidden="true"></div>
+            <div class="a-band-inner">
+              <div class="tuner-wrap">
+                <div class="tuner-aperture">
+                  <button class="tuner-step-btn" id="tunerPrevBtn" type="button" aria-label="上一频点">‹</button>
+                  <canvas id="tunerAsciiCanvas" class="tuner-ascii-canvas" width="472" height="68"></canvas>
+                  <button class="tuner-step-btn" id="tunerNextBtn" type="button" aria-label="下一频点">›</button>
+                </div>
+                <div class="tuner-subline">
+                  <span class="tuner-source" id="tunerSourceText">全红心智能混合 · 顺应时段与夜海潮汐</span>
+                  <span class="tuner-lock-pill" id="tunerLockPill">● LOCKED</span>
+                </div>
+              </div>
+            </div>
+            <div class="a-rail" aria-hidden="true"></div>
+          </div>
+        </section>
+
+        <!-- 03 DECK // BORDERLESS ASCII TRANSPORT + CHALK WAVEFORM -->
+        <section class="a-section is-calm-band">
+          <div class="a-rule" data-rule="mid" id="deckRule" data-title="03 DECK" data-right="SEQ // 01/03"></div>
+          <div class="a-band">
+            <div class="a-rail" aria-hidden="true"></div>
+            <div class="a-band-inner">
+              <div class="deck-row">
+                <div class="deck-meta">
+                  <div class="deck-title" id="trackTitle">潮汐信件 (Tidal Postscript)</div>
+                  <div class="deck-sub" id="trackArtist">午夜海风电台 · 88.5 此刻</div>
+                </div>
+                <div class="deck-controls">
+                  <div class="keybank-b">
+                    <button class="t-key" id="prevBtn" type="button" title="上一首"><span class="kb">[</span><span class="kg">«</span><span class="kb">]</span></button>
+                    <button class="t-key is-primary" id="playPauseBtn" type="button" title="播放 / 暂停（空格）"><span class="kb">[</span><span class="kg" id="playGlyph">❚❚</span><span class="kb">]</span></button>
+                    <button class="t-key" id="nextBtn" type="button" title="下一首"><span class="kb">[</span><span class="kg">»</span><span class="kb">]</span></button>
+                    <button class="t-key is-fav" id="favBtn" type="button" title="红心收藏"><span class="kb">[</span><span class="kg" id="favGlyph">♥</span><span class="kb">]</span></button>
+                  </div>
+                  <div class="vol-wrap">
+                    <span>VOL</span>
+                    <span class="vol-blocks">
+                      <span class="vb-seg is-on"></span><span class="vb-seg is-on"></span>
+                      <span class="vb-seg is-on"></span><span class="vb-seg is-on"></span>
+                      <span class="vb-seg is-on"></span><span class="vb-seg"></span>
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div class="scrub-row">
+                <span class="mono-time" id="curTime">01:28</span>
+                <canvas id="waveformCanvas" class="waveform-canvas" width="412" height="18"></canvas>
+                <span class="mono-time right" id="durTime">04:12</span>
+              </div>
+            </div>
+            <div class="a-rail" aria-hidden="true"></div>
+          </div>
+        </section>
+
+        <!-- 04 QUEUE // COLLAPSIBLE ASCII TREE -->
+        <section class="a-section is-calm-band">
+          <div class="a-rule" data-rule="mid" data-title="04 QUEUE" data-right="UP NEXT"></div>
+          <div class="a-band">
+            <div class="a-rail" aria-hidden="true"></div>
+            <div class="a-band-inner">
+              <button class="queue-strip-btn" id="queueToggleBtn" type="button">
+                <span>队列 · 3 首夜海潮汐试听曲（点歌联动频点与浪势）</span>
+                <span id="queueCaret" style="font-size:13px;color:var(--frame-hot);">▾</span>
+              </button>
+              <ul class="queue-tree" id="queueTree"></ul>
+            </div>
+            <div class="a-rail" aria-hidden="true"></div>
+          </div>
+        </section>
+
+        <!-- 05 ON-AIR // TELETYPE HOST STRIP + HOTLINE DOCK -->
+        <section class="a-section is-calm-band" id="onAirSection">
+          <div class="a-rule" data-rule="mid" data-title="05 ON-AIR" data-right="HOST // 何安"></div>
+          <div class="a-band">
+            <div class="a-rail" aria-hidden="true"></div>
+            <div class="a-band-inner">
+              <div class="live-strip-header">
+                <span class="live-strip-prefix">
+                  <span class="live-dot">◉</span>
+                  <span>何安</span>
+                  <span class="ascii-voice-meter" id="liveVoiceMeter">[ STANDBY ]</span>
+                </span>
+                <div style="display:flex;gap:8px;">
+                  <button class="bracket-btn" type="button" id="simSpeakBtn" title="体验主播开口时海浪自动柔和退暗">试听串场</button>
+                </div>
+              </div>
+              <div class="live-strip-ticker" id="liveStripTicker"></div>
+              <div class="dock-hairline" data-hairline="true" aria-hidden="true"></div>
+              <form class="prompt-dock" id="chatForm">
+                <div class="prompt-input-zone">
+                  <span class="prompt-glyph">›</span>
+                  <input type="text" id="chatInput" class="prompt-input" placeholder="给何安递条纸条…" autocomplete="off" />
+                  <button type="submit" class="bracket-btn">↑</button>
+                </div>
+                <span class="dock-sep">│</span>
+                <div class="dock-actions">
+                  <button type="button" class="bracket-btn" id="cycleSchemeBtn">◉ 换方案</button>
+                  <button type="button" class="bracket-btn" id="retuneBtn">↻ 换台</button>
+                </div>
+              </form>
+            </div>
+            <div class="a-rail" aria-hidden="true"></div>
+          </div>
+          <div class="a-rule" data-rule="bot" data-right="KLEIN FOAM GPU"></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- =================================================================
+         RIGHT: Klein-Blue Tide & Seafoam Microstructure Studio
+         ================================================================= -->
+    <aside class="director-panel" aria-label="克莱因蓝潮汐与浪花微结构控制台">
+      <div class="dir-head">
+        <span class="dir-kicker">CHRISFM × LIVING-ASCII // 4-LAYER SEAFOAM EDITION</span>
+        <h1 class="dir-title">克莱因蓝潮汐 · 浪花微结构精修版</h1>
+        <p class="dir-desc">
+          4 层破浪结构：锯齿卷浪唇 + 墨黑暗槽 + 蕾丝泡沫 + 跃空飞沫，5×7 含 8 枚浪花字形（⌒ ≈ ~ ° ∴ ✦ : ·）。
+        </p>
+      </div>
+
+      <!-- 01. Three Klein-Blue Tide Schemes -->
+      <div class="ctrl-block">
+        <div class="ctrl-label">
+          <strong>01 · 克莱因蓝潮汐方案</strong>
+          <span>快捷键 1 / 2 / 3</span>
+        </div>
+        <div class="scheme-list" id="schemeList">
+          <button type="button" class="scheme-card active" data-scheme="obsidian_tide">
+            <div class="scheme-card-top">
+              <span>方案 A · 暗房蓝潮（推荐）</span>
+              <span class="scheme-badge">95/5 暗槽卷浪</span>
+            </div>
+            <div class="scheme-card-sub">
+              深黑曜石暗槽托起极细卷浪前缘，浪背透出伊夫·克莱因蓝与蕾丝泡沫尾迹，碎沫闪星清脆利落，文字阅读最稳。
+            </div>
+          </button>
+
+          <button type="button" class="scheme-card" data-scheme="deep_klein">
+            <div class="scheme-card-top">
+              <span>方案 B · 深海克莱因</span>
+              <span class="scheme-badge">雕塑破浪 · 蕾丝尾迹</span>
+            </div>
+            <div class="scheme-card-sub">
+              强立体明暗大涌浪配完整双相网状泡沫尾迹与克莱因蓝次表面透光，在「原始丝缕」和「5×7 笔画」下层次最饱满。
+            </div>
+          </button>
+
+          <button type="button" class="scheme-card" data-scheme="cross_dual">
+            <div class="scheme-card-top">
+              <span>方案 C · 交汇碎浪 · 双相融合</span>
+              <span class="scheme-badge">丝缕碎浪 × 笔画点睛</span>
+            </div>
+            <div class="scheme-card-sub">
+              双股斜浪碰撞：波谷呈锐利 5×7 转向笔画，卷浪唇与蕾丝尾迹精准融出流动丝缕，飞沫处叠回 ✦ ° · 字符高光。
+            </div>
+          </button>
+        </div>
+      </div>
+
+      <!-- 02. Core Render Effect Switcher -->
+      <div class="ctrl-block">
+        <div class="ctrl-label">
+          <strong>02 · 核心海浪质感切换</strong>
+          <span>快捷键 M 循环切换</span>
+        </div>
+        <div class="seg-grid cols-2" id="renderModeGroup">
+          <button type="button" class="seg-btn active" data-render-mode="ascii">5×7 转向笔画</button>
+          <button type="button" class="seg-btn" data-render-mode="flow">原始丝缕 FLOW</button>
+          <button type="button" class="seg-btn" data-render-mode="dual">浪尖双相融合</button>
+          <button type="button" class="seg-btn" data-render-mode="legacy">旧版 2D 夜海对照</button>
+        </div>
+      </div>
+
+      <!-- 03. Wave Physics Dynamics -->
+      <div class="ctrl-block">
+        <div class="ctrl-label">
+          <strong>03 · 潮汐涌动形态</strong>
+          <span>12 秒首尾无缝循环</span>
+        </div>
+        <div class="seg-grid" id="waveModeGroup">
+          <button type="button" class="seg-btn active" data-wave-mode="rolling">远景涌潮</button>
+          <button type="button" class="seg-btn" data-wave-mode="surge">涨退潮汐</button>
+          <button type="button" class="seg-btn" data-wave-mode="cross">交汇碎浪</button>
+        </div>
+      </div>
+
+      <!-- 04. Darkroom Appearance -->
+      <div class="ctrl-block">
+        <div class="ctrl-label"><strong>04 · 暗房外观与对比度</strong></div>
+        <div class="ctrl-sub-label">海浪浓度</div>
+        <div class="seg-grid" id="intensityGroup">
+          <button type="button" class="seg-btn" data-intensity="1">克制底纹</button>
+          <button type="button" class="seg-btn active" data-intensity="2">均衡潮汐</button>
+          <button type="button" class="seg-btn" data-intensity="3">浓郁海浪</button>
+        </div>
+        <div class="ctrl-sub-label">信号突出色（默认克莱因蓝）</div>
+        <div class="seg-grid" id="accentGroup">
+          <button type="button" class="seg-btn active" data-accent="cobalt"><span class="swatch" style="color:#3b7cff">●</span>克莱因蓝</button>
+          <button type="button" class="seg-btn" data-accent="vermilion"><span class="swatch" style="color:#ff3b1d">●</span>信号朱红</button>
+          <button type="button" class="seg-btn" data-accent="titanium"><span class="swatch" style="color:#d9ba73">●</span>拉丝钛金</button>
+        </div>
+        <div class="ctrl-sub-label">内置字体</div>
+        <div class="seg-grid" id="fontGroup">
+          <button type="button" class="seg-btn" data-font="fusion">Fusion Pixel</button>
+          <button type="button" class="seg-btn" data-font="unifont">GNU Unifont</button>
+          <button type="button" class="seg-btn active" data-font="maple">Maple Mono</button>
+        </div>
+      </div>
+
+      <!-- 05. Seafoam & Wave Physics Sliders -->
+      <div class="ctrl-block">
+        <div class="ctrl-label"><strong>05 · 浪花微结构与手感微调</strong></div>
+        <div class="slider-grid">
+          <div class="slider-item">
+            <div class="slider-head"><span>浪花微结构 foam</span><span id="valFoam">105%</span></div>
+            <input type="range" id="sliderFoam" min="35" max="155" step="5" value="105" />
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>涌浪幅度 swell</span><span id="valSwell">1.18</span></div>
+            <input type="range" id="sliderSwell" min="0.35" max="1.90" step="0.05" value="1.18" />
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>潮汐流速 speed</span><span id="valSpeed">1.00×</span></div>
+            <input type="range" id="sliderSpeed" min="0.25" max="2.20" step="0.05" value="1.00" />
+          </div>
+          <div class="slider-item">
+            <div class="slider-head"><span>文字护眼 quiet</span><span id="valQuiet">56%</span></div>
+            <input type="range" id="sliderQuiet" min="0" max="100" step="2" value="56" />
+          </div>
+        </div>
+      </div>
+
+      <!-- 06. Optional Custom Album Cover Upload -->
+      <div class="ctrl-block">
+        <label class="upload-btn" for="imgUploadInput">+ 试放本地专辑封面，看它与 4 层浪花潮汐的搭配</label>
+        <input type="file" id="imgUploadInput" accept="image/*" class="hidden" />
+      </div>
+
+      <!-- Telemetry -->
+      <div class="telemetry-bar">
+        <div class="tele-row">
+          <span>显卡海浪管线</span>
+          <span class="tele-val" id="teleGpu">WebGL2 · 初始化中…</span>
+        </div>
+        <div class="tele-row">
+          <span>丝缕 / 5×7 字形库</span>
+          <span class="tele-val" id="teleStats">--</span>
+        </div>
+        <div class="tele-row">
+          <span>浪态 / 帧率</span>
+          <span class="tele-val" id="telePerf">远景涌潮 · 60 FPS</span>
+        </div>
+        <div class="tele-hint">
+          操作：滑过海面拨浪 · 点封面切画廊 · M 切质感 · 空格暂停
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+  (() => {
+    'use strict';
+
+    // =========================================================================
+    // 1. 5×7 Bitmap Atlas: 10 Ramp + 32 Rotating Directional Strokes + 8 Seafoam/Spray Glyphs
+    //    Strictly keeps col 4 and bottom row blank so adjacent glyphs never merge.
+    // =========================================================================
+    const CELL_W = 5;
+    const CELL_H = 7;
+    const RAMP = ' .:-+=o*#@';
+    const BINS = 8;
+    const WEIGHTS = [[1.6, 3], [2.8, 5], [3.4, 7], [3.6, 9]];
+
+    const FONT5X7 = {
+      ' ': ['.....', '.....', '.....', '.....', '.....', '.....', '.....'],
+      '.': ['.....', '.....', '.....', '.....', '.....', '..#..', '.....'],
+      ':': ['.....', '.....', '..#..', '.....', '.....', '..#..', '.....'],
+      '-': ['.....', '.....', '.....', '.###.', '.....', '.....', '.....'],
+      '+': ['.....', '.....', '..#..', '.###.', '..#..', '.....', '.....'],
+      '=': ['.....', '.....', '.###.', '.....', '.###.', '.....', '.....'],
+      'o': ['.....', '.....', '..##.', '.#..#', '.#..#', '..##.', '.....'],
+      '*': ['.....', '..#..', '#.#.#', '.###.', '#.#.#', '..#..', '.....'],
+      '#': ['.....', '.#.#.', '#####', '.#.#.', '#####', '.#.#.', '.....'],
+      '@': ['..##.', '.#..#', '.#.##', '.#.##', '.#...', '..###', '.....'],
+    };
+
+    // 8 Dedicated Seafoam & Airborne Spray 5×7 Glyphs (indices 42..49, 4×6 active box)
+    const FOAM5X7 = [
+      // 42: F0 · single pinpoint mist droplet
+      ['.....', '.....', '..#..', '.....', '.....', '.....', '.....'],
+      // 43: F1 : diagonal double spray fleck
+      ['.....', '...#.', '.....', '.....', '.#...', '.....', '.....'],
+      // 44: F2 ° hollow seafoam bubble bead
+      ['.....', '.##..', '#..#.', '.##..', '.....', '.....', '.....'],
+      // 45: F3 ∴ triple shattering spray cluster
+      ['.....', '..#..', '.....', '#..#.', '.....', '.#...', '.....'],
+      // 46: F4 ✦ crisp 4-point moonlight crest glint
+      ['.....', '..#..', '.###.', '..#..', '.....', '.....', '.....'],
+      // 47: F5 ~ single receding lacy foam filament
+      ['.....', '.....', '.##..', '#..#.', '.....', '.....', '.....'],
+      // 48: F6 ≈ double reticulated foam web cell
+      ['.....', '.##..', '#..#.', '.....', '.##..', '#..#.', '.....'],
+      // 49: F7 ⌒ asymmetric curling breaking crest cap
+      ['.....', '.###.', '#..#.', '#....', '..#..', '.....', '.....'],
+    ];
+
+    function strokeGlyph(theta, halfLen, halfThick) {
+      const rows = [];
+      const dx = Math.cos(theta), dy = Math.sin(theta);
+      const cx = 1.5, cy = 3.5;
+      for (let y = 0; y < CELL_H; y++) {
+        let row = '';
+        for (let x = 0; x < CELL_W; x++) {
+          let hit = 0;
+          if (x !== CELL_W - 1 && y !== 0) {
+            for (let sy = 0; sy < 4; sy++) {
+              for (let sx = 0; sx < 4; sx++) {
+                const px = x + (sx + 0.5) / 4 - cx;
+                const py = y + (sy + 0.5) / 4 - cy;
+                const along = px * dx + py * dy;
+                const across = Math.abs(-px * dy + py * dx);
+                if (across <= halfThick && Math.abs(along) <= halfLen) hit++;
+              }
+            }
+          }
+          row += hit >= 5 ? '#' : '.';
+        }
+        rows.push(row);
+      }
+      return rows;
+    }
+
+    function litCount(rows) {
+      let c = 0;
+      for (let i = 0; i < rows.length; i++) {
+        const s = rows[i];
+        for (let j = 0; j < s.length; j++) if (s[j] === '#') c++;
+      }
+      return c;
+    }
+
+    function fitStroke(theta, halfLen, target) {
+      let best = null, bestCost = Infinity;
+      for (let hl = 0.8; hl <= 4.6; hl += 0.1) {
+        for (let ht = 0.2; ht <= hl * 0.5; ht += 0.05) {
+          const g = strokeGlyph(theta, hl, ht);
+          const cost = Math.abs(litCount(g) - target) * 10 + Math.abs(hl - halfLen) + ht * 0.1;
+          if (cost < bestCost) { best = g; bestCost = cost; }
+        }
+      }
+      return best;
+    }
+
+    function buildSharedAtlas() {
+      const glyphs = [];
+      const flip = (g) => g.slice().reverse();
+      for (const ch of RAMP) glyphs.push(flip(FONT5X7[ch]));
+      for (let w = 0; w < WEIGHTS.length; w++) {
+        for (let b = 0; b < BINS; b++) {
+          glyphs.push(fitStroke((b / BINS) * Math.PI, WEIGHTS[w][0], WEIGHTS[w][1]));
+        }
+      }
+      for (const fg of FOAM5X7) glyphs.push(flip(fg));
+
+      const covers = new Float32Array(glyphs.length);
+      for (let i = 0; i < glyphs.length; i++) covers[i] = litCount(glyphs[i]) / (CELL_W * CELL_H);
+      const W = CELL_W * glyphs.length;
+      const data = new Uint8Array(W * CELL_H * 4);
+      for (let gi = 0; gi < glyphs.length; gi++) {
+        const g = glyphs[gi];
+        for (let y = 0; y < CELL_H; y++) {
+          for (let x = 0; x < CELL_W; x++) {
+            if (g[y][x] !== '#') continue;
+            const o = (y * W + gi * CELL_W + x) * 4;
+            data[o] = data[o + 1] = data[o + 2] = data[o + 3] = 255;
+          }
+        }
+      }
+      return { data, width: W, height: CELL_H, count: glyphs.length, strokes: RAMP.length, foamBase: RAMP.length + WEIGHTS.length * BINS, covers };
+    }
+
+    const SHARED_ATLAS = buildSharedAtlas(); // 50 glyphs total (10 ramp + 32 strokes + 8 seafoam)
+
+    // =========================================================================
+    // 2. Structure Tensor & Base Ocean Texture Generator
+    // =========================================================================
+    function mulberry32(seed) {
+      let a = seed | 0;
+      return () => {
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+    function gaussBlur(src, w, h, sigma) {
+      const r = Math.max(1, Math.ceil(sigma * 3));
+      const k = new Float32Array(2 * r + 1);
+      let sum = 0;
+      for (let i = -r; i <= r; i++) { const v = Math.exp(-(i * i) / (2 * sigma * sigma)); k[i + r] = v; sum += v; }
+      for (let i = 0; i < k.length; i++) k[i] /= sum;
+      const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        for (let x = 0; x < w; x++) {
+          let s = 0;
+          for (let i = -r; i <= r; i++) s += src[row + clamp(x + i, 0, w - 1)] * k[i + r];
+          tmp[row + x] = s;
+        }
+      }
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        for (let x = 0; x < w; x++) {
+          let s = 0;
+          for (let i = -r; i <= r; i++) s += tmp[clamp(y + i, 0, h - 1) * w + x] * k[i + r];
+          out[row + x] = s;
+        }
+      }
+      return out;
+    }
+
+    function normalisePercentile(a) {
+      const sorted = Float32Array.from(a).sort();
+      const lo = sorted[Math.floor(a.length * 0.01)], hi = sorted[Math.floor(a.length * 0.99)];
+      const inv = 1 / Math.max(hi - lo, 1e-6);
+      const out = new Float32Array(a.length);
+      for (let i = 0; i < a.length; i++) out[i] = clamp((a[i] - lo) * inv, 0, 1);
+      return out;
+    }
+
+    function deriveMaps(sourceCanvasOrImg, mapWidth = 300) {
+      const sw = sourceCanvasOrImg.naturalWidth || sourceCanvasOrImg.width || 520;
+      const sh = sourceCanvasOrImg.naturalHeight || sourceCanvasOrImg.height || 520;
+      const w = mapWidth, h = Math.max(2, Math.round((w * sh) / sw));
+      const scale = w / 640;
+      const cv = document.createElement('canvas');
+      cv.width = w; cv.height = h;
+      const g = cv.getContext('2d', { willReadFrequently: true });
+      g.drawImage(sourceCanvasOrImg, 0, 0, w, h);
+      const px = g.getImageData(0, 0, w, h).data;
+
+      const L = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) {
+        const dstRow = (h - 1 - y) * w;
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          L[dstRow + x] = (0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]) / 255;
+        }
+      }
+      const ridge = normalisePercentile(gaussBlur(L, w, h, Math.max(2.0, 14 * scale)));
+      const clump = normalisePercentile(gaussBlur(L, w, h, Math.max(1.2, 3.5 * scale)));
+      const fine = gaussBlur(L, w, h, Math.max(0.7, 1.0 * scale));
+
+      const gxx = new Float32Array(w * h), gyy = new Float32Array(w * h), gxy = new Float32Array(w * h);
+      for (let y = 1; y < h - 1; y++) {
+        for (let x = 1; x < w - 1; x++) {
+          const i = y * w + x;
+          const gx = (fine[i + 1] - fine[i - 1]) * 0.5, gy = (fine[i + w] - fine[i - w]) * 0.5;
+          gxx[i] = gx * gx; gyy[i] = gy * gy; gxy[i] = gx * gy;
+        }
+      }
+      const jSigma = Math.max(1.4, 4.0 * scale);
+      const Jxx = gaussBlur(gxx, w, h, jSigma), Jyy = gaussBlur(gyy, w, h, jSigma), Jxy = gaussBlur(gxy, w, h, jSigma);
+
+      const data = new Uint8Array(w * h * 4);
+      let sx = 0, sy = 0;
+      for (let i = 0; i < w * h; i++) {
+        const tr = Jxx[i] + Jyy[i] + 1e-9;
+        const vx = -(Jxx[i] - Jyy[i]) / tr, vy = -(2 * Jxy[i]) / tr;
+        sx += vx; sy += vy;
+        data[i * 4] = Math.round(ridge[i] * 255);
+        data[i * 4 + 1] = Math.round(clump[i] * 255);
+        data[i * 4 + 2] = Math.round((0.5 + 0.5 * vx) * 255);
+        data[i * 4 + 3] = Math.round((0.5 + 0.5 * vy) * 255);
+      }
+      return { data, width: w, height: h, coherence: Math.hypot(sx, sy) / (w * h) };
+    }
+
+    function paintFineCurrentGrain(W, H, seed = 707) {
+      const cv = document.createElement('canvas');
+      cv.width = W; cv.height = H;
+      const ctx = cv.getContext('2d');
+      const rand = mulberry32(seed);
+      ctx.fillStyle = '#081226';
+      ctx.fillRect(0, 0, W, H);
+      const strokes = Math.round((W * H) / 26);
+      ctx.lineCap = 'round';
+      for (let i = 0; i < strokes; i++) {
+        const xn = rand(), yn = rand();
+        const x = xn * W, y = yn * H;
+        const ang = -0.38 + Math.sin(xn * 4.5 + yn * 3.6) * 0.34 + (rand() - 0.5) * 0.16;
+        const len = (14 + rand() * 32) * (W / 440);
+        const shade = 0.25 + 0.75 * rand();
+        const c = Math.round(lerp(24, 210, Math.pow(shade, 1.3)));
+        ctx.strokeStyle = `rgba(${Math.round(c * 0.52)},${Math.round(c * 0.74)},${Math.min(255, Math.round(c * 1.18))},${(0.28 + shade * 0.42).toFixed(2)})`;
+        ctx.lineWidth = (0.9 + rand() * 1.6) * (W / 440);
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.quadraticCurveTo(x + Math.cos(ang - 0.18) * len * 0.5, y + Math.sin(ang - 0.18) * len * 0.5, x + Math.cos(ang) * len, y + Math.sin(ang) * len);
+        ctx.stroke();
+      }
+      return cv;
+    }
+
+    // =========================================================================
+    // 3. 4-Layer Seafoam Microstructure WebGL2 Engine
+    //    - Asymmetric skewed breaking Gerstner phase + deep undercut shadow
+    //    - Dual-phase periodic Voronoi reticulated seafoam web (early-out 60fps)
+    //    - Zero-loop ballistic airborne spray sparks
+    //    - Subsurface Yves Klein Blue backlit glow
+    //    - WebGL2 MRT cellFbo -> 50-glyph 5×7 atlas (32 strokes + 8 seafoam)
+    //    - 330×330 miniature museum-print cover with uGlyphScale = 2.0
+    // =========================================================================
+    const SEG = 7;
+    const REF_W = 1080, REF_H = 1772, REF_STRANDS = 160000;
+
+    function compileShader(gl, type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        const log = gl.getShaderInfoLog(sh);
+        gl.deleteShader(sh);
+        throw new Error(`Shader error:\n${log}`);
+      }
+      return sh;
+    }
+
+    function createProgram(gl, vsSrc, fsSrc) {
+      const prog = gl.createProgram();
+      const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+      const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        const log = gl.getProgramInfoLog(prog);
+        gl.deleteProgram(prog);
+        throw new Error(`Link error:\n${log}`);
+      }
+      return prog;
+    }
+
+    class KleinFoamWebGL {
+      constructor(canvas, opts = {}) {
+        this.canvas = canvas;
+        this.isCover = Boolean(opts.isCover);
+        this.W = opts.width || 520;
+        this.H = opts.height || 700;
+        this.glyphScale = opts.glyphScale || 1.0;
+        this.cellW = Math.round(CELL_W * this.glyphScale);
+        this.cellH = Math.round(CELL_H * this.glyphScale);
+        this.density = opts.density || 1.0;
+        this.canvas.width = this.W;
+        this.canvas.height = this.H;
+
+        const gl = canvas.getContext('webgl2', {
+          antialias: false,
+          alpha: false,
+          depth: true,
+          preserveDrawingBuffer: true,
+          powerPreference: 'high-performance',
+        });
+        if (!gl) throw new Error('WebGL2 unavailable');
+        this.gl = gl;
+
+        const extFloat = gl.getExtension('EXT_color_buffer_float');
+        const extHalf = gl.getExtension('EXT_color_buffer_half_float');
+        this.useHalfFloat = this._probeHalfFloat(Boolean(extFloat || extHalf));
+        this.maxSamples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES) || 0);
+
+        this.strandCount = 0;
+        this.texImg = null;
+        this.texMap = null;
+        this.useCustomImg = false;
+        this._locCache = new WeakMap();
+
+        this._initAtlasTexture();
+        this._initPrograms();
+        this._initQuadGeometry();
+        this._initStrandGeometry();
+        this._initRenderTargets();
+      }
+
+      _probeHalfFloat(hasExt) {
+        if (!hasExt) return false;
+        const gl = this.gl;
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 4, 4, 0, gl.RGBA, gl.HALF_FLOAT, null);
+        const fbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.deleteFramebuffer(fbo);
+        gl.deleteTexture(tex);
+        return ok;
+      }
+
+      _loc(prog, name) {
+        let map = this._locCache.get(prog);
+        if (!map) { map = new Map(); this._locCache.set(prog, map); }
+        let loc = map.get(name);
+        if (loc === undefined) { loc = this.gl.getUniformLocation(prog, name); map.set(name, loc); }
+        return loc;
+      }
+
+      _initAtlasTexture() {
+        const gl = this.gl;
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, SHARED_ATLAS.width, SHARED_ATLAS.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, SHARED_ATLAS.data);
+        this.texAtlas = tex;
+      }
+
+      _initPrograms() {
+        const gl = this.gl;
+        const packColor = this.useHalfFloat
+          ? 'vec4 packColor(vec3 c, float foam) { return vec4(c, clamp(foam, 0.0, 1.0)); }'
+          : 'vec4 packColor(vec3 c, float foam) { return vec4(clamp(c * 0.25, 0.0, 1.0), clamp(foam, 0.0, 1.0)); }';
+        const unpackColor = this.useHalfFloat
+          ? 'vec3 unpackRgb(vec4 t) { return clamp(t.rgb, 0.0, 16.0); }'
+          : 'vec3 unpackRgb(vec4 t) { return t.rgb * 4.0; }';
+        const packDir = this.useHalfFloat
+          ? 'vec4 packDir(vec2 v, float w) { return vec4(v * w, w, 1.0); }'
+          : 'vec4 packDir(vec2 v, float w) { return vec4(clamp(0.5 + 0.5 * (v * w / 1.5), 0.0, 1.0), clamp(w / 1.5, 0.0, 1.0), 1.0); }';
+        const unpackDir = this.useHalfFloat
+          ? 'vec3 unpackDir(vec4 t) { return t.rgb; }'
+          : 'vec3 unpackDir(vec4 t) { return vec3((t.rg * 2.0 - 1.0) * 1.5, t.b * 1.5); }';
+        const packCell = this.useHalfFloat
+          ? 'vec4 packCell(vec3 col, float bin, float conf) { return vec4(col, bin + 0.9 * conf); }'
+          : 'vec4 packCell(vec3 col, float bin, float conf) { return vec4(clamp(col * 0.25, 0.0, 1.0), clamp((bin + 0.9 * conf) / 8.0, 0.0, 1.0)); }';
+        const unpackCell = this.useHalfFloat
+          ? 'void unpackCell(vec4 t, out vec3 col, out float bin, out float conf) { col = max(t.rgb, 0.0); bin = floor(t.a); conf = fract(t.a) / 0.9; }'
+          : 'void unpackCell(vec4 t, out vec3 col, out float bin, out float conf) { col = t.rgb * 4.0; float a = t.a * 8.0; bin = min(7.0, floor(a)); conf = fract(a) / 0.9; }';
+
+        // Unified 100% Integer-Periodic Wave + 4-Layer Seafoam Microstructure GLSL Core
+        const TIDE_CORE = `#version 300 es
+          precision highp float;
+          precision highp int;
+          uniform sampler2D tImg, tMap;
+          uniform vec2 uRes, uPtrPos, uPtrVel;
+          uniform float uT, uSwell, uFoamAmt, uKleinSat, uPtrStr, uBeat, uSchemeStyle, uUseCustomImg, uIsCover;
+          uniform int uWaveMode; // 0: rolling, 1: surge, 2: cross
+          const float TAU = 6.28318530718;
+
+          float hash(vec2 p) {
+            p = fract(p * vec2(123.34, 456.21));
+            p += dot(p, p + 45.32);
+            return fract(p.x * p.y);
+          }
+          vec2 hash22(vec2 p) {
+            vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+            p3 += dot(p3, p3.yzx + 33.33);
+            return fract((p3.xx + p3.yz) * p3.zy);
+          }
+          float pnoise(vec2 p, vec2 per) {
+            vec2 i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f);
+            return mix(mix(hash(mod(i, per)), hash(mod(i + vec2(1.0, 0.0), per)), u.x),
+                       mix(hash(mod(i + vec2(0.0, 1.0), per)), hash(mod(i + vec2(1.0, 1.0), per)), u.x), u.y);
+          }
+          float pfbm(vec2 p, vec2 per) {
+            float s = 0.0, a = 0.5;
+            for (int i = 0; i < 4; i++) { s += a * pnoise(p, per); p *= 2.0; per *= 2.0; a *= 0.5; }
+            return s / 0.9375;
+          }
+          // Periodic 3x3 Voronoi returning vec2(edgeDist = F2-F1, f1Dist = F1) for organic beaded foam lace
+          vec2 pvoronoiEdge(vec2 p, vec2 per, float boilRad) {
+            vec2 n = floor(p), f = fract(p);
+            float d1 = 8.0, d2 = 8.0;
+            for (int j = -1; j <= 1; j++) {
+              for (int i = -1; i <= 1; i++) {
+                vec2 g = vec2(float(i), float(j));
+                vec2 h = hash22(mod(n + g, per));
+                vec2 o = 0.5 + 0.36 * sin(boilRad + TAU * h);
+                vec2 r = g + o - f;
+                float d = dot(r, r);
+                if (d < d1) { d2 = d1; d1 = d; }
+                else if (d < d2) { d2 = d; }
+              }
+            }
+            float f1 = sqrt(max(d1, 0.0));
+            return vec2(sqrt(max(d2, 0.0)) - f1, f1);
+          }
+          // Zero-loop 1-cell ballistic droplet spray (100% periodic, clamped inside cell so drops never clip!)
+          float evalSprayCell(vec2 q, float freq, float cycles, float t, vec2 arcDir, float radScale) {
+            vec2 gp = q * freq;
+            vec2 id = floor(gp), f = fract(gp);
+            vec2 h = hash22(id);
+            float life = fract(t * cycles + hash(id + 19.7));
+            float env = pow(max(sin(3.14159265 * life), 0.0), 1.45);
+            float r = mix(0.058, 0.125, h.x) * radScale;
+            vec2 arc = arcDir * (life - 0.5) * 0.20 + vec2(0.0, 0.12 * (0.25 - (life - 0.5) * (life - 0.5)));
+            vec2 ctr = clamp(0.28 + 0.44 * h + arc, vec2(r + 0.04), vec2(1.0 - r - 0.04));
+            float core = 1.0 - smoothstep(r * 0.24, r, length(f - ctr));
+            float sparse = smoothstep(0.62, 0.94, h.y);
+            return core * env * sparse;
+          }
+
+          vec3 toLin(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }
+          vec2 isoOf(vec2 uv) { return vec2(uv.x * uRes.x / uRes.y, uv.y); }
+          vec3 moonDir() {
+            float az = 2.15 + 0.55 * sin(TAU * uT) + 0.14 * sin(TAU * 2.0 * uT + 1.1);
+            float el = 0.72 + 0.22 * sin(TAU * uT + 1.8);
+            return normalize(vec3(cos(az), sin(az), el));
+          }
+
+          struct WaveGeo {
+            float h01;
+            float relJ;
+            float rel2;
+            float breakAct;
+            float collide;
+            float flowAng;
+            float lipRough;
+            float perspX;
+            float perspY;
+            float wNoise1;
+            float wNoise2;
+            float yn;
+          };
+
+          WaveGeo evalWaveGeo(vec2 uv, float phaseLag) {
+            WaveGeo W;
+            float t = uT - phaseLag;
+            float yn = 1.0 - uv.y;
+            W.yn = yn;
+            float perspY = yn * (1.85 + (1.0 - yn) * 1.05);
+            float perspX = (uv.x - 0.5) * (1.35 + (1.0 - yn) * 0.42);
+            if (uIsCover > 0.5) {
+              // Heroic diagonal miniature print framing: dramatic curved breaking wave + deep dark trough
+              perspY = (yn - 0.06) * (1.22 + (1.0 - yn) * 0.36);
+              perspX = (uv.x - 0.46) * 1.24;
+            }
+            W.perspX = perspX; W.perspY = perspY;
+
+            float surgeShift = (uWaveMode == 1)
+              ? (1.15 * sin(TAU * t) + 0.34 * sin(TAU * 2.0 * t - 0.6))
+              : (0.26 * sin(TAU * t));
+
+            // Integer-period shifts (4.0 * t on per = 4.0) -> 100% seamless 12s loop!
+            float wNoise1 = pfbm(vec2(perspX * 1.65 - 4.0 * t, perspY * 1.15 - 4.0 * t), vec2(4.0, 4.0));
+            float wNoise2 = pfbm(vec2(perspX * 2.40 + 4.0 * t, perspY * 1.85 - 4.0 * t), vec2(4.0, 4.0));
+            W.wNoise1 = wNoise1; W.wNoise2 = wNoise2;
+
+            float ph1 = (perspY * mix(2.75, 2.20, uIsCover) + perspX * mix(1.38, 2.15, uIsCover)) * 3.14159265
+                      - TAU * 3.0 * t + surgeShift + (wNoise1 - 0.5) * 2.25;
+            float tang1 = perspX * 0.86 - perspY * 0.51;
+
+            // Asymmetric breaking Gerstner phase skew (4.3x steeper plunging front face!)
+            float skew = clamp(0.56 + 0.12 * uSwell, 0.44, 0.70);
+            float psi1 = ph1 - skew * sin(ph1);
+            float s1 = sin(psi1), c1 = cos(psi1);
+            float wave1 = s1 + 0.22 * sin(2.0 * psi1 - 0.34);
+            float rel1 = mod(psi1 - 1.5707963 + 3.14159265, TAU) - 3.14159265;
+
+            float ph2 = (perspY * 2.45 - perspX * 1.85) * 3.14159265 - TAU * 2.0 * t + (wNoise2 - 0.5) * 1.95;
+            float psi2 = ph2 - 0.50 * sin(ph2);
+            float s2 = sin(psi2), c2 = cos(psi2);
+            float wave2 = s2 + 0.18 * sin(2.0 * psi2 - 0.28);
+            float rel2 = mod(psi2 - 1.5707963 + 3.14159265, TAU) - 3.14159265;
+            W.rel2 = rel2;
+
+            float isCross = (uWaveMode == 2) ? 1.0 : 0.0;
+            float rawH = mix(wave1, (wave1 * 0.72 + wave2 * 0.52), mix(0.20, 0.56, isCross));
+            W.h01 = clamp(rawH * 0.42 + 0.44, 0.0, 1.0);
+            // Sheared filamentous wave interference (never oval chalk blobs!)
+            float ridge1 = exp(-pow(rel1 / 0.34, 2.0));
+            float ridge2 = exp(-pow(rel2 / 0.34, 2.0));
+            W.collide = clamp(ridge1 * ridge2 * (0.55 + 0.75 * wNoise2) + max(ridge1, ridge2) * 0.28 * smoothstep(0.52, 0.88, wNoise2), 0.0, 1.0);
+
+            // Continuous organic breaking crest spine (breathes gracefully from 0.42 to 1.0, never snaps off!)
+            vec2 tOrb = vec2(cos(TAU * t), sin(TAU * t)) * 0.42;
+            float jag1 = pnoise(vec2(tang1 * 4.2, (ph1 / TAU) * 2.0) + tOrb, vec2(16.0, 6.0)) - 0.5;
+            float jag2 = pnoise(vec2(tang1 * 10.5, (ph1 / TAU) * 4.0) - tOrb * 1.3, vec2(32.0, 12.0)) - 0.5;
+            W.relJ = rel1 + jag1 * 0.42 + jag2 * 0.22;
+            float pocket = pnoise(vec2(tang1 * 2.2, (ph1 / TAU) * 1.0) + tOrb * 0.6, vec2(12.0, 3.0)) * 0.72 + 0.28 * (jag1 + 0.5);
+            W.breakAct = (0.42 + 0.58 * smoothstep(0.14, 0.84, pocket)) * (0.78 + 0.22 * yn);
+
+            float lipW = (W.relJ > 0.0) ? 0.12 : 0.26;
+            W.lipRough = clamp(exp(-pow(W.relJ / lipW, 2.0)) * W.breakAct + W.collide * 0.78 * isCross, 0.0, 1.0);
+
+            float baseAng = mix(-0.38, -0.10, isCross) + (wNoise1 - 0.5) * 0.72;
+            W.flowAng = baseAng + c1 * 0.52 * uSwell + mix(0.0, c2 * 0.48 * uSwell, isCross);
+            return W;
+          }
+
+          struct FoamMicro {
+            float lipMask;
+            float curlRim;
+            float undercut;
+            float laceWeb;
+            float spray;
+            float sss;
+            float composite;
+          };
+
+          // Full 4-Layer Per-Fragment Seafoam Microstructure (organic warped frothy lace + feathered whitecap lip)
+          FoamMicro evalSeafoamMicro(vec2 uv, WaveGeo W, float sun, bool computeLace) {
+            FoamMicro F;
+            float isCross = (uWaveMode == 2) ? 1.0 : 0.0;
+            float fAmt = uFoamAmt;
+
+            // Fine frothy turbulence along breaking crest edge (100% periodic circular time orbit!)
+            vec2 warpOrb = vec2(cos(TAU * uT), sin(TAU * uT)) * 0.48;
+            float lipTurb = pfbm(vec2(W.perspX * 5.8, W.perspY * 5.8) + warpOrb, vec2(16.0, 16.0));
+            float relFroth = W.relJ + (lipTurb - 0.5) * 0.36;
+
+            // Layer 1a: Continuous ragged foaming breaking lip & aerated whitecap curl rim
+            float lipW = (relFroth > 0.0) ? 0.13 : 0.27;
+            float lip1 = exp(-pow(relFroth / lipW, 2.0)) * W.breakAct * (0.72 + 0.44 * lipTurb);
+            float rim1 = exp(-pow((relFroth - 0.01) / 0.072, 2.0)) * (0.45 + 0.55 * smoothstep(0.32, 0.86, W.breakAct)) * (0.76 + 0.40 * lipTurb);
+            float lip2 = exp(-pow((W.rel2 + (lipTurb - 0.5) * 0.26) / 0.15, 2.0)) * smoothstep(0.22, 0.82, W.collide + 0.25) * isCross;
+            F.lipMask = clamp(max(max(lip1, lip2 * 0.82), W.collide * 0.90 * isCross) * fAmt, 0.0, 1.0);
+            F.curlRim = clamp(max(rim1, lip2 * 0.74) * fAmt, 0.0, 1.0);
+
+            // Layer 1b: Deep shadow undercut cavity directly ahead of plunging breaking lip
+            float uc = smoothstep(0.03, 0.26, W.relJ) * (1.0 - smoothstep(0.54, 1.55, W.relJ));
+            F.undercut = clamp(uc * (0.60 + 0.40 * W.breakAct) * clamp(uSwell * 0.86, 0.48, 1.18), 0.0, 1.0);
+
+            // Layer 2: Seamless Energy-Preserving Dual-Phase Organic Reticulated Seafoam Lace
+            //   wA = sin(PI * phA) is strictly 0 when phA wraps; wB = sin(PI * phB) is strictly 0 when phB wraps!
+            //   Shading each phase separately then screen-blending eliminates both 3s jumps AND 1.5s mid-cycle vanishing!
+            F.laceWeb = 0.0;
+            if (computeLace) {
+              float wakeEnv = smoothstep(-2.40, -0.10, W.relJ) * (1.0 - smoothstep(0.04, 0.22, W.relJ))
+                            * (0.44 + 0.56 * W.breakAct);
+              wakeEnv = clamp(max(wakeEnv, W.collide * 0.78 * isCross) * fAmt, 0.0, 1.0);
+              if (wakeEnv > 0.03) {
+                float phA = fract(2.0 * uT);
+                float phB = fract(2.0 * uT + 0.5);
+                float wA = sin(3.14159265 * phA);
+                float wB = sin(3.14159265 * phB);
+                vec2 drift = vec2(0.38, 0.92);
+                float laceScale = mix(1.16, 1.24, uIsCover);
+                vec2 pBase = vec2(W.perspX * 7.2, W.perspY * 5.4) * laceScale;
+
+                // 2-octave organic eddy & frothy edge domain warp -> zero geometric polygons!
+                vec2 wEddy = vec2(
+                  pfbm(pBase * 0.42 + warpOrb, vec2(12.0, 12.0)) - 0.5,
+                  pfbm(pBase * 0.42 - warpOrb + vec2(3.7, 7.1), vec2(12.0, 12.0)) - 0.5
+                );
+                vec2 wRuff = vec2(
+                  pnoise(pBase * 1.65 + warpOrb * 1.4, vec2(24.0, 24.0)) - 0.5,
+                  pnoise(pBase * 1.65 - warpOrb * 1.4 + vec2(5.1, 2.3), vec2(24.0, 24.0)) - 0.5
+                );
+                vec2 pWarped = pBase + wEddy * 1.52 + wRuff * 0.50;
+
+                vec2 pA = pWarped - drift * (phA * 1.30);
+                vec2 pB = pWarped - drift * (phB * 1.30) + vec2(5.3, 2.7);
+                vec2 vA = pvoronoiEdge(pA, vec2(24.0, 24.0), TAU * 2.0 * uT);
+                vec2 vB = pvoronoiEdge(pB, vec2(24.0, 24.0), TAU * 2.0 * uT + 3.14159265);
+
+                // Phase-coherent organic tear & nodal beading evaluated independently per phase
+                float tearA = pfbm(pA * 0.68 + vec2(1.9, 6.4), vec2(12.0, 12.0));
+                float tearB = pfbm(pB * 0.68 + vec2(4.1, 2.2), vec2(12.0, 12.0));
+                float maskA = smoothstep(mix(0.58, 0.14, wakeEnv), mix(0.80, 0.42, wakeEnv), tearA);
+                float maskB = smoothstep(mix(0.58, 0.14, wakeEnv), mix(0.80, 0.42, wakeEnv), tearB);
+
+                float veinA = mix(0.042, 0.182, wakeEnv) * (0.64 + 0.88 * smoothstep(0.28, 0.72, vA.y)) * (0.72 + 0.56 * tearA);
+                float veinB = mix(0.042, 0.182, wakeEnv) * (0.64 + 0.88 * smoothstep(0.28, 0.72, vB.y)) * (0.72 + 0.56 * tearB);
+
+                float netA = (1.0 - smoothstep(0.010, veinA, vA.x)) * maskA;
+                float netB = (1.0 - smoothstep(0.010, veinB, vB.x)) * maskB;
+                float padA = smoothstep(0.52, 0.94, wakeEnv) * smoothstep(0.18, 0.46, vA.y) * smoothstep(0.22, 0.68, tearA);
+                float padB = smoothstep(0.52, 0.94, wakeEnv) * smoothstep(0.18, 0.46, vB.y) * smoothstep(0.22, 0.68, tearB);
+
+                float layerA = clamp(netA * (0.68 + 0.36 * wakeEnv) + padA * 0.84, 0.0, 1.0) * wA;
+                float layerB = clamp(netB * (0.68 + 0.36 * wakeEnv) + padB * 0.84, 0.0, 1.0) * wB;
+                // Energy-preserving smooth union: 100% continuous at phA=0, phB=0, AND mid-cycle phA=0.25!
+                float combined = 1.0 - (1.0 - layerA) * (1.0 - layerB);
+
+                // Phase-drifting nested fine micro-bubbles right behind active breaking crest
+                float micro = 0.0;
+                if (wakeEnv > 0.44) {
+                  vec2 mA = pvoronoiEdge(pA * 2.05 + vec2(2.1, 4.7), vec2(48.0, 48.0), -TAU * 2.0 * uT);
+                  vec2 mB = pvoronoiEdge(pB * 2.05 + vec2(6.3, 1.9), vec2(48.0, 48.0), -TAU * 2.0 * uT + 3.14159265);
+                  float mw = mix(0.036, 0.135, wakeEnv);
+                  float fA = (1.0 - smoothstep(0.008, mw, mA.x)) * maskA * wA;
+                  float fB = (1.0 - smoothstep(0.008, mw, mB.x)) * maskB * wB;
+                  micro = (1.0 - (1.0 - fA) * (1.0 - fB)) * smoothstep(0.44, 0.86, wakeEnv);
+                }
+                F.laceWeb = clamp((combined + micro * 0.36) * smoothstep(0.04, 0.26, wakeEnv), 0.0, 1.0);
+              }
+            }
+
+            // Layer 3: Crisp Ballistic Airborne Spray Flecks leaping over dark undercut cavity
+            float sprayZone = clamp(
+              (smoothstep(-0.08, 0.14, W.relJ) * (1.0 - smoothstep(0.32, 1.12, W.relJ)) * W.breakAct * 1.25
+               + smoothstep(0.24, 0.78, W.collide) * isCross * 1.20) * fAmt,
+              0.0, 1.0
+            );
+            F.spray = 0.0;
+            if (sprayZone > 0.04) {
+              vec2 sq = isoOf(uv);
+              float spA = evalSprayCell(sq, mix(40.0, 26.0, uIsCover), 4.0, uT, vec2(0.42, 0.78), 1.15);
+              float spB = evalSprayCell(sq + vec2(0.37, 0.71), mix(74.0, 48.0, uIsCover), 6.0, uT, vec2(0.55, 0.88), 0.95);
+              F.spray = clamp((spA + spB * 0.90) * sprayZone, 0.0, 1.0);
+            }
+
+            // Layer 4: Subsurface Yves Klein Blue Glow just behind the breaking wall
+            float sssBand = smoothstep(-1.18, -0.18, W.relJ) * (1.0 - smoothstep(-0.08, 0.14, W.relJ));
+            F.sss = clamp(sssBand * (0.48 + 0.52 * sun) * (0.58 + 0.42 * W.breakAct) * clamp(uKleinSat, 0.35, 1.35), 0.0, 1.0);
+
+            F.composite = clamp(max(F.lipMask * 0.98, max(F.laceWeb * 0.86, F.spray * 0.88)), 0.0, 1.0);
+            return F;
+          }
+
+          vec3 shadeKleinOcean(WaveGeo W, FoamMicro F, float sun, float glint, float s, float vSide) {
+            float kBoost = uKleinSat;
+            // Scheme A: Obsidian Darkroom Troughs + Midnight Yves Klein Blue Swells (never dull gray!)
+            vec3 troughA = vec3(0.002, 0.005, 0.016);
+            vec3 slopeA  = vec3(0.010, 0.048, 0.215) * (0.80 + 0.24 * kBoost);
+            vec3 ridgeA  = vec3(0.028, 0.155, 0.620) * (0.82 + 0.24 * kBoost);
+            vec3 colA = mix(troughA, slopeA, smoothstep(0.10, 0.54, W.h01));
+            colA = mix(colA, ridgeA, smoothstep(0.44, 0.86, W.h01) * (0.56 + 0.44 * sun));
+
+            // Scheme B: Full Deep Yves Klein Blue sculpted ocean
+            vec3 troughB = vec3(0.002, 0.008, 0.044);
+            vec3 bodyB   = vec3(0.010, 0.092, 0.540) * (0.78 + 0.28 * kBoost);
+            vec3 sunlitB = vec3(0.052, 0.295, 0.960) * (0.82 + 0.24 * kBoost);
+            vec3 colB = mix(troughB, bodyB, smoothstep(0.08, 0.50, W.h01));
+            colB = mix(colB, sunlitB, smoothstep(0.42, 0.86, W.h01) * (0.60 + 0.40 * sun));
+
+            float styleB = (uSchemeStyle > 1.5) ? 0.62 : clamp(uSchemeStyle, 0.0, 1.0);
+            vec3 col = mix(colA, colB, styleB);
+
+            // 1) Deep undercut shadow carving (creates unmistakable 3D overhanging lip relief!)
+            float ucMul = mix(mix(0.16, 0.14, styleB), 0.12, uIsCover);
+            col *= mix(1.0, ucMul, F.undercut);
+
+            // 2) Layer 4: Subsurface translucent Yves Klein Blue glow behind thin breaking wall
+            vec3 sssCol = mix(vec3(0.016, 0.195, 0.98), vec3(0.012, 0.220, 1.00), styleB);
+            float sssW = mix(mix(0.84, 1.06, styleB), 1.22, uIsCover);
+            col += sssCol * F.sss * sssW;
+
+            // Strand fibrous micro-sheen (gentle on foam crests so overlapping strands never create chopped dashes!)
+            float foamSmooth = clamp(max(F.lipMask, F.laceWeb), 0.0, 1.0);
+            float strandSheen = (0.88 + 0.18 * pow(clamp(s, 0.0, 1.0), 0.55)) * (1.0 - mix(0.16, 0.06, foamSmooth) * vSide * vSide);
+
+            // 3) Layer 2: Organic reticulated seafoam lace (luminous ice-azure frothy filaments!)
+            vec3 laceCol = mix(vec3(0.240, 0.520, 0.980), vec3(0.320, 0.620, 1.000), styleB) * strandSheen;
+            col = mix(col, laceCol, clamp(F.laceWeb * 0.86, 0.0, 0.90));
+
+            // 4) Layer 1a: Ragged curling breaking lip & bright ice-white aerated whitecap rim
+            vec3 lipCol = vec3(0.36, 0.66, 1.00) * strandSheen;
+            vec3 rimCol = mix(vec3(0.76, 0.90, 1.00), vec3(0.82, 0.93, 1.00), styleB) * strandSheen;
+            col = mix(col, lipCol, clamp(F.lipMask * 0.82, 0.0, 0.86));
+            col = mix(col, rimCol, clamp(F.curlRim * 0.92, 0.0, 0.94));
+
+            // 5) Layer 3: Crisp pinpoint airborne spray flecks + anisotropic moonlight glint
+            vec3 sprayCol = vec3(0.88, 0.95, 1.00);
+            col += sprayCol * F.spray * 1.25;
+
+            vec3 glintTint = mix(vec3(0.36, 0.68, 1.00), vec3(0.84, 0.94, 1.00), smoothstep(0.38, 0.88, F.lipMask));
+            col += glintTint * glint * (0.22 + 0.58 * F.lipMask + 0.34 * F.laceWeb + 0.18 * sun);
+
+            // Keep deep water richly textured by strand tip/root while keeping breaking foam silky-continuous
+            col *= mix(mix(0.70, 1.15, pow(clamp(s, 0.0, 1.0), 0.60)), mix(0.90, 1.08, pow(clamp(s, 0.0, 1.0), 0.55)), foamSmooth);
+            return clamp(col, 0.0, 1.55);
+          }
+        `;
+
+        const STRAND_VS = `${TIDE_CORE}
+          layout(location = 0) in vec2 aStrand;
+          layout(location = 1) in vec2 aRoot;
+          layout(location = 2) in vec4 aParam;
+          layout(location = 3) in float aDepth;
+          out vec2 vRestUv;
+          out vec2 vDir;
+          out float vS, vSide, vGlintBoost;
+          const int SEG_N = ${SEG};
+
+          void main() {
+            vec4 m = texture(tMap, aRoot);
+            vec2 q = isoOf(aRoot);
+            WaveGeo W0 = evalWaveGeo(aRoot, 0.0);
+
+            vec2 sv = m.ba * 2.0 - 1.0;
+            float svLen = length(sv);
+            float th = svLen > 1e-4 ? 0.5 * atan(sv.y, sv.x) : 0.0;
+            vec2 td = vec2(cos(th), sin(th));
+            vec2 flowVec = vec2(cos(W0.flowAng), sin(W0.flowAng));
+            if (dot(td, flowVec) < 0.0) td = -td;
+            float combed = svLen > 1e-4 ? atan(td.y, td.x) : W0.flowAng;
+            float base = mix(W0.flowAng, combed, uUseCustomImg > 0.5 ? 0.74 : 0.28);
+
+            // Fixed integer-period drift (4.0 * uT on per = 4.0) -> seamless 12s loop!
+            float sub = pfbm(q * 2.1 - vec2(4.0 * uT, 4.0 * uT), vec2(4.0, 4.0)) * 2.0 - 1.0;
+            float own = 0.10 * sin(TAU * 6.0 * uT + aParam.z) + 0.05 * sin(TAU * 9.0 * uT + aParam.z * 1.7);
+
+            vec2 toPtr = isoOf(aRoot - uPtrPos);
+            float ptrEnv = uPtrStr * exp(-dot(toPtr, toPtr) * 16.0);
+            float ptrSwirl = ptrEnv * (dot(vec2(-flowVec.y, flowVec.x), uPtrVel) * 2.1 + sin(atan(toPtr.y, toPtr.x) * 2.0) * 0.65);
+
+            float lipAtRoot = W0.lipRough;
+            float amp = (0.94 + 0.56 * lipAtRoot + uBeat * 0.28) * uSwell;
+            // Keep strands lush & overlapping across breaking crests so zero dark gaps open in FLOW mode
+            float L = aParam.x * (0.82 + 0.50 * W0.h01 + 0.20 * m.g) * mix(1.0, 0.96, lipAtRoot);
+            float Width = aParam.y * (1.02 + 0.24 * lipAtRoot);
+
+            int seg = int(aStrand.y + 0.5);
+            float sHere = aStrand.y / float(SEG_N);
+            vec2 pos = aRoot * uRes;
+            vec2 rest = pos;
+
+            // Asymmetric Gerstner orbital wave surge + curling crest lift
+            float orbAmp = (uUseCustomImg > 0.5 ? 3.2 : 10.2) * uSwell;
+            vec2 orb = vec2(cos(W0.flowAng), sin(W0.flowAng)) * (W0.h01 - 0.45) * orbAmp
+                     + vec2(0.0, 1.0) * (lipAtRoot * 7.2 * uSwell);
+            pos += orb * (0.32 + 0.68 * sHere);
+
+            float angHere = base, restHere = base;
+            for (int i = 0; i <= SEG_N; i++) {
+              float s = (i == seg) ? sHere : (float(i) + 0.5) / float(SEG_N);
+              WaveGeo Wseg = evalWaveGeo(aRoot, 0.032 * s);
+              float waveTurn = sin(TAU * (1.15 * q.x + 0.85 * q.y) - TAU * 3.0 * (uT - 0.03 * s) + 1.8 * sub);
+              // Crest pitch curl & filament fanning breakup on active breaking lips
+              float crestCurl = (0.50 * lipAtRoot + 0.40 * lipAtRoot * sin(aParam.z * 3.0)) * s;
+              float heading = 0.50 * waveTurn + 0.34 * sub + (Wseg.flowAng - W0.flowAng) * 1.45;
+              float bend = clamp(heading * amp + own + ptrSwirl + crestCurl, -1.42, 1.42) * pow(max(s, 0.0), 1.08);
+              float ra = base + aParam.w * s;
+              if (i == seg) { angHere = ra + bend; restHere = ra; break; }
+              pos += vec2(cos(ra + bend), sin(ra + bend)) * (L / float(SEG_N));
+              rest += vec2(cos(ra), sin(ra)) * (L / float(SEG_N));
+            }
+
+            vec2 dir = vec2(cos(angHere), sin(angHere));
+            vec2 rdir = vec2(cos(restHere), sin(restHere));
+            float side = 0.5 * Width * (1.0 - 0.82 * sHere) * aStrand.x;
+            pos += vec2(-dir.y, dir.x) * side;
+            rest += vec2(-rdir.y, rdir.x) * side;
+
+            vRestUv = clamp(rest / uRes, 0.001, 0.999);
+            vDir = dir;
+            vS = sHere;
+            vSide = aStrand.x;
+            vGlintBoost = ptrEnv * 0.85 + uBeat * 0.28 + lipAtRoot * 0.55;
+
+            // Breaking lip strands cleanly overhang darkened undercut cavities
+            float z = 0.92 - 0.86 * (0.54 * W0.h01 + 0.30 * lipAtRoot + 0.16 * aDepth);
+            gl_Position = vec4(pos / uRes * 2.0 - 1.0, z, 1.0);
+          }
+        `;
+
+        const STRAND_FS = `${TIDE_CORE}
+          ${packColor}
+          in vec2 vRestUv;
+          in vec2 vDir;
+          in float vS, vSide, vGlintBoost;
+          out vec4 fragColor;
+          void main() {
+            float s = clamp(vS, 0.0, 1.0);
+            vec2 uv = gl_FragCoord.xy / uRes;
+            vec2 q = isoOf(uv);
+            // Fixed integer-period sun drift (2.0 * uT on per = 2.0) -> 100% seamless loop
+            float sun = smoothstep(0.28, 0.76, pfbm(q * 1.25 + vec2(0.0, 4.2) - vec2(2.0 * uT, 2.0 * uT), vec2(2.0, 2.0)));
+
+            // Evaluate 4-layer breaking seafoam microstructure AT FRAGMENT RESOLUTION (never blurred!)
+            WaveGeo W = evalWaveGeo(uv, 0.0);
+            FoamMicro F = evalSeafoamMicro(uv, W, sun, true);
+
+            vec3 T = normalize(vec3(vDir, 0.52));
+            vec3 H = normalize(moonDir() + vec3(0.0, 0.0, 1.0));
+            float th = clamp(dot(T, H), -1.0, 1.0);
+            float glint = pow(sqrt(max(0.0, 1.0 - th * th)), 58.0) * smoothstep(0.18, 1.0, s) * (0.35 + 0.65 * vGlintBoost);
+
+            vec3 col;
+            if (uUseCustomImg > 0.5) {
+              vec3 imgLin = toLin(texture(tImg, vRestUv).rgb);
+              imgLin *= mix(0.74, 1.18, pow(s, 0.6)) * (1.0 - 0.22 * vSide * vSide);
+              vec3 kleinTint = vec3(0.24, 0.56, 1.0);
+              col = imgLin * (0.78 + 0.40 * sun) + kleinTint * (glint * 0.45 + F.spray * 0.55 + F.laceWeb * 0.16);
+            } else {
+              vec3 grain = toLin(texture(tImg, vRestUv).rgb);
+              float grainLum = dot(grain, vec3(0.2126, 0.7152, 0.0722));
+              col = shadeKleinOcean(W, F, sun, glint, s, vSide);
+              col *= (0.86 + 0.28 * grainLum);
+            }
+            fragColor = packColor(col, F.composite);
+          }
+        `;
+
+        const DIR_FS = `#version 300 es
+          precision highp float;
+          precision highp int;
+          ${packDir}
+          in vec2 vDir;
+          in float vS;
+          out vec4 fragColor;
+          void main() {
+            float w = 0.42 + clamp(vS, 0.0, 1.0);
+            vec2 d2 = vec2(vDir.x * vDir.x - vDir.y * vDir.y, 2.0 * vDir.x * vDir.y);
+            fragColor = packDir(d2, w);
+          }
+        `;
+
+        const QUAD_VS = `#version 300 es
+          precision highp float;
+          precision highp int;
+          layout(location = 0) in vec2 aPos;
+          out vec2 vUv;
+          void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.999, 1.0); }
+        `;
+
+        const GROUND_FS = `${TIDE_CORE}
+          ${packColor}
+          in vec2 vUv;
+          out vec4 fragColor;
+          void main() {
+            WaveGeo W = evalWaveGeo(vUv, 0.0);
+            FoamMicro F = evalSeafoamMicro(vUv, W, 0.45, true);
+            vec3 c;
+            if (uUseCustomImg > 0.5) {
+              c = toLin(texture(tImg, vUv).rgb) * 0.58;
+            } else {
+              c = shadeKleinOcean(W, F, 0.45, 0.0, 0.35, 0.0) * mix(0.78, 0.42, F.undercut);
+            }
+            fragColor = packColor(c, F.composite * 0.85);
+          }
+        `;
+
+        // Pass 3: MRT Cell Reduction -> Attachment 0 (color + heading bin/conf) + Attachment 1 (foamAvg, foamMax, spray, lip)
+        const REDUCE_FS = `${TIDE_CORE}
+          ${unpackColor}
+          ${unpackDir}
+          ${packCell}
+          uniform sampler2D tColor, tDir;
+          uniform vec2 uCell, uGrid;
+          uniform float uGlyphScale;
+          layout(location = 0) out vec4 outCell;
+          layout(location = 1) out vec4 outMeta;
+          void main() {
+            vec2 cell = floor(gl_FragCoord.xy);
+            vec3 sum = vec3(0.0), mx = vec3(0.0), dir = vec3(0.0);
+            float sumFoam = 0.0, maxFoam = 0.0;
+            for (int y = 0; y < ${CELL_H}; y++) {
+              for (int x = 0; x < ${CELL_W}; x++) {
+                vec2 samplePx = cell * uCell + (vec2(float(x), float(y)) + 0.5) * uGlyphScale;
+                vec2 uv = clamp(samplePx / uRes, 0.0005, 0.9995);
+                vec4 colSamp = texture(tColor, uv);
+                vec3 c = unpackRgb(colSamp);
+                sum += c; mx = max(mx, c);
+                sumFoam += colSamp.a;
+                maxFoam = max(maxFoam, colSamp.a);
+                dir += unpackDir(texture(tDir, uv));
+              }
+            }
+            float coh = dir.z > 1e-4 ? length(dir.xy) / dir.z : 0.0;
+            float cover = dir.z / ${(CELL_W * CELL_H).toFixed(1)};
+            float theta = dir.z > 1e-4 ? mod(0.5 * atan(dir.y, dir.x), 3.14159265) : 0.0;
+            float bin = mod(floor(theta / (3.14159265 / ${BINS}.0) + 0.5), ${BINS}.0);
+            vec3 avgCol = mix(sum / ${(CELL_W * CELL_H).toFixed(1)}, mx, 0.30);
+            float conf = clamp(coh * smoothstep(0.14, 0.58, cover), 0.0, 1.0);
+            outCell = packCell(avgCol, bin, conf);
+
+            // Exact analytical curlRim & shadow undercut evaluated once per 5×7 cell center
+            vec2 cUv = clamp((cell + 0.5) / uGrid, 0.001, 0.999);
+            WaveGeo Wc = evalWaveGeo(cUv, 0.0);
+            FoamMicro Fc = evalSeafoamMicro(cUv, Wc, 0.55, false);
+            outMeta = vec4(sumFoam / ${(CELL_W * CELL_H).toFixed(1)}, maxFoam, max(Fc.curlRim, Fc.lipMask * 0.72), Fc.undercut);
+          }
+        `;
+
+        // Pass 4: Sculptural Negative-Space 50-Glyph 5×7 Draw + Cohesive Dual-Fusion + Smooth Darkroom Veil
+        const DRAW_FS = `#version 300 es
+          precision highp float;
+          precision highp int;
+          ${unpackColor}
+          ${unpackCell}
+          uniform sampler2D tCells, tCellMeta, tAtlas, tFlow;
+          uniform vec2 uCell, uGrid, uRes, uPtrPos;
+          uniform float uT, uCount, uStrokes, uExposure, uQuietStrength, uDuck, uPtrStr, uLumaCap, uIsCover, uFrame;
+          uniform float uCover[${SHARED_ATLAS.count}];
+          uniform int uRenderMode; // 0 = 5x7 ASCII, 1 = FLOW silk strands, 2 = Crest Dual-Fusion
+          out vec4 fragColor;
+
+          float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+          float hash(vec2 p) {
+            p = fract(p * vec2(123.34, 456.21));
+            p += dot(p, p + 45.32);
+            return fract(p.x * p.y);
+          }
+
+          // Smooth panel-wide reading veil (ZERO blotchy local text cutouts!)
+          float evalQuiet(vec2 uv) {
+            if (uQuietStrength <= 0.001) return 1.0;
+            float xn = uv.x, yn = 1.0 - uv.y;
+            float edge = smoothstep(0.0, 0.035, xn) * (1.0 - smoothstep(0.965, 1.0, xn))
+                       * smoothstep(0.0, 0.030, yn) * (1.0 - smoothstep(0.970, 1.0, yn));
+            float centerCalm = 0.28 + 0.14 * sin(3.14159265 * clamp(xn, 0.0, 1.0)) * sin(3.14159265 * clamp(yn, 0.0, 1.0));
+            float bottomCalm = smoothstep(0.80, 0.98, yn) * 0.22;
+            float calm = 1.0 - clamp((centerCalm + bottomCalm) * uQuietStrength, 0.0, 0.56);
+            return edge * calm;
+          }
+
+          vec3 applyDarkroomLumaCap(vec3 col, float quiet, float highlightBoost) {
+            if (uQuietStrength <= 0.001) return col;
+            float curL = luma(col);
+            float localCap = mix(uLumaCap, uLumaCap * 0.78, 1.0 - quiet);
+            float effCap = localCap + highlightBoost * 0.30;
+            if (curL > effCap) {
+              float rolledL = effCap + (curL - effCap) * 0.24;
+              vec3 scaled = col * (rolledL / max(curL, 1e-4));
+              col = mix(scaled, vec3(scaled.r * 0.84, scaled.g * 0.92, min(1.0, col.b * 0.98)), 0.18);
+            }
+            return col;
+          }
+
+          void main() {
+            vec2 fc = gl_FragCoord.xy;
+            vec2 uv = fc / uRes;
+            float quiet = evalQuiet(uv);
+            vec3 obsidian = mix(vec3(0.025, 0.037, 0.062), vec3(0.014, 0.024, 0.062), uIsCover);
+
+            vec4 flowSamp = texture(tFlow, uv);
+            vec3 flowLin = unpackRgb(flowSamp);
+            float liveFoam = flowSamp.a;
+            vec3 flowRaw = pow(max(flowLin, 0.0), vec3(1.0 / 2.2));
+            flowRaw = clamp(mix(vec3(luma(flowRaw)), flowRaw, 1.16) * 1.05, 0.0, 1.0);
+
+            // Pure per-pixel continuous exposure in FLOW mode (ZERO 5×7 coarse cell staircase jumps!)
+            vec3 flowVis = mix(obsidian, flowRaw, clamp(uExposure * quiet * uDuck * (1.0 + liveFoam * 0.54), 0.0, 1.0));
+
+            if (uRenderMode == 1) {
+              vec3 outF = applyDarkroomLumaCap(flowVis, quiet, liveFoam * 0.90);
+              vec2 vg = (uv - 0.5) * vec2(1.10, 0.86);
+              float vig = mix(0.16, 0.22, uIsCover);
+              outF *= 1.0 - vig * pow(clamp(dot(vg, vg) * 2.2, 0.0, 1.0), 1.6);
+              outF += (hash(fc + uFrame * 17.31) - 0.5) * 0.011;
+              fragColor = vec4(max(obsidian, clamp(outF, 0.0, 1.0)), 1.0);
+              return;
+            }
+
+            vec2 cell = floor(fc / uCell);
+            vec2 local = fract(fc / uCell);
+            vec4 meta = texture(tCellMeta, (cell + 0.5) / uGrid);
+            float foamAvg = meta.r, foamMax = meta.g, curlVal = meta.b, underVal = meta.a;
+
+            vec4 texel = texture(tCells, (cell + 0.5) / uGrid);
+            vec3 cellLin; float bin; float conf;
+            unpackCell(texel, cellLin, bin, conf);
+
+            vec3 c = pow(max(cellLin, 0.0), vec3(1.0 / 2.2));
+            c = clamp(mix(vec3(luma(c)), c, 1.16) * 1.06, 0.0, 1.0);
+            float l = luma(c);
+            float mx = max(c.r, max(c.g, c.b));
+            float v = smoothstep(0.0, 0.84, mix(l, mx, 0.42));
+
+            // Seamless 2 Hz sparkle clock (24 ticks per 12s loop)
+            float shimmerTick = floor(uT * 24.0);
+            float hCell = hash(cell + vec2(shimmerTick * 13.7, shimmerTick * 7.3));
+            float hStatic = hash(cell + 3.17);
+
+            // Undercut airborne ballistic spray sparks leaping into dark cavity ahead of breaking crest!
+            float sprayZone5 = smoothstep(0.26, 0.72, underVal) * (1.0 - smoothstep(0.28, 0.56, curlVal));
+            float sprayHit = (sprayZone5 > 0.14 && hCell > mix(0.955, 0.825, sprayZone5))
+              ? clamp(sprayZone5 * (0.68 + 0.32 * hCell), 0.0, 1.0)
+              : 0.0;
+
+            float isFoamGlyph = 0.0;
+            float isEmptyTrough = 0.0;
+            float idx = 0.0;
+
+            if (sprayHit > 0.12) {
+              // 1) Luminous pinpoint airborne spray sparks floating over pitch-black undercut troughs
+              idx = (sprayHit > 0.68 && hCell > 0.92) ? 46.0  // ✦
+                  : (sprayHit > 0.52 && hCell > 0.88) ? 45.0  // ∴
+                  : (hStatic > 0.52) ? 43.0 : 42.0;           // : or ·
+              isFoamGlyph = 1.0;
+            } else if (curlVal > 0.36 || foamMax > 0.64) {
+              // 2) Crisp curling breaking crest lip (bright ice-white/cyan foam edge!)
+              idx = (hCell > 0.82) ? 46.0                     // ✦ crest glint
+                  : (hStatic > 0.40) ? 49.0                   // ⌒ curling lip
+                  : (hStatic > 0.16) ? 44.0 : 48.0;           // ° or ≈
+              isFoamGlyph = 1.0;
+            } else if (foamMax > 0.30 && (foamMax - foamAvg) > 0.07 && hStatic > 0.28) {
+              // 3) Torn receding lacy seafoam wake (sparse drifting bubbles & curved filaments)
+              idx = (foamAvg > 0.24) ? 48.0 : (hStatic > 0.62 ? 44.0 : 47.0); // ≈, °, ~
+              isFoamGlyph = 0.86;
+            } else if (underVal > 0.36 || v < mix(0.18, 0.12, uIsCover)) {
+              // 4) True dark negative-space troughs & shadow undercuts -> sculptural wave contrast + clean UI!
+              idx = 0.0;
+              isEmptyTrough = 1.0;
+            } else if (conf > 0.20) {
+              // 5) Sleek Klein-blue rotating directional wave strokes (max 9px weight -> zero blocky bricks!)
+              float weight = v < 0.28 ? 0.0 : v < 0.48 ? 1.0 : v < 0.72 ? 2.0 : 3.0;
+              idx = uStrokes + weight * ${BINS}.0 + bin;
+            } else {
+              idx = clamp(floor(pow(v, 1.35) * 6.0), 0.0, 5.0);
+            }
+
+            float m = (isEmptyTrough > 0.5) ? 0.0 : texture(tAtlas, vec2((idx + local.x) / uCount, local.y)).r;
+            float f = uCover[int(idx + 0.5)];
+
+            vec3 hue = c / max(mx, 1e-4);
+            float boost = mix(1.92, 1.24, smoothstep(0.18, 0.78, mx));
+            float gv = clamp(mx * boost, 0.0, 0.98);
+            vec3 ink = hue * gv;
+            float shoulder = smoothstep(0.84, 1.0, gv) * smoothstep(0.48, 0.90, l);
+            ink = mix(ink, vec3(0.84, 0.94, 1.0), 0.22 * shoulder);
+
+            // Luminous ice-white / electric-azure foam & spray accents over dark obsidian troughs
+            float peakFoam = clamp(max(sprayHit * 1.15, max(curlVal * 1.10, foamMax * 0.78)), 0.0, 1.0);
+            vec3 foamAccent = mix(vec3(0.40, 0.74, 1.00), vec3(0.92, 0.97, 1.00), smoothstep(0.32, 0.82, peakFoam));
+            vec3 finalInk = mix(ink, foamAccent, 0.72 * isFoamGlyph);
+            vec3 bgGlow = (isEmptyTrough > 0.5) ? vec3(0.0) : ink * mix(0.07 + 0.06 * f, 0.0, isFoamGlyph);
+            vec3 asciiCol = (m > 0.5) ? finalInk : bgGlow;
+
+            float crestVisBoost = 1.0 + liveFoam * 0.22 + curlVal * 0.58 + sprayHit * 0.75;
+            float vis = clamp(uExposure * quiet * uDuck * crestVisBoost, 0.0, 1.0);
+            vec3 col = mix(obsidian, asciiCol, vis);
+
+            // Mode 2: Cohesive Continuous Fluid Underlayer + Sharp 5×7 Wave Strokes + Feathered Liquid Crest Ribbon
+            if (uRenderMode == 2) {
+              if (uIsCover > 0.5) {
+                // Miniature cover in DUAL mode: pure high-res silk surf + crisp floating ASCII spray (ZERO screen-door grid!)
+                col = flowVis;
+                if (m > 0.5 && isFoamGlyph > 0.5 && sprayHit > 0.14) {
+                  col = mix(col, mix(obsidian, foamAccent, clamp(vis * 1.18, 0.0, 1.0)), 0.78);
+                }
+              } else {
+                vec2 aspect = vec2(uRes.x / uRes.y, 1.0);
+                float dPtr = length((uv - uPtrPos) * aspect);
+                float wake = uPtrStr * (1.0 - smoothstep(0.05, 0.24, dPtr));
+
+                // Controlled dark-ocean fluid underlayer (crisp contrast behind UI text, zero milky haze!)
+                vec3 fluidUnder = mix(obsidian, flowVis, 0.38);
+                vec3 stroked = (m > 0.5)
+                  ? mix(fluidUnder, mix(obsidian, finalInk, clamp(vis * 1.02, 0.0, 1.0)), mix(0.76, 0.94, isFoamGlyph))
+                  : fluidUnder;
+
+                // Razor-thin curling crest lips & lacy foam filaments elevate cleanly into silk
+                float crestRibbon = clamp(
+                  smoothstep(0.42, 0.86, curlVal) * 0.80
+                  + smoothstep(0.54, 0.92, liveFoam) * 0.54
+                  + wake * 0.80,
+                  0.0, 0.82
+                );
+                col = mix(stroked, flowVis, crestRibbon);
+
+                // Crisp 5×7 spray & glint punctuation sparkling cleanly above the liquid ribbon
+                if (m > 0.5 && isFoamGlyph > 0.5 && (sprayHit > 0.12 || curlVal > 0.56)) {
+                  col = mix(col, mix(obsidian, foamAccent, clamp(vis * 1.16, 0.0, 1.0)), 0.74);
+                }
+              }
+            }
+
+            col = applyDarkroomLumaCap(col, quiet, max(sprayHit, curlVal * 0.88));
+            vec2 vg = (uv - 0.5) * vec2(1.10, 0.86);
+            float vig = mix(0.16, 0.22, uIsCover);
+            col *= 1.0 - vig * pow(clamp(dot(vg, vg) * 2.2, 0.0, 1.0), 1.6);
+            col = max(col, obsidian);
+            fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+          }
+        `;
+
+        this.progGround = createProgram(gl, QUAD_VS, GROUND_FS);
+        this.progStrandColor = createProgram(gl, STRAND_VS, STRAND_FS);
+        this.progStrandDir = createProgram(gl, STRAND_VS, DIR_FS);
+        this.progReduce = createProgram(gl, QUAD_VS, REDUCE_FS);
+        this.progDraw = createProgram(gl, QUAD_VS, DRAW_FS);
+      }
+
+      _initQuadGeometry() {
+        const gl = this.gl;
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.bindVertexArray(null);
+        this.quadVao = vao;
+      }
+
+      _initStrandGeometry() {
+        const gl = this.gl;
+        const W = this.W, H = this.H;
+        const count = this.isCover
+          ? Math.round(16500 * this.density)
+          : Math.max(18000, Math.round(REF_STRANDS * this.density * (W * H) / (REF_W * REF_H)));
+        const scale = this.isCover ? 0.34 : Math.sqrt((W * H) / (REF_W * REF_H));
+        this.strandCount = count;
+
+        const base = [];
+        for (let i = 0; i <= SEG; i++) base.push(-1, i, 1, i);
+        const index = [];
+        for (let i = 0; i < SEG; i++) { const a = i * 2; index.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+
+        const rand = mulberry32(this.isCover ? 911 : 640);
+        const root = new Float32Array(count * 2);
+        const param = new Float32Array(count * 4);
+        const depth = new Float32Array(count);
+        const cols = Math.ceil(Math.sqrt(count * (W / H))), rows = Math.ceil(count / cols);
+        const TAU = Math.PI * 2;
+
+        for (let i = 0; i < count; i++) {
+          const cx = i % cols, cy = Math.floor(i / cols) % rows;
+          root[i * 2]     = -0.04 + ((cx + rand()) / cols) * 1.08;
+          root[i * 2 + 1] = -0.04 + ((cy + rand()) / rows) * 1.08;
+          param[i * 4]     = (46 + 60 * rand()) * scale;
+          // Refined liquid threads on the 330x330 museum-print cover (zero chunky fur!)
+          param[i * 4 + 1] = ((this.isCover ? 2.4 : 3.0) + (this.isCover ? 1.5 : 2.2) * rand()) * scale / Math.sqrt(this.density);
+          param[i * 4 + 2] = rand() * TAU;
+          param[i * 4 + 3] = (rand() - 0.5) * 0.55;
+          depth[i] = rand();
+        }
+
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const ebo = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(index), gl.STATIC_DRAW);
+        this.indexCount = index.length;
+
+        const bindAttr = (loc, data, size, divisor = 0) => {
+          const b = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, b);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(loc);
+          gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+          if (divisor) gl.vertexAttribDivisor(loc, divisor);
+        };
+        bindAttr(0, new Float32Array(base), 2, 0);
+        bindAttr(1, root, 2, 1);
+        bindAttr(2, param, 4, 1);
+        bindAttr(3, depth, 1, 1);
+        gl.bindVertexArray(null);
+        this.strandVao = vao;
+      }
+
+      _createColorTex(w, h, nearest = false, forceRgba8 = false) {
+        const gl = this.gl;
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        const filter = nearest ? gl.NEAREST : gl.LINEAR;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        const useHalf = this.useHalfFloat && !forceRgba8;
+        gl.texImage2D(gl.TEXTURE_2D, 0, useHalf ? gl.RGBA16F : gl.RGBA8, w, h, 0, gl.RGBA, useHalf ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
+        return tex;
+      }
+
+      _initRenderTargets() {
+        const gl = this.gl;
+        const W = this.W, H = this.H;
+        const internalFmt = this.useHalfFloat ? gl.RGBA16F : gl.RGBA8;
+
+        this.colorTex = this._createColorTex(W, H, false);
+        this.colorFbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.colorFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.colorTex, 0);
+
+        this.msaaFbo = null;
+        if (this.maxSamples >= 2) {
+          const mfbo = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, mfbo);
+          const colRb = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, colRb);
+          gl.renderbufferStorageMultisample(gl.RENDERBUFFER, this.maxSamples, internalFmt, W, H);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colRb);
+          const depRb = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, depRb);
+          gl.renderbufferStorageMultisample(gl.RENDERBUFFER, this.maxSamples, gl.DEPTH_COMPONENT16, W, H);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depRb);
+          if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) this.msaaFbo = mfbo;
+          else gl.deleteFramebuffer(mfbo);
+        }
+        if (!this.msaaFbo) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.colorFbo);
+          const depRb = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, depRb);
+          gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, W, H);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depRb);
+        }
+
+        this.dirTex = this._createColorTex(W, H, false);
+        this.dirFbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.dirFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.dirTex, 0);
+        const dirDep = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, dirDep);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, W, H);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, dirDep);
+
+        // MRT Cell FBO: Attachment 0 = Color+Heading, Attachment 1 = Seafoam Meta (foamAvg, foamMax, spray, lip)
+        this.cols = Math.ceil(W / this.cellW);
+        this.rows = Math.ceil(H / this.cellH);
+        this.cellTex = this._createColorTex(this.cols, this.rows, true, false);
+        this.cellMetaTex = this._createColorTex(this.cols, this.rows, true, true);
+        this.cellFbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.cellFbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.cellTex, 0);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.cellMetaTex, 0);
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      }
+
+      setSource(sourceCanvasOrImg, isCustom = false, precomputedMaps = null) {
+        const gl = this.gl;
+        const maps = precomputedMaps || deriveMaps(sourceCanvasOrImg, this.isCover ? 260 : 300);
+        this.useCustomImg = Boolean(isCustom);
+
+        if (!this.texImg) this.texImg = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, this.texImg);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvasOrImg);
+        gl.generateMipmap(gl.TEXTURE_2D);
+
+        if (!this.texMap) this.texMap = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, this.texMap);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, maps.width, maps.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, maps.data);
+        return maps;
+      }
+
+      _bindCommon(prog, p) {
+        const gl = this.gl;
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.texImg);
+        gl.uniform1i(this._loc(prog, 'tImg'), 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.texMap);
+        gl.uniform1i(this._loc(prog, 'tMap'), 1);
+
+        gl.uniform2f(this._loc(prog, 'uRes'), this.W, this.H);
+        gl.uniform2f(this._loc(prog, 'uPtrPos'), p.ptrX, p.ptrY);
+        gl.uniform2f(this._loc(prog, 'uPtrVel'), p.ptrVx, p.ptrVy);
+        gl.uniform1f(this._loc(prog, 'uT'), p.t);
+        gl.uniform1f(this._loc(prog, 'uSwell'), p.swell);
+        gl.uniform1f(this._loc(prog, 'uFoamAmt'), p.foamAmt);
+        gl.uniform1f(this._loc(prog, 'uKleinSat'), p.kleinSat);
+        gl.uniform1f(this._loc(prog, 'uPtrStr'), p.ptrStr);
+        gl.uniform1f(this._loc(prog, 'uBeat'), p.beat);
+        gl.uniform1f(this._loc(prog, 'uSchemeStyle'), p.schemeStyle);
+        gl.uniform1f(this._loc(prog, 'uUseCustomImg'), this.useCustomImg ? 1.0 : 0.0);
+        gl.uniform1f(this._loc(prog, 'uIsCover'), this.isCover ? 1.0 : 0.0);
+        gl.uniform1i(this._loc(prog, 'uWaveMode'), p.waveMode);
+      }
+
+      render(p) {
+        if (!this.texImg || !this.texMap) return;
+        const gl = this.gl;
+        const W = this.W, H = this.H;
+
+        // PASS 1: Ground + Instanced 4-Layer Seafoam Strands -> MSAA Color RT
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.msaaFbo || this.colorFbo);
+        gl.viewport(0, 0, W, H);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+        gl.depthMask(false);
+        gl.useProgram(this.progGround);
+        this._bindCommon(this.progGround, p);
+        gl.bindVertexArray(this.quadVao);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        gl.depthMask(true);
+        gl.useProgram(this.progStrandColor);
+        this._bindCommon(this.progStrandColor, p);
+        gl.bindVertexArray(this.strandVao);
+        gl.drawElementsInstanced(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_SHORT, 0, this.strandCount);
+
+        if (this.msaaFbo) {
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.msaaFbo);
+          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.colorFbo);
+          gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        }
+
+        // PASS 2 & 3: Direction Pass + MRT 5×7 Cell Reduction (needed for ASCII & Dual, and for spray meta in FLOW!)
+        if (p.renderMode !== 1) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.dirFbo);
+          gl.viewport(0, 0, W, H);
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthMask(true);
+          if (this.useHalfFloat) gl.clearColor(0, 0, 0, 0);
+          else gl.clearColor(0.5, 0.5, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+          gl.useProgram(this.progStrandDir);
+          this._bindCommon(this.progStrandDir, p);
+          gl.bindVertexArray(this.strandVao);
+          gl.drawElementsInstanced(gl.TRIANGLES, this.indexCount, gl.UNSIGNED_SHORT, 0, this.strandCount);
+        }
+
+        // Always run ultra-fast MRT Reduce (~10k cells) so FLOW gets spray luma-cap lift & ASCII/DUAL get full meta
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.cellFbo);
+        gl.viewport(0, 0, this.cols, this.rows);
+        gl.disable(gl.DEPTH_TEST);
+        gl.useProgram(this.progReduce);
+        this._bindCommon(this.progReduce, p);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+        gl.uniform1i(this._loc(this.progReduce, 'tColor'), 2);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, this.dirTex);
+        gl.uniform1i(this._loc(this.progReduce, 'tDir'), 3);
+        gl.uniform2f(this._loc(this.progReduce, 'uCell'), this.cellW, this.cellH);
+        gl.uniform2f(this._loc(this.progReduce, 'uGrid'), this.cols, this.rows);
+        gl.uniform1f(this._loc(this.progReduce, 'uGlyphScale'), this.glyphScale);
+        gl.bindVertexArray(this.quadVao);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        // PASS 4: Draw Crisp 50-Glyph 5×7 ASCII / Silk FLOW / Surgical Dual-Fusion
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, W, H);
+        gl.disable(gl.DEPTH_TEST);
+        gl.useProgram(this.progDraw);
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.cellTex);
+        gl.uniform1i(this._loc(this.progDraw, 'tCells'), 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.cellMetaTex);
+        gl.uniform1i(this._loc(this.progDraw, 'tCellMeta'), 1);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.texAtlas);
+        gl.uniform1i(this._loc(this.progDraw, 'tAtlas'), 2);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+        gl.uniform1i(this._loc(this.progDraw, 'tFlow'), 3);
+
+        gl.uniform2f(this._loc(this.progDraw, 'uCell'), this.cellW, this.cellH);
+        gl.uniform2f(this._loc(this.progDraw, 'uGrid'), this.cols, this.rows);
+        gl.uniform2f(this._loc(this.progDraw, 'uRes'), W, H);
+        gl.uniform2f(this._loc(this.progDraw, 'uPtrPos'), p.ptrX, p.ptrY);
+        gl.uniform1f(this._loc(this.progDraw, 'uT'), p.t);
+        gl.uniform1f(this._loc(this.progDraw, 'uCount'), SHARED_ATLAS.count);
+        gl.uniform1f(this._loc(this.progDraw, 'uStrokes'), SHARED_ATLAS.strokes);
+        gl.uniform1fv(this._loc(this.progDraw, 'uCover'), SHARED_ATLAS.covers);
+        gl.uniform1f(this._loc(this.progDraw, 'uExposure'), p.exposure);
+        gl.uniform1f(this._loc(this.progDraw, 'uQuietStrength'), p.quietStrength);
+        gl.uniform1f(this._loc(this.progDraw, 'uDuck'), p.duck);
+        gl.uniform1f(this._loc(this.progDraw, 'uPtrStr'), p.ptrStr);
+        gl.uniform1f(this._loc(this.progDraw, 'uLumaCap'), p.lumaCap);
+        gl.uniform1f(this._loc(this.progDraw, 'uIsCover'), this.isCover ? 1.0 : 0.0);
+        gl.uniform1f(this._loc(this.progDraw, 'uFrame'), p.frame % 997);
+        gl.uniform1i(this._loc(this.progDraw, 'uRenderMode'), p.renderMode);
+
+        gl.bindVertexArray(this.quadVao);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+    }
+
+    // =========================================================================
+    // 4. Legacy 2D Ocean Comparison Renderer
+    // =========================================================================
+    function renderLegacyOcean2D(canvas, t, intensity, playing, isCross) {
+      const ctx = canvas.getContext('2d');
+      const w = canvas.clientWidth || 520, h = canvas.clientHeight || 700;
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      ctx.fillStyle = '#070a10';
+      ctx.fillRect(0, 0, w, h);
+      const glyphs = ' .,:;-~=+≈*';
+      const cellW = 8.8, cellH = 13.2;
+      const cols = Math.floor(w / cellW), rows = Math.floor(h / cellH);
+      const mul = intensity === 1 ? 0.56 : intensity === 3 ? 1.12 : 0.84;
+      const spd = playing ? 0.88 : 0.22;
+      ctx.font = '400 12px "Fusion Pixel 12px", Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let r = 0; r < rows; r++) {
+        const y = (r + 0.5) * cellH, yn = y / h;
+        for (let c = 0; c < cols; c++) {
+          const x = (c + 0.5) * cellW, xn = x / w;
+          let raw, foam;
+          if (isCross) {
+            const s1 = Math.sin((xn * 0.72 + yn * 1.05) * 8.2 - t * 1.22 * spd);
+            const s2 = Math.sin((-xn * 0.58 + yn * 1.12) * 7.6 - t * 0.92 * spd);
+            raw = (s1 + s2) * 0.5;
+            foam = Math.max(0, s1) * Math.max(0, s2) * 0.95;
+          } else {
+            const yWarp = yn * (3.2 + (1 - yn) * 3.8);
+            const xWarp = (xn - 0.5) * (1.8 + (1 - yn) * 1.4);
+            const p1 = yWarp * 2.55 - t * 1.05 * spd + Math.sin(xWarp * 2.2 + t * 0.42 * spd) * 0.85;
+            raw = Math.sin(p1) * 0.66 + Math.sin(xWarp * 3.4 + yWarp * 1.65 - t * 0.78 * spd) * 0.34;
+            foam = clamp((raw - 0.42) / 0.54, 0, 1);
+          }
+          const val = clamp(raw * 0.42 + 0.38, 0, 1);
+          if (val < 0.16 && foam < 0.14) continue;
+          if (foam > 0.42) {
+            ctx.fillStyle = `rgba(59, 124, 255, ${(Math.min(0.62, (0.24 + foam * 0.36) * mul)).toFixed(2)})`;
+            ctx.fillText(foam > 0.72 ? '✦' : '°', x, y);
+          } else {
+            const ch = glyphs[Math.min(glyphs.length - 1, Math.floor(val * glyphs.length))];
+            if (ch === ' ') continue;
+            ctx.fillStyle = `rgba(212, 222, 238, ${(Math.min(0.28, (0.05 + val * 0.20) * mul)).toFixed(2)})`;
+            ctx.fillText(ch, x, y);
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // 5. Stations, Playlist, Chrome, Tuner & Scrubber
+    // =========================================================================
+    const STATIONS = [
+      { id: 'now',   freq: '88.5',  name: '此刻', energy: 0.45, strength: 0.94, wave: 'rolling', desc: '全红心智能混合 · 顺应时段与夜海潮汐' },
+      { id: 's1',    freq: '91.6',  name: '留白', energy: 0.22, strength: 0.84, wave: 'surge',   desc: '低能静谧聚落 · 缓慢涨退潮汐与暗流呼吸' },
+      { id: 's2',    freq: '94.8',  name: '微醺', energy: 0.40, strength: 0.90, wave: 'rolling', desc: '暖调慢拍聚落 · 月下海平线慢涌' },
+      { id: 's3',    freq: '98.2',  name: '律动', energy: 0.64, strength: 0.86, wave: 'cross',   desc: '节拍推进聚落 · 双股斜浪交汇碎沫' },
+      { id: 's4',    freq: '101.6', name: '现场', energy: 0.78, strength: 0.88, wave: 'cross',   desc: '明快张力聚落 · 碎浪翻涌与宽广声场' },
+      { id: 's5',    freq: '105.0', name: '呐喊', energy: 0.94, strength: 0.86, wave: 'cross',   desc: '高能释放聚落 · 狂潮碎浪与电光蓝沫' },
+      { id: 'fresh', freq: '108.0', name: '新声', energy: 0.56, strength: 0.80, wave: 'surge',   desc: '100% 歌单外全新发现 · 远洋潮线扫描' },
+    ];
+
+    const TRACKS = [
+      {
+        title: '潮汐信件 (Tidal Postscript)',
+        artist: '午夜海风电台 · 88.5 此刻',
+        album: 'ALBUM // 潮汐信件 · 4-LAYER FOAM',
+        weatherLabel: '上海 · 14° 夜海潮汐',
+        stationIdx: 0,
+        durSec: 252,
+        hostLine: '这版把浪花做成了 4 层结构：卷起的锯齿浪唇下面压着墨黑暗槽，浪后拖着网状蕾丝泡沫尾迹，细沫会跃过暗槽闪光。按 M 键对比 5×7 笔画和原始丝缕差异特别明显。',
+        lyrics: [
+          '防波堤的灯塔在雾里眨了三次眼',
+          '潮水沿着黑色礁石一层层往回退',
+          '浪底压出暗影，托起卷曲的细白浪唇',
+          '收音机在八十八点五兆赫轻轻呼吸',
+          '每道浪尖擦过月光都亮起纯正克莱因蓝',
+          '蕾丝般的泡沫网在回流里慢慢拉长化开',
+          '如果今夜失眠，就让频率一直停在海边',
+          '潮落之后，还有下一首歌接住你',
+        ],
+      },
+      {
+        title: '深蓝回声 (Klein Undertow)',
+        artist: '静海采样社 · 91.6 留白',
+        album: 'ALBUM // DEEP KLEIN · LACE WAKE',
+        weatherLabel: '青岛 · 13° 缓慢涨潮',
+        stationIdx: 1,
+        durSec: 234,
+        hostLine: '在「方案 B · 深海克莱因」切到「原始丝缕」，能清楚看到浪背后透出的伊夫·克莱因蓝光和随回流漂散的网状泡沫纹，封面也同步升成了双倍精度的微缩浪画。',
+        lyrics: [
+          '远处的涌浪拉出前陡后缓的坡度',
+          '墨蓝海谷沉下，浪背透出克莱因蓝',
+          '潮水推上浅滩，停顿一拍再回拉',
+          '泡沫网裂开水眼，随暗流缓缓漂散',
+          '几颗微光水珠在暗槽上方一闪而过',
+          '不用喧哗特效，让深蓝陪你呼吸',
+          '留白频段把节奏放慢到与潮同频',
+          '等这阵浪退去，夜色比刚才清澈',
+        ],
+      },
+      {
+        title: '交汇碎浪 (Cross-Tide Foam)',
+        artist: '双流观测站 · 98.2 律动',
+        album: 'ALBUM // CROSS SURF · DUAL PHASE',
+        weatherLabel: '厦门 · 18° 交汇碎浪',
+        stationIdx: 3,
+        durSec: 226,
+        hostLine: '「方案 C · 交汇碎浪」现在只在卷浪唇和网状泡沫尾迹处融出流动丝缕，飞沫处叠回 ✦ ° · 字符高光，不再糊成一片白雾，歌词和队列字字清澈。',
+        lyrics: [
+          '两股不同方向的海流在灯塔外相遇',
+          '平静波谷排着锐利五乘七斜笔画',
+          '浪锋撞碎的刹那化作克莱因蓝丝缕',
+          '跃起的浪沫在丝缕上点亮细碎星点',
+          '指尖划过海面，海流顺着风势分开',
+          '退回暗房底色，留一线卷浪微光',
+          '把收音机调到九十八点二随浪前行',
+          '十二秒无缝闭环，每帧都如真海连贯',
+        ],
+      },
+    ];
+
+    const ACCENT_HEX = { cobalt: '#3b7cff', vermilion: '#ff3b1d', titanium: '#d9ba73' };
+
+    function refreshAsciiChrome() {
+      const shell = document.getElementById('asciiShell');
+      const mCanvas = refreshAsciiChrome._mc || (refreshAsciiChrome._mc = document.createElement('canvas'));
+      const mCtx = mCanvas.getContext('2d');
+      const measureW = (el, ch) => {
+        const cs = getComputedStyle(el);
+        mCtx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+        return Math.max(4, mCtx.measureText(ch.repeat(10)).width / 10);
+      };
+
+      shell.querySelectorAll('.a-rule[data-rule]').forEach((el) => {
+        const kind = el.dataset.rule;
+        const leftCh = kind === 'top' ? '┌' : kind === 'bot' ? '└' : '├';
+        const rightCh = kind === 'top' ? '┐' : kind === 'bot' ? '┘' : '┤';
+        const title = el.dataset.title || '';
+        const rightText = el.dataset.right || '';
+        const customRight = el.querySelector('[data-custom-right="true"]');
+        if (customRight && customRight.parentNode === el) el.removeChild(customRight);
+
+        const cw = measureW(el, '─');
+        const cols = Math.max(30, Math.ceil((el.clientWidth || 524) / cw) + 12);
+        el.textContent = '';
+
+        const l = document.createElement('span');
+        l.className = 'a-corner'; l.textContent = leftCh + '──'; el.appendChild(l);
+        if (title) { const t = document.createElement('span'); t.className = 'a-label'; t.textContent = title; el.appendChild(t); }
+        const fill = document.createElement('span');
+        fill.className = 'a-fill'; fill.textContent = '─'.repeat(cols); el.appendChild(fill);
+        if (customRight) el.appendChild(customRight);
+        else if (rightText) { const r = document.createElement('span'); r.className = 'a-right'; r.textContent = rightText; el.appendChild(r); }
+        const end = document.createElement('span');
+        end.className = 'a-corner'; end.textContent = '──' + rightCh; el.appendChild(end);
+      });
+
+      shell.querySelectorAll('[data-subrule]').forEach((el) => {
+        const isTop = el.dataset.subrule === 'top';
+        const w = el.parentElement.clientWidth || 184;
+        const cw = measureW(el, '─');
+        const n = Math.max(8, Math.ceil((w - 20) / cw) + 4);
+        el.textContent = '';
+        const l = document.createElement('span');
+        l.className = 'c-corner'; l.textContent = isTop ? '┌' : '└';
+        const fill = document.createElement('span');
+        fill.className = 'c-fill'; fill.textContent = '─'.repeat(n);
+        const r = document.createElement('span');
+        r.className = 'c-corner'; r.textContent = isTop ? '┐' : '┘';
+        el.append(l, fill, r);
+      });
+
+      shell.querySelectorAll('[data-hairline]').forEach((el) => {
+        const w = el.parentElement.clientWidth || 480;
+        const cw = measureW(el, '┈');
+        el.textContent = '┈'.repeat(Math.max(16, Math.floor((w - 2) / cw)));
+      });
+
+      requestAnimationFrame(() => {
+        shell.querySelectorAll('.a-band').forEach((band) => {
+          const inner = band.querySelector('.a-band-inner');
+          const h = (inner && inner.offsetHeight) || 28;
+          const rows = Math.max(2, Math.ceil(h / 11.5) + 1);
+          band.querySelectorAll(':scope > .a-rail').forEach((rail) => {
+            rail.textContent = '';
+            for (let i = 0; i < rows; i++) { const s = document.createElement('span'); s.textContent = '│'; rail.appendChild(s); }
+          });
+        });
+        shell.querySelectorAll('[data-subrail]').forEach((rail) => {
+          const wrap = rail.parentElement && rail.parentElement.querySelector('.cover-canvas-wrap');
+          const h = (wrap && wrap.clientWidth) || 164;
+          const rows = Math.max(5, Math.ceil(h / 10.8) + 1);
+          rail.textContent = '';
+          for (let i = 0; i < rows; i++) { const s = document.createElement('span'); s.textContent = '│'; rail.appendChild(s); }
+        });
+      });
+    }
+
+    class DemoTuner {
+      constructor(canvas, onChange) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext('2d');
+        this.onChange = onChange;
+        this.idx = 0; this.scrollPos = 0; this.target = 0;
+        this.dragging = false; this.dragStartX = 0; this.dragStartScroll = 0; this.dragMoved = false;
+
+        canvas.addEventListener('pointerdown', (e) => {
+          e.stopPropagation();
+          this.dragging = true; this.dragMoved = false;
+          this.dragStartX = e.clientX; this.dragStartScroll = this.scrollPos;
+          try { canvas.setPointerCapture(e.pointerId); } catch {}
+        });
+        canvas.addEventListener('pointermove', (e) => {
+          if (!this.dragging) return;
+          const dx = e.clientX - this.dragStartX;
+          if (Math.abs(dx) > 4) this.dragMoved = true;
+          this.scrollPos = clamp(this.dragStartScroll - dx / 90, -0.25, STATIONS.length - 0.75);
+          this.target = this.scrollPos;
+          const nearest = clamp(Math.round(this.scrollPos), 0, STATIONS.length - 1);
+          if (nearest !== this.idx) { this.idx = nearest; this.onChange(STATIONS[nearest], false); }
+        });
+        const endDrag = (e) => {
+          if (!this.dragging) return;
+          this.dragging = false;
+          try { canvas.releasePointerCapture(e.pointerId); } catch {}
+          if (!this.dragMoved) {
+            const rect = canvas.getBoundingClientRect();
+            const clicked = clamp(Math.round(this.scrollPos + (e.clientX - rect.left - rect.width / 2) / 90), 0, STATIONS.length - 1);
+            this.select(clicked, true);
+          } else {
+            this.select(clamp(Math.round(this.scrollPos), 0, STATIONS.length - 1), true);
+          }
+        };
+        canvas.addEventListener('pointerup', endDrag);
+        canvas.addEventListener('pointercancel', endDrag);
+      }
+
+      select(i, notify = true, instant = false) {
+        const clamped = clamp(i, 0, STATIONS.length - 1);
+        this.idx = clamped; this.target = clamped;
+        if (instant) this.scrollPos = clamped;
+        if (notify) this.onChange(STATIONS[clamped], true);
+      }
+
+      stepAndDraw(dt, sigHex, t, fontKey) {
+        if (!this.dragging) {
+          this.scrollPos += (this.target - this.scrollPos) * Math.min(1, dt * 11);
+          if (Math.abs(this.target - this.scrollPos) < 0.001) this.scrollPos = this.target;
+        }
+        const settled = !this.dragging && Math.abs(this.target - this.scrollPos) < 0.001;
+        if (settled && this._lastSig === sigHex && this._lastFont === fontKey && (t - (this._lastDraw || -1)) < 0.08) {
+          return;
+        }
+        this._lastDraw = t;
+        this._lastSig = sigHex;
+        if (this._lastFont !== fontKey || !this._cachedFont) {
+          this._lastFont = fontKey;
+          this._cachedFont = getComputedStyle(document.getElementById('chassis')).fontFamily;
+        }
+        const c = this.canvas, dpr = Math.min(2, window.devicePixelRatio || 1);
+        const w = c.clientWidth || 472, h = c.clientHeight || 68;
+        if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+          c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+        }
+        const ctx = this.ctx;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+
+        const cx = w * 0.5, gap = 90, bars = ' ▁▂▃▄▅▆▇█';
+        const fontFam = this._cachedFont;
+        ctx.font = `400 11px ${fontFam}`;
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+        const tickSpacing = gap / 5;
+        const startTick = Math.floor((this.scrollPos * gap - cx) / tickSpacing) - 2;
+        const endTick = Math.ceil((this.scrollPos * gap + cx) / tickSpacing) + 2;
+
+        for (let k = startTick; k <= endTick; k++) {
+          const x = cx + k * tickSpacing - this.scrollPos * gap;
+          if (x < 6 || x > w - 6) continue;
+          const fade = clamp(1 - Math.abs(x - cx) / (w * 0.52) * 0.88, 0.14, 1);
+          const isMajor = ((k % 5) + 5) % 5 === 0;
+          const stIdx = Math.round(k / 5);
+          const validSt = stIdx >= 0 && stIdx < STATIONS.length;
+          if (validSt) {
+            const st = STATIONS[stIdx];
+            const sigLvl = Math.exp(-Math.pow(k / 5 - stIdx, 2) * 14) * st.strength;
+            const bIdx = Math.min(8, Math.floor((sigLvl + Math.sin(t * 2.2 + k) * 0.04) * 8.5));
+            ctx.fillStyle = `rgba(164, 186, 224, ${(fade * 0.68).toFixed(2)})`;
+            ctx.fillText(bars[Math.max(1, bIdx)], x, 13);
+          }
+          ctx.fillStyle = isMajor && validSt ? `rgba(240, 246, 255, ${(fade * 0.92).toFixed(2)})` : `rgba(128, 144, 174, ${(fade * 0.56).toFixed(2)})`;
+          ctx.fillText(isMajor ? '┃' : '│', x, 29);
+        }
+
+        for (let i = 0; i < STATIONS.length; i++) {
+          const st = STATIONS[i], x = Math.round(cx + (i - this.scrollPos) * gap);
+          if (x < -40 || x > w + 40) continue;
+          const dist = Math.abs(i - this.scrollPos), focus = clamp(1 - dist * 0.24, 0.78, 1), isCenter = dist < 0.35;
+          ctx.font = `400 12px ${fontFam}`;
+          ctx.fillStyle = 'rgba(2, 4, 10, 0.98)'; ctx.fillText(st.name, x + 1, 46);
+          ctx.fillStyle = isCenter ? '#ffffff' : `rgba(232, 240, 255, ${focus.toFixed(2)})`; ctx.fillText(st.name, x, 45);
+          ctx.font = `400 12px ${fontFam}`;
+          ctx.fillStyle = 'rgba(2, 4, 10, 0.98)'; ctx.fillText(st.freq, x + 1, 60);
+          ctx.fillStyle = isCenter ? 'rgba(240, 246, 255, 0.98)' : `rgba(196, 210, 236, ${(focus * 0.94).toFixed(2)})`; ctx.fillText(st.freq, x, 59);
+        }
+
+        ctx.fillStyle = sigHex;
+        ctx.font = `400 13px ${fontFam}`;
+        ctx.fillText('◈', cx, 29);
+        ctx.globalAlpha = 0.42; ctx.fillRect(Math.round(cx), 2, 1, 20); ctx.globalAlpha = 1;
+      }
+    }
+
+    function drawWaveformScrubber(canvas, progress01, sigHex, fontKey) {
+      const w = canvas.clientWidth || 412, h = canvas.clientHeight || 18;
+      const count = Math.max(16, Math.floor(w / 7.4));
+      const head = Math.round(progress01 * (count - 1));
+      const cacheKey = `${w}|${head}|${sigHex}|${fontKey}`;
+      if (drawWaveformScrubber._lastKey === cacheKey) return;
+      drawWaveformScrubber._lastKey = cacheKey;
+      if (drawWaveformScrubber._lastFont !== fontKey || !drawWaveformScrubber._cachedFont) {
+        drawWaveformScrubber._lastFont = fontKey;
+        drawWaveformScrubber._cachedFont = getComputedStyle(document.getElementById('chassis')).fontFamily;
+      }
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const fontFam = drawWaveformScrubber._cachedFont;
+      ctx.font = `400 12px ${fontFam}`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      const midY = h * 0.52;
+
+      for (let i = 0; i < count; i++) {
+        const x = (i + 0.5) * (w / count);
+        ctx.fillStyle = 'rgba(2, 4, 10, 0.96)';
+        ctx.fillText(i === head ? '◈' : i < head ? '=' : '-', x + 1, midY + 1);
+        ctx.fillStyle = i === head ? sigHex : i < head ? '#f3f6fc' : '#6c7a96';
+        ctx.fillText(i === head ? '◈' : i < head ? '=' : '-', x, midY);
+      }
+    }
+
+    // =========================================================================
+    // 6. State & Orchestration
+    // =========================================================================
+    const BASE_GRAIN_BG = paintFineCurrentGrain(520, 700, 707);
+    const BASE_GRAIN_COV = paintFineCurrentGrain(330, 330, 717);
+    const BASE_MAPS_BG = deriveMaps(BASE_GRAIN_BG, 300);
+    const BASE_MAPS_COV = deriveMaps(BASE_GRAIN_COV, 240);
+
+    const state = {
+      scheme: 'obsidian_tide',
+      renderMode: 'ascii',     // 'ascii' | 'flow' | 'dual' | 'legacy'
+      waveMode: 'rolling',     // 'rolling' | 'surge' | 'cross'
+      intensity: 2,
+      accent: 'cobalt',
+      font: 'maple',
+      playing: true,
+      speaking: false,
+      fav: true,
+      coverLayout: 'split',
+      queueOpen: true,
+      trackIdx: 0,
+      trackPosSec: 88,
+      stationEnergy: 0.45,
+      foamPct: 105,
+      swell: 1.18,
+      speed: 1.0,
+      kleinPct: 92,
+      quietPct: 56,
+      ptrBg: { x: 0.5, y: 0.5, vx: 0, vy: 0, str: 0, active: false },
+      ptrCov: { x: 0.5, y: 0.5, vx: 0, vy: 0, str: 0, active: false },
+    };
+
+    const fullLivingCanvas = document.getElementById('fullLivingCanvas');
+    const fullLegacyCanvas = document.getElementById('fullLegacyCanvas');
+    const coverLivingCanvas = document.getElementById('coverLivingCanvas');
+    const chassis = document.getElementById('chassis');
+
+    let bgEngine = null, coverEngine = null;
+    try {
+      bgEngine = new KleinFoamWebGL(fullLivingCanvas, { width: 520, height: 700, glyphScale: 1.0, density: 1.0, isCover: false });
+      coverEngine = new KleinFoamWebGL(coverLivingCanvas, { width: 330, height: 330, glyphScale: 2.0, density: 1.2, isCover: true });
+      bgEngine.setSource(BASE_GRAIN_BG, false, BASE_MAPS_BG);
+      coverEngine.setSource(BASE_GRAIN_COV, false, BASE_MAPS_COV);
+      document.getElementById('teleGpu').textContent =
+        `WebGL2 MRT · ${bgEngine.useHalfFloat ? 'RGBA16F' : 'RGBA8'} · ${bgEngine.maxSamples}×MSAA`;
+      document.getElementById('teleStats').textContent =
+        `${(bgEngine.strandCount + coverEngine.strandCount).toLocaleString()} 丝缕 · ${SHARED_ATLAS.count} 字形`;
+    } catch (err) {
+      document.getElementById('teleGpu').textContent = `WebGL2 不可用 (${err.message})`;
+    }
+
+    function fmtTime(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    }
+
+    let typeTimer = null;
+    function typeHostMessage(text, isSpeaking = false) {
+      if (typeTimer) clearInterval(typeTimer);
+      const ticker = document.getElementById('liveStripTicker');
+      const meter = document.getElementById('liveVoiceMeter');
+      const onAir = document.getElementById('onAirSection');
+      state.speaking = isSpeaking;
+      document.body.dataset.voice = isSpeaking ? 'speaking' : 'idle';
+      onAir.classList.toggle('is-voice-lit', isSpeaking);
+      meter.textContent = isSpeaking ? '[ ▁▃▆▄▂▅▃ ]' : '[ STANDBY ]';
+
+      let idx = 0;
+      ticker.innerHTML = '<span class="ticker-cursor">▌</span>';
+      typeTimer = setInterval(() => {
+        idx += 2;
+        ticker.innerHTML = `${text.slice(0, idx)}<span class="ticker-cursor">▌</span>`;
+        if (isSpeaking) {
+          const waves = ['[ ▁▃▆▄▂▅▃ ]', '[ ▂▅▇▃▅▂▄ ]', '[ ▃▂▅▆▃▇▂ ]', '[ ▁▄▂▇▅▃▁ ]'];
+          meter.textContent = waves[Math.floor(idx / 4) % waves.length];
+        }
+        if (idx >= text.length) {
+          clearInterval(typeTimer); typeTimer = null;
+          setTimeout(() => {
+            if (!typeTimer) {
+              state.speaking = false;
+              document.body.dataset.voice = 'idle';
+              onAir.classList.remove('is-voice-lit');
+              meter.textContent = '[ STANDBY ]';
+            }
+          }, 1800);
+        }
+      }, 34);
+    }
+
+    function renderLyrics() {
+      const track = TRACKS[state.trackIdx] || TRACKS[0];
+      const activeIdx = Math.floor(clamp(state.trackPosSec / track.durSec, 0, 0.999) * track.lyrics.length);
+      const list = document.getElementById('heroLyricsList');
+      const start = clamp(activeIdx - 2, 0, Math.max(0, track.lyrics.length - 5));
+      const end = Math.min(track.lyrics.length, start + 5);
+      document.getElementById('lyricCodeTag').textContent =
+        `LRC:${String(activeIdx + 1).padStart(2, '0')}/${String(track.lyrics.length).padStart(2, '0')}`;
+      list.innerHTML = '';
+      for (let i = start; i < end; i++) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'hero-lyric-row ' + (i < activeIdx ? 'is-past' : i === activeIdx ? 'is-active' : 'is-future');
+        btn.innerHTML = `<span class="hero-lyric-prefix">${i === activeIdx ? '›' : '·'}</span><span class="hero-lyric-text">${track.lyrics[i]}</span>`;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          state.trackPosSec = (i / track.lyrics.length) * track.durSec + 1;
+          renderLyrics();
+        });
+        list.appendChild(btn);
+      }
+    }
+
+    function renderQueue() {
+      const ul = document.getElementById('queueTree');
+      ul.innerHTML = '';
+      TRACKS.forEach((tr, idx) => {
+        const li = document.createElement('li');
+        li.className = 'q-item' + (state.trackIdx === idx ? ' is-cur' : '');
+        li.innerHTML = `
+          <span class="branch">${idx === TRACKS.length - 1 ? '└─' : '├─'}</span>
+          ${state.trackIdx === idx ? '<span class="q-tag">▶</span>' : ''}
+          <span class="q-title">${tr.title}</span>
+          <span class="q-artist">${tr.artist.split(' · ')[1]}</span>
+        `;
+        li.addEventListener('click', (e) => { e.stopPropagation(); selectTrack(idx, true); });
+        ul.appendChild(li);
+      });
+    }
+
+    function syncTunerHeader(st, committed = true) {
+      state.stationEnergy = st.energy;
+      const rule = document.getElementById('tunerRule');
+      if (rule) rule.dataset.title = `02 TUNER // ${st.freq} MHz · ${st.name}`;
+      document.getElementById('tunerSourceText').textContent = st.desc;
+      document.getElementById('tunerLockPill').textContent = committed ? '● LOCKED' : '◌ TUNING';
+    }
+
+    function selectTrack(idx, announce = false, fromTuner = false) {
+      state.trackIdx = clamp(idx, 0, TRACKS.length - 1);
+      const track = TRACKS[state.trackIdx];
+      document.getElementById('trackTitle').textContent = track.title;
+      document.getElementById('trackArtist').textContent = track.artist;
+      document.getElementById('albumLine').textContent = track.album;
+      document.getElementById('weatherPillBtn').textContent = track.weatherLabel;
+      document.getElementById('durTime').textContent = fmtTime(track.durSec);
+      const deckRule = document.getElementById('deckRule');
+      if (deckRule) deckRule.dataset.right = `SEQ // ${String(state.trackIdx + 1).padStart(2, '0')}/03`;
+
+      if (!fromTuner && typeof tuner !== 'undefined' && tuner) {
+        tuner.select(track.stationIdx, false, !announce);
+        syncTunerHeader(STATIONS[track.stationIdx], true);
+      }
+      renderLyrics();
+      renderQueue();
+      if (announce) typeHostMessage(track.hostLine, false);
+      else if (!typeTimer) {
+        document.getElementById('liveStripTicker').innerHTML = `${track.hostLine}<span class="ticker-cursor">▌</span>`;
+      }
+      refreshAsciiChrome();
+    }
+
+    function applyScheme(scheme, announce = false) {
+      state.scheme = scheme;
+      document.documentElement.dataset.scheme = scheme;
+      document.querySelectorAll('#schemeList .scheme-card').forEach((c) => {
+        c.classList.toggle('active', c.dataset.scheme === scheme);
+      });
+
+      if (scheme === 'obsidian_tide') {
+        state.renderMode = 'ascii';
+        state.waveMode = 'rolling';
+        state.intensity = 2;
+        state.foamPct = 105;
+        state.kleinPct = 88;
+        state.quietPct = 56;
+        state.swell = 1.18;
+        selectTrack(0, announce);
+      } else if (scheme === 'deep_klein') {
+        state.renderMode = 'ascii';
+        state.waveMode = 'surge';
+        state.intensity = 2;
+        state.foamPct = 115;
+        state.kleinPct = 106;
+        state.quietPct = 50;
+        state.swell = 1.32;
+        selectTrack(1, announce);
+      } else if (scheme === 'cross_dual') {
+        state.renderMode = 'dual';
+        state.waveMode = 'cross';
+        state.intensity = 2;
+        state.foamPct = 110;
+        state.kleinPct = 98;
+        state.quietPct = 54;
+        state.swell = 1.25;
+        selectTrack(2, announce);
+      }
+      syncSliderUI();
+      syncControlButtons();
+    }
+
+    function syncSliderUI() {
+      document.getElementById('sliderFoam').value = String(state.foamPct);
+      document.getElementById('valFoam').textContent = `${state.foamPct}%`;
+      document.getElementById('sliderSwell').value = String(state.swell);
+      document.getElementById('valSwell').textContent = state.swell.toFixed(2);
+      document.getElementById('sliderSpeed').value = String(state.speed);
+      document.getElementById('valSpeed').textContent = `${state.speed.toFixed(2)}×`;
+      document.getElementById('sliderQuiet').value = String(state.quietPct);
+      document.getElementById('valQuiet').textContent = `${state.quietPct}%`;
+    }
+
+    function syncControlButtons() {
+      document.querySelectorAll('#renderModeGroup .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.renderMode === state.renderMode));
+      document.querySelectorAll('#waveModeGroup .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.waveMode === state.waveMode));
+      document.querySelectorAll('#intensityGroup .seg-btn').forEach((b) => b.classList.toggle('active', Number(b.dataset.intensity) === state.intensity));
+      document.querySelectorAll('#accentGroup .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.accent === state.accent));
+      document.querySelectorAll('#fontGroup .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.font === state.font));
+
+      const isLegacy = state.renderMode === 'legacy';
+      fullLivingCanvas.classList.toggle('hidden', isLegacy);
+      fullLegacyCanvas.classList.toggle('hidden', !isLegacy);
+
+      // Dual-sharpness cover rendering: crisp pixelated in 5x7 ASCII, silky retina auto in FLOW/DUAL!
+      coverLivingCanvas.style.imageRendering = (state.renderMode === 'ascii' || isLegacy) ? 'pixelated' : 'auto';
+
+      const badgeMap = { ascii: '5×7', flow: 'FLOW', dual: 'DUAL', legacy: '2D OLD' };
+      const ruleRightMap = { ascii: '5×7 FOAM', flow: 'SILK FLOW', dual: '5×7 × FLOW', legacy: 'LEGACY 2D' };
+      document.getElementById('modeQuickBtn').textContent = badgeMap[state.renderMode] || '5×7';
+      const heroRule = document.getElementById('heroRule');
+      if (heroRule) { heroRule.dataset.right = ruleRightMap[state.renderMode] || '5×7 FOAM'; refreshAsciiChrome(); }
+      updatePerfBadge();
+    }
+
+    function updatePerfBadge() {
+      const waveName = state.waveMode === 'surge' ? '涨退潮汐' : state.waveMode === 'cross' ? '交汇碎浪' : '远景涌潮';
+      const el = document.getElementById('telePerf');
+      if (el) el.textContent = `${waveName} · ${fpsDisplay} FPS`;
+    }
+
+    // =========================================================================
+    // 7. Events
+    // =========================================================================
+    const tuner = new DemoTuner(document.getElementById('tunerAsciiCanvas'), (st, committed) => {
+      syncTunerHeader(st, committed);
+      refreshAsciiChrome();
+      if (committed) {
+        state.waveMode = st.wave;
+        state.swell = Number((0.90 + st.energy * 0.70).toFixed(2));
+        syncSliderUI();
+        syncControlButtons();
+        const matchTrack = TRACKS.findIndex((tr) => tr.stationIdx === tuner.idx);
+        if (matchTrack >= 0) selectTrack(matchTrack, true, true);
+      }
+    });
+
+    document.getElementById('tunerPrevBtn').addEventListener('click', (e) => { e.stopPropagation(); tuner.select(tuner.idx - 1, true); });
+    document.getElementById('tunerNextBtn').addEventListener('click', (e) => { e.stopPropagation(); tuner.select(tuner.idx + 1, true); });
+    document.getElementById('schemeList').addEventListener('click', (e) => {
+      const card = e.target.closest('.scheme-card');
+      if (card) applyScheme(card.dataset.scheme, true);
+    });
+    document.getElementById('renderModeGroup').addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      state.renderMode = btn.dataset.renderMode;
+      syncControlButtons();
+    });
+    document.getElementById('waveModeGroup').addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      state.waveMode = btn.dataset.waveMode;
+      syncControlButtons();
+    });
+    document.getElementById('intensityGroup').addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      state.intensity = Number(btn.dataset.intensity);
+      syncControlButtons();
+    });
+    document.getElementById('accentGroup').addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      state.accent = btn.dataset.accent;
+      document.documentElement.dataset.accent = state.accent;
+      syncControlButtons();
+    });
+    document.getElementById('fontGroup').addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      state.font = btn.dataset.font;
+      document.documentElement.dataset.font = state.font;
+      syncControlButtons();
+      refreshAsciiChrome();
+      setTimeout(refreshAsciiChrome, 60);
+    });
+
+    document.getElementById('sliderFoam').addEventListener('input', (e) => {
+      state.foamPct = Number(e.target.value);
+      document.getElementById('valFoam').textContent = `${state.foamPct}%`;
+    });
+    document.getElementById('sliderSwell').addEventListener('input', (e) => {
+      state.swell = Number(e.target.value);
+      document.getElementById('valSwell').textContent = state.swell.toFixed(2);
+    });
+    document.getElementById('sliderSpeed').addEventListener('input', (e) => {
+      state.speed = Number(e.target.value);
+      document.getElementById('valSpeed').textContent = `${state.speed.toFixed(2)}×`;
+    });
+    document.getElementById('sliderQuiet').addEventListener('input', (e) => {
+      state.quietPct = Number(e.target.value);
+      document.getElementById('valQuiet').textContent = `${state.quietPct}%`;
+    });
+
+    const toggleCoverLayout = () => {
+      state.coverLayout = state.coverLayout === 'split' ? 'center' : 'split';
+      document.getElementById('heroSection').dataset.heroLayout = state.coverLayout;
+      document.getElementById('coverLayoutBtn').textContent = state.coverLayout === 'split' ? 'SPLIT' : 'GALLERY';
+      setTimeout(refreshAsciiChrome, 36);
+    };
+    document.getElementById('coverBox').addEventListener('click', (e) => { e.stopPropagation(); toggleCoverLayout(); });
+    document.getElementById('coverLayoutBtn').addEventListener('click', (e) => { e.stopPropagation(); toggleCoverLayout(); });
+
+    const cycleRenderMode = () => {
+      const order = ['ascii', 'flow', 'dual'];
+      state.renderMode = order[(order.indexOf(state.renderMode) + 1) % order.length];
+      syncControlButtons();
+    };
+    document.getElementById('modeQuickBtn').addEventListener('click', (e) => { e.stopPropagation(); cycleRenderMode(); });
+
+    const togglePlay = () => {
+      state.playing = !state.playing;
+      document.body.dataset.music = state.playing ? 'playing' : 'paused';
+      document.getElementById('topStatusText').textContent = state.playing ? 'LIVE' : 'PAUSED';
+      document.getElementById('playGlyph').textContent = state.playing ? '❚❚' : '▶';
+    };
+    document.getElementById('playPauseBtn').addEventListener('click', (e) => { e.stopPropagation(); togglePlay(); });
+    document.getElementById('prevBtn').addEventListener('click', (e) => { e.stopPropagation(); selectTrack((state.trackIdx + TRACKS.length - 1) % TRACKS.length, true); });
+    document.getElementById('nextBtn').addEventListener('click', (e) => { e.stopPropagation(); selectTrack((state.trackIdx + 1) % TRACKS.length, true); });
+    document.getElementById('favBtn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.fav = !state.fav;
+      document.getElementById('favBtn').classList.toggle('is-fav', state.fav);
+      document.getElementById('favGlyph').textContent = state.fav ? '♥' : '♡';
+    });
+    document.getElementById('queueToggleBtn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.queueOpen = !state.queueOpen;
+      document.getElementById('queueTree').classList.toggle('hidden', !state.queueOpen);
+      document.getElementById('queueCaret').textContent = state.queueOpen ? '▾' : '▸';
+      refreshAsciiChrome();
+    });
+    document.getElementById('waveformCanvas').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const track = TRACKS[state.trackIdx] || TRACKS[0];
+      state.trackPosSec = clamp((e.clientX - rect.left) / rect.width, 0, 1) * track.durSec;
+      renderLyrics();
+    });
+    document.getElementById('simSpeakBtn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      typeHostMessage('这里是 ChrisFM，我是何安。开口串场时，克莱因蓝海浪与蕾丝泡沫会自动轻退一层，把声音和文字让出来；说完再柔和浮回海面。', true);
+    });
+    document.getElementById('cycleSchemeBtn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const order = ['obsidian_tide', 'deep_klein', 'cross_dual'];
+      applyScheme(order[(order.indexOf(state.scheme) + 1) % order.length], true);
+    });
+    document.getElementById('retuneBtn').addEventListener('click', (e) => { e.stopPropagation(); tuner.select((tuner.idx + 1) % STATIONS.length, true); });
+    document.getElementById('chatForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const inp = document.getElementById('chatInput');
+      const val = inp.value.trim();
+      if (!val) return;
+      inp.value = '';
+      typeHostMessage(`收到纸条「${val}」——克莱因蓝潮汐已经同步响应，马上为你接上下一首。`, true);
+    });
+
+    chassis.addEventListener('pointermove', (e) => {
+      const rect = chassis.getBoundingClientRect();
+      const nx = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+      const ny = clamp(1 - (e.clientY - rect.top) / rect.height, 0, 1);
+      if (state.ptrBg.active) {
+        state.ptrBg.vx = clamp((nx - state.ptrBg.x) * 24, -1.8, 1.8);
+        state.ptrBg.vy = clamp((ny - state.ptrBg.y) * 24, -1.8, 1.8);
+      }
+      state.ptrBg.x = nx; state.ptrBg.y = ny; state.ptrBg.active = true; state.ptrBg.str = 1.0;
+    });
+    chassis.addEventListener('pointerleave', () => { state.ptrBg.active = false; });
+
+    coverLivingCanvas.addEventListener('pointermove', (e) => {
+      const rect = coverLivingCanvas.getBoundingClientRect();
+      const nx = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+      const ny = clamp(1 - (e.clientY - rect.top) / rect.height, 0, 1);
+      if (state.ptrCov.active) {
+        state.ptrCov.vx = clamp((nx - state.ptrCov.x) * 24, -2.0, 2.0);
+        state.ptrCov.vy = clamp((ny - state.ptrCov.y) * 24, -2.0, 2.0);
+      }
+      state.ptrCov.x = nx; state.ptrCov.y = ny; state.ptrCov.active = true; state.ptrCov.str = 1.0;
+    });
+    coverLivingCanvas.addEventListener('pointerleave', () => { state.ptrCov.active = false; });
+
+    function loadCoverFile(file) {
+      if (!file || !file.type.startsWith('image/')) return;
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const cv = document.createElement('canvas');
+        const side = Math.min(512, Math.max(128, Math.min(img.width, img.height)));
+        cv.width = side; cv.height = side;
+        const s = Math.min(img.width, img.height);
+        cv.getContext('2d').drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, side, side);
+        URL.revokeObjectURL(url);
+        if (coverEngine) coverEngine.setSource(cv, true);
+        typeHostMessage(`已将「${file.name}」设为专辑封面，正在与 4 层克莱因蓝浪花同频律动。`, true);
+      };
+      img.src = url;
+    }
+    document.getElementById('imgUploadInput').addEventListener('change', (e) => {
+      if (e.target.files && e.target.files[0]) loadCoverFile(e.target.files[0]);
+      e.target.value = '';
+    });
+    chassis.addEventListener('dragover', (e) => { e.preventDefault(); chassis.classList.add('is-dragover'); });
+    chassis.addEventListener('dragleave', () => chassis.classList.remove('is-dragover'));
+    chassis.addEventListener('drop', (e) => {
+      e.preventDefault();
+      chassis.classList.remove('is-dragover');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) loadCoverFile(e.dataTransfer.files[0]);
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+      if (e.key === 'm' || e.key === 'M') cycleRenderMode();
+      else if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+      else if (e.key === '1') applyScheme('obsidian_tide', true);
+      else if (e.key === '2') applyScheme('deep_klein', true);
+      else if (e.key === '3') applyScheme('cross_dual', true);
+      else if (e.key === 'c' || e.key === 'C') toggleCoverLayout();
+    });
+    window.addEventListener('resize', () => refreshAsciiChrome());
+
+    // =========================================================================
+    // 8. URL Init & Main Seamless 12s Render Loop
+    // =========================================================================
+    let simTime = 0, frameCount = 0, lastTs = performance.now();
+    let fpsAcc = 0, fpsFrames = 0, fpsDisplay = 60, lastLyricSec = -1;
+
+    const urlParams = new URLSearchParams(location.search);
+    const initScheme = urlParams.get('scheme');
+    if (initScheme && ['obsidian_tide', 'deep_klein', 'cross_dual'].includes(initScheme)) {
+      applyScheme(initScheme, false);
+    } else {
+      selectTrack(0, true);
+      syncSliderUI();
+      syncControlButtons();
+    }
+    if (urlParams.has('mode') && ['ascii', 'flow', 'dual', 'legacy'].includes(urlParams.get('mode'))) {
+      state.renderMode = urlParams.get('mode');
+      syncControlButtons();
+    }
+    if (urlParams.has('wave') && ['rolling', 'surge', 'cross'].includes(urlParams.get('wave'))) {
+      state.waveMode = urlParams.get('wave');
+      syncControlButtons();
+    }
+    if (urlParams.get('layout') === 'center') toggleCoverLayout();
+
+    refreshAsciiChrome();
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => refreshAsciiChrome());
+
+    function tick(now) {
+      const dt = clamp((now - lastTs) / 1000, 0.004, 0.06);
+      lastTs = now;
+      frameCount++;
+
+      fpsAcc += dt; fpsFrames++;
+      if (fpsAcc >= 0.45) {
+        fpsDisplay = Math.round(fpsFrames / fpsAcc);
+        fpsAcc = 0; fpsFrames = 0;
+        updatePerfBadge();
+      }
+
+      const speedMul = (state.playing ? (0.76 + state.stationEnergy * 0.50) : 0.16) * state.speed;
+      simTime += dt * speedMul;
+      const loopPhase = (simTime / 12.0) % 1.0;
+
+      const beat = state.playing
+        ? Math.pow(0.5 + 0.5 * Math.sin(simTime * (3.0 + state.stationEnergy * 2.0)), 2.2) * (0.35 + state.stationEnergy * 0.65)
+        : 0;
+
+      const decay = Math.pow(0.88, dt * 60);
+      state.ptrBg.vx *= decay; state.ptrBg.vy *= decay;
+      if (!state.ptrBg.active) state.ptrBg.str *= Math.pow(0.84, dt * 60);
+      state.ptrCov.vx *= decay; state.ptrCov.vy *= decay;
+      if (!state.ptrCov.active) state.ptrCov.str *= Math.pow(0.84, dt * 60);
+
+      const track = TRACKS[state.trackIdx] || TRACKS[0];
+      if (state.playing) state.trackPosSec = (state.trackPosSec + dt) % track.durSec;
+      const curSecInt = Math.floor(state.trackPosSec);
+      if (curSecInt !== lastLyricSec) {
+        lastLyricSec = curSecInt;
+        document.getElementById('curTime').textContent = fmtTime(state.trackPosSec);
+        renderLyrics();
+      }
+
+      const sigHex = ACCENT_HEX[state.accent] || '#3b7cff';
+      tuner.stepAndDraw(dt, sigHex, simTime, state.font);
+      drawWaveformScrubber(document.getElementById('waveformCanvas'), state.trackPosSec / track.durSec, sigHex, state.font);
+
+      const waveModeInt = state.waveMode === 'surge' ? 1 : state.waveMode === 'cross' ? 2 : 0;
+      const renderModeInt = state.renderMode === 'flow' ? 1 : state.renderMode === 'dual' ? 2 : 0;
+      const schemeStyle = state.scheme === 'deep_klein' ? 1.0 : state.scheme === 'cross_dual' ? 2.0 : 0.0;
+
+      const expTable = {
+        obsidian_tide: [0, 0.38, 0.56, 0.76],
+        deep_klein:    [0, 0.40, 0.58, 0.78],
+        cross_dual:    [0, 0.38, 0.54, 0.72],
+      };
+      const capTable = { obsidian_tide: 0.46, deep_klein: 0.50, cross_dual: 0.46 };
+      const bgExposure = (expTable[state.scheme] || expTable.obsidian_tide)[state.intensity];
+      const lumaCap = capTable[state.scheme] || 0.44;
+      const duck = state.speaking ? 0.62 : 1.0;
+
+      // 1) Full-Chassis 4-Layer Seafoam Field
+      if (state.renderMode === 'legacy') {
+        renderLegacyOcean2D(fullLegacyCanvas, simTime, state.intensity, state.playing, state.waveMode === 'cross');
+      } else if (bgEngine) {
+        bgEngine.render({
+          t: loopPhase,
+          swell: state.swell,
+          foamAmt: state.foamPct / 100,
+          kleinSat: state.kleinPct / 100,
+          ptrX: state.ptrBg.x,
+          ptrY: state.ptrBg.y,
+          ptrVx: state.ptrBg.vx,
+          ptrVy: state.ptrBg.vy,
+          ptrStr: state.ptrBg.str,
+          beat,
+          schemeStyle,
+          waveMode: waveModeInt,
+          renderMode: renderModeInt,
+          exposure: bgExposure,
+          quietStrength: state.quietPct / 100,
+          duck,
+          lumaCap,
+          frame: frameCount,
+        });
+      }
+
+      // 2) Miniature Museum-Print Album Cover (330x330 supersampled)
+      if (coverEngine) {
+        coverEngine.render({
+          t: (loopPhase + 0.14) % 1.0,
+          swell: Math.min(1.28, state.swell * 0.84),
+          foamAmt: Math.max(0.95, state.foamPct / 100),
+          kleinSat: Math.max(0.92, state.kleinPct / 100),
+          ptrX: state.ptrCov.x,
+          ptrY: state.ptrCov.y,
+          ptrVx: state.ptrCov.vx,
+          ptrVy: state.ptrCov.vy,
+          ptrStr: state.ptrCov.str,
+          beat: beat * 0.85,
+          schemeStyle: state.scheme === 'obsidian_tide' ? 0.48 : 1.0,
+          waveMode: waveModeInt,
+          renderMode: state.renderMode === 'legacy' ? 0 : renderModeInt,
+          exposure: 0.96,
+          quietStrength: 0.0,
+          duck: 1.0,
+          lumaCap: 0.92,
+          frame: frameCount,
+        });
+      }
+
+      requestAnimationFrame(tick);
+    }
+
+    requestAnimationFrame(tick);
+  })();
+  </script>
+</body>
+</html>
