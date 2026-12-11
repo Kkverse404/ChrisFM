@@ -515,6 +515,21 @@ async function run() {
       await new Promise((r) => setTimeout(r, 30));
       assert.strictEqual(mixer.getClientCount(), 0);
       assert.strictEqual(ctrl.status, 'paused_idle', 'Station must pause idle once both SSE and stream clients leave');
+      assert.strictEqual(mixer.idle, true, 'Mixer must return to idle once all clients leave');
+
+      // Standalone Safari Range: bytes=0-1 probe on idle station must cleanly return mixer to idle after closing
+      const probe = await new Promise((resolve, reject) => {
+        const req = http.get(
+          { hostname: '127.0.0.1', port, path: '/api/live/stream.mp3', headers: { Range: 'bytes=0-1' } },
+          (res) => resolve({ req, res })
+        );
+        req.on('error', reject);
+      });
+      assert.strictEqual(probe.res.statusCode, 200);
+      probe.req.destroy();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.strictEqual(mixer.getClientCount(), 0);
+      assert.strictEqual(mixer.idle, true, 'Mixer must reclaim idle state after standalone Range probe disconnects');
     } finally {
       radioEngine.setStreamClientCountProvider(null);
       ctrl.destroy();

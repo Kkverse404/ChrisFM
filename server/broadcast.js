@@ -799,10 +799,10 @@ class LiveBroadcastController {
       } else if (this.status === 'playing') {
         this._ensureTickLoop();
       }
-    } else if (!this._hasActiveAudience() && this.status === 'playing') {
-      this._scheduleIdlePauseIfEmpty();
-    } else if (!this._hasActiveAudience() && this.status === 'paused_admin') {
-      if (this.mixer && typeof this.mixer.setIdle === 'function') {
+    } else if (!this._hasActiveAudience()) {
+      if (this.status === 'playing') {
+        this._scheduleIdlePauseIfEmpty();
+      } else if (this.mixer && typeof this.mixer.setIdle === 'function') {
         this.mixer.setIdle(true);
       }
     }
@@ -2705,14 +2705,19 @@ class LiveBroadcastController {
             this.idlePausedSlotId = '';
             this.trackStartedAtMs = this._now() - this.pausedOffsetSec * 1000;
             this._ensureTickLoop();
-            if (this.mixer && typeof this.mixer.resume === 'function') {
-              this.mixer.resume();
-            }
-            this._syncMixerTrack(this.currentTrack, {
+            const synced = this._syncMixerTrack(this.currentTrack, {
               offsetSec: this.pausedOffsetSec,
               crossfade: false,
               manual: false,
             });
+            if (!synced && this.mixer) {
+              if (this.mixer.currentTrack && String(this.mixer.currentTrack.trackId) !== String(this.currentTrack.id) && typeof this.mixer.fadeOutTrack === 'function') {
+                this.mixer.fadeOutTrack();
+              }
+              if (typeof this.mixer.resume === 'function') {
+                this.mixer.resume();
+              }
+            }
           } else {
             // Release paused_admin into paused_idle without phantom wall-clock drift when 0 listeners are online
             this.status = 'paused_idle';

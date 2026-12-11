@@ -98,7 +98,7 @@ function killChildSafe(proc) {
   }
   const timer = setTimeout(() => {
     try {
-      if (!proc.killed && proc.exitCode === null) {
+      if (proc.exitCode === null && proc.signalCode === null) {
         proc.kill('SIGKILL');
       }
     } catch {
@@ -484,6 +484,8 @@ class LiveAudioMixer extends EventEmitter {
         '0',
         '-write_xing',
         '0',
+        '-id3v2_version',
+        '0',
         '-f',
         'mp3',
         'pipe:1',
@@ -788,10 +790,11 @@ class LiveAudioMixer extends EventEmitter {
       this.voiceQueue.shift();
     }
 
+    const parsedGap = Number(gapMs);
     const entry = {
       id: String(id || `voice_${this._nowFn()}`),
       filePaths: validPaths,
-      gapMs: Math.max(0, Number(gapMs) || VOICE_PART_GAP_MS),
+      gapMs: Number.isFinite(parsedGap) ? Math.max(0, parsedGap) : VOICE_PART_GAP_MS,
       onStart: typeof onStart === 'function' ? onStart : null,
       onEnd: typeof onEnd === 'function' ? onEnd : null,
     };
@@ -1238,7 +1241,7 @@ class LiveAudioMixer extends EventEmitter {
       }
     }
 
-    if (!isRangeProbe) {
+    if (!isRangeProbe || wokeFromIdle) {
       this.emit('clients-changed', this.getClientCount());
     }
     return { accepted: true, clientId };
