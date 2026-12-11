@@ -138,17 +138,52 @@ function normalizeDisliked(raw) {
   };
 }
 
+const REPORT_WRAPPER_KEY_RE =
+  /^(?:playduration|listendays|blocktype|sections|songid|songitems|songname|picurl|genreid|genrename|secondgenrename|genreenglishname|type|title|subtitle|buttontext)$/i;
+
 function hasReportData(rep) {
   if (!rep || typeof rep !== 'object') return false;
-  if ((Number(rep.listenDays) || 0) > 0) return true;
-  if ((Number(rep.totalHours) || 0) > 0) return true;
-  if ((Number(rep.avgDailyHours) || 0) > 0) return true;
-  if ((Number(rep.playCount) || 0) > 0) return true;
-  if (Array.isArray(rep.timeSlots) && rep.timeSlots.length > 0) return true;
-  if (Array.isArray(rep.topGenres) && rep.topGenres.length > 0) return true;
-  if (Array.isArray(rep.topLanguages) && rep.topLanguages.length > 0) return true;
-  if (rep.topSong && typeof rep.topSong === 'object' && String(rep.topSong.name || '').trim()) return true;
-  return false;
+  const listenDays = Number(rep.listenDays) || 0;
+  const totalHours = Number(rep.totalHours) || 0;
+  const playCount = Number(rep.playCount) || 0;
+  const validTimeSlots =
+    Array.isArray(rep.timeSlots) &&
+    rep.timeSlots.some(
+      (s) =>
+        s &&
+        typeof s === 'object' &&
+        String(s.slot || '').trim() &&
+        !REPORT_WRAPPER_KEY_RE.test(String(s.slot).trim()) &&
+        ((Number(s.ratio) || 0) > 0 || (Number(s.hours) || 0) > 0)
+    );
+  const validTopGenres =
+    Array.isArray(rep.topGenres) &&
+    rep.topGenres.some(
+      (g) =>
+        g &&
+        typeof g === 'object' &&
+        String(g.name || '').trim() &&
+        !REPORT_WRAPPER_KEY_RE.test(String(g.name).trim()) &&
+        (Number(g.ratio) || 0) > 0
+    );
+  const validTopLangs =
+    Array.isArray(rep.topLanguages) &&
+    rep.topLanguages.some(
+      (l) =>
+        l &&
+        typeof l === 'object' &&
+        String(l.name || '').trim() &&
+        !REPORT_WRAPPER_KEY_RE.test(String(l.name).trim()) &&
+        (Number(l.ratio) || 0) > 0
+    );
+  const hasTopSong = Boolean(
+    rep.topSong && typeof rep.topSong === 'object' && String(rep.topSong.name || '').trim()
+  );
+  return (
+    listenDays > 0 ||
+    totalHours > 0 ||
+    (playCount > 0 && (validTimeSlots || validTopGenres || validTopLangs || hasTopSong))
+  );
 }
 
 function createEmptySnapshot(uid = null, now = 0) {
@@ -429,18 +464,78 @@ function getDislikedArtistIds({ stateApi, signals } = {}) {
 }
 
 function getEffectiveBlocklist({ stateApi, baseBlocklist, signals } = {}) {
+  const s = resolveStateApi(stateApi);
   const base =
     baseBlocklist && typeof baseBlocklist === 'object'
       ? {
           version: Number(baseBlocklist.version) || 1,
           trackIds: normalizeStringIdArray(baseBlocklist.trackIds),
+          artistIds: normalizeStringIdArray(baseBlocklist.artistIds),
           artists: Array.isArray(baseBlocklist.artists) ? baseBlocklist.artists.slice() : [],
         }
-      : memory.getBlocklist(stateApi);
+      : memory.getBlocklist(s);
 
-  const dislikedIds = getDislikedTrackIds({ stateApi, signals });
-  if (!dislikedIds || dislikedIds.size === 0) {
+  const snap = signals !== undefined ? normalizeSnapshot(signals) : getCachedSignals({ stateApi: s });
+  const dislikedTrackIds = getDislikedTrackIds({ stateApi: s, signals: snap });
+  const dislikedArtistIds = getDislikedArtistIds({ stateApi: s, signals: snap });
+
+  if (dislikedTrackIds.size === 0 && dislikedArtistIds.size === 0) {
     return base;
+  }
+
+  const resolvedArtistNames = [];
+  const seenArtistNorms = new Set(
+    (Array.isArray(base.artists) ? base.artists : [])
+      .map((a) => normalizeArtistKey(a))
+      .filter(Boolean)
+  );
+  const addArtistName = (rawName) => {
+    const clean = String(rawName || '').trim();
+    const norm = normalizeArtistKey(clean);
+    if (!clean || !norm || UNKNOWN_ARTIST_NORM_SET.has(norm) || seenArtistNorms.has(norm)) return;
+    seenArtistNorms.add(norm);
+    resolvedArtistNames.push(clean);
+  };
+
+  if (dislikedArtistIds.size > 0) {
+    if (snap) {
+      for (const a of Array.isArray(snap.followedArtists) ? snap.followedArtists : []) {
+        if (a && a.id != null && dislikedArtistIds.has(String(a.id).trim())) {
+          addArtistName(a.name);
+        }
+      }
+      const collectFromRanked = (entries) => {
+        for (const entry of Array.isArray(entries) ? entries : []) {
+          const song = entry?.song;
+          if (!song || !Array.isArray(song.artistIds) || !song.artistIds.length) continue;
+          const parts = extractIndividualArtists(song.artist);
+          for (let i = 0; i < song.artistIds.length; i++) {
+            if (!dislikedArtistIds.has(String(song.artistIds[i]).trim())) continue;
+            if (parts.length === song.artistIds.length && parts[i]) {
+              addArtistName(parts[i].display);
+            } else if (parts.length === 1) {
+              addArtistName(parts[0].display);
+            }
+          }
+        }
+      };
+      collectFromRanked(snap.allTimeTop);
+      collectFromRanked(snap.weekTop);
+      collectFromRanked(snap.recentSongs);
+    }
+    const localSongs = typeof s.getSongs === 'function' ? s.getSongs() : [];
+    for (const song of Array.isArray(localSongs) ? localSongs : []) {
+      if (!song || !Array.isArray(song.artistIds) || !song.artistIds.length) continue;
+      const parts = extractIndividualArtists(song.artist);
+      for (let i = 0; i < song.artistIds.length; i++) {
+        if (!dislikedArtistIds.has(String(song.artistIds[i]).trim())) continue;
+        if (parts.length === song.artistIds.length && parts[i]) {
+          addArtistName(parts[i].display);
+        } else if (parts.length === 1) {
+          addArtistName(parts[0].display);
+        }
+      }
+    }
   }
 
   return {
@@ -448,9 +543,14 @@ function getEffectiveBlocklist({ stateApi, baseBlocklist, signals } = {}) {
     version: Number(base.version) || 1,
     trackIds: normalizeStringIdArray([
       ...(Array.isArray(base.trackIds) ? base.trackIds : []),
-      ...dislikedIds,
+      ...dislikedTrackIds,
+    ]),
+    artistIds: normalizeStringIdArray([
+      ...(Array.isArray(base.artistIds) ? base.artistIds : []),
+      ...dislikedArtistIds,
     ]),
     artists: Array.isArray(base.artists) ? base.artists.slice() : [],
+    ...(resolvedArtistNames.length ? { dislikedArtists: resolvedArtistNames } : {}),
   };
 }
 

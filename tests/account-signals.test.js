@@ -979,6 +979,196 @@ async function run() {
       assert.deepStrictEqual(merged.artists, ['Blocked Band']);
     });
 
+    // AS10 (#16): Real NetEase listen_data_report payload (playDuration minutes, circleTimePeriodDurations, distBlock.listenDays, .sections unwrap, "142次" playCount) + hasReportData wrapper guard
+    await test('AS10 (#16): parseListenReport parses real NetEase listen_data_report blocks & hasReportData rejects wrapper-key garbage', () => {
+      const realisticPayload = {
+        code: 200,
+        data: {
+          listenTimeBlock: {
+            blockType: 'LISTEN_TIME',
+            title: '听歌时长',
+            playDuration: 13380, // minutes -> 223.0h
+            playCount: 2840,
+            circleTimePeriodDurations: [
+              { period: 'early_morning', duration: 600 },
+              { period: 'morning', duration: 1800 },
+              { period: 'noon', duration: 1200 },
+              { period: 'afternoon', duration: 3000 },
+              { period: 'evening', duration: 2400 },
+              { period: 'night', duration: 1980 },
+              { period: 'deep_night', duration: 2400 },
+            ],
+          },
+          listenTimeDistributionBlock: {
+            blockType: 'LISTEN_TIME_DISTRIBUTION',
+            title: '听歌天数',
+            listenDays: 24,
+          },
+          topStyleBlock: {
+            blockType: 'TOP_STYLE',
+            title: '偏爱曲风',
+            songId: 9001,
+            songName: 'Sample Track',
+            picUrl: 'https://example.com/cover.jpg',
+            sections: [
+              {
+                genreId: 10,
+                genreName: '独立摇滚',
+                secondGenreName: '后摇',
+                genreEnglishName: 'Indie Rock',
+                percent: 42.5,
+              },
+              {
+                genreId: 20,
+                genreName: '',
+                secondGenreName: '爵士嘻哈',
+                genreEnglishName: 'Jazz Hop',
+                percent: 31.0,
+              },
+            ],
+          },
+          topLanguageBlock: {
+            blockType: 'TOP_LANGUAGE',
+            title: '偏爱语种',
+            sections: [
+              { language: '英语', percent: 58.2 },
+              { languageName: '华语', percent: 34.8 },
+            ],
+          },
+          topSongBlock: {
+            blockType: 'TOP_SONG',
+            title: '最爱单曲',
+            sections: [
+              { type: 'header', title: '本周最爱' },
+              {
+                type: 'favoriteSong',
+                songId: 556677,
+                songName: 'Midnight Harbor',
+                artistName: 'Velvet Quartet',
+                text: '142次',
+                picUrl: 'https://example.com/song.jpg',
+              },
+            ],
+          },
+        },
+      };
+
+      const parsed = netease.parseListenReport(realisticPayload, 'month');
+      assert.ok(parsed, 'realistic NetEase report must parse');
+      assert.strictEqual(parsed.totalHours, 223, '13380 minutes must convert to 223.0h (not divided by 3600)');
+      assert.strictEqual(parsed.listenDays, 24, 'listenDays must be read from listenTimeDistributionBlock.listenDays');
+      assert.strictEqual(parsed.avgDailyHours, 9.3, 'avgDailyHours = round1(223 / 24)');
+      assert.strictEqual(parsed.playCount, 2840);
+
+      // timeSlots must come from circleTimePeriodDurations in minutes with NO metadata keys
+      const slotNames = parsed.timeSlots.map((s) => s.slot);
+      assert.strictEqual(slotNames.includes('playduration'), false, 'must reject playduration metadata key');
+      assert.strictEqual(slotNames.includes('listendays'), false, 'must reject listendays metadata key');
+      assert.strictEqual(slotNames.includes('blocktype'), false, 'must reject blocktype metadata key');
+      const evening = parsed.timeSlots.find((s) => s.slot === 'evening');
+      const deepNight = parsed.timeSlots.find((s) => s.slot === 'night');
+      const dawn = parsed.timeSlots.find((s) => s.slot === 'dawn');
+      assert.ok(evening && evening.hours === 73, `evening + night (2400+1980 min = 4380 min = 73h), got ${evening?.hours}`);
+      assert.ok(deepNight && deepNight.hours === 40 && deepNight.label === '深夜');
+      assert.ok(dawn && dawn.hours === 10 && dawn.label === '清晨');
+
+      // topGenres & topLanguages must unwrap .sections and exclude wrapper metadata keys
+      assert.deepStrictEqual(
+        parsed.topGenres.map((g) => g.name),
+        ['独立摇滚', '爵士嘻哈']
+      );
+      assert.strictEqual(parsed.topGenres[0].ratio, 42.5);
+      assert.deepStrictEqual(
+        parsed.topLanguages.map((l) => l.name),
+        ['英语', '华语']
+      );
+
+      // topSong must unwrap .sections[type=favoriteSong] & extract "142次" -> 142
+      assert.deepStrictEqual(parsed.topSong, {
+        id: 556677,
+        name: 'Midnight Harbor',
+        artist: 'Velvet Quartet',
+        playCount: 142,
+      });
+
+      // Week report with empty sections must not emit bogus wrapper keys
+      const emptyWeek = netease.parseListenReport(
+        {
+          code: 200,
+          data: {
+            listenTimeBlock: { blockType: 'LISTEN_TIME', playDuration: 0 },
+            listenTimeDistributionBlock: { blockType: 'LISTEN_TIME_DISTRIBUTION', listenDays: 0 },
+            topStyleBlock: { blockType: 'TOP_STYLE', title: '曲风', songId: 1, sections: [] },
+            topLanguageBlock: { blockType: 'TOP_LANGUAGE', title: '语种', sections: [] },
+            topSongBlock: { blockType: 'TOP_SONG', sections: [{ type: 'empty' }] },
+          },
+        },
+        'week'
+      );
+      assert.ok(emptyWeek);
+      assert.deepStrictEqual(emptyWeek.timeSlots, []);
+      assert.deepStrictEqual(emptyWeek.topGenres, []);
+      assert.deepStrictEqual(emptyWeek.topLanguages, []);
+      assert.strictEqual(emptyWeek.topSong, null);
+      assert.strictEqual(accountSignals.hasReportData(emptyWeek), false);
+
+      // Poisoned wrapper-key-only report must be rejected by hasReportData
+      const bogusWrapperReport = {
+        type: 'week',
+        listenDays: 0,
+        totalHours: 0,
+        avgDailyHours: 0,
+        playCount: 15,
+        timeSlots: [{ slot: 'playduration', label: 'playDuration', ratio: 99.6, hours: 0 }],
+        topGenres: [{ name: 'sections', ratio: 50 }, { name: 'blockType', ratio: 50 }],
+        topLanguages: [{ name: 'title', ratio: 100 }],
+        topSong: null,
+      };
+      assert.strictEqual(
+        accountSignals.hasReportData(bogusWrapperReport),
+        false,
+        'hasReportData must reject report containing only bogus wrapper-key items'
+      );
+    });
+
+    // AS11 (#24): getEffectiveBlocklist merges disliked.artistIds & resolves names, memory.isTrackBlocked blocks artistIds + resolved names
+    await test('AS11 (#24): getEffectiveBlocklist merges disliked.artistIds & memory.isTrackBlocked blocks artistIds + resolved artist names', () => {
+      const memory = require('../server/memory');
+      const rich = makeRichFixtures();
+      rich.disliked.artistIds.push('9101', '9003');
+      state.setSongs([
+        { id: 3001, name: 'Local ArtistId Match', artist: 'Some Display', artistIds: [9003] },
+      ]);
+      const eff = accountSignals.getEffectiveBlocklist({
+        stateApi: state,
+        baseBlocklist: { version: 1, trackIds: ['1001'], artists: ['Blocked Band'] },
+        signals: rich,
+      });
+      assert.deepStrictEqual(eff.artistIds.slice().sort(), ['9003', '9101', '9999']);
+      assert.deepStrictEqual(eff.artists, ['Blocked Band'], 'base.artists must remain intact without breaking AS9');
+      assert.ok(eff.dislikedArtists.includes('Bad Noise'));
+      assert.ok(eff.dislikedArtists.includes('Band Alpha'));
+      assert.ok(eff.dislikedArtists.includes('Northbound MC'));
+
+      assert.strictEqual(
+        memory.isTrackBlocked({ id: 5001, name: 'By ArtistId Only', artist: 'Unrelated Name', artistIds: [9999] }, eff),
+        true
+      );
+      assert.strictEqual(
+        memory.isTrackBlocked({ id: 5002, name: 'By Resolved Name Only', artist: 'Bad Noise' }, eff),
+        true
+      );
+      assert.strictEqual(
+        memory.isTrackBlocked({ id: 5003, name: 'Safe Cut', artist: '海风乐队', artistIds: [9001] }, eff),
+        false
+      );
+
+      const normBl = memory.normalizeBlocklistData({ trackIds: [11, '11'], artistIds: [99, '99'], artists: ['Foo'] });
+      assert.deepStrictEqual(normBl.trackIds, ['11']);
+      assert.deepStrictEqual(normBl.artistIds, ['99']);
+      assert.deepStrictEqual(normBl.artists, ['Foo']);
+    });
+
     console.log(`\nAll ${passed} account-signals tests passed!`);
   } finally {
     if (prevDataDir === undefined) delete process.env.CHRISFM_DATA_DIR;

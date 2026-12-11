@@ -987,6 +987,54 @@ function hourToTimeSlot(hour) {
   return { slot: 'night', label: '深夜' };
 }
 
+const NAMED_RATIO_METADATA_KEYS = new Set([
+  'songid',
+  'sections',
+  'songitems',
+  'songname',
+  'picurl',
+  'blocktype',
+  'genreid',
+  'genrename',
+  'secondgenrename',
+  'genreenglishname',
+  'type',
+  'title',
+  'subtitle',
+  'buttontext',
+  'id',
+  'userid',
+  'styleid',
+  'languageid',
+  'langid',
+  'starttime',
+  'endtime',
+  'text',
+  'url',
+]);
+
+const TIME_SLOT_METADATA_KEYS = new Set([
+  'playduration',
+  'listendays',
+  'blocktype',
+  'sections',
+  'playcount',
+  'songcount',
+  'listensongcount',
+  'totalcount',
+  'totaltime',
+  'avgtime',
+  'starttime',
+  'endtime',
+  'type',
+  'title',
+  'subtitle',
+  'buttontext',
+  'picurl',
+  'userid',
+  'circletimeperioddurations',
+]);
+
 function extractNamedRatioName(item) {
   if (!item || typeof item !== 'object') return '';
   const nestedTag =
@@ -1007,20 +1055,29 @@ function extractNamedRatioName(item) {
       : item.lang && typeof item.lang === 'object'
         ? item.lang.langName ?? item.lang.name
         : '';
-  return String(
-    item.name ??
-      item.tagName ??
-      item.styleName ??
-      item.langName ??
-      item.language ??
-      item.genre ??
-      item.label ??
-      item.title ??
-      nestedTag ??
-      nestedStyle ??
-      nestedLang ??
-      ''
-  ).trim();
+  const candidates = [
+    item.name,
+    item.tagName,
+    item.styleName,
+    item.genreName,
+    item.secondGenreName,
+    item.genreEnglishName,
+    item.langName,
+    item.languageName,
+    item.language,
+    item.genre,
+    item.label,
+    item.title,
+    nestedTag,
+    nestedStyle,
+    nestedLang,
+  ];
+  for (const cand of candidates) {
+    if (cand === undefined || cand === null) continue;
+    const text = String(cand).trim();
+    if (text) return text;
+  }
+  return '';
 }
 
 function normalizeNamedRatioList(rawList) {
@@ -1028,6 +1085,7 @@ function normalizeNamedRatioList(rawList) {
   let source = rawList;
   if (source && typeof source === 'object' && !Array.isArray(source)) {
     const unwrapped =
+      source.sections ??
       source.list ??
       source.items ??
       source.styleList ??
@@ -1043,7 +1101,11 @@ function normalizeNamedRatioList(rawList) {
       source.data;
     if (Array.isArray(unwrapped)) {
       source = unwrapped;
-    } else if (extractNamedRatioName(source)) {
+    } else if (
+      !('sections' in source) &&
+      !('blockType' in source) &&
+      extractNamedRatioName(source)
+    ) {
       source = [source];
     }
   }
@@ -1068,6 +1130,7 @@ function normalizeNamedRatioList(rawList) {
             item.value ??
             0
         ) || 0;
+      if (ratio === null && weight <= 0) continue;
       rows.push({ name, _ratio: ratio, _weight: weight });
     }
   } else if (typeof source === 'object') {
@@ -1075,8 +1138,9 @@ function normalizeNamedRatioList(rawList) {
     const maxPlain = plainVals.length ? Math.max(...plainVals) : 0;
     for (const [key, val] of Object.entries(source)) {
       const name = String(key || '').trim();
-      if (!name) continue;
-      if (val && typeof val === 'object') {
+      if (!name || NAMED_RATIO_METADATA_KEYS.has(name.toLowerCase())) continue;
+      if (val === null || val === undefined || Array.isArray(val)) continue;
+      if (typeof val === 'object') {
         const ratio = parseRatioValue(
           val.ratio ?? val.percent ?? val.percentage ?? val.rate ?? val.proportion ?? val.scale
         );
@@ -1092,10 +1156,13 @@ function normalizeNamedRatioList(rawList) {
               val.value ??
               0
           ) || 0;
+        if (ratio === null && weight <= 0) continue;
         rows.push({ name, _ratio: ratio, _weight: weight });
       } else if (typeof val === 'number' || typeof val === 'string') {
         const ratio = maxPlain > 100 && typeof val === 'number' ? null : parseRatioValue(val);
-        rows.push({ name, _ratio: ratio, _weight: Number(val) || 0 });
+        const weight = Number(val) || 0;
+        if (ratio === null && weight <= 0) continue;
+        rows.push({ name, _ratio: ratio, _weight: weight });
       }
     }
   }
@@ -1105,23 +1172,29 @@ function normalizeNamedRatioList(rawList) {
     .sort((a, b) => b.ratio - a.ratio);
 }
 
-function normalizeTimeSlots(rawSlots, totalHours = 0) {
+function normalizeTimeSlots(rawSlots, totalHours = 0, { durationUnit = 'auto' } = {}) {
   if (!rawSlots) return [];
   let source = rawSlots;
+  let effectiveUnit = durationUnit;
   if (source && typeof source === 'object' && !Array.isArray(source)) {
-    const unwrapped =
-      source.listenTimeDistribution ??
-      source.timeDistribution ??
-      source.distribution ??
-      source.timeSlots ??
-      source.slots ??
-      source.periodList ??
-      source.hourDistribution ??
-      source.list ??
-      source.items ??
-      source.data;
-    if (unwrapped && (Array.isArray(unwrapped) || typeof unwrapped === 'object')) {
-      source = unwrapped;
+    if (Array.isArray(source.circleTimePeriodDurations) && source.circleTimePeriodDurations.length > 0) {
+      source = source.circleTimePeriodDurations;
+      if (effectiveUnit === 'auto') effectiveUnit = 'minutes';
+    } else {
+      const unwrapped =
+        source.listenTimeDistribution ??
+        source.timeDistribution ??
+        source.distribution ??
+        source.timeSlots ??
+        source.slots ??
+        source.periodList ??
+        source.hourDistribution ??
+        source.list ??
+        source.items ??
+        source.data;
+      if (unwrapped && (Array.isArray(unwrapped) || typeof unwrapped === 'object')) {
+        source = unwrapped;
+      }
     }
   }
   const entries = [];
@@ -1153,7 +1226,8 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
         const prev = grouped.get(mapped.slot) || { ...mapped, weight: 0, seconds: 0, minutes: 0 };
         prev.weight += val;
         if (item.duration !== undefined || item.listenDuration !== undefined) {
-          prev.seconds += Number(item.duration ?? item.listenDuration) || 0;
+          if (effectiveUnit === 'minutes') prev.minutes += Number(item.duration ?? item.listenDuration) || 0;
+          else prev.seconds += Number(item.duration ?? item.listenDuration) || 0;
         } else if (rawMin !== undefined) {
           prev.minutes += Number(rawMin) || 0;
         }
@@ -1169,9 +1243,10 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
         });
       }
     } else {
+      const groupedBySlot = new Map();
       for (const item of source) {
         if (!item || typeof item !== 'object') continue;
-        const mapped = canonicalTimeSlot(
+        const rawSlotName = String(
           item.label ??
             item.name ??
             item.period ??
@@ -1184,8 +1259,11 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
             item.timeType ??
             item.bucket ??
             item.code ??
-            item.title
-        );
+            item.title ??
+            ''
+        ).trim();
+        if (!rawSlotName || TIME_SLOT_METADATA_KEYS.has(rawSlotName.toLowerCase())) continue;
+        const mapped = canonicalTimeSlot(rawSlotName);
         if (!mapped) continue;
         const ratio = parseRatioValue(
           item.ratio ?? item.percent ?? item.percentage ?? item.rate ?? item.proportion ?? item.scale
@@ -1193,19 +1271,54 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
         const rawDur = item.duration ?? item.listenDuration ?? item.time;
         const rawMin = item.listenTime ?? item.minutes ?? item.listenMinutes;
         const explicitHours = Number(item.hours);
-        const hours =
+        const durHours =
           Number.isFinite(explicitHours) && explicitHours > 0
             ? round1(explicitHours)
             : rawDur !== undefined
-              ? durationToHours(rawDur)
+              ? effectiveUnit === 'minutes'
+                ? minutesToHours(rawDur)
+                : durationToHours(rawDur)
               : minutesToHours(rawMin);
         const weight = Number(rawDur ?? rawMin ?? item.hours ?? item.value ?? item.count ?? 0) || 0;
+        if (ratio === null && weight <= 0 && durHours <= 0) continue;
+        const existing = groupedBySlot.get(mapped.slot);
+        if (existing) {
+          existing._weight += weight;
+          existing._rawMinutes += effectiveUnit === 'minutes' && rawDur !== undefined ? Number(rawDur) || 0 : Number(rawMin) || 0;
+          existing._rawSeconds += effectiveUnit !== 'minutes' && rawDur !== undefined ? Number(rawDur) || 0 : 0;
+          if (existing._ratio && ratio) {
+            existing._ratio = {
+              value: existing._ratio.value + ratio.value,
+              hasPercent: existing._ratio.hasPercent || ratio.hasPercent,
+            };
+          } else if (!existing._ratio && ratio) {
+            existing._ratio = ratio;
+          }
+          existing.hours =
+            existing._rawSeconds > 0
+              ? durationToHours(existing._rawSeconds)
+              : existing._rawMinutes > 0
+                ? minutesToHours(existing._rawMinutes)
+                : round1(existing.hours + durHours);
+        } else {
+          groupedBySlot.set(mapped.slot, {
+            slot: mapped.slot,
+            label: mapped.label,
+            hours: durHours,
+            _ratio: ratio,
+            _weight: weight,
+            _rawMinutes: effectiveUnit === 'minutes' && rawDur !== undefined ? Number(rawDur) || 0 : Number(rawMin) || 0,
+            _rawSeconds: effectiveUnit !== 'minutes' && rawDur !== undefined ? Number(rawDur) || 0 : 0,
+          });
+        }
+      }
+      for (const g of groupedBySlot.values()) {
         entries.push({
-          slot: mapped.slot,
-          label: mapped.label,
-          hours,
-          _ratio: ratio,
-          _weight: weight,
+          slot: g.slot,
+          label: g.label,
+          hours: g.hours,
+          _ratio: g._ratio,
+          _weight: g._weight,
         });
       }
     }
@@ -1239,7 +1352,8 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
         const prev = grouped.get(mapped.slot) || { ...mapped, weight: 0, seconds: 0, minutes: 0 };
         prev.weight += val;
         if (rawVal && typeof rawVal === 'object' && (rawVal.duration !== undefined || rawVal.listenDuration !== undefined)) {
-          prev.seconds += Number(rawVal.duration ?? rawVal.listenDuration) || 0;
+          if (effectiveUnit === 'minutes') prev.minutes += Number(rawVal.duration ?? rawVal.listenDuration) || 0;
+          else prev.seconds += Number(rawVal.duration ?? rawVal.listenDuration) || 0;
         } else if (rawMin !== undefined) {
           prev.minutes += Number(rawMin) || 0;
         }
@@ -1258,9 +1372,12 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
       const plainNums = Object.values(source).filter((v) => typeof v === 'number' && Number.isFinite(v));
       const maxPlain = plainNums.length ? Math.max(...plainNums) : 0;
       for (const [key, val] of Object.entries(source)) {
-        const mapped = canonicalTimeSlot(key);
+        const cleanKey = String(key || '').trim();
+        if (!cleanKey || TIME_SLOT_METADATA_KEYS.has(cleanKey.toLowerCase())) continue;
+        if (val === null || val === undefined || Array.isArray(val)) continue;
+        const mapped = canonicalTimeSlot(cleanKey);
         if (!mapped) continue;
-        if (val && typeof val === 'object') {
+        if (typeof val === 'object') {
           const ratio = parseRatioValue(
             val.ratio ?? val.percent ?? val.percentage ?? val.rate ?? val.proportion ?? val.scale
           );
@@ -1271,13 +1388,18 @@ function normalizeTimeSlots(rawSlots, totalHours = 0) {
             Number.isFinite(explicitHours) && explicitHours > 0
               ? round1(explicitHours)
               : rawDur !== undefined
-                ? durationToHours(rawDur)
+                ? effectiveUnit === 'minutes'
+                  ? minutesToHours(rawDur)
+                  : durationToHours(rawDur)
                 : minutesToHours(rawMin);
           const weight = Number(rawDur ?? rawMin ?? val.hours ?? val.value ?? val.count ?? 0) || 0;
+          if (ratio === null && weight <= 0 && hours <= 0) continue;
           entries.push({ slot: mapped.slot, label: mapped.label, hours, _ratio: ratio, _weight: weight });
         } else if (typeof val === 'number' || typeof val === 'string') {
           const ratio = maxPlain > 100 && typeof val === 'number' ? null : parseRatioValue(val);
-          entries.push({ slot: mapped.slot, label: mapped.label, hours: 0, _ratio: ratio, _weight: Number(val) || 0 });
+          const weight = Number(val) || 0;
+          if (ratio === null && weight <= 0) continue;
+          entries.push({ slot: mapped.slot, label: mapped.label, hours: 0, _ratio: ratio, _weight: weight });
         }
       }
     }
@@ -1312,7 +1434,13 @@ function extractArtistText(rawVal) {
 function normalizeTopSong(rawTop) {
   if (!rawTop || typeof rawTop !== 'object') return null;
   let target = rawTop;
-  if (
+  if (Array.isArray(target.sections)) {
+    const favSection =
+      target.sections.find((s) => s && String(s.type || '').trim().toLowerCase() === 'favoritesong') ||
+      target.sections.find((s) => s && (s.songName || s.name || s.songId || s.song || s.songInfo || s.music));
+    if (!favSection || typeof favSection !== 'object') return null;
+    target = favSection;
+  } else if (
     target.songName == null &&
     target.name == null &&
     !target.song &&
@@ -1331,7 +1459,7 @@ function normalizeTopSong(rawTop) {
     target = inner;
   }
   const songObj = target.song || target.songInfo || target.music || null;
-  const playCount =
+  let playCount =
     Number(
       target.playCount ??
         target.count ??
@@ -1343,6 +1471,12 @@ function normalizeTopSong(rawTop) {
         songObj?.listenCount ??
         0
     ) || 0;
+  if (!(playCount > 0) && typeof target.text === 'string') {
+    const countMatch = target.text.match(/(\d+)\s*次/) || target.text.match(/^\s*(\d+)\s*$/);
+    if (countMatch) {
+      playCount = Number(countMatch[1]) || 0;
+    }
+  }
   if (songObj && typeof songObj === 'object' && (songObj.id != null || songObj.name || songObj.songName)) {
     const norm = normalizeSong({
       ...songObj,
@@ -1385,6 +1519,7 @@ function parseListenReport(body, type = 'month') {
   const timeBlock = data.listenTimeBlock && typeof data.listenTimeBlock === 'object' ? data.listenTimeBlock : {};
   const wallpaperBlock = data.wallpaperBlock && typeof data.wallpaperBlock === 'object' ? data.wallpaperBlock : {};
   const distBlock = data.listenTimeDistributionBlock ?? null;
+  const distObj = distBlock && typeof distBlock === 'object' ? distBlock : {};
   const styleBlock = data.topStyleBlock ?? null;
   const langBlock = data.topLanguageBlock ?? null;
   const songBlock = data.topSongBlock ?? null;
@@ -1400,12 +1535,14 @@ function parseListenReport(body, type = 'month') {
       base.listenHours
   );
   const blockMinutes =
+    timeBlock.playDuration ??
     timeBlock.listenTime ??
     timeBlock.totalListenTime ??
     timeBlock.totalTime ??
     timeBlock.time ??
     timeBlock.minutes ??
     timeBlock.listenMinutes ??
+    wallpaperBlock.playDuration ??
     wallpaperBlock.listenTime ??
     wallpaperBlock.totalListenTime ??
     wallpaperBlock.totalTime ??
@@ -1436,6 +1573,10 @@ function parseListenReport(body, type = 'month') {
           data.activeDays ??
           data.days ??
           data.listenDayCount ??
+          distObj.listenDays ??
+          distObj.activeDays ??
+          distObj.days ??
+          distObj.listenDayCount ??
           timeBlock.listenDays ??
           timeBlock.activeDays ??
           timeBlock.days ??
@@ -1459,8 +1600,8 @@ function parseListenReport(body, type = 'month') {
       ? round1(explicitAvg)
       : Number.isFinite(avgMinutes) && avgMinutes > 0
         ? minutesToHours(avgMinutes)
-        : totalHours > 0
-          ? round1(totalHours / (listenDays > 0 ? listenDays : normalizedType === 'week' ? 7 : 30))
+        : totalHours > 0 && listenDays > 0
+          ? round1(totalHours / listenDays)
           : 0;
 
   const playCount = Math.max(
@@ -1486,7 +1627,7 @@ function parseListenReport(body, type = 'month') {
     )
   );
 
-  const rawTimeSlots =
+  const explicitTopTimeSlots =
     data.timeSlots ??
     data.timeSlot ??
     data.timeDistribution ??
@@ -1497,11 +1638,25 @@ function parseListenReport(body, type = 'month') {
     data.listenTimeSlot ??
     data.dayTimeDistribution ??
     data.hourDistribution ??
-    distBlock ??
-    habit.timeSlots ??
-    habit.timeDistribution ??
-    habit.periodList ??
     null;
+
+  const circleSlots =
+    Array.isArray(timeBlock.circleTimePeriodDurations) && timeBlock.circleTimePeriodDurations.length > 0
+      ? timeBlock.circleTimePeriodDurations
+      : null;
+
+  let timeSlots = [];
+  if (explicitTopTimeSlots) {
+    timeSlots = normalizeTimeSlots(explicitTopTimeSlots, totalHours);
+  } else if (circleSlots) {
+    timeSlots = normalizeTimeSlots(circleSlots, totalHours, { durationUnit: 'minutes' });
+  }
+  if (!timeSlots.length) {
+    const fallbackSlots = distBlock ?? habit.timeSlots ?? habit.timeDistribution ?? habit.periodList ?? null;
+    if (fallbackSlots) {
+      timeSlots = normalizeTimeSlots(fallbackSlots, totalHours);
+    }
+  }
 
   const rawGenres =
     data.topGenres ??
@@ -1554,7 +1709,7 @@ function parseListenReport(body, type = 'month') {
     totalHours,
     avgDailyHours,
     playCount,
-    timeSlots: normalizeTimeSlots(rawTimeSlots, totalHours),
+    timeSlots,
     topGenres: normalizeNamedRatioList(rawGenres),
     topLanguages: normalizeNamedRatioList(rawLanguages),
     topSong: normalizeTopSong(rawTopSong),

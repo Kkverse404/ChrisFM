@@ -216,6 +216,55 @@ async function run() {
     assert.ok(!setWithHeader.text.includes('窗外下着小雨'), 'includeStationHeader must still honor suppressWeather');
   });
 
+  // C7 (#24): When blocklist is omitted, buildCandidateSet merges accountSignals disliked.trackIds & disliked.artistIds
+  await test('C7 (#24): buildCandidateSet excludes disliked.trackIds and disliked.artistIds via accountSignals.getEffectiveBlocklist', () => {
+    const fs = require('fs');
+    const os = require('os');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-cand-m3a-'));
+    const prevDataDir = process.env.CHRISFM_DATA_DIR;
+    const mods = ['../server/state', '../server/memory', '../server/account-signals', '../server/candidates'];
+    const resolved = mods.map((m) => require.resolve(m));
+    try {
+      process.env.CHRISFM_DATA_DIR = tmpDir;
+      for (const id of resolved) delete require.cache[id];
+      const st = require('../server/state');
+      const candMod = require('../server/candidates');
+      st.writeJsonAtomic(path.join(tmpDir, 'account-signals.json'), {
+        version: 1,
+        uid: 1,
+        updatedAt: Date.now(),
+        fetchedAt: Date.now(),
+        followedArtists: [{ id: 7701, name: 'Disliked Band' }],
+        allTimeTop: [],
+        weekTop: [],
+        recentSongs: [],
+        stylePreference: [],
+        recentAlbums: [],
+        disliked: { trackIds: ['11'], artistIds: ['7701'] },
+      });
+
+      const songs = [
+        { id: 11, name: 'Disliked Cut', artist: 'Clean 1', artistIds: [1], fromPlaylists: ['我喜欢的音乐'], isLiked: true },
+        { id: 12, name: 'Disliked ArtistId Cut', artist: 'Alias', artistIds: [7701], fromPlaylists: ['我喜欢的音乐'], isLiked: true },
+        { id: 13, name: 'Disliked Name Cut', artist: 'Disliked Band', fromPlaylists: ['我喜欢的音乐'], isLiked: true },
+        { id: 14, name: 'Allowed Cut', artist: 'Clean 2', artistIds: [2], fromPlaylists: ['我喜欢的音乐'], isLiked: true },
+      ];
+      const set = candMod.buildCandidateSet({
+        songs,
+        activeStationId: 'now',
+        discoveryMode: 'library_only',
+        rng: makeRng(2),
+      });
+      const ids = set.library.map((e) => String(e.track.id));
+      assert.deepStrictEqual(ids, ['14'], 'buildCandidateSet must exclude disliked trackIds and artistIds');
+    } finally {
+      for (const id of resolved) delete require.cache[id];
+      if (prevDataDir === undefined) delete process.env.CHRISFM_DATA_DIR;
+      else process.env.CHRISFM_DATA_DIR = prevDataDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\nAll ${passed} candidates tests passed!`);
 }
 

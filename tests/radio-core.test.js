@@ -1924,6 +1924,238 @@ async function runTests() {
     }
   });
 
+  await test('M1B (#1, #2, #4, #17): zero-audio bridge not cached, composeOpeningBroadcast all-or-nothing, liner pre-split, public hourly chime & pacing parity', async () => {
+    const state = require('../server/state');
+    const hosts = require('../server/hosts');
+    const brain = require('../server/brain');
+    const tts = require('../server/tts');
+    const voiceAssets = require('../server/voice-assets');
+    const radioEngine = require('../server/radio-engine');
+    const broadcastMod = require('../server/broadcast');
+
+    const prevDataEnv = process.env.CHRISFM_DATA_DIR;
+    const prevPubEnv = process.env.CHRISFM_PUBLIC_MODE;
+    const prevKeyEnv = process.env.DOUBAO_API_KEY;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-rc-m1b-'));
+    const origSynth = tts.synthesize;
+    const origSynthParts = tts.synthesizeParts;
+    const origHasApiKey = tts.hasApiKey;
+    const origGenBridge = brain.generateBridge;
+    const origGenLiner = brain.generateEvergreenTrackLiner;
+    const origGenStinger = brain.generateTimeWeatherStinger;
+
+    try {
+      process.env.CHRISFM_DATA_DIR = tmpDir;
+      process.env.CHRISFM_PUBLIC_MODE = '1';
+      process.env.DOUBAO_API_KEY = 'offline-m1b-key';
+      voiceAssets.resetForTests();
+      radioEngine.resetShortTermState();
+      radioEngine.resetPacingState();
+      radioEngine.resetModularPacingForTests();
+      radioEngine.clearBridges();
+
+      // Attach an active SSE listener so Zero-Idle guard allows bridge/liner generation in public mode
+      const sseDummy = new (require('events'))();
+      sseDummy.destroyed = false;
+      sseDummy.writableEnded = false;
+      sseDummy.writableLength = 0;
+      sseDummy.setHeader = () => {};
+      sseDummy.flushHeaders = () => {};
+      sseDummy.write = () => true;
+      const sseHandle = radioEngine.addSseClient(sseDummy, { role: 'listener' });
+      try {
+        // 1. #1: Partial/zero-audio live_bridge when ttsEnabled: true must strip audio AND must NOT call storeBridge
+        tts.hasApiKey = () => true;
+        tts.synthesizeParts = async (partsOrText) => {
+          const list = Array.isArray(partsOrText) ? partsOrText : [partsOrText];
+          return list.map((text, idx) =>
+            idx === 0
+              ? { text, ttsUrl: '/api/tts/ok.mp3', file: 'ok.mp3', bytes: 1200, voice: '何安' }
+              : { text, ttsUrl: '', file: '', bytes: 0, voice: '何安' }
+          );
+        };
+        brain.generateBridge = async () => ({
+          segmentType: 'bridge',
+          segueStyle: 'cross',
+          segmentTitle: '半静音测试',
+          parts: ['第一句成功。', '第二句失败。'],
+          say: '第一句成功。第二句失败。',
+        });
+
+        const failedBridge = await radioEngine.generateAndStoreSingleBridge({
+          prevTrack: { id: 8801, name: 'Prev', artist: 'A' },
+          nextTrack: { id: 8802, name: 'Next', artist: 'B' },
+          settings: { djLanguage: 'zh', pinnedHost: 'hean', ttsEnabled: true, talkFrequency: 'normal', autoDj: true },
+          pacing: { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 0 },
+          modularStreak: 4,
+        });
+        assert.ok(failedBridge && failedBridge.parts.length === 2);
+        assert.strictEqual(failedBridge.parts[0].ttsUrl, '', 'Partial audio bridge must strip ttsUrl from all parts');
+        assert.strictEqual(failedBridge.ttsUrl, '');
+        assert.strictEqual(
+          radioEngine.getBridge(8801, 8802),
+          null,
+          'Zero/partial-audio bridge must NOT be cached in bridgeCache when ttsEnabled is true'
+        );
+
+        // 2. #2: getOrCreateTrackLiner pre-splits long clause & accepts synthParts.length >= finalPartsText.length without unlinking valid audio
+        let synthReceivedParts = null;
+        tts.synthesizeParts = async (partsOrText, hostId, opts = {}) => {
+          const list = Array.isArray(partsOrText) ? partsOrText : tts.splitSpeechParts(partsOrText);
+          synthReceivedParts = list;
+          const dir = opts.targetDir || voiceAssets.getBucketDir('tracks');
+          fs.mkdirSync(dir, { recursive: true });
+          return list.map((text, idx) => {
+            const fname = `${opts.fileNamePrefix || 'presplit'}_p${idx}_12345678.mp3`;
+            const abs = path.join(dir, fname);
+            fs.writeFileSync(abs, Buffer.alloc(1200, 0x33));
+            return {
+              text,
+              ttsUrl: `${opts.urlPrefix}/${fname}`,
+              file: fname,
+              bytes: 1200,
+              voice: hosts.getHost(hostId).label,
+              hostId,
+              hostName: hosts.getHost(hostId).name,
+            };
+          });
+        };
+        const longClause =
+          '这段吉他在前奏里用了很轻的弹簧混响，然后顺着副歌慢慢推高了贝斯线条和合成器铺底，接着鼓组在后半段悄悄打开了一点空间混响，听起来就像午夜电台里刚好亮起来的一盏暖黄台灯。';
+        const linerRes = await radioEngine.getOrCreateTrackLiner({
+          track: { id: 8803, name: 'Long Clause Song', artist: 'Band X' },
+          host: hosts.HOSTS.hean,
+          settings: { pinnedHost: 'hean', ttsEnabled: true },
+          callModel: async () =>
+            JSON.stringify({
+              segmentTitle: '长句测试',
+              parts: [longClause],
+              say: longClause,
+            }),
+        });
+        assert.ok(Array.isArray(synthReceivedParts) && synthReceivedParts.length >= 2, 'getOrCreateTrackLiner must pre-split long clause before synthesizeParts');
+        assert.strictEqual(linerRes.hasAudio, true, 'Pre-split liner must retain synthesized audio');
+        assert.strictEqual(linerRes.savedToAssets, true, 'Pre-split liner must save to permanent voice assets');
+
+        // 3. #1: composeOpeningBroadcast avoids partial silent gaps if stinger succeeds and liner lacks audio
+        brain.generateTimeWeatherStinger = async ({ host }) => ({
+          text: '这里是 ChrisFM，夜色很轻。',
+          segmentTitle: '夜色开场',
+          contextKind: 'opening',
+          hostId: host.id,
+          hostName: host.name,
+        });
+        tts.synthesize = async (text, _hostId, opts = {}) => {
+          const dir = opts.targetDir || voiceAssets.getBucketDir('stingers');
+          fs.mkdirSync(dir, { recursive: true });
+          const fname = `${opts.fileNamePrefix || 'st'}_11111111.mp3`;
+          fs.writeFileSync(path.join(dir, fname), Buffer.alloc(1200, 0x22));
+          return {
+            url: `${opts.urlPrefix || '/api/tts/assets/stingers'}/${fname}`,
+            file: fname,
+            bytes: 1200,
+            voice: '何安',
+          };
+        };
+        // Next track has NO liner audio (synthesizeParts fails)
+        tts.synthesizeParts = async (partsOrText) => {
+          const list = Array.isArray(partsOrText) ? partsOrText : [partsOrText];
+          return list.map((text) => ({ text, ttsUrl: '', file: '', bytes: 0, voice: '何安' }));
+        };
+        const opening = await radioEngine.composeOpeningBroadcast({
+          track: { id: 8804, name: 'Silent Gap Test', artist: 'Band Y' },
+          host: hosts.HOSTS.hean,
+          settings: { city: '上海', radioName: 'ChrisFM', pinnedHost: 'hean', ttsEnabled: true },
+          callModel: async () =>
+            JSON.stringify({
+              segmentTitle: '开场片段',
+              parts: ['这首吉他的尾音很清透。'],
+              say: '这首吉他的尾音很清透。',
+            }),
+        });
+        assert.ok(opening.parts.length >= 2);
+        assert.ok(
+          opening.parts.every((p) => !p.ttsUrl && p.bytes === 0),
+          'composeOpeningBroadcast must strip partial audio so stitched opening never mixes spoken + silent gaps'
+        );
+
+        // 4. #17: runHourlyCheck routes chime to public broadcast without double-counting pacing
+        const airedHourlyPayloads = [];
+        radioEngine.setOnHourlyCheckHook((payload) => {
+          airedHourlyPayloads.push(payload);
+        });
+        radioEngine.resetPacingState();
+        const hourlyPayload = await radioEngine.runHourlyCheck({ force: true });
+        assert.ok(hourlyPayload && hourlyPayload.say);
+        assert.strictEqual(airedHourlyPayloads.length, 1, 'runHourlyCheck in public mode must forward payload to hourly hook');
+        assert.strictEqual(radioEngine.getPacingState().consecutiveSpokenTracks, 1, 'Hourly chime pacing counted once');
+      } finally {
+        radioEngine.setOnHourlyCheckHook(null);
+        sseHandle.cleanup();
+      }
+
+      // 5. #4: analyzeRecentPacing less vs normal parity + prepareBridgesForQueue cachedSilence invalidation
+      const lessSpoken = brain.analyzeRecentPacing([], { consecutiveSilentTracks: 1, consecutiveSpokenTracks: 1 }, { talkFrequency: 'less' });
+      assert.strictEqual(lessSpoken.forceSilence, true, 'less mode must forceSilence after 1 spoken');
+      const lessMust = brain.analyzeRecentPacing([], { consecutiveSilentTracks: 3, consecutiveSpokenTracks: 0 }, { talkFrequency: 'less' });
+      assert.strictEqual(lessMust.mustSpeak, true, 'less mode must speak after 3 silent tracks');
+      const normLong = brain.analyzeRecentPacing([], { consecutiveSilentTracks: 0, consecutiveSpokenTracks: 2, lastSpokenLen: 95 }, { talkFrequency: 'normal' });
+      assert.strictEqual(normLong.forceSilence, true, 'normal mode must forceSilence after 2 long spoken tracks (>=90 chars)');
+      const normShort = brain.analyzeRecentPacing([], { consecutiveSilentTracks: 0, consecutiveSpokenTracks: 2, lastSpokenLen: 40 }, { talkFrequency: 'normal' });
+      assert.strictEqual(normShort.forceSilence, false, 'normal mode must NOT prematurely forceSilence on 2 short spoken tracks');
+
+      // prepareBridgesForQueue invalidates stale cached silence at set_boundary (1 silent) & intra_set (>=2 silent)
+      delete process.env.CHRISFM_PUBLIC_MODE;
+      radioEngine.clearBridges();
+      radioEngine.resetPacingState();
+      radioEngine.storeBridge('8811->8812', { key: '8811->8812', segmentType: 'silence', parts: [], say: '' });
+      radioEngine.storeBridge('8812->8813', { key: '8812->8813', segmentType: 'silence', parts: [], say: '' });
+      radioEngine.recordPacingOutcome({ spoke: false, segmentType: 'silence', textLength: 0 });
+      const prevBg = process.env.CHRISFM_DISABLE_BACKGROUND;
+      process.env.CHRISFM_DISABLE_BACKGROUND = '1';
+      try {
+        const prepRes = radioEngine.prepareBridgesForQueue({
+          tracks: [
+            { id: 8811, name: 'S1', artist: 'A1' },
+            { id: 8812, name: 'S2', artist: 'A2' },
+            { id: 8813, name: 'S3', artist: 'A3' },
+          ],
+          startIndex: 0,
+          lookahead: 2,
+          settings: { talkFrequency: 'normal', autoDj: true },
+        });
+        assert.ok(
+          prepRes.pending.includes('8812->8813'),
+          'Stale cached silence at set_boundary must be invalidated and queued for speaking when consecutiveSilentTracks >= 1'
+        );
+      } finally {
+        if (prevBg === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+        else process.env.CHRISFM_DISABLE_BACKGROUND = prevBg;
+      }
+
+      assert.ok(broadcastMod.defaultBroadcast);
+    } finally {
+      tts.synthesize = origSynth;
+      tts.synthesizeParts = origSynthParts;
+      tts.hasApiKey = origHasApiKey;
+      brain.generateBridge = origGenBridge;
+      brain.generateEvergreenTrackLiner = origGenLiner;
+      brain.generateTimeWeatherStinger = origGenStinger;
+      voiceAssets.resetForTests();
+      radioEngine.resetShortTermState();
+      radioEngine.resetPacingState();
+      radioEngine.resetModularPacingForTests();
+      radioEngine.clearBridges();
+      if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;
+      else process.env.CHRISFM_DATA_DIR = prevDataEnv;
+      if (prevPubEnv === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+      else process.env.CHRISFM_PUBLIC_MODE = prevPubEnv;
+      if (prevKeyEnv === undefined) delete process.env.DOUBAO_API_KEY;
+      else process.env.DOUBAO_API_KEY = prevKeyEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\nAll ${passed} radio-core tests passed!`);
 
   const { runEgmGuards } = require('./ui-egm-guards.test.js');

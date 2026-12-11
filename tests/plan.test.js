@@ -383,6 +383,69 @@ async function run() {
     }
   });
 
+  // P9 (M2B #19): forwardSlotHandoverToBroadcast pushes handed_over slot tracks + pendingBridge to public broadcast
+  await test('P9 (#19): forwardSlotHandoverToBroadcast forwards slot handover into public defaultBroadcast', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-plan-ho-'));
+    const prevDataEnv = process.env.CHRISFM_DATA_DIR;
+    const prevBgEnv = process.env.CHRISFM_DISABLE_BACKGROUND;
+    const prevPubEnv = process.env.CHRISFM_PUBLIC_MODE;
+    process.env.CHRISFM_DATA_DIR = tmpDir;
+    process.env.CHRISFM_DISABLE_BACKGROUND = '1';
+    process.env.CHRISFM_PUBLIC_MODE = '1';
+    const mods = [
+      '../server/state',
+      '../server/access',
+      '../server/radio-engine',
+      '../server/broadcast',
+    ];
+    for (const m of mods) delete require.cache[require.resolve(m)];
+    try {
+      const radioEngine = require('../server/radio-engine');
+      const broadcast = require('../server/broadcast');
+      const live = broadcast.defaultBroadcast;
+      live.registerListener({ clientId: 'u-plan-ho', role: 'listener', nickname: 'PlanListener' });
+      live.syncFromAdminAction({
+        tracks: [{ id: 'cur_ho', name: 'Before Handover', artist: 'Band Before', durationSec: 200 }],
+        replaceCurrent: true,
+      });
+
+      const forwarded = radioEngine.forwardSlotHandoverToBroadcast({
+        action: 'handed_over',
+        slot: { id: 'evening', title: '傍晚时分' },
+        tracks: [
+          { id: 'ho_1', name: 'Evening Cut 1', artist: 'Evening Artist', durationSec: 210 },
+          { id: 'ho_2', name: 'Evening Cut 2', artist: 'Evening Artist', durationSec: 195 },
+        ],
+        pendingBridge: {
+          key: 'cur_ho->ho_1',
+          hostId: 'hean',
+          hostName: '何安',
+          segmentType: 'slot_handover',
+          segmentTitle: '傍晚时分 · 交接播报',
+          say: '天色慢慢暗下来了，我们进入傍晚时段。',
+          text: '天色慢慢暗下来了，我们进入傍晚时段。',
+          parts: [{ text: '天色慢慢暗下来了，我们进入傍晚时段。', ttsUrl: '/api/tts/ho_0.mp3' }],
+        },
+      });
+      assert.strictEqual(forwarded, true);
+      assert.strictEqual(live.currentTrack.id, 'cur_ho', 'handover sync must use replaceCurrent:false');
+      assert.ok(live.queue.some((t) => String(t.id) === 'ho_1'), 'handover tracks must enter public queue');
+      const ho1 = live.queue.find((t) => String(t.id) === 'ho_1');
+      assert.ok(ho1 && ho1.pendingIntro && ho1.pendingIntro.text.includes('傍晚时段'), 'pendingBridge must attach to ho_1');
+      assert.strictEqual(radioEngine.forwardSlotHandoverToBroadcast({ action: 'noop' }), false);
+      live.destroy();
+    } finally {
+      for (const m of mods) delete require.cache[require.resolve(m)];
+      if (prevDataEnv === undefined) delete process.env.CHRISFM_DATA_DIR;
+      else process.env.CHRISFM_DATA_DIR = prevDataEnv;
+      if (prevBgEnv === undefined) delete process.env.CHRISFM_DISABLE_BACKGROUND;
+      else process.env.CHRISFM_DISABLE_BACKGROUND = prevBgEnv;
+      if (prevPubEnv === undefined) delete process.env.CHRISFM_PUBLIC_MODE;
+      else process.env.CHRISFM_PUBLIC_MODE = prevPubEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   console.log(`\nAll ${passed} plan & auto-drift tests passed!`);
 }
 

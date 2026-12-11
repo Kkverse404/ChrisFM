@@ -16,6 +16,8 @@ const REPO_ENV_PATH = path.join(__dirname, '..', '.env');
 const VOLCENGINE_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
 
 const MIN_TTS_AUDIO_BYTES = 500;
+const MAX_PART_CHARS_ZH = 95;
+const MAX_PART_CHARS_EN = 220;
 const MAX_TTS_FILES = 200;
 const MAX_TTS_BYTES = 60 * 1024 * 1024;
 const TTS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -534,11 +536,51 @@ function isTinyFragment(segment) {
   return core.length < 14 || words.length < 3;
 }
 
-function splitLongClause(segment) {
+function findCleanFallbackCut(text, targetIdx, minSide = 12) {
+  const len = text.length;
+  const lo = Math.max(minSide, 1);
+  const hi = Math.min(len - minSide, len - 1);
+  if (hi < lo) return -1;
+
+  // Prefer whitespace boundary nearest targetIdx
+  let bestSpace = -1;
+  let bestDist = Infinity;
+  for (let i = lo; i <= hi; i++) {
+    if (/\s/.test(text[i])) {
+      const dist = Math.abs(i - targetIdx);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestSpace = i + 1;
+      }
+    }
+  }
+  if (bestSpace !== -1 && bestSpace >= lo && len - bestSpace >= minSide) {
+    return bestSpace;
+  }
+
+  // Fallback character cut: avoid splitting inside ASCII word/number or surrogate pair
+  let cut = Math.max(lo, Math.min(hi, targetIdx));
+  for (let offset = 0; offset <= 12; offset++) {
+    for (const cand of [cut - offset, cut + offset]) {
+      if (cand < lo || cand > hi) continue;
+      const prev = text.charCodeAt(cand - 1);
+      const next = text.charCodeAt(cand);
+      if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) continue;
+      if (/[A-Za-z0-9]/.test(text[cand - 1]) && /[A-Za-z0-9]/.test(text[cand])) continue;
+      return cand;
+    }
+  }
+  return cut;
+}
+
+function splitLongClause(segment, depth = 0, opts = {}) {
   const text = String(segment || '').trim();
+  if (!text) return [];
   const isZh = containsCjk(text);
-  const threshold = isZh ? 68 : 175;
-  if (text.length <= threshold) return [text];
+  const parsedMax = toFiniteOrNull(opts?.maxPartChars);
+  const threshold = parsedMax !== null && parsedMax > 0 ? Math.floor(parsedMax) : isZh ? 68 : 175;
+  const hardCap = Math.max(threshold, isZh ? MAX_PART_CHARS_ZH : MAX_PART_CHARS_EN);
+  if (text.length <= threshold || depth >= 6) return [text];
 
   // Try ellipsis split first
   const ellipsisParts = text
@@ -546,31 +588,59 @@ function splitLongClause(segment) {
     .map((s) => s.trim())
     .filter(Boolean);
   if (ellipsisParts.length > 1) {
-    return ellipsisParts;
+    const out = [];
+    for (const part of ellipsisParts) {
+      out.push(...splitLongClause(part, depth + 1, opts));
+    }
+    return out;
   }
 
-  // Fallback: split near the midpoint on semicolon or comma
+  // Fallback: split near the midpoint on semicolon or comma (and Chinese pause mark as secondary)
   const mid = Math.floor(text.length / 2);
-  let bestIdx = -1;
-  let bestDist = Infinity;
-  const re = isZh ? /[；，]/g : /[;,]\s+/g;
-  let match;
-  while ((match = re.exec(text)) !== null) {
-    const cut = match.index + match[0].length;
-    if (cut < 12 || text.length - cut < 12) continue;
-    const dist = Math.abs(cut - mid);
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestIdx = cut;
+  const minSide = text.length > 28 ? 10 : 6;
+  const regexes = isZh ? [/[；，]/g, /[、]/g] : [/[;,]\s+/g];
+  for (const re of regexes) {
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      const cut = match.index + match[0].length;
+      if (cut < minSide || text.length - cut < minSide) continue;
+      const dist = Math.abs(cut - mid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = cut;
+      }
+    }
+    if (bestIdx !== -1) {
+      const left = text.slice(0, bestIdx).trim();
+      const right = text.slice(bestIdx).trim();
+      const out = [];
+      if (left) out.push(...splitLongClause(left, depth + 1, opts));
+      if (right) out.push(...splitLongClause(right, depth + 1, opts));
+      if (out.length > 0) return out;
     }
   }
-  if (bestIdx !== -1) {
-    return [text.slice(0, bestIdx).trim(), text.slice(bestIdx).trim()].filter(Boolean);
+
+  // Space / safe-cap fallback when no punctuation exists
+  if (text.length > hardCap || (!isZh && /\s/.test(text))) {
+    const targetCut = text.length > hardCap * 2 ? mid : Math.min(mid, hardCap);
+    const cut = findCleanFallbackCut(text, targetCut, minSide);
+    if (cut > 0 && cut < text.length) {
+      const left = text.slice(0, cut).trim();
+      const right = text.slice(cut).trim();
+      if (left && right) {
+        return [
+          ...splitLongClause(left, depth + 1, opts),
+          ...splitLongClause(right, depth + 1, opts),
+        ];
+      }
+    }
   }
   return [text];
 }
 
-function splitSpeechParts(text, { maxParts = 5 } = {}) {
+function splitSpeechParts(text, { maxParts = 5, maxPartChars } = {}) {
   const raw = String(text || '')
     .replace(/\r\n/g, '\n')
     .replace(/[ \t]+/g, ' ')
@@ -632,7 +702,7 @@ function splitSpeechParts(text, { maxParts = 5 } = {}) {
   let parts = [];
   for (const seg of rawSegments) {
     if (!seg) continue;
-    parts.push(...splitLongClause(seg));
+    parts.push(...splitLongClause(seg, 0, { maxPartChars }));
   }
 
   // Merge tiny fragments (e.g., 2-char Chinese or 1-word English stubs) into neighbors
@@ -658,19 +728,29 @@ function splitSpeechParts(text, { maxParts = 5 } = {}) {
     merged[merged.length - 1] = joinPair(merged[merged.length - 1], tail);
   }
 
-  // Cap total breath units to maxParts (default 5) by merging shortest adjacent pairs
+  // Cap total breath units to maxParts (default 5) by merging shortest adjacent pairs,
+  // while guarding combined length so Doubao TTS max-length is never breached.
   const parsedCap = toFiniteOrNull(maxParts);
   const cap = Math.max(1, parsedCap !== null && parsedCap > 0 ? Math.floor(parsedCap) : 5);
+  const isZhText = containsCjk(raw);
+  const parsedMaxChars = toFiniteOrNull(maxPartChars);
+  const maxCombinedLen =
+    parsedMaxChars !== null && parsedMaxChars > 0
+      ? Math.floor(parsedMaxChars)
+      : isZhText
+        ? MAX_PART_CHARS_ZH
+        : MAX_PART_CHARS_EN;
   while (merged.length > cap) {
-    let bestIdx = 0;
+    let bestIdx = -1;
     let bestLen = Infinity;
     for (let i = 0; i < merged.length - 1; i++) {
-      const combined = merged[i].length + merged[i + 1].length;
-      if (combined < bestLen) {
-        bestLen = combined;
+      const joinedLen = joinPair(merged[i], merged[i + 1]).length;
+      if (joinedLen <= maxCombinedLen && joinedLen < bestLen) {
+        bestLen = joinedLen;
         bestIdx = i;
       }
     }
+    if (bestIdx === -1) break;
     merged.splice(bestIdx, 2, joinPair(merged[bestIdx], merged[bestIdx + 1]));
   }
 
@@ -867,6 +947,11 @@ async function synthesizeCore({
           usageWords: 0,
         };
       }
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        // best-effort unlink of undersized/corrupt cache file
+      }
     } catch {
       // fall through to synthesize
     }
@@ -993,6 +1078,14 @@ async function synthesizeCore({
     } catch {
       // fallback to buffer length
     }
+    if (writtenBytes <= MIN_TTS_AUDIO_BYTES) {
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // ignore
+      }
+      throw new Error(`豆包语音写入音频过小 (${writtenBytes} bytes)`);
+    }
 
     if (!shouldSkipCleanup) {
       try {
@@ -1076,14 +1169,39 @@ async function synthesize(text, personaId = 'hean', options = {}) {
   });
 }
 
+function stripZeroOrPartialAudioParts(parts = []) {
+  const list = Array.isArray(parts) ? parts : [];
+  if (!list.length) return [];
+  const allValid = list.every((p) => Boolean(p?.ttsUrl) && Number(p?.bytes) > MIN_TTS_AUDIO_BYTES);
+  if (allValid) return list.map((p) => ({ ...p }));
+  return list.map((p) =>
+    typeof p === 'object' && p !== null
+      ? { ...p, ttsUrl: '', file: '', bytes: 0 }
+      : { text: String(p || '').trim(), ttsUrl: '', file: '', bytes: 0 }
+  );
+}
+
 async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
   const host = getPreset(hostId);
   let partTexts = [];
   if (Array.isArray(partsOrText)) {
     const cleaned = partsOrText.map((p) => String(p || '').trim()).filter(Boolean);
-    partTexts = cleaned.length === 1 ? splitSpeechParts(cleaned[0]) : cleaned;
+    if (cleaned.length === 1) {
+      partTexts = splitSpeechParts(cleaned[0], { maxPartChars: opts.maxPartChars });
+    } else {
+      partTexts = [];
+      for (const item of cleaned) {
+        const itemHardCap =
+          opts.maxPartChars !== undefined
+            ? opts.maxPartChars
+            : containsCjk(item)
+              ? MAX_PART_CHARS_ZH
+              : MAX_PART_CHARS_EN;
+        partTexts.push(...splitLongClause(item, 0, { maxPartChars: itemHardCap }));
+      }
+    }
   } else {
-    partTexts = splitSpeechParts(partsOrText);
+    partTexts = splitSpeechParts(partsOrText, { maxPartChars: opts.maxPartChars });
   }
 
   if (!partTexts.length) return [];
@@ -1191,11 +1309,13 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
           }
         }
       }
+      const synthBytes = toFiniteOrNull(synth?.bytes) ?? 0;
+      const validSynth = Boolean(synth?.url) && synthBytes > MIN_TTS_AUDIO_BYTES;
       results[idx] = {
         text,
-        ttsUrl: synth?.url || '',
-        file: synth?.file || '',
-        bytes: toFiniteOrNull(synth?.bytes) ?? 0,
+        ttsUrl: validSynth ? synth.url : '',
+        file: validSynth ? synth?.file || '' : '',
+        bytes: validSynth ? synthBytes : 0,
         voice: synth?.voice || defaultVoiceLabel,
         hostId: host.id,
         hostName: host.name,
@@ -1245,6 +1365,8 @@ module.exports = {
   VOICE_PRESETS,
   CALLER_VOICES,
   MIN_TTS_AUDIO_BYTES,
+  MAX_PART_CHARS_ZH,
+  MAX_PART_CHARS_EN,
   MAX_TTS_FILES,
   MAX_TTS_BYTES,
   TTS_TTL_MS,
@@ -1258,7 +1380,9 @@ module.exports = {
   cleanupTtsCache,
   extractJsonObjects,
   sanitizeFileNamePrefix,
+  splitLongClause,
   splitSpeechParts,
+  stripZeroOrPartialAudioParts,
   synthesize,
   synthesizeParts,
   synthesizeCaller,

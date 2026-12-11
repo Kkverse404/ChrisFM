@@ -241,6 +241,31 @@ function getAccountSignalsSafe() {
   }
 }
 
+function resolveEffectiveBlocklist(stateApi, opts = {}) {
+  if (opts.blocklist) return opts.blocklist;
+  const base = memory.getBlocklist(stateApi);
+  const acctMod = opts.accountSignalsMod || getAccountSignalsSafe();
+  const canReadAcct = Boolean(
+    acctMod &&
+      (opts.signals !== undefined ||
+        stateApi === state ||
+        stateApi?.DATA_DIR ||
+        typeof stateApi?.readJson === 'function')
+  );
+  if (canReadAcct && typeof acctMod.getEffectiveBlocklist === 'function') {
+    try {
+      return acctMod.getEffectiveBlocklist({
+        stateApi,
+        baseBlocklist: base,
+        ...(opts.signals !== undefined ? { signals: opts.signals } : {}),
+      });
+    } catch {
+      return base;
+    }
+  }
+  return base;
+}
+
 function getCandidatesSafe() {
   try {
     return require('./candidates');
@@ -364,16 +389,68 @@ function normCompact(text) {
     .trim();
 }
 
+const TRACK_VERSION_QUALIFIER_RE =
+  /[\(\[（【]\s*(?:live(?:\s+at[^)\]）】]*)?|现场(?:版)?|cover|翻唱|remix|mix|rework|edit|version|ver\.?|demo|acoustic|unplugged|instrumental|纯音乐|伴奏|remaster(?:ed)?(?:\s+\d{4})?|radio\s*edit|feat\.?[^)\]）】]*|ft\.?[^)\]）】]*)\s*[\)\]）】]/gi;
+const TRACK_VARIANT_DETECT_RE =
+  /(?:[\(\[（【]\s*(?:live(?:\s+at[^)\]）】]*)?|现场(?:版)?|cover|翻唱|remix|mix|rework|demo|acoustic|unplugged|instrumental|纯音乐|伴奏)|[-–—]\s*(?:live(?:\s+at.*)?|现场(?:版)?|cover|翻唱|remix|demo|acoustic|unplugged|instrumental|伴奏)\s*$)/i;
+const TRACK_TRAILING_VERSION_RE =
+  /(?:\s*[-–—]\s*(?:live(?:\s+at.*)?|现场(?:版)?|cover|翻唱|remix|mix|rework|demo|acoustic|unplugged|instrumental|纯音乐|伴奏|remaster(?:ed)?(?:\s+\d{4})?))\s*$/i;
+
+function normalizeTrackBaseTitle(name) {
+  let str = String(name || '');
+  if (str && /[^\x00-\x7f]/.test(str)) {
+    str = artistBio.toSimplifiedZh(str);
+  }
+  return str
+    .replace(TRACK_VERSION_QUALIFIER_RE, ' ')
+    .replace(TRACK_TRAILING_VERSION_RE, '')
+    .toLowerCase()
+    .replace(/[\(\[（【\]\)）】《》「」『』·•.,，。!！?？:：'"`~]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function dedupeTracksByTitleArtist(tracks = []) {
+  const list = Array.isArray(tracks) ? tracks : [];
+  if (list.length <= 1) return list.slice();
+
+  const scoreCandidate = (t) => {
+    const rawName = String(t?.name || '');
+    const isVariant = TRACK_VARIANT_DETECT_RE.test(rawName);
+    let score = isVariant ? 0 : 10000;
+    if (t?.isLiked) score += 1000;
+    score += Math.min(500, Math.max(0, Number(t?.pop) || 0));
+    score -= Math.min(200, rawName.length);
+    return score;
+  };
+
+  const groups = new Map();
+  const order = [];
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (!t) continue;
+    const base = normalizeTrackBaseTitle(t.name);
+    const artistKey = rotation.splitArtists(t.artist).sort().join('|');
+    const key = base ? `${base}::${artistKey}` : String(t.id ?? `__idx_${i}`);
+    const candScore = scoreCandidate(t);
+    const existing = groups.get(key);
+    if (!existing) {
+      groups.set(key, { track: t, score: candScore, firstIdx: order.length });
+      order.push(key);
+    } else if (candScore > existing.score) {
+      existing.track = t;
+      existing.score = candScore;
+    }
+  }
+  return order.map((k) => groups.get(k).track);
+}
+
 function trackTitleArtistKey(track) {
   const candidates = getCandidatesSafe();
   if (candidates && typeof candidates.normTitleArtistKey === 'function') {
     return candidates.normTitleArtistKey(track);
   }
-  const name = String(track?.name || '')
-    .toLowerCase()
-    .replace(/[\(\[（【][^)\]）】]*[\)\]）】]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const name = normalizeTrackBaseTitle(track?.name);
   const artist = rotation.splitArtists(track?.artist).sort().join('|');
   return name ? `${name}::${artist}` : '';
 }
@@ -572,7 +649,7 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
 
   const deps = runtime.deps || {};
   const stateApi = deps.stateApi || state;
-  const blocklist = runtime.blocklist || memory.getBlocklist(stateApi);
+  const blocklist = runtime.blocklist || resolveEffectiveBlocklist(stateApi, deps);
   const dislikedIds = runtime.dislikedIds || new Set();
   const trackTagsMap = runtime.trackTagsMap || {};
   const songs = runtime.songs || [];
@@ -711,14 +788,20 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
         (t) => !isRoutineDisqualifiedTrack(t, { blocklist, dislikedIds, allowLongMix })
       );
 
-      const verified = [];
+      // Dedupe cover/live/remix/instrumental/demo variants before playability probing
+      const dedupedRaw = dedupeTracksByTitleArtist(filtered);
+      const uniqueCandidates = [];
       const seenKeys = new Set();
-      for (const cand of filtered) {
-        if (verified.length >= limit) break;
+      for (const cand of dedupedRaw) {
         const key = trackTitleArtistKey(cand) || String(cand.id);
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
+        uniqueCandidates.push(cand);
+      }
 
+      const verified = [];
+      const PROBE_CONCURRENCY = 3;
+      const probeCandidate = async (cand) => {
         let playable = true;
         let playabilityChecked = false;
         if (typeof isPlayableFn === 'function') {
@@ -735,16 +818,23 @@ async function executeReadOnlyTool(name, args = {}, runtime = {}) {
             playable = false;
           }
         }
-        if (!playable) continue;
+        return playable ? { cand, playabilityChecked } : null;
+      };
 
-        const verifiedTrack = {
-          ...cand,
-          isDiscovery: true,
-          discoverySource: 'search',
-          verified: playabilityChecked,
-        };
-        verified.push(verifiedTrack);
-        runtime.verifiedNeteasePool?.set(String(cand.id), verifiedTrack);
+      for (let i = 0; i < uniqueCandidates.length && verified.length < limit; i += PROBE_CONCURRENCY) {
+        const batch = uniqueCandidates.slice(i, i + PROBE_CONCURRENCY);
+        const results = await Promise.all(batch.map((cand) => probeCandidate(cand)));
+        for (const hit of results) {
+          if (!hit || verified.length >= limit) continue;
+          const verifiedTrack = {
+            ...hit.cand,
+            isDiscovery: true,
+            discoverySource: 'search',
+            verified: hit.playabilityChecked,
+          };
+          verified.push(verifiedTrack);
+          runtime.verifiedNeteasePool?.set(String(hit.cand.id), verifiedTrack);
+        }
       }
 
       return {
@@ -1061,14 +1151,18 @@ async function runDirector({
         ? stateApi.getTrackTags()
         : {}
   );
-  const blocklist = deps.blocklist || memory.getBlocklist(stateApi);
+  const blocklist = resolveEffectiveBlocklist(stateApi, deps);
   const acctMod = getAccountSignalsSafe();
   const dislikedIds =
     deps.dislikedIds instanceof Set
       ? deps.dislikedIds
-      : acctMod && typeof acctMod.getDislikedTrackIds === 'function'
-        ? acctMod.getDislikedTrackIds({ stateApi })
-        : new Set();
+      : new Set(
+          Array.isArray(blocklist?.trackIds)
+            ? blocklist.trackIds.map(String)
+            : acctMod && typeof acctMod.getDislikedTrackIds === 'function'
+              ? acctMod.getDislikedTrackIds({ stateApi })
+              : []
+        );
 
   const verifiedLibraryPool = new Map();
   const verifiedNeteasePool = new Map();
@@ -1094,7 +1188,18 @@ async function runDirector({
   const loopBudgetMs = explicitBudget !== null ? Math.max(300, explicitBudget) : defaultLoopBudgetMs;
   const directorTier = deps.directorTier || 'strong';
   const rawTargetCount = toFiniteOrNull(deps.targetTrackCount);
-  const targetTrackCount = Math.max(1, Math.min(6, Math.floor(rawTargetCount !== null && rawTargetCount > 0 ? rawTargetCount : 4)));
+  const singleSongExplicitRe =
+    /(?:^|[^\p{L}])(?:点一首|来一首|放一首|播一首|听一首|找一首|给我放首|帮我放首|单曲循环|单放|play\s+(?:the\s+song|one\s+track|a\s+song))\b|《[^》]{1,40}》/iu;
+  const multiSongExplicitRe =
+    /(?:几首|两首|三首|四首|五首|六首|多首|歌单|特辑|专场|专题|连放|一连|串烧|playlist|mix|few\s+songs|several|\d+\s*songs)/i;
+  const isSingleSongRequest = Boolean(
+    rawTargetCount === 1 ||
+      (message && singleSongExplicitRe.test(String(message)) && !multiSongExplicitRe.test(String(message)))
+  );
+  const targetTrackCount = Math.max(
+    1,
+    Math.min(6, Math.floor(rawTargetCount !== null && rawTargetCount > 0 ? rawTargetCount : isSingleSongRequest ? 1 : 4))
+  );
   const explicitDirectorTimeout = toFiniteOrNull(deps.timeoutMs);
 
   const systemBlocks = [
@@ -1337,6 +1442,30 @@ async function runDirector({
     if (Date.now() - loopStartedAt >= loopBudgetMs) {
       budgetExhausted = true;
       break;
+    }
+
+    if (isSingleSongRequest && (verifiedNeteasePool.size >= 1 || verifiedLibraryPool.size >= 1)) {
+      let hasPlayableSingle = verifiedNeteasePool.size >= 1;
+      if (!hasPlayableSingle && verifiedLibraryPool.size >= 1) {
+        const playabilityFn = resolvePlayableFn(deps);
+        if (typeof playabilityFn !== 'function') {
+          hasPlayableSingle = true;
+        } else {
+          for (const libCand of verifiedLibraryPool.values()) {
+            try {
+              if (await runWithTimeout(() => playabilityFn(libCand), 1200, 'single_song_fast_check')) {
+                hasPlayableSingle = true;
+                break;
+              }
+            } catch {
+              // continue checking next library hit
+            }
+          }
+        }
+      }
+      if (hasPlayableSingle) {
+        break;
+      }
     }
   }
 
@@ -2761,6 +2890,8 @@ module.exports = {
   MAX_TOOL_ROUNDS,
   TOOL_LOOP_BUDGET_MS,
   MAX_ROUTINE_DURATION_MS,
+  normalizeTrackBaseTitle,
+  dedupeTracksByTitleArtist,
   estimateSpeechDurationSec,
   executeReadOnlyTool,
   runDirector,

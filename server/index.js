@@ -435,14 +435,15 @@ async function startPlaylistTakeover({ query = '', playlistId = null, count = 6 
 }
 
 function syncBlocklistToBroadcast(bl) {
-  if (!bl) return;
+  const effective = getBlocklistSafe(bl);
+  if (!effective) return;
   try {
     if (typeof broadcast.defaultBroadcast.removeBlockedTracks === 'function') {
-      broadcast.defaultBroadcast.removeBlockedTracks(bl, { skipCurrent: true });
+      broadcast.defaultBroadcast.removeBlockedTracks(effective, { skipCurrent: true });
     } else if (typeof broadcast.defaultBroadcast.removeBlockedFromQueue === 'function') {
-      broadcast.defaultBroadcast.removeBlockedFromQueue(bl);
+      broadcast.defaultBroadcast.removeBlockedFromQueue(effective);
     } else if (Array.isArray(broadcast.defaultBroadcast.queue)) {
-      broadcast.defaultBroadcast.queue = memory.filterBlockedTracks(broadcast.defaultBroadcast.queue, bl);
+      broadcast.defaultBroadcast.queue = memory.filterBlockedTracks(broadcast.defaultBroadcast.queue, effective);
     }
   } catch {
     // non-fatal broadcast queue sync
@@ -486,6 +487,7 @@ function buildBroadcastFromDj(djMsg, hostObj, partsOverride = null) {
       : Math.max(5, Math.ceil(String(djMsg.say).length / 4.2));
   return {
     kind: 'intro',
+    segmentType: djMsg.segmentType || 'bridge',
     host: hostPublic,
     segmentTitle: djMsg.segmentTitle || '',
     text: String(djMsg.say).trim(),
@@ -1443,6 +1445,9 @@ function isTrackAllowedForPublicListener(trackId) {
   const live = broadcast.defaultBroadcast;
   if (live.currentTrack && String(live.currentTrack.id) === idStr) return true;
   if (Array.isArray(live.queue) && live.queue.some((t) => t && String(t.id) === idStr)) {
+    return true;
+  }
+  if (typeof live.isTrackRecentlyAired === 'function' && live.isTrackRecentlyAired(idStr, 20000)) {
     return true;
   }
   return false;
@@ -2588,7 +2593,7 @@ app.delete('/api/voice-assets', access.requireAdmin, (req, res) => {
   }
 });
 
-app.post('/api/radio/sleep-timer', (req, res) => {
+app.post('/api/radio/sleep-timer', async (req, res) => {
   try {
     const body = req.body || {};
     const patch = {};
@@ -2628,10 +2633,14 @@ app.post('/api/radio/sleep-timer', (req, res) => {
 
     const sleepTimer = radioEngine.setSleepTimerState(patch);
     radioEngine.emitEvent('sleep-timer-updated', sleepTimer, { adminOnly: true });
+    if (sleepTimer.stopped === true && access.isPublicModeEnabled()) {
+      await broadcast.defaultBroadcast.adminControl('pause');
+    }
     res.json({
       ok: true,
       sleepTimer,
       sleepStopped: radioEngine.isSleepStopped(),
+      ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -3860,13 +3869,28 @@ app.post('/api/radio/start', async (req, res) => {
       ttsUrl: parts[0]?.ttsUrl || '',
       voice: parts[0]?.voice || host.label,
     };
+    const hasPublicTracks = access.isPublicModeEnabled() && tracks.length > 0;
+    const liveBroadcast = hasPublicTracks ? buildBroadcastFromDj(djMsg, host, parts) : null;
+    const handedBroadcastToLive = Boolean(hasPublicTracks && liveBroadcast);
+
     const messages = state.appendMessage(djMsg);
-    radioEngine.recordPacingOutcome({
-      spoke: Boolean(djMsg.say),
-      segmentType: djMsg.segmentType,
-      textLength: String(djMsg.say || '').length,
-    });
-    recordSpokenOutcome(djMsg, weather);
+    if (!handedBroadcastToLive) {
+      radioEngine.recordPacingOutcome({
+        spoke: Boolean(djMsg.say),
+        segmentType: djMsg.segmentType,
+        textLength: String(djMsg.say || '').length,
+      });
+      recordSpokenOutcome(djMsg, weather);
+    }
+
+    if (hasPublicTracks) {
+      broadcast.defaultBroadcast.syncFromAdminAction({
+        tracks,
+        broadcast: liveBroadcast,
+        replaceCurrent: true,
+        preserveHotlines: true,
+      });
+    }
 
     let readyBridges = {};
     if (tracks.length) {
@@ -3878,32 +3902,6 @@ app.post('/api/radio/start', async (req, res) => {
         weather,
       });
       readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
-    }
-
-    if (access.isPublicModeEnabled() && tracks.length) {
-      const bcParts = Array.isArray(parts) && parts.length ? parts.map((p) => p.text).filter(Boolean) : [djMsg.say].filter(Boolean);
-      const bcUrls = Array.isArray(parts) && parts.length ? parts.map((p) => p.ttsUrl || '') : [djMsg.ttsUrl || ''];
-      const hostPublic = hosts.toPublicHost(host);
-      const isEn = hostPublic?.language ? hostPublic.language === 'en' : undefined;
-      const durationSec =
-        typeof brain.estimateSpeechDurationSec === 'function'
-          ? brain.estimateSpeechDurationSec(djMsg.say, { isEn, minSec: 5 })
-          : Math.max(5, Math.ceil(String(djMsg.say).length / 4.2));
-      broadcast.defaultBroadcast.syncFromAdminAction({
-        tracks,
-        broadcast: djMsg && djMsg.say ? {
-          kind: 'intro',
-          host: hostPublic,
-          segmentTitle: djMsg.segmentTitle || '',
-          text: djMsg.say,
-          parts: bcParts,
-          audioUrls: bcUrls,
-          skipAppendMessage: true,
-          durationSec,
-        } : null,
-        replaceCurrent: true,
-        preserveHotlines: true,
-      });
     }
 
     res.json({
@@ -4192,9 +4190,15 @@ app.post('/api/radio/tune-station', async (req, res) => {
 
     let messages = state.getMessages();
     let pendingBridge = null;
+    const hasPublicTracks = access.isPublicModeEnabled() && tracks.length > 0;
+    const liveBroadcast = hasPublicTracks ? buildBroadcastFromDj(djMsg, host, parts) : null;
+    const handedBroadcastToLive = Boolean(hasPublicTracks && liveBroadcast);
 
     if (mode === 'next') {
-      const prevId = nowPlaying?.id || 'current';
+      const prevId =
+        nowPlaying?.id ||
+        (access.isPublicModeEnabled() ? broadcast.defaultBroadcast.currentTrack?.id : null) ||
+        'current';
       const nextId = tracks[0]?.id || 'next';
       const key = `${prevId}->${nextId}`;
       pendingBridge = {
@@ -4217,12 +4221,26 @@ app.post('/api/radio/tune-station', async (req, res) => {
       radioEngine.storeBridge(key, pendingBridge);
     } else {
       messages = state.appendMessage(djMsg);
-      radioEngine.recordPacingOutcome({
-        spoke: Boolean(djMsg.say),
-        segmentType: djMsg.segmentType,
-        textLength: String(djMsg.say || '').length,
+      if (!handedBroadcastToLive) {
+        radioEngine.recordPacingOutcome({
+          spoke: Boolean(djMsg.say),
+          segmentType: djMsg.segmentType,
+          textLength: String(djMsg.say || '').length,
+        });
+        recordSpokenOutcome(djMsg, weather);
+      }
+    }
+
+    if (hasPublicTracks) {
+      const broadcastPayload = liveBroadcast
+        ? { ...liveBroadcast, skipAppendMessage: mode !== 'next' }
+        : null;
+      broadcast.defaultBroadcast.syncFromAdminAction({
+        tracks,
+        broadcast: broadcastPayload,
+        replaceCurrent: mode === 'now' || mode === 'immediate',
+        preserveHotlines: true,
       });
-      recordSpokenOutcome(djMsg, weather);
     }
 
     let readyBridges = {};
@@ -4239,6 +4257,9 @@ app.post('/api/radio/tune-station', async (req, res) => {
         rawReady[pendingBridge.key] = pendingBridge;
       }
       readyBridges = await enrichBridgesWithFirstVocal(rawReady);
+      if (mySeq !== tuneStationSeq) {
+        return res.json(makeStaleResponse());
+      }
       if (pendingBridge && readyBridges[pendingBridge.key]) {
         pendingBridge = readyBridges[pendingBridge.key];
       }
@@ -4256,32 +4277,6 @@ app.post('/api/radio/tune-station', async (req, res) => {
       },
       { adminOnly: true }
     );
-
-    if (access.isPublicModeEnabled() && tracks.length) {
-      const bcParts = Array.isArray(parts) && parts.length ? parts.map((p) => p.text).filter(Boolean) : [djMsg.say].filter(Boolean);
-      const bcUrls = Array.isArray(parts) && parts.length ? parts.map((p) => p.ttsUrl || '') : [djMsg.ttsUrl || ''];
-      const hostPublic = hosts.toPublicHost(host);
-      const isEn = hostPublic?.language ? hostPublic.language === 'en' : undefined;
-      const durationSec =
-        typeof brain.estimateSpeechDurationSec === 'function'
-          ? brain.estimateSpeechDurationSec(djMsg.say, { isEn, minSec: 5 })
-          : Math.max(5, Math.ceil(String(djMsg.say).length / 4.2));
-      broadcast.defaultBroadcast.syncFromAdminAction({
-        tracks,
-        broadcast: djMsg && djMsg.say ? {
-          kind: 'intro',
-          host: hostPublic,
-          segmentTitle: djMsg.segmentTitle || '',
-          text: djMsg.say,
-          parts: bcParts,
-          audioUrls: bcUrls,
-          skipAppendMessage: true,
-          durationSec,
-        } : null,
-        replaceCurrent: mode === 'now' || mode === 'immediate',
-        preserveHotlines: true,
-      });
-    }
 
     res.json({
       mode,
@@ -5075,9 +5070,23 @@ app.post('/api/chat', async (req, res) => {
         ttsUrl: parts[0]?.ttsUrl || '',
         voice: parts[0]?.voice || host.label,
       };
+      const hasPublicTracks = access.isPublicModeEnabled() && tracks.length > 0;
+      const liveBroadcast = hasPublicTracks ? buildBroadcastFromDj(djMsg, host, parts) : null;
+      const handedBroadcastToLive = Boolean(hasPublicTracks && liveBroadcast);
+
       state.appendMessage({ role: 'user', text: message });
       const messages = state.appendMessage(djMsg);
-      recordSpokenOutcome(djMsg, weather);
+      if (!handedBroadcastToLive) {
+        recordSpokenOutcome(djMsg, weather);
+      }
+      if (hasPublicTracks) {
+        broadcast.defaultBroadcast.syncFromAdminAction({
+          tracks,
+          broadcast: liveBroadcast,
+          replaceCurrent: true,
+          preserveHotlines: true,
+        });
+      }
       let readyBridges = {};
       if (tracks.length) {
         triggerPreloadSafe(tracks.slice(0, 3));
@@ -5089,14 +5098,6 @@ app.post('/api/chat', async (req, res) => {
           station,
         });
         readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
-      }
-      if (access.isPublicModeEnabled() && tracks.length) {
-        broadcast.defaultBroadcast.syncFromAdminAction({
-          tracks,
-          broadcast: buildBroadcastFromDj(djMsg, host, parts),
-          replaceCurrent: true,
-          preserveHotlines: true,
-        });
       }
       return res.json({
         dj: djMsg,
@@ -5198,17 +5199,23 @@ app.post('/api/chat', async (req, res) => {
       );
       if (!featRes.notFound && !featRes.aborted && featRes.dj) {
         const enrichedFeatureBridges = await enrichBridgesWithFirstVocal(featRes.readyBridges || []);
+        const hasPublicTracks = access.isPublicModeEnabled() && Array.isArray(featRes.tracks) && featRes.tracks.length > 0;
+        const liveBroadcast = hasPublicTracks ? buildBroadcastFromDj(featRes.dj, featRes.host) : null;
+        const handedBroadcastToLive = Boolean(hasPublicTracks && liveBroadcast);
+
         const messages = state.appendMessage(featRes.dj);
-        radioEngine.recordPacingOutcome({
-          spoke: Boolean(featRes.dj.say),
-          segmentType: featRes.dj.segmentType || 'cold_open',
-          textLength: String(featRes.dj.say || '').length,
-        });
-        recordSpokenOutcome(featRes.dj, radioEngine.getCachedWeather());
-        if (access.isPublicModeEnabled() && Array.isArray(featRes.tracks) && featRes.tracks.length) {
+        if (!handedBroadcastToLive) {
+          radioEngine.recordPacingOutcome({
+            spoke: Boolean(featRes.dj.say),
+            segmentType: featRes.dj.segmentType || 'cold_open',
+            textLength: String(featRes.dj.say || '').length,
+          });
+          recordSpokenOutcome(featRes.dj, radioEngine.getCachedWeather());
+        }
+        if (hasPublicTracks) {
           broadcast.defaultBroadcast.syncFromAdminAction({
             tracks: featRes.tracks,
-            broadcast: buildBroadcastFromDj(featRes.dj, featRes.host),
+            broadcast: liveBroadcast,
             replaceCurrent: true,
             preserveHotlines: true,
           });
@@ -5377,12 +5384,17 @@ app.post('/api/chat', async (req, res) => {
           ttsUrl: parts[0]?.ttsUrl || '',
           voice: parts[0]?.voice || host.label,
         };
+        const hasPublicTracks = access.isPublicModeEnabled() && safeTracks.length > 0;
+        const liveBroadcast = hasPublicTracks ? buildBroadcastFromDj(djMsg, host, parts) : null;
+        const handedBroadcastToLive = Boolean(hasPublicTracks && liveBroadcast);
         const messages = state.appendMessage(djMsg);
-        recordSpokenOutcome(djMsg, weather);
-        if (access.isPublicModeEnabled() && safeTracks.length) {
+        if (!handedBroadcastToLive) {
+          recordSpokenOutcome(djMsg, weather);
+        }
+        if (hasPublicTracks) {
           broadcast.defaultBroadcast.syncFromAdminAction({
             tracks: safeTracks,
-            broadcast: buildBroadcastFromDj(djMsg, host, parts),
+            broadcast: liveBroadcast,
             replaceCurrent: false,
             preserveHotlines: true,
           });
@@ -5702,13 +5714,29 @@ app.post('/api/chat', async (req, res) => {
       ttsUrl: parts[0]?.ttsUrl || '',
       voice: parts[0]?.voice || ttsHost.label,
     };
+    const hasPublicTracks = access.isPublicModeEnabled() && tracks.length > 0;
+    const liveBroadcast = hasPublicTracks ? buildBroadcastFromDj(djMsg, host, parts) : null;
+    const handedBroadcastToLive = Boolean(hasPublicTracks && liveBroadcast);
+
     const messages = state.appendMessage(djMsg);
-    radioEngine.recordPacingOutcome({
-      spoke: Boolean(djMsg.say),
-      segmentType: djMsg.segmentType,
-      textLength: String(djMsg.say || '').length,
-    });
-    recordSpokenOutcome(djMsg, weather);
+    if (!handedBroadcastToLive) {
+      radioEngine.recordPacingOutcome({
+        spoke: Boolean(djMsg.say),
+        segmentType: djMsg.segmentType,
+        textLength: String(djMsg.say || '').length,
+      });
+      recordSpokenOutcome(djMsg, weather);
+    }
+
+    if (hasPublicTracks) {
+      broadcast.defaultBroadcast.syncFromAdminAction({
+        tracks,
+        broadcast: liveBroadcast,
+        replaceCurrent: true,
+        preserveHotlines: true,
+        preserveUpcoming: !execRes.playlistTracks && tracks.length === 1,
+      });
+    }
 
     let readyBridges = {};
     if (tracks.length) {
@@ -5720,15 +5748,6 @@ app.post('/api/chat', async (req, res) => {
         weather,
       });
       readyBridges = await enrichBridgesWithFirstVocal(prep.ready || {});
-    }
-
-    if (access.isPublicModeEnabled() && tracks.length) {
-      broadcast.defaultBroadcast.syncFromAdminAction({
-        tracks,
-        broadcast: buildBroadcastFromDj(djMsg, host, parts),
-        replaceCurrent: true,
-        preserveHotlines: true,
-      });
     }
 
     res.json({
@@ -5908,8 +5927,21 @@ function collectProtectedVoiceAssetFiles() {
   return files;
 }
 
+function syncLivePlaylistProvider() {
+  if (typeof broadcast.defaultBroadcast?.setActivePlaylistTracksProvider !== 'function') return;
+  broadcast.defaultBroadcast.setActivePlaylistTracksProvider(async ({ count = 4, excludeIds = [] } = {}) => {
+    if (!activePlaylistSession || !activePlaylistSession.active) return [];
+    const batch = await pullNextPlaylistBatch({ count, excludeIds });
+    if (batch.exhausted) {
+      clearPlaylistSession('exhausted');
+    }
+    return Array.isArray(batch.tracks) ? batch.tracks : [];
+  });
+}
+
 voiceAssets.setProtectedFilesProvider(collectProtectedVoiceAssetFiles);
 radioEngine.setPlaylistActiveProvider(() => Boolean(activePlaylistSession && activePlaylistSession.active));
+syncLivePlaylistProvider();
 
 function resetRuntimeLimitsForTests() {
   sseCountsByIp.clear();
@@ -5923,6 +5955,7 @@ function resetRuntimeLimitsForTests() {
 function startServer(port = PORT, host = HOST) {
   voiceAssets.setProtectedFilesProvider(collectProtectedVoiceAssetFiles);
   radioEngine.setPlaylistActiveProvider(() => Boolean(activePlaylistSession && activePlaylistSession.active));
+  syncLivePlaylistProvider();
   const bindHost = String(host || process.env.CHRISFM_HOST || HOST || '127.0.0.1').trim();
   const server = app.listen(port, bindHost, () => {
     const addr = server.address();

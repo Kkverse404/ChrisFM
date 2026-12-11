@@ -424,27 +424,52 @@
         this.lost = true;
       };
       this._onContextRestored = () => {
+        if (this.destroyed) return;
         this.lost = false;
+        this._initGpuResources();
       };
       if (typeof canvas.addEventListener === 'function') {
         canvas.addEventListener('webglcontextlost', this._onContextLost, false);
         canvas.addEventListener('webglcontextrestored', this._onContextRestored, false);
       }
 
+      this.atlas = getSharedAtlas();
+      this.strandCount = 0;
+      this._lastSource = null;
+      this._initGpuResources();
+    }
+
+    _initGpuResources() {
+      const gl = this.gl;
+      if (!gl || this.destroyed) return;
+
+      this._locCache = new WeakMap();
+      this._rtResources = { fbos: [], rbs: [], texs: [] };
+      this._strandBuffers = [];
+      this.strandVao = null;
+      this.quadVao = null;
+      this._quadBuf = null;
+      this.texImg = null;
+      this.texMap = null;
+      this.texAtlas = null;
+      this.colorTex = null;
+      this.colorFbo = null;
+      this.msaaFbo = null;
+      this.dirTex = null;
+      this.dirFbo = null;
+      this.cellTex = null;
+      this.cellMetaTex = null;
+      this.cellFbo = null;
+      this.progGround = null;
+      this.progStrandColor = null;
+      this.progStrandDir = null;
+      this.progReduce = null;
+      this.progDraw = null;
+
       const extFloat = gl.getExtension('EXT_color_buffer_float');
       const extHalf = gl.getExtension('EXT_color_buffer_half_float');
       this.useHalfFloat = this._probeHalfFloat(Boolean(extFloat || extHalf));
       this.maxSamples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES) || 0);
-
-      this.atlas = getSharedAtlas();
-      this.strandCount = 0;
-      this.texImg = null;
-      this.texMap = null;
-      this.texAtlas = null;
-      this._locCache = new WeakMap();
-      this._quadBuf = null;
-      this._strandBuffers = [];
-      this._rtResources = { fbos: [], rbs: [], texs: [] };
 
       this._initAtlasTexture();
       this._initPrograms();
@@ -452,8 +477,11 @@
       this._initStrandGeometry();
       this._initRenderTargets();
 
-      const base = getBaseGrainSource();
-      this._uploadSource(base.canvas, base.maps);
+      const src =
+        this._lastSource && this._lastSource.canvas && this._lastSource.maps
+          ? this._lastSource
+          : getBaseGrainSource();
+      this._uploadSource(src.canvas, src.maps);
     }
 
     _probeHalfFloat(hasExt) {
@@ -1372,6 +1400,8 @@
     }
 
     _uploadSource(sourceCanvas, maps) {
+      if (!sourceCanvas || !maps) return;
+      this._lastSource = { canvas: sourceCanvas, maps };
       const gl = this.gl;
       if (!this.texImg) this.texImg = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, this.texImg);
@@ -1567,6 +1597,7 @@
         if (this.progReduce) gl.deleteProgram(this.progReduce);
         if (this.progDraw) gl.deleteProgram(this.progDraw);
       }
+      this._lastSource = null;
       this.gl = null;
     }
   }

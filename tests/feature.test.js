@@ -2206,6 +2206,130 @@ async function run() {
         featureService.endActive('cleanup');
       }
     });
+
+    // F20 (#11, #12, #13, #14): local-first artist chapters, >=2 track backfill & 1-track rejection without poisoning voice_assets,
+    // plus featureId/chapterIndex tagging & abort guard on background emissions
+    await test('F20 (#11,#12,#13,#14): local-first artist backfill, 1-track rejection, chapter tagging & abort emission guard', async () => {
+      // 1. #11 & #13: buildArtistChapters prioritizes local library track for matching era & backfills >=2 playable tracks
+      const localTrack = {
+        id: 61001,
+        name: '本地早年代表作',
+        artist: '回声乐队',
+        album: 'Debut Era',
+        albumId: 610,
+        isLiked: true,
+        pop: 88,
+      };
+      const remoteTop = {
+        id: 61002,
+        name: '线上新代表作',
+        artist: '回声乐队',
+        album: 'Late Era',
+        albumId: 611,
+        pop: 92,
+      };
+      const chBackfilled = await featureService.buildArtistChapters({
+        albums: [{ id: 610, name: 'Debut Era', publishTime: Date.UTC(2015, 0, 1) }],
+        topSongs: [remoteTop],
+        localSongs: [localTrack],
+        artistName: '回声乐队',
+        getAlbumFn: async () => ({ songs: [localTrack] }),
+        isPlayableFn: async () => true,
+      });
+      assert.ok(chBackfilled.length >= 2, `Expected >= 2 chapters after backfill, got ${chBackfilled.length}`);
+      assert.strictEqual(chBackfilled[0].tracks[0].id, 61001, 'Local library track must take priority in matching era');
+      assert.strictEqual(chBackfilled[1].tracks[0].id, 61002, 'Backfill must supplement >= 2 playable tracks');
+
+      // 2. #13: true 1-track artist fails cleanly with playable_tracks_insufficient and leaves voice_assets untouched
+      const prevFeaturesCount = (voiceAssets.listCachedFeatures?.() || []).length;
+      const singleRes = await featureService.startFeature(
+        { kind: 'artist', query: 'SoloOneTrackBand' },
+        {
+          netease: {
+            searchArtists: async () => [{ id: 61999, name: 'SoloOneTrackBand' }],
+            getArtistDesc: async () => ({ briefDesc: '独立乐队简介。', introduction: [] }),
+            getArtistAlbums: async () => [{ id: 620, name: 'Only EP', publishTime: Date.UTC(2022, 0, 1) }],
+            getArtistTopSongs: async () => [
+              { id: 62001, name: 'Only Playable Cut', artist: 'SoloOneTrackBand', album: 'Only EP', albumId: 620 },
+            ],
+            getAlbum: async () => ({ songs: [] }),
+            searchSongs: async () => [],
+          },
+          isPlayableFn: async () => true,
+          runBackground: false,
+          allowMusicologyNetwork: false,
+        }
+      );
+      assert.strictEqual(singleRes.notFound, true, '1-track artist feature must fail cleanly');
+      assert.strictEqual(singleRes.error, 'playable_tracks_insufficient');
+      assert.strictEqual(
+        (voiceAssets.listCachedFeatures?.() || []).length,
+        prevFeaturesCount,
+        'Rejected 1-track artist must NOT save anything to voice_assets'
+      );
+
+      // 3. #14: all chapters carry { featureId, chapterIndex } and preempted session cancels background emissions
+      const emittedEvents = [];
+      const origEmitEvent = radioEngine.emitEvent;
+      let bgGateResolve = null;
+      const bgGate = new Promise((resolve) => {
+        bgGateResolve = resolve;
+      });
+      radioEngine.emitEvent = (name, payload) => {
+        emittedEvents.push({ name, payload });
+        if (typeof origEmitEvent === 'function') return origEmitEvent(name, payload);
+      };
+      try {
+        let callIdx = 0;
+        const twoTrackRes = await featureService.startFeature(
+          { kind: 'album', id: 63000, query: 'Two Track Album' },
+          {
+            netease: {
+              getAlbum: async () => ({
+                album: { id: 63000, name: 'Two Track Album', artist: 'Tag Band', publishTime: Date.UTC(2023, 0, 1) },
+                songs: [
+                  { id: 63001, name: 'Cut One', artist: 'Tag Band', album: 'Two Track Album', albumId: 63000 },
+                  { id: 63002, name: 'Cut Two', artist: 'Tag Band', album: 'Two Track Album', albumId: 63000 },
+                ],
+              }),
+            },
+            isPlayableFn: async () => true,
+            runBackground: true,
+            enableShowBible: false,
+            allowMusicologyNetwork: false,
+            callModel: async () => {
+              callIdx += 1;
+              if (callIdx >= 3) {
+                await bgGate;
+              }
+              return JSON.stringify({
+                segmentTitle: `第 ${callIdx} 句`,
+                parts: ['2023年的《Two Track Album》，沿着专辑顺序往前听。'],
+              });
+            },
+          }
+        );
+        assert.ok(twoTrackRes.feature && twoTrackRes.feature.id);
+        assert.strictEqual(twoTrackRes.tracks.length, 2);
+        assert.strictEqual(twoTrackRes.tracks[0].featureId, twoTrackRes.feature.id);
+        assert.strictEqual(twoTrackRes.tracks[0].chapterIndex, 0);
+        assert.strictEqual(twoTrackRes.tracks[1].featureId, twoTrackRes.feature.id);
+        assert.strictEqual(twoTrackRes.tracks[1].chapterIndex, 1);
+        // Preempt while Chapter 2 background LLM is blocked, then unblock background promise
+        featureService.endActive('preempted');
+        if (bgGateResolve) bgGateResolve();
+        await new Promise((r) => setTimeout(r, 30));
+        const leaked = emittedEvents.filter(
+          (e) =>
+            (e.name === 'feature-chapter-ready' || e.name === 'feature-final') &&
+            e.payload?.featureId === twoTrackRes.feature.id
+        );
+        assert.strictEqual(leaked.length, 0, 'Aborted/preempted feature must not emit background chapter/final events');
+      } finally {
+        radioEngine.emitEvent = origEmitEvent;
+        featureService.endActive('cleanup');
+      }
+    });
   } finally {
     if (radioEngine) {
       if (hadOrigGetOrCreateStinger) {

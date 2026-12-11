@@ -2252,6 +2252,1147 @@ async function runEgmGuards() {
     assert.ok(/getBufferedAheadSec/.test(stallBody), 'scheduleMusicStallRecovery must check buffered progress before destroying active audio buffer');
   });
 
+  // ---------------------------------------------------------------------------
+  // M2C-FRONTEND-GUARDS-01: Batch 2 M2C regressions (#9, #10, #14, #27, #30)
+  // ---------------------------------------------------------------------------
+  await test('M2C-FRONTEND-GUARDS-01 (#9, #10, #14, #27, #30): fast-skip pendingIntro, parallel tune abort, feature Chapter 0/1 race guard, shared sleep timer & #prevBtn', async () => {
+    const extractFullFn = (src, fnName) => {
+      const m = new RegExp(`(?:async\\s+)?function\\s+${fnName}\\s*\\(`).exec(src);
+      assert.ok(m, `Expected function ${fnName}()`);
+      let pDepth = 1;
+      let p = m.index + m[0].length;
+      while (p < src.length && pDepth > 0) {
+        if (src[p] === '(') pDepth++;
+        else if (src[p] === ')') pDepth--;
+        p++;
+      }
+      assert.strictEqual(pDepth, 0, `Unbalanced params in ${fnName}()`);
+      const braceStart = src.indexOf('{', p);
+      assert.ok(braceStart !== -1, `Expected body brace in ${fnName}()`);
+      let depth = 1;
+      let i = braceStart + 1;
+      while (i < src.length && depth > 0) {
+        if (src[i] === '{') depth++;
+        else if (src[i] === '}') depth--;
+        i++;
+      }
+      assert.strictEqual(depth, 0, `Unbalanced braces in ${fnName}()`);
+      return src.slice(m.index, i);
+    };
+
+    // --- #9: Stale pendingIntroBridge clearing & epoch check ---
+    const transitionBody = extractFnBody(appJs, 'transitionToTrack');
+    const playTrackBody = extractFnBody(appJs, 'playTrackAt');
+    assert.ok(
+      /appState\.pendingIntroBridge\s*=\s*matchedPendingIntro/.test(transitionBody),
+      'transitionToTrack must clear/match appState.pendingIntroBridge immediately at top'
+    );
+    const pendingClearIdx = playTrackBody.indexOf('appState.pendingIntroBridge = null');
+    const fetchUrlIdx = playTrackBody.indexOf('fetch(`/api/music/url/');
+    assert.ok(
+      pendingClearIdx !== -1 && fetchUrlIdx !== -1 && pendingClearIdx < fetchUrlIdx,
+      'playTrackAt must clear appState.pendingIntroBridge = null BEFORE await fetch(/api/music/url/...)'
+    );
+    assert.ok(
+      /rawPendingIntro\.epoch\s*===\s*myEpoch/.test(playTrackBody),
+      'playTrackAt must require pendingIntro.epoch === myEpoch'
+    );
+    assert.ok(
+      /pendingIntroBridge\s*=\s*\{[^}]*atElapsedSec[^}]*epoch:\s*trackActionEpoch/.test(appJs),
+      'timeupdate must store epoch: trackActionEpoch on pendingIntroBridge'
+    );
+    assert.ok(
+      /function\s+onIntroPostTimeUpdate\s*\(\)\s*\{[\s\S]{0,160}mySeq\s*!==\s*playSeq\s*\|\|\s*myEpoch\s*!==\s*trackActionEpoch[\s\S]{0,80}cleanupIntroPost\s*\(\)/.test(
+        playTrackBody
+      ),
+      'cleanupIntroPost / onIntroPostTimeUpdate must abort whenever mySeq !== playSeq or myEpoch !== trackActionEpoch'
+    );
+
+    // --- #10: Parallel tune-station AbortController cancellation (runtime VM test) ---
+    const runTuneSrc = extractFullFn(appJs, 'runStationTune');
+    const tuneErrors = [];
+    const statusCalls = [];
+    const busyCalls = [];
+    const fetchCalls = [];
+    const tuneSandbox = {
+      console,
+      AbortController,
+      JSON,
+      Boolean,
+      Math,
+      Date,
+      trackActionEpoch: 0,
+      bumpTrackActionEpoch() {
+        return ++this.trackActionEpoch;
+      },
+      isPublicListener: () => false,
+      getActiveStation: () => ({ id: 'now', name: '此刻', freq: '88.5' }),
+      clearSleepStop: () => {},
+      renderPlaylistSessionBar: () => {},
+      renderTunerLockPill: () => {},
+      syncHardwareWidgets: () => {},
+      getQueueIds: () => [],
+      applyStationsUI: () => {},
+      handleStationPreview: () => {},
+      setActiveHost: () => {},
+      ingestBridgesPayload: () => {},
+      renderWeatherStrip: () => {},
+      syncWeatherFx: () => {},
+      applyServerMessages: () => {},
+      replaceUpcoming: () => ({ cut: 0 }),
+      transitionToTrack: () => {},
+      playDjFromObj: () => {},
+      flashStrip: () => {},
+      isAdminPublicShared: () => false,
+      applyAdminLiveOrResync: () => {},
+      weatherFx: { triggerRipple() {} },
+      musicAudio: { src: '' },
+      fmTuner: {
+        setBusy(v) {
+          busyCalls.push(v);
+        },
+        setError(msg) {
+          if (msg) tuneErrors.push(msg);
+        },
+      },
+      setStatus(msg, opts) {
+        statusCalls.push({ msg, opts });
+      },
+      appState: {
+        stationTuneSeq: 0,
+        stationTuneAbortCtrl: null,
+        activeStationId: 'now',
+        settings: { activeStationId: 'now' },
+        activePlaylistSession: null,
+        currentIndex: -1,
+        queue: [],
+        bridges: {},
+      },
+      fetch(url, init = {}) {
+        return new Promise((resolve, reject) => {
+          const entry = { url, signal: init.signal, aborted: false };
+          fetchCalls.push(entry);
+          if (init.signal) {
+            init.signal.addEventListener('abort', () => {
+              entry.aborted = true;
+              const err = new Error('The operation was aborted.');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }
+          if (fetchCalls.length === 2) {
+            resolve({
+              ok: true,
+              json: async () => ({ stationId: 's2', tracks: [], station: { id: 's2', name: '微醺', freq: '94.8' } }),
+            });
+          }
+        });
+      },
+    };
+    vm.runInNewContext(`${runTuneSrc}\nthis.runStationTune = runStationTune;`, tuneSandbox);
+    const p1 = tuneSandbox.runStationTune({ id: 's1', name: '静夜', freq: '91.6' });
+    const p2 = tuneSandbox.runStationTune({ id: 's2', name: '微醺', freq: '94.8' });
+    await Promise.all([p1, p2]);
+    assert.strictEqual(fetchCalls.length, 2);
+    assert.strictEqual(fetchCalls[0].aborted, true, 'Second runStationTune must abort first fetch AbortController');
+    assert.strictEqual(fetchCalls[1].aborted, false, 'Latest runStationTune must not be aborted');
+    assert.strictEqual(tuneErrors.length, 0, 'Aborted tune-station must never trigger fmTuner.setError');
+    assert.strictEqual(statusCalls.filter((s) => s.opts?.error).length, 0, 'Aborted tune-station must never show error status toast');
+    assert.deepStrictEqual(
+      busyCalls.filter((v) => v === false),
+      [false],
+      'fmTuner.setBusy(false) in finally must only run for latest stationTuneSeq'
+    );
+
+    // --- #14: requestBridges skips featureId pairs, playDjFromObj/playDjParts guard feature_start, program-client sets activeFeature before replay ---
+    const reqBridgesSrc = extractFullFn(appJs, 'requestBridges');
+    const bridgeFetchUrls = [];
+    const bridgeSandbox = {
+      console,
+      Math,
+      JSON,
+      Array,
+      isFrontendQuietActive: () => false,
+      toFiniteOrNull: (v) => (v === null || v === undefined ? null : Number(v)),
+      appState: {
+        queue: [
+          { id: 'f1', featureId: 'feat_1' },
+          { id: 'f2', featureId: 'feat_1' },
+          { id: 'd1' },
+        ],
+        currentIndex: 0,
+        bridges: {},
+      },
+      fetch(url) {
+        bridgeFetchUrls.push(url);
+        return Promise.resolve({ ok: true, json: async () => ({}) });
+      },
+    };
+    vm.runInNewContext(`${reqBridgesSrc}\nthis.requestBridges = requestBridges;`, bridgeSandbox);
+    bridgeSandbox.requestBridges(bridgeSandbox.appState.queue, 0);
+    assert.strictEqual(
+      bridgeFetchUrls.length,
+      0,
+      'requestBridges must NOT POST /api/radio/bridges when candidate pairs carry featureId'
+    );
+
+    // Runtime check: playDjFromObj / playDjParts drop stale station bridge while feature_start is speaking
+    const isFeatStartSrc = extractFullFn(appJs, 'isFeatureStartBroadcastActive');
+    const isStaleBridgeSrc = extractFullFn(appJs, 'isStaleStationBridgeType');
+    const normPartsSrc = extractFullFn(appJs, 'normalizeDjParts');
+    const playDjPartsSrc = extractFullFn(appJs, 'playDjParts');
+    const playDjFromObjSrc = extractFullFn(appJs, 'playDjFromObj');
+    let stoppedActiveSpeech = 0;
+    const djGuardSandbox = {
+      console,
+      Math,
+      String,
+      Boolean,
+      Array,
+      appState: {
+        sleepStopped: false,
+        currentIndex: 0,
+        queue: [{ id: 'f1', featureId: 'feat_1' }],
+        activeBroadcast: { segmentType: 'cold_open', isFeatureStart: true, featureId: 'feat_1' },
+        speechSession: { seq: 1 },
+        activeHost: { id: 'hean', name: '何安' },
+        settings: { ttsEnabled: false },
+        listenerMuted: false,
+        stripFlashTimer: null,
+      },
+      programClientHooks: { getActiveFeature: () => ({ id: 'feat_1', status: 'active' }) },
+      isAnyVoicePlaying: () => true,
+      stopCallerAudio: () => {},
+      stopVoicePreview: () => {},
+      stopDjSpeech: () => {
+        stoppedActiveSpeech += 1;
+      },
+      resolveHostById: () => ({ id: 'hean', name: '何安' }),
+      isHostMatchingCurrentSettings: () => true,
+      setActiveHost: () => {},
+      updateBroadcastMeta: () => {},
+      renderVoiceMeters: () => {},
+      $: () => null,
+      updateLiveTicker: () => {},
+      openBroadcastCard: () => {},
+      pulseBroadcastCardPill: () => {},
+      isBroadcastCardOpen: () => false,
+      renderBroadcastTranscript: () => {},
+      restoreMusicSmooth: () => {},
+      renderStation: () => {},
+      splitIntoLines: (t) => [t],
+      speechSeq: 1,
+    };
+    vm.runInNewContext(
+      `${isFeatStartSrc}\n${isStaleBridgeSrc}\n${normPartsSrc}\n${playDjPartsSrc}\n${playDjFromObjSrc}\nthis.playDjParts = playDjParts;\nthis.playDjFromObj = playDjFromObj;`,
+      djGuardSandbox
+    );
+    djGuardSandbox.playDjFromObj({ say: 'stale station bridge', segmentType: 'bridge' });
+    djGuardSandbox.playDjParts([{ text: 'stale station bridge' }], { segmentType: 'bridge' });
+    assert.strictEqual(
+      stoppedActiveSpeech,
+      0,
+      'Stale station bridge must NOT interrupt active feature_start broadcast'
+    );
+    assert.strictEqual(
+      djGuardSandbox.appState.activeBroadcast.isFeatureStart,
+      true,
+      'activeBroadcast must remain feature_start'
+    );
+
+    // program-client.js check: applyFeatureStartResponse sets activeFeature BEFORE replayBufferedFeatureEvents & tags isFeatureStart
+    const applyFeatStartBody = extractFnBody(programClientJs, 'applyFeatureStartResponse');
+    const setActiveIdx = applyFeatStartBody.indexOf('setActiveFeature(');
+    const replaceIdx = applyFeatStartBody.indexOf('replaceUpcoming(');
+    const replayIdx = applyFeatStartBody.indexOf('replayBufferedFeatureEvents(');
+    assert.ok(setActiveIdx !== -1 && replaceIdx !== -1 && setActiveIdx < replaceIdx, 'applyFeatureStartResponse must set activeFeature before replaceUpcoming');
+    assert.ok(setActiveIdx < replayIdx, 'applyFeatureStartResponse must set activeFeature before replayBufferedFeatureEvents');
+    assert.ok(/isFeatureStart:\s*true/.test(applyFeatStartBody), 'applyFeatureStartResponse must mark dj with isFeatureStart: true');
+    const chReadyBody = extractFnBody(programClientJs, 'applyFeatureChapterReadyData');
+    const featFinalBody = extractFnBody(programClientJs, 'applyFeatureFinalData');
+    assert.ok(
+      /clientState\.activeFeature\.id\s*!==\s*data\.featureId/.test(chReadyBody) &&
+        /clientState\.activeFeature\.id\s*!==\s*data\.featureId/.test(featFinalBody),
+      'applyFeatureChapterReadyData and applyFeatureFinalData must verify activeFeature.id === data.featureId'
+    );
+
+    // --- #27: Public shared mode sleep timer UI (runtime VM test) ---
+    const triggerSleepSrc = extractFullFn(appJs, 'triggerSleepStop');
+    const clearSleepSrc = extractFullFn(appJs, 'clearSleepStop');
+    const applySleepSrc = extractFullFn(appJs, 'applySleepTimerState');
+    const ensureSleepIntSrc = extractFullFn(appJs, 'ensureSleepTimerInterval');
+    const checkDeadlineSrc = extractFullFn(appJs, 'checkSleepTimerDeadline');
+    const sleepPosts = [];
+    const sleepIntervals = [];
+    const sleepSandbox = {
+      console,
+      Math,
+      Number,
+      Boolean,
+      Date,
+      setTimeout,
+      clearTimeout,
+      setInterval(fn, ms) {
+        sleepIntervals.push({ fn, ms });
+        return sleepIntervals.length;
+      },
+      clearInterval() {},
+      playSeq: 1,
+      speechSeq: 1,
+      bumpTrackActionEpoch: () => 2,
+      stopSleepTimerInterval: () => {
+        sleepSandbox.appState.sleepIntervalId = null;
+      },
+      transitionCtrl: { cancel() {} },
+      activeIntroPostCleanup: null,
+      disarmAutoplayUnlock: () => {},
+      renderSleepTimerChip: () => {},
+      musicAudio: { paused: false, pause() { this.paused = true; } },
+      ttsAudio: { paused: true, pause() {} },
+      stopDjSpeech: () => {},
+      stopCallerAudio: () => {},
+      stopVoicePreview: () => {},
+      setMusicFade: () => {},
+      rampMusicFade: () => {},
+      setMusicLevel: () => {},
+      currentMusicLevel: () => 0.8,
+      updateLiveTicker: () => {},
+      setStatus: () => {},
+      renderStation: () => {},
+      syncSlimbarUI: () => {},
+      toFiniteOrNull: (v) => (v === null || v === undefined || typeof v === 'boolean' || Array.isArray(v) || (typeof v === 'string' && !v.trim()) ? null : Number.isFinite(Number(v)) ? Number(v) : null),
+      syncSleepTimerToServer(patch) {
+        sleepPosts.push(patch);
+      },
+      appState: {
+        sleepStopped: false,
+        lastLocalSleepStopAt: 0,
+        sleepIntervalId: null,
+        sleepFadeTimerId: null,
+        pendingIntroBridge: null,
+        pendingManualIntroKey: '',
+        pendingManualIntroTrackId: '',
+        sleepTimer: { active: false, mode: null, deadlineTs: null, songsLeft: null, triggered: false },
+      },
+    };
+    vm.runInNewContext(
+      `${triggerSleepSrc}\n${clearSleepSrc}\n${applySleepSrc}\n${ensureSleepIntSrc}\n${checkDeadlineSrc}\nthis.triggerSleepStop = triggerSleepStop;\nthis.clearSleepStop = clearSleepStop;\nthis.applySleepTimerState = applySleepTimerState;\nthis.ensureSleepTimerInterval = ensureSleepTimerInterval;`,
+      sleepSandbox
+    );
+    // 1) Deadline in future keeps 1s interval ticking
+    sleepSandbox.applySleepTimerState(
+      { active: true, mode: 'deadline', deadlineTs: Date.now() + 60000, stopped: false },
+      { fromServer: true }
+    );
+    assert.strictEqual(sleepIntervals.length, 1, 'ensureSleepTimerInterval must start 1s tick in shared/server mode');
+    assert.strictEqual(sleepIntervals[0].ms, 1000);
+    // 2) Server-driven stop (fromServer: true, stopped: true) must NOT re-POST syncSleepTimerToServer
+    sleepSandbox.applySleepTimerState({ active: false, stopped: true }, { fromServer: true });
+    assert.strictEqual(sleepSandbox.appState.sleepStopped, true);
+    assert.strictEqual(sleepPosts.length, 0, 'Server-driven sleep stop must NOT re-POST syncSleepTimerToServer');
+    // 3) Server-driven resume/clear clears sleepStopped without re-POSTing
+    sleepSandbox.applySleepTimerState({ active: false, stopped: false }, { fromServer: true });
+    assert.strictEqual(sleepSandbox.appState.sleepStopped, false);
+    assert.strictEqual(sleepPosts.length, 0);
+
+    const endedBody = extractFnBody(appJs, 'handleTrackEnded');
+    assert.ok(
+      /!isAdminPublicShared\(\)/.test(endedBody),
+      'handleTrackEnded must not locally decrement songsLeft under isAdminPublicShared()'
+    );
+    const applyLiveBody = extractFnBody(appJs, 'applyLiveSnapshot');
+    assert.ok(
+      /clearSleepStop\(\{\s*syncServer:\s*false\s*\}\)/.test(applyLiveBody),
+      'applyLiveSnapshot must clear sleepStopped via clearSleepStop({ syncServer: false }) when server clears sleepStopped'
+    );
+
+    // --- #30: #prevBtn & shortcuts in admin public shared mode ---
+    const syncPrevSrc = extractFullFn(appJs, 'syncPrevBtnState');
+    const prevBtnEl = { disabled: true };
+    const prevSandbox = {
+      isAdminPublicShared: () => true,
+      appState: {
+        currentIndex: 0,
+        live: { history: [] },
+      },
+      musicAudio: { currentTime: 0 },
+      $: (id) => (id === 'prevBtn' ? prevBtnEl : null),
+    };
+    vm.runInNewContext(`${syncPrevSrc}\nthis.syncPrevBtnState = syncPrevBtnState;`, prevSandbox);
+    prevSandbox.syncPrevBtnState();
+    assert.strictEqual(prevBtnEl.disabled, true, 'Empty live.history & currentTime <= 3 must disable #prevBtn');
+    prevSandbox.musicAudio.currentTime = 4;
+    prevSandbox.syncPrevBtnState();
+    assert.strictEqual(prevBtnEl.disabled, false, 'currentTime > 3 must enable #prevBtn in admin public shared mode');
+    prevSandbox.musicAudio.currentTime = 0;
+    prevSandbox.appState.live.history = [{ id: 'prev1' }];
+    prevSandbox.syncPrevBtnState();
+    assert.strictEqual(prevBtnEl.disabled, false, 'Non-empty live.history must enable #prevBtn even at currentTime <= 3');
+
+    assert.ok(
+      /syncPrevBtnState\s*\(\s*\)/.test(applyLiveBody),
+      'applyLiveSnapshot must call syncPrevBtnState()'
+    );
+    assert.ok(
+      /addEventListener\(\s*['"]timeupdate['"][\s\S]{0,240}syncPrevBtnState\s*\(\s*\)/.test(appJs),
+      'musicAudio timeupdate must call syncPrevBtnState() on <=3 vs >3 threshold crossings'
+    );
+    assert.ok(
+      /setHandler\(\s*['"]previoustrack['"]\s*,\s*\(\)\s*=>\s*\$\(\s*['"]prevBtn['"]\s*\)\?\.click\(\)\s*\)/.test(appJs),
+      'MediaSession previoustrack must delegate to #prevBtn.click()'
+    );
+    assert.ok(
+      /key\s*===\s*['"]prev['"]\)\s*\$\(\s*['"]prevBtn['"]\s*\)\?\.click\(\)/.test(appJs),
+      'onMediaKey prev must delegate to #prevBtn.click()'
+    );
+    assert.ok(
+      /e\.key\s*===\s*['"]ArrowLeft['"][\s\S]{0,160}e\.shiftKey[\s\S]{0,60}\$\(\s*['"]prevBtn['"]\s*\)\?\.click\(\)/.test(appJs),
+      'Shift+ArrowLeft shortcut must delegate to #prevBtn.click()'
+    );
+  });
+
+  // ---------------------------------------------------------------------------
+  // M3B-FRONTEND-GUARDS-01: Batch 3 M3B regressions (#28, #22, #31, #32, #3)
+  // ---------------------------------------------------------------------------
+  await test('M3B-FRONTEND-GUARDS-01 (#28, #22, #31, #32, #3): WebGL context restore rebuild, admin DJ message dedup, NEW badge, NotAllowedError duck recovery & bridge-aired', async () => {
+    const extractFullFn = (src, fnName) => {
+      const m = new RegExp(`(?:async\\s+)?function\\s+${fnName}\\s*\\(`).exec(src);
+      assert.ok(m, `Expected function ${fnName}()`);
+      let pDepth = 1;
+      let p = m.index + m[0].length;
+      while (p < src.length && pDepth > 0) {
+        if (src[p] === '(') pDepth++;
+        else if (src[p] === ')') pDepth--;
+        p++;
+      }
+      assert.strictEqual(pDepth, 0, `Unbalanced params in ${fnName}()`);
+      const braceStart = src.indexOf('{', p);
+      assert.ok(braceStart !== -1, `Expected body brace in ${fnName}()`);
+      let depth = 1;
+      let i = braceStart + 1;
+      while (i < src.length && depth > 0) {
+        if (src[i] === '{') depth++;
+        else if (src[i] === '}') depth--;
+        i++;
+      }
+      assert.strictEqual(depth, 0, `Unbalanced braces in ${fnName}()`);
+      return src.slice(m.index, i);
+    };
+
+    // --- #28: KleinOceanGlRenderer _onContextRestored full GPU resource rebuild ---
+    let idSeq = 1;
+    let drawCalls = 0;
+    const uploadedSources = [];
+    const glMock = {
+      VERTEX_SHADER: 35633,
+      FRAGMENT_SHADER: 35632,
+      COMPILE_STATUS: 35713,
+      LINK_STATUS: 35714,
+      MAX_SAMPLES: 36183,
+      TEXTURE_2D: 3553,
+      TEXTURE0: 33984,
+      TEXTURE1: 33985,
+      TEXTURE2: 33986,
+      TEXTURE3: 33987,
+      UNPACK_FLIP_Y_WEBGL: 37440,
+      TEXTURE_MIN_FILTER: 10241,
+      TEXTURE_MAG_FILTER: 10240,
+      TEXTURE_WRAP_S: 10242,
+      TEXTURE_WRAP_T: 10243,
+      NEAREST: 9728,
+      LINEAR: 9729,
+      LINEAR_MIPMAP_LINEAR: 9987,
+      CLAMP_TO_EDGE: 33071,
+      RGBA: 6408,
+      RGBA8: 32856,
+      RGBA16F: 34842,
+      UNSIGNED_BYTE: 5121,
+      HALF_FLOAT: 5131,
+      FRAMEBUFFER: 36160,
+      READ_FRAMEBUFFER: 36008,
+      DRAW_FRAMEBUFFER: 36009,
+      COLOR_ATTACHMENT0: 36064,
+      COLOR_ATTACHMENT1: 36065,
+      DEPTH_ATTACHMENT: 36096,
+      DEPTH_COMPONENT16: 33189,
+      FRAMEBUFFER_COMPLETE: 36053,
+      ARRAY_BUFFER: 34962,
+      ELEMENT_ARRAY_BUFFER: 34963,
+      STATIC_DRAW: 35044,
+      FLOAT: 5126,
+      DEPTH_TEST: 2929,
+      LEQUAL: 515,
+      COLOR_BUFFER_BIT: 16384,
+      DEPTH_BUFFER_BIT: 256,
+      TRIANGLE_STRIP: 5,
+      TRIANGLES: 4,
+      UNSIGNED_SHORT: 5123,
+      getExtension: () => ({}),
+      getParameter: () => 4,
+      createTexture: () => ({ kind: 'tex', id: idSeq++ }),
+      deleteTexture() {},
+      bindTexture() {},
+      pixelStorei() {},
+      texParameteri() {},
+      texImage2D() {
+        const data = arguments.length === 6 ? arguments[5] : arguments[8];
+        if (data && data.__customMarker) uploadedSources.push(data.__customMarker);
+      },
+      generateMipmap() {},
+      createFramebuffer: () => ({ kind: 'fbo', id: idSeq++ }),
+      deleteFramebuffer() {},
+      bindFramebuffer() {},
+      framebufferTexture2D() {},
+      framebufferRenderbuffer() {},
+      checkFramebufferStatus: () => 36053,
+      createRenderbuffer: () => ({ kind: 'rb', id: idSeq++ }),
+      deleteRenderbuffer() {},
+      bindRenderbuffer() {},
+      renderbufferStorage() {},
+      renderbufferStorageMultisample() {},
+      drawBuffers() {},
+      createShader: (type) => ({ kind: 'shader', type, id: idSeq++ }),
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter: () => true,
+      getShaderInfoLog: () => '',
+      deleteShader() {},
+      createProgram: () => ({ kind: 'prog', id: idSeq++ }),
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter: () => true,
+      getProgramInfoLog: () => '',
+      deleteProgram() {},
+      useProgram() {},
+      getUniformLocation: (_prog, name) => ({ name, id: idSeq++ }),
+      activeTexture() {},
+      uniform1i() {},
+      uniform1f() {},
+      uniform1fv() {},
+      uniform2f() {},
+      createVertexArray: () => ({ kind: 'vao', id: idSeq++ }),
+      deleteVertexArray() {},
+      bindVertexArray() {},
+      createBuffer: () => ({ kind: 'buf', id: idSeq++ }),
+      deleteBuffer() {},
+      bindBuffer() {},
+      bufferData() {},
+      enableVertexAttribArray() {},
+      vertexAttribPointer() {},
+      vertexAttribDivisor() {},
+      viewport() {},
+      enable() {},
+      disable() {},
+      depthFunc() {},
+      depthMask() {},
+      clearColor() {},
+      clear() {},
+      drawArrays() {
+        drawCalls += 1;
+      },
+      drawElementsInstanced() {
+        drawCalls += 1;
+      },
+      blitFramebuffer() {},
+    };
+    const glListeners = new Map();
+    const fakeGlCanvas = {
+      width: 540,
+      height: 700,
+      clientWidth: 540,
+      clientHeight: 700,
+      getContext(type) {
+        return type === 'webgl2' ? glMock : null;
+      },
+      addEventListener(evt, fn) {
+        if (!glListeners.has(evt)) glListeners.set(evt, []);
+        glListeners.get(evt).push(fn);
+      },
+      removeEventListener() {},
+    };
+    const fake2dCanvas = {
+      width: 520,
+      height: 700,
+      getContext: () => ({
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        lineCap: '',
+        fillRect() {},
+        beginPath() {},
+        moveTo() {},
+        quadraticCurveTo() {},
+        stroke() {},
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+      }),
+    };
+    const glSandbox = {
+      console,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Uint8Array,
+      Uint16Array,
+      Float32Array,
+      Map,
+      WeakMap,
+      document: {
+        createElement: () => fake2dCanvas,
+      },
+    };
+    glSandbox.window = glSandbox;
+    vm.runInNewContext(kleinOceanGlJs, glSandbox, { filename: 'klein-ocean-gl.js' });
+    const renderer = new glSandbox.KleinOceanGlRenderer(fakeGlCanvas, { width: 320, height: 420 });
+    const firstProgDraw = renderer.progDraw;
+    const firstQuadVao = renderer.quadVao;
+    const firstTexAtlas = renderer.texAtlas;
+    const customCanvas = { width: 320, height: 420, __customMarker: 'custom-cover' };
+    renderer._uploadSource(customCanvas, { width: 64, height: 64, data: new Uint8Array(64 * 64 * 4) });
+
+    // Lose context -> render() must be skipped
+    drawCalls = 0;
+    for (const fn of glListeners.get('webglcontextlost') || []) fn({ preventDefault() {} });
+    assert.strictEqual(renderer.lost, true);
+    renderer.render({ t: 0, ptrX: 0, ptrY: 0, ptrVx: 0, ptrVy: 0, swell: 1, foamAmt: 1, kleinSat: 1, ptrStr: 0, beat: 0, schemeStyle: 0, waveMode: 0, exposure: 0.5, quietStrength: 0.5, duck: 1, lumaCap: 0.46, frame: 1, renderMode: 0 });
+    assert.strictEqual(drawCalls, 0, 'Lost WebGL2 context must skip rendering');
+
+    // Restore context -> GPU resources rebuilt with fresh handles & custom source re-uploaded
+    uploadedSources.length = 0;
+    for (const fn of glListeners.get('webglcontextrestored') || []) fn();
+    assert.strictEqual(renderer.lost, false);
+    assert.notStrictEqual(renderer.progDraw, firstProgDraw, '_onContextRestored must rebuild shader programs');
+    assert.notStrictEqual(renderer.quadVao, firstQuadVao, '_onContextRestored must rebuild quadVao');
+    assert.notStrictEqual(renderer.texAtlas, firstTexAtlas, '_onContextRestored must rebuild texAtlas');
+    assert.ok(uploadedSources.includes('custom-cover'), '_onContextRestored must re-upload _lastSource');
+    renderer.render({ t: 0.1, ptrX: 0, ptrY: 0, ptrVx: 0, ptrVy: 0, swell: 1, foamAmt: 1, kleinSat: 1, ptrStr: 0, beat: 0, schemeStyle: 0, waveMode: 0, exposure: 0.5, quietStrength: 0.5, duck: 1, lumaCap: 0.46, frame: 2, renderMode: 0 });
+    assert.ok(drawCalls > 0, 'Restored WebGL2 renderer must resume drawing cleanly');
+    renderer.destroy();
+
+    // --- #22: Admin public shared mode DJ message & unread badge deduplication ---
+    const normCmpSrc = extractFullFn(appJs, 'normalizeBroadcastCompareText');
+    const rememberIdSrc = extractFullFn(appJs, 'rememberBroadcastId');
+    const isDupBcSrc = extractFullFn(appJs, 'isDuplicateBroadcastMessage');
+    const handleBcSrc = extractFullFn(appJs, 'handleLiveBroadcast');
+    const applyMsgsSrc = extractFullFn(appJs, 'applyServerMessages');
+    const normPartsSrc = extractFullFn(appJs, 'normalizeDjParts');
+    const sendChatSrc = extractFullFn(appJs, 'sendChat');
+    const spokenCalls = [];
+    const initialMessages = [
+      { role: 'user', text: '来首歌', ts: Date.now() - 2000 },
+      { role: 'dj', say: '好的，接下来这首歌送给你！', text: '好的，接下来这首歌送给你！', trackId: 't1', ts: Date.now() - 1000 },
+    ];
+    const bcSandbox = {
+      console,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Set,
+      Date,
+      JSON,
+      Promise,
+      MAX_MESSAGES_WINDOW: 60,
+      chatSeq: 0,
+      chatPendingCount: 0,
+      isPublicListener: () => false,
+      isAdminPublicShared: () => true,
+      isAnyVoicePlaying: () => true,
+      setActiveHost: () => {},
+      pruneSessionMemory: () => {},
+      renderMessages: () => {},
+      updateHistoryBadges: () => {},
+      updateLiveTicker: () => {},
+      splitIntoLines: (t) => [t],
+      $: () => null,
+      syncSendBtnState: () => {},
+      programClientHooks: { hideSeriesOptions() {}, setActiveFeature() {}, showSeriesOptions() {} },
+      resumeAudioGraph: () => {},
+      renderStation: () => {},
+      isLikelyInstantControlText: () => false,
+      playCallerVoiceAsync: async () => false,
+      stopCallerAudio: () => {},
+      restoreMusicSmooth: () => {},
+      handleInstantControl: () => {},
+      applyChatClientActions: () => ({ playlistTakeover: null }),
+      ingestBridgesPayload: () => {},
+      clearSleepStop: () => {},
+      renderPlaylistSessionBar: () => {},
+      applyAdminLiveOrResync: () => {},
+      enqueueAndPlay: () => {},
+      getQueueIds: () => ['t1'],
+      setStatus: () => {},
+      playDjParts(parts, meta) {
+        spokenCalls.push({ parts, meta });
+      },
+      appState: {
+        lastBroadcastId: '',
+        seenBroadcastIds: new Set(),
+        lastSpokenBroadcastId: '',
+        lastSpokenBroadcastText: '',
+        lastSpokenBroadcastAt: 0,
+        activeBroadcast: { text: '好的，接下来这首歌送给你。', id: 'bc_http' },
+        speechSession: { seq: 1 },
+        historyOpen: false,
+        unreadHistoryCount: 0,
+        listenerMuted: false,
+        activeHost: { id: 'hean', name: '何安' },
+        settings: { callerVoiceEnabled: false, ttsEnabled: true },
+        stations: [],
+        currentIndex: 0,
+        queue: [{ id: 't1', name: 'Song 1' }],
+        live: { currentTrack: { id: 't1' } },
+        messages: [...initialMessages],
+      },
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          messages: [
+            ...initialMessages,
+            { role: 'user', text: '点一首夜曲', ts: Date.now() },
+            { role: 'dj', say: '这就为你安排夜曲', text: '这就为你安排夜曲', ts: Date.now() },
+          ],
+          dj: { say: '这就为你安排夜曲', parts: [{ text: '这就为你安排夜曲', ttsUrl: '/tts/1.mp3' }], action: 'play', tracks: [{ id: 't2' }] },
+        }),
+      }),
+    };
+    vm.runInNewContext(
+      `${normCmpSrc}\n${rememberIdSrc}\n${isDupBcSrc}\n${normPartsSrc}\n${handleBcSrc}\n${applyMsgsSrc}\n${sendChatSrc}\nthis.rememberBroadcastId = rememberBroadcastId;\nthis.isDuplicateBroadcastMessage = isDuplicateBroadcastMessage;\nthis.handleLiveBroadcast = handleLiveBroadcast;\nthis.sendChat = sendChat;`,
+      bcSandbox
+    );
+
+    // Bounded Set of 40 IDs
+    for (let i = 0; i < 45; i++) bcSandbox.rememberBroadcastId(`id_${i}`);
+    assert.strictEqual(bcSandbox.appState.seenBroadcastIds.size, 40, 'seenBroadcastIds must stay bounded to 40 entries');
+    assert.strictEqual(bcSandbox.isDuplicateBroadcastMessage({ id: 'id_44' }), true);
+    assert.strictEqual(bcSandbox.isDuplicateBroadcastMessage({ id: 'id_0' }), false);
+
+    // Matching recent DJ message in admin public shared mode must be flagged as duplicate & not pushed or spoken again
+    const dupBc = {
+      id: 'bc_sse_1',
+      text: '好的 接下来这首歌送给你',
+      parts: [{ text: '好的，接下来这首歌送给你。', ttsUrl: '/tts/dup.mp3' }],
+    };
+    assert.strictEqual(bcSandbox.isDuplicateBroadcastMessage(dupBc), true);
+    const msgCountBefore = bcSandbox.appState.messages.length;
+    bcSandbox.handleLiveBroadcast(dupBc);
+    assert.strictEqual(bcSandbox.appState.messages.length, msgCountBefore, 'Duplicate admin SSE broadcast must not append duplicate message');
+    assert.strictEqual(bcSandbox.appState.unreadHistoryCount, 0, 'Duplicate admin SSE broadcast must not increment unreadHistoryCount');
+    assert.strictEqual(spokenCalls.length, 0, 'Duplicate admin SSE broadcast must not re-speak activeBroadcast text');
+
+    // sendChat with data.messages already containing DJ reply increments unreadHistoryCount strictly once
+    await bcSandbox.sendChat('点一首夜曲');
+    assert.strictEqual(bcSandbox.appState.unreadHistoryCount, 1, 'sendChat must compute unread delta once via applyServerMessages');
+
+    // --- #31: NEW badge renders for isDiscovery || source === 'discovery' ---
+    const renderBadgesSrc = extractFullFn(appJs, 'renderTrackBadges');
+    const badgeSb = { escapeHtml: (s) => String(s || '') };
+    vm.runInNewContext(`${renderBadgesSrc}\nthis.renderTrackBadges = renderTrackBadges;`, badgeSb);
+    assert.ok(badgeSb.renderTrackBadges({ id: 'd1', isDiscovery: true }).includes('NEW'), 'app.js renderTrackBadges must render NEW for isDiscovery: true');
+    assert.ok(badgeSb.renderTrackBadges({ id: 'd2', source: 'discovery' }).includes('NEW'), 'app.js renderTrackBadges must render NEW for source === "discovery"');
+    assert.strictEqual(badgeSb.renderTrackBadges({ id: 'l1', source: 'library' }).includes('NEW'), false);
+    assert.ok(/track\s*&&\s*\(\s*track\.isDiscovery\s*\|\|\s*track\.source\s*===\s*['"]discovery['"]\s*\)/.test(programClientJs), 'program-client.js must render NEW for track.isDiscovery || track.source === "discovery"');
+
+    // --- #32: NotAllowedError on ttsAudio.play() restores music level & paused_admin pauses/restores ---
+    const playDjPartsSrc = extractFullFn(appJs, 'playDjParts');
+    const disarmSrc = extractFullFn(appJs, 'disarmAutoplayUnlock');
+    let restoreCalls = 0;
+    const setMusicLevels = [];
+    const duckSb = {
+      console,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Date,
+      Promise,
+      setTimeout,
+      speechSeq: 0,
+      appState: {
+        sleepStopped: false,
+        currentIndex: 0,
+        queue: [{ id: 't1' }],
+        activeBroadcast: null,
+        speechSession: null,
+        activeHost: { id: 'hean', name: '何安' },
+        settings: { ttsEnabled: true },
+        listenerMuted: false,
+        stripFlashTimer: null,
+        isSlimbar: false,
+        autoplayUnlockArmed: true,
+        pendingAutoplay: { music: false, dj: true },
+        lastSpokenBroadcastId: '',
+        lastSpokenBroadcastText: '',
+        lastSpokenBroadcastAt: 0,
+      },
+      programClientHooks: { getActiveFeature: () => null },
+      isFeatureStartBroadcastActive: () => false,
+      isStaleStationBridgeType: () => false,
+      isAnyVoicePlaying: () => false,
+      stopCallerAudio: () => {},
+      stopVoicePreview: () => {},
+      stopDjSpeech: () => {},
+      resolveHostById: () => ({ id: 'hean', name: '何安' }),
+      isHostMatchingCurrentSettings: () => true,
+      setActiveHost: () => {},
+      updateBroadcastMeta: () => {},
+      renderVoiceMeters: () => {},
+      $: () => null,
+      updateLiveTicker: () => {},
+      openBroadcastCard: () => {},
+      pulseBroadcastCardPill: () => {},
+      isBroadcastCardOpen: () => false,
+      renderBroadcastTranscript: () => {},
+      estimatePartDurationSec: () => 4,
+      getSessionTotalDuration: () => 4,
+      fmtTimePad: () => '00:04',
+      clearStripFlash: () => {},
+      syncSlimbarUI: () => {},
+      ensureEnergyLoop: () => {},
+      syncBroadcastTranscriptCard: () => {},
+      resumeAudioGraph: () => {},
+      setVoiceLevel: () => {},
+      getDjTargetVol: () => 0.9,
+      armAutoplayUnlock: () => {},
+      stripTyper: { revealAll() {}, setCursorState() {} },
+      slimbarTyper: { revealAll() {}, setCursorState() {} },
+      renderStation: () => {},
+      renderMessages: () => {},
+      restoreTickerAfterUnlock: () => {},
+      AUTOPLAY_UNLOCK_TICKER: '浏览器需要一次点击即可出声 · 点任意处立刻开播',
+      autoplayUnlockCleanup: null,
+      getMusicTargetVol: () => 0.8,
+      getMusicDuckedVol: () => 0.24,
+      currentMusicLevel: () => 0.8,
+      restoreMusicSmooth() {
+        restoreCalls += 1;
+      },
+      setMusicLevel(v) {
+        setMusicLevels.push(v);
+      },
+      ttsAudio: {
+        src: '',
+        paused: true,
+        play() {
+          const err = new Error('Autoplay blocked');
+          err.name = 'NotAllowedError';
+          return Promise.reject(err);
+        },
+      },
+      splitIntoLines: (t) => [t],
+    };
+    vm.runInNewContext(
+      `${normCmpSrc}\n${normPartsSrc}\n${playDjPartsSrc}\n${disarmSrc}\nthis.playDjParts = playDjParts;\nthis.disarmAutoplayUnlock = disarmAutoplayUnlock;`,
+      duckSb
+    );
+    duckSb.playDjParts([{ text: '测试自动播放被拒恢复音量', ttsUrl: '/tts/blocked.mp3' }], { segmentType: 'bridge' });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(restoreCalls >= 1, 'ttsAudio.play() NotAllowedError must call restoreMusicSmooth()');
+    assert.ok(setMusicLevels.includes(0.8), 'ttsAudio.play() NotAllowedError must restore full music level (0.8)');
+
+    setMusicLevels.length = 0;
+    duckSb.disarmAutoplayUnlock({ restoreTicker: false });
+    assert.ok(setMusicLevels.includes(0.8), 'disarmAutoplayUnlock must re-sync music level to getMusicTargetVol() when voice is idle');
+
+    // paused_admin guard in applyLiveSnapshot
+    const applyLiveBody = extractFnBody(appJs, 'applyLiveSnapshot');
+    assert.ok(
+      /live\.status\s*===\s*['"]paused_admin['"][\s\S]{0,220}musicAudio\.pause\(\)[\s\S]{0,160}restoreMusicSmooth\(\)/.test(applyLiveBody),
+      'applyLiveSnapshot paused_admin must pause musicAudio and call restoreMusicSmooth()'
+    );
+
+    // #3: runStationTune local mode: 'next' preserves/aliases pendingBridge key & wires reportBridgeAired
+    const tuneBody = extractFnBody(appJs, 'runStationTune');
+    assert.ok(
+      /reportBridgeAired\(\s*pendingBridge\s*,\s*pendingBridge\.key/.test(tuneBody) &&
+        /pairKey/.test(tuneBody),
+      'runStationTune mode: next must populate pairKey bridge and call reportBridgeAired -> /api/radio/bridge-aired'
+    );
+  });
+
+  // ---------------------------------------------------------------------------
+  // GATE2-WEATHER-GL-RESTORE-01 (#28): WeatherFxEngine preserves _kleinGl & _glCanvas across WebGL2 context loss/restore
+  // ---------------------------------------------------------------------------
+  await test('GATE2-WEATHER-GL-RESTORE-01 (#28): WeatherFxEngine keeps _kleinGl/_glCanvas across webglcontextlost and resumes after webglcontextrestored', () => {
+    let contextLost = false;
+    let drawCalls = 0;
+    let ctorCalls = 0;
+    let idSeq = 1;
+    const glListeners = new Map();
+
+    const makeGlMock = () => ({
+      VERTEX_SHADER: 35633,
+      FRAGMENT_SHADER: 35632,
+      COMPILE_STATUS: 35713,
+      LINK_STATUS: 35714,
+      MAX_SAMPLES: 36183,
+      TEXTURE_2D: 3553,
+      TEXTURE0: 33984,
+      TEXTURE1: 33985,
+      TEXTURE2: 33986,
+      TEXTURE3: 33987,
+      UNPACK_FLIP_Y_WEBGL: 37440,
+      TEXTURE_MIN_FILTER: 10241,
+      TEXTURE_MAG_FILTER: 10240,
+      TEXTURE_WRAP_S: 10242,
+      TEXTURE_WRAP_T: 10243,
+      NEAREST: 9728,
+      LINEAR: 9729,
+      LINEAR_MIPMAP_LINEAR: 9987,
+      CLAMP_TO_EDGE: 33071,
+      RGBA: 6408,
+      RGBA8: 32856,
+      RGBA16F: 34842,
+      UNSIGNED_BYTE: 5121,
+      HALF_FLOAT: 5131,
+      FRAMEBUFFER: 36160,
+      READ_FRAMEBUFFER: 36008,
+      DRAW_FRAMEBUFFER: 36009,
+      COLOR_ATTACHMENT0: 36064,
+      COLOR_ATTACHMENT1: 36065,
+      DEPTH_ATTACHMENT: 36096,
+      DEPTH_COMPONENT16: 33189,
+      FRAMEBUFFER_COMPLETE: 36053,
+      ARRAY_BUFFER: 34962,
+      ELEMENT_ARRAY_BUFFER: 34963,
+      STATIC_DRAW: 35044,
+      FLOAT: 5126,
+      DEPTH_TEST: 2929,
+      LEQUAL: 515,
+      COLOR_BUFFER_BIT: 16384,
+      DEPTH_BUFFER_BIT: 256,
+      TRIANGLE_STRIP: 5,
+      TRIANGLES: 4,
+      UNSIGNED_SHORT: 5123,
+      isContextLost: () => contextLost,
+      getExtension: () => ({}),
+      getParameter: () => 4,
+      createTexture: () => ({ kind: 'tex', id: idSeq++ }),
+      deleteTexture() {},
+      bindTexture() {},
+      pixelStorei() {},
+      texParameteri() {},
+      texImage2D() {},
+      generateMipmap() {},
+      createFramebuffer: () => ({ kind: 'fbo', id: idSeq++ }),
+      deleteFramebuffer() {},
+      bindFramebuffer() {},
+      framebufferTexture2D() {},
+      framebufferRenderbuffer() {},
+      checkFramebufferStatus: () => 36053,
+      createRenderbuffer: () => ({ kind: 'rb', id: idSeq++ }),
+      deleteRenderbuffer() {},
+      bindRenderbuffer() {},
+      renderbufferStorage() {},
+      renderbufferStorageMultisample() {},
+      drawBuffers() {},
+      createShader: (type) => ({ kind: 'shader', type, id: idSeq++ }),
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter: () => !contextLost,
+      getShaderInfoLog: () => (contextLost ? 'context lost' : ''),
+      deleteShader() {},
+      createProgram: () => ({ kind: 'prog', id: idSeq++ }),
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter: () => !contextLost,
+      getProgramInfoLog: () => (contextLost ? 'context lost' : ''),
+      deleteProgram() {},
+      useProgram() {},
+      getUniformLocation: (_p, name) => ({ name, id: idSeq++ }),
+      activeTexture() {},
+      uniform1i() {},
+      uniform1f() {},
+      uniform1fv() {},
+      uniform2f() {},
+      createVertexArray: () => ({ kind: 'vao', id: idSeq++ }),
+      deleteVertexArray() {},
+      bindVertexArray() {},
+      createBuffer: () => ({ kind: 'buf', id: idSeq++ }),
+      deleteBuffer() {},
+      bindBuffer() {},
+      bufferData() {},
+      enableVertexAttribArray() {},
+      vertexAttribPointer() {},
+      vertexAttribDivisor() {},
+      viewport() {},
+      enable() {},
+      disable() {},
+      depthFunc() {},
+      depthMask() {},
+      clearColor() {},
+      clear() {},
+      drawArrays() {
+        drawCalls += 1;
+      },
+      drawElementsInstanced() {
+        drawCalls += 1;
+      },
+      blitFramebuffer() {},
+    });
+
+    const parentNode = {
+      children: [],
+      insertBefore(node, ref) {
+        if (!this.children.includes(node)) {
+          const idx = ref ? this.children.indexOf(ref) : -1;
+          if (idx >= 0) this.children.splice(idx, 0, node);
+          else this.children.push(node);
+        }
+        node.parentNode = this;
+      },
+      appendChild(node) {
+        if (!this.children.includes(node)) this.children.push(node);
+        node.parentNode = this;
+      },
+      removeChild(node) {
+        const idx = this.children.indexOf(node);
+        if (idx >= 0) this.children.splice(idx, 1);
+        node.parentNode = null;
+      },
+    };
+
+    const make2dCtx = () => ({
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      lineCap: '',
+      setTransform() {},
+      clearRect() {},
+      fillRect() {},
+      fillText() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      moveTo() {},
+      quadraticCurveTo() {},
+      stroke() {},
+      drawImage() {},
+      getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    });
+
+    const makeCanvasEl = () => ({
+      width: 540,
+      height: 690,
+      clientWidth: 540,
+      clientHeight: 690,
+      className: '',
+      style: {},
+      parentNode: null,
+      nextSibling: null,
+      setAttribute() {},
+      getBoundingClientRect: () => ({ width: 540, height: 690 }),
+      getContext(type) {
+        if (type === '2d') return make2dCtx();
+        if (type === 'webgl2') return makeGlMock();
+        return null;
+      },
+      addEventListener(evt, fn) {
+        if (!glListeners.has(evt)) glListeners.set(evt, []);
+        glListeners.get(evt).push(fn);
+      },
+      removeEventListener() {},
+    });
+
+    const mainCanvas = makeCanvasEl();
+    parentNode.appendChild(mainCanvas);
+
+    const createdCanvases = [];
+    const wxSandbox = {
+      console,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Uint8Array,
+      Uint16Array,
+      Float32Array,
+      Map,
+      WeakMap,
+      Set,
+      devicePixelRatio: 1,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+      matchMedia: () => ({ matches: false }),
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+      ResizeObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      document: {
+        hidden: false,
+        documentElement: { getAttribute: () => 'cobalt' },
+        body: { classList: { contains: () => false } },
+        addEventListener() {},
+        removeEventListener() {},
+        createElement() {
+          const el = makeCanvasEl();
+          createdCanvases.push(el);
+          return el;
+        },
+      },
+    };
+    wxSandbox.window = wxSandbox;
+    wxSandbox.globalThis = wxSandbox;
+
+    vm.runInNewContext(kleinOceanGlJs, wxSandbox, { filename: 'klein-ocean-gl.js' });
+    const RealKleinCtor = wxSandbox.KleinOceanGlRenderer;
+    wxSandbox.KleinOceanGlRenderer = class extends RealKleinCtor {
+      constructor(canvas, opts) {
+        ctorCalls += 1;
+        super(canvas, opts);
+      }
+    };
+    wxSandbox.KleinOceanGlRenderer.getPreset = RealKleinCtor.getPreset;
+    wxSandbox.KleinOceanGlRenderer.PRESETS = RealKleinCtor.PRESETS;
+    wxSandbox.KleinOceanGlRenderer.getSharedAtlasMeta = RealKleinCtor.getSharedAtlasMeta;
+
+    vm.runInNewContext(weatherFxJs, wxSandbox, { filename: 'weather-fx.js' });
+
+    const fx = new wxSandbox.WeatherFxEngine(mainCanvas, { kind: 'klein_ascii', intensity: 2 });
+    fx.setPlaying(true);
+
+    // Frame 1 initializes GL renderer and draws
+    fx._renderKleinGlFrame(0.016, 0.1, { speed: 1, alpha: 1 });
+    assert.strictEqual(ctorCalls, 1);
+    assert.strictEqual(fx._kleinGlFailed, false);
+    assert.ok(fx._glCanvas && fx._glCanvas.parentNode === parentNode, '_glCanvas must be attached to parentNode');
+    assert.ok(drawCalls > 0, 'Initial Klein WebGL2 frame must draw');
+    const initialProg = fx._kleinGl.progDraw;
+
+    // Simulate WebGL context loss and render multiple frames while lost
+    contextLost = true;
+    drawCalls = 0;
+    for (const fn of glListeners.get('webglcontextlost') || []) fn({ preventDefault() {} });
+    assert.strictEqual(fx._kleinGl.lost, true);
+
+    for (let i = 0; i < 4; i++) {
+      fx._renderKleinGlFrame(0.016, 0.2 + i * 0.016, { speed: 1, alpha: 1 });
+    }
+    assert.strictEqual(ctorCalls, 1, 'WeatherFxEngine must reuse lost renderer without re-instantiating while lost');
+    assert.strictEqual(fx._kleinGlFailed, false, '_kleinGlFailed must remain false during context loss');
+    assert.ok(fx._kleinGl && !fx._kleinGl.destroyed, '_kleinGl must stay intact while waiting for webglcontextrestored');
+    assert.strictEqual(fx._glCanvas.parentNode, parentNode, '_glCanvas must remain attached in DOM during context loss');
+    assert.strictEqual(drawCalls, 0, 'Lost context must skip WebGL draw calls cleanly');
+
+    // Simulate WebGL context restoration and render subsequent frame
+    contextLost = false;
+    for (const fn of glListeners.get('webglcontextrestored') || []) fn();
+    assert.strictEqual(fx._kleinGl.lost, false);
+    assert.notStrictEqual(fx._kleinGl.progDraw, initialProg, 'Restored renderer must rebuild shader programs');
+
+    fx._renderKleinGlFrame(0.016, 0.4, { speed: 1, alpha: 1 });
+    assert.strictEqual(fx._kleinGlFailed, false);
+    assert.strictEqual(fx._glCanvas.parentNode, parentNode);
+    assert.ok(drawCalls > 0, 'Rendering must resume cleanly after webglcontextrestored');
+    fx.destroy();
+  });
+
   console.log(`\nAll ${passed} EGM regression guard tests passed!`);
   return passed;
 }

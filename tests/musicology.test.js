@@ -947,6 +947,256 @@ async function runTests() {
       assert.ok(finalBios.artists['parallel artist two'], 'Re-read before persist must preserve second concurrent writer');
     });
 
+    await test('M9 (#26): artist-bio & musicology reject disambiguation, song/album articles, substring/token collisions & poisoned cache re-injection', async () => {
+      const musicology = require(path.join(ROOT, 'server', 'musicology'));
+      const artistBio = require(path.join(ROOT, 'server', 'artist-bio'));
+      const state = require(path.join(ROOT, 'server', 'state'));
+
+      // 1. False positives from production audit MUST be rejected by isEntityMatch
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          "dre'es",
+          '2001 (Dr. Dre album)',
+          '2001 is the second studio album by American rapper and producer Dr. Dre, released in 1999.'
+        ),
+        false,
+        "dre'es must NOT match Dr. Dre album 2001"
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          "dre'es",
+          'Dr. Dre',
+          'Andre Romelle Young, known professionally as Dr. Dre, is an American rapper and record producer.'
+        ),
+        false,
+        "dre'es must NOT match Dr. Dre via loose substring"
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          '高橋洋子',
+          '高桥洋子',
+          '高桥洋子，可以指：日本女歌手高桥洋子；日本女演员高桥洋子。'
+        ),
+        false,
+        '高橋洋子 must NOT match disambiguation page'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'dhruv',
+          'Dhruv Vikram',
+          'Dhruv Vikram is an Indian actor and playback singer who works in Tamil films.'
+        ),
+        false,
+        'dhruv must NOT match Dhruv Vikram'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'bôa',
+          '〈Duvet〉',
+          '〈Duvet〉是英国另类摇滚乐团Bôa的歌曲，发行于1998年，也是动画《铃音》的片头曲。'
+        ),
+        false,
+        'bôa must NOT match song article 〈Duvet〉'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'tyler',
+          'Steven Tyler',
+          'Steven Tyler is an American singer and songwriter, best known as the lead singer of rock band Aerosmith.'
+        ),
+        false,
+        'tyler must NOT match Steven Tyler'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'Chris Lee',
+          'Chris Lee (politician)',
+          'Chris Lee is a former politician who released a charity single album.'
+        ),
+        false,
+        'Non-music parenthetical qualifier must be rejected'
+      );
+
+      // 2. Legitimate musician bios (including bios mentioning "作品"!) MUST pass
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'Pink Floyd',
+          'Pink Floyd',
+          'Pink Floyd are an English rock band formed in London in 1965.'
+        ),
+        true
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          '草东没有派对',
+          '草東沒有派對',
+          '草東沒有派對是一支於2012年在台灣台北成立的獨立搖滾樂團，其代表作品《山海》廣受歡迎。'
+        ),
+        true,
+        'Valid artist bio mentioning 作品 must NOT be rejected'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          '宇多田光',
+          '宇多田光',
+          '宇多田光（日语：宇多田ヒカル，1983年1月19日—），日本创作歌手、音乐制作人，其作品在亚洲广为流传。'
+        ),
+        true,
+        'Valid artist bio mentioning 作品 must NOT be rejected'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'bôa',
+          'Bôa (band)',
+          'Bôa are an English alternative rock band formed in London in 1993.'
+        ),
+        true
+      );
+
+      // 3. isValidCachedBio rejects poisoned entries (disambiguation, song article, wrong entity)
+      assert.strictEqual(
+        artistBio.isValidCachedBio('高橋洋子', {
+          title: '高桥洋子',
+          summary: '高桥洋子，可以指：日本女歌手高桥洋子；日本女演员高桥洋子。',
+          source: 'zhwiki',
+        }),
+        false
+      );
+      assert.strictEqual(
+        artistBio.isValidCachedBio('bôa', {
+          title: '〈Duvet〉',
+          summary: '〈Duvet〉是英国另类摇滚乐团Bôa的歌曲，发行于1998年。',
+          source: 'zhwiki',
+        }),
+        false
+      );
+      assert.strictEqual(
+        artistBio.isValidCachedBio('草东没有派对', {
+          title: '草東沒有派對',
+          summary: '草東沒有派對是一支於2012年在台灣台北成立的獨立搖滾樂團，代表作品有《醜奴兒》。',
+          source: 'zhwiki',
+        }),
+        true
+      );
+
+      // 4. musicology.js readStore & getArtistMusicology never re-inject poisoned cached wikiBio/wikiTitle
+      const poisonDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrisfm-musicology-poison-'));
+      try {
+        const poisonState = {
+          DATA_DIR: poisonDir,
+          readJson: state.readJson,
+          writeJsonAtomic: state.writeJsonAtomic,
+        };
+        const tNow = Date.UTC(2026, 11, 10, 8, 0, 0);
+        state.writeJsonAtomic(path.join(poisonDir, 'musicology-cards.json'), {
+          version: 1,
+          artists: {
+            "dre'es": {
+              artist: "Dre'es",
+              artistKey: "dre'es",
+              wikiBio: '2001 is the second studio album by American rapper and producer Dr. Dre.',
+              wikiTitle: '2001 (Dr. Dre album)',
+              wikiSource: 'enwiki',
+              neteaseStory: 'Dre’es 是一位擅长氛围R&B的独立音乐人。',
+              sources: ['enwiki', 'netease_artist'],
+              mbStatus: 'miss',
+              mbFetchedAt: tNow,
+              fetchedAt: tNow,
+              lastUsedAt: tNow,
+            },
+            'bôa': {
+              artist: 'bôa',
+              artistKey: 'bôa',
+              wikiBio: '〈Duvet〉是英国另类摇滚乐团Bôa的歌曲，发行于1998年。',
+              wikiTitle: '〈Duvet〉',
+              wikiSource: 'zhwiki',
+              sources: ['zhwiki'],
+              mbStatus: 'miss',
+              mbFetchedAt: tNow,
+              fetchedAt: tNow,
+              lastUsedAt: tNow,
+            },
+          },
+          tracks: {},
+        });
+
+        // Offline read must strip poisoned wiki fields while preserving legitimate neteaseStory
+        const offlineDrees = await musicology.getArtistMusicology("Dre'es", null, {
+          stateApi: poisonState,
+          allowNetwork: false,
+          now: tNow + 1000,
+        });
+        assert.strictEqual(offlineDrees.wikiBio, '', 'readStore must strip poisoned wikiBio offline');
+        assert.strictEqual(offlineDrees.wikiTitle, '', 'readStore must strip poisoned wikiTitle offline');
+        assert.ok(offlineDrees.neteaseStory.includes('Dre’es'), 'valid neteaseStory must be preserved');
+
+        // Network-enabled fallback when artistBio returns null must NOT re-inject poisoned cached wikiBio
+        const onlineBoa = await musicology.getArtistMusicology('bôa', null, {
+          stateApi: poisonState,
+          artistBioApi: { getArtistBio: async () => null },
+          neteaseApi: { getArtistDesc: async () => null },
+          fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ artists: [] }) }),
+          mbMinIntervalMs: 0,
+          now: tNow + 2000,
+        });
+        assert.strictEqual(onlineBoa.wikiBio, '', 'getArtistMusicology must never re-inject poisoned cached wikiBio');
+        assert.strictEqual(onlineBoa.wikiTitle, '', 'getArtistMusicology must never re-inject poisoned cached wikiTitle');
+        assert.strictEqual(onlineBoa.sources.includes('zhwiki'), false);
+      } finally {
+        fs.rmSync(poisonDir, { recursive: true, force: true });
+      }
+    });
+
+    // M10 (#26 Gate 2 repair): Latin lead-alias fallback reachable & generic language labels removed from ALIAS_MARKER_RE
+    await test('M10 (#26): Latin lead-alias fallback matches stage-name bios while rejecting language-label partial matches', async () => {
+      const artistBio = require('../server/artist-bio');
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'The Weeknd',
+          'Abel Tesfaye',
+          'Abel Makkonen Tesfaye, known professionally as The Weeknd, is a Canadian singer, songwriter, and record producer.'
+        ),
+        true,
+        'Latin lead-alias fallback must match stage-name alias in lead sentence'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'Dhruv',
+          'Dhruv Vikram',
+          'Dhruv Vikram（英语：Dhruv Vikram），印度歌手，主要演唱过电影配乐歌曲。'
+        ),
+        false,
+        'Single-token Latin query "Dhruv" must still reject "Dhruv Vikram（英语：Dhruv Vikram），印度歌手"'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'Tyler',
+          'Steven Tyler',
+          'Steven Victor Tallarico (born March 26, 1948), known professionally as Steven Tyler, is an American singer.'
+        ),
+        false,
+        'Single-token Latin query "Tyler" must NOT match multi-word alias "Steven Tyler" after alias marker'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'Dhruv',
+          'Dhruv Vikram',
+          'Vikram, known professionally as Dhruv Vikram, is an Indian actor and playback singer.'
+        ),
+        false,
+        'Single-token Latin query "Dhruv" must NOT match multi-word alias "Dhruv Vikram" after alias marker'
+      );
+      assert.strictEqual(
+        artistBio.isEntityMatch(
+          'Lorde',
+          "Ella Marija Lani Yelich-O'Connor",
+          "Ella Marija Lani Yelich-O'Connor, known professionally as Lorde, is a New Zealand singer-songwriter."
+        ),
+        true,
+        'Single-token stage-name alias "Lorde" must match exact stage-name alias candidate'
+      );
+    });
+
     console.log(`\nAll ${passed} musicology/prosody/Talk-to-the-Post tests passed!`);
   } finally {
     if (prevDataDir === undefined) delete process.env.CHRISFM_DATA_DIR;

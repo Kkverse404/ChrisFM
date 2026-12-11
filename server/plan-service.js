@@ -852,7 +852,7 @@ function getCurrentSlotTracks(date = new Date(), stateApi = state) {
   const targetId = pendingHandoverSlotId || schedule.slotAt(date).id;
   pendingHandoverSlotId = '';
   const slot = plan.slots.find((s) => s.id === targetId);
-  const blocklist = memory.getBlocklist(stateApi);
+  const blocklist = resolveEffectiveBlocklist({ stateApi });
   return memory.filterBlockedTracks(Array.isArray(slot?.tracks) ? slot.tracks : [], blocklist);
 }
 
@@ -936,6 +936,7 @@ async function handoverTick(
         segmentType: 'bridge',
         segmentTitle: listened.slot.title,
         parts: listened.dj.parts,
+        text: listened.dj.say,
         say: listened.dj.say,
         ttsUrl: listened.dj.ttsUrl,
         voice: listened.dj.voice,

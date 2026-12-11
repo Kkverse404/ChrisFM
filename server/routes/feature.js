@@ -32,6 +32,7 @@ function buildFeatureBroadcast(dj, host) {
       : Math.max(5, Math.ceil(String(dj.say).length / 4.2));
   return {
     kind: 'intro',
+    segmentType: dj.segmentType || 'cold_open',
     host: hostObj,
     segmentTitle: dj.segmentTitle || '',
     text: String(dj.say).trim(),
@@ -79,31 +80,37 @@ function createFeatureRouter({ planService = null } = {}) {
       if (result.host?.id && settings.persona !== result.host.id) {
         state.updateSettings({ persona: result.host.id });
       }
+      const hasPublicTracks = access.isPublicModeEnabled() && Array.isArray(result.tracks) && result.tracks.length > 0;
+      const liveBroadcast = hasPublicTracks ? buildFeatureBroadcast(result.dj, result.host) : null;
+      const handedBroadcastToLive = Boolean(hasPublicTracks && liveBroadcast);
+
       let messages = state.getMessages();
       if (result.dj) {
         messages = state.appendMessage(result.dj);
-        radioEngine.recordPacingOutcome({
-          spoke: Boolean(result.dj.say),
-          segmentType: result.dj.segmentType || 'cold_open',
-          textLength: String(result.dj.say || '').length,
-        });
-        if (
-          result.dj.say &&
-          result.dj.segmentType !== 'silence' &&
-          typeof agentMemory?.recordAiredBroadcast === 'function'
-        ) {
-          agentMemory.recordAiredBroadcast({
-            text: result.dj.say,
-            segmentTitle: result.dj.segmentTitle || '',
+        if (!handedBroadcastToLive) {
+          radioEngine.recordPacingOutcome({
+            spoke: Boolean(result.dj.say),
             segmentType: result.dj.segmentType || 'cold_open',
+            textLength: String(result.dj.say || '').length,
           });
+          if (
+            result.dj.say &&
+            result.dj.segmentType !== 'silence' &&
+            typeof agentMemory?.recordAiredBroadcast === 'function'
+          ) {
+            agentMemory.recordAiredBroadcast({
+              text: result.dj.say,
+              segmentTitle: result.dj.segmentTitle || '',
+              segmentType: result.dj.segmentType || 'cold_open',
+            });
+          }
         }
       }
 
-      if (access.isPublicModeEnabled() && Array.isArray(result.tracks) && result.tracks.length) {
+      if (hasPublicTracks) {
         broadcast.defaultBroadcast.syncFromAdminAction({
           tracks: result.tracks,
-          broadcast: buildFeatureBroadcast(result.dj, result.host),
+          broadcast: liveBroadcast,
           replaceCurrent: true,
           preserveHotlines: true,
         });

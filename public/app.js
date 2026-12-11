@@ -358,6 +358,7 @@ const appState = {
   pendingManualIntroKey: '',
   pendingManualIntroTrackId: '',
   stationTuneSeq: 0,
+  stationTuneAbortCtrl: null,
   qrPollTimer: null,
   energyRaf: null,
   globeRaf: null,
@@ -368,6 +369,10 @@ const appState = {
   stripUndoFn: null,
   stripActionFn: null,
   activeBroadcast: null, // { parts, text, hostId, hostName, voiceLabel, segmentTitle, segmentType }
+  seenBroadcastIds: new Set(),
+  lastSpokenBroadcastId: '',
+  lastSpokenBroadcastText: '',
+  lastSpokenBroadcastAt: 0,
   speechSession: null,
   previewState: { target: null, loading: false, playing: false },
   consoleLang: 'zh',
@@ -393,6 +398,7 @@ const appState = {
   sleepStopped: false,
   sleepIntervalId: null,
   sleepFadeTimerId: null,
+  lastLocalSleepStopAt: 0,
   activePlaylistSession: null,
   shortTerm: {
     effectiveTalkFrequency: 'normal',
@@ -1305,7 +1311,6 @@ $('autoDriftBtn')?.addEventListener('click', () => {
 
 const STATION_TUNE_DEBOUNCE_MS = 400;
 let stationTuneDebounceTimer = null;
-let stationTuneAbortController = null;
 
 function cancelPendingStationTune() {
   let cancelled = false;
@@ -1314,13 +1319,13 @@ function cancelPendingStationTune() {
     stationTuneDebounceTimer = null;
     cancelled = true;
   }
-  if (stationTuneAbortController) {
+  if (appState.stationTuneAbortCtrl) {
     try {
-      stationTuneAbortController.abort();
+      appState.stationTuneAbortCtrl.abort();
     } catch {
       // ignore abort errors
     }
-    stationTuneAbortController = null;
+    appState.stationTuneAbortCtrl = null;
     cancelled = true;
   }
   return cancelled;
@@ -1337,7 +1342,12 @@ function handleStationCommit(station, info = {}) {
   const hasTakeover = Boolean(
     appState.activePlaylistSession?.active || programClientHooks?.getActiveFeature?.()
   );
-  if (!hasTakeover && !info.changed && station.id === appState.activeStationId && appState.started) {
+  if (
+    !hasTakeover &&
+    (!info.changed || hadPendingTune) &&
+    station.id === appState.activeStationId &&
+    appState.started
+  ) {
     if (hadPendingTune) {
       fmTuner?.setBusy?.(false);
       fmTuner?.setError?.(null);
@@ -1416,6 +1426,13 @@ function undoStationTune(swap, prevStationId, pendingBridgeKey = '') {
   cancelPendingStationTune();
   fmTuner?.setBusy?.(false);
   appState.stationTuneSeq += 1;
+  if (appState.stationTuneAbortCtrl) {
+    try {
+      appState.stationTuneAbortCtrl.abort();
+    } catch {}
+    appState.stationTuneAbortCtrl = null;
+  }
+  fmTuner?.setBusy?.(false);
   if (pendingBridgeKey) {
     delete appState.bridges[pendingBridgeKey];
   }
@@ -1459,10 +1476,18 @@ async function runStationTune(station, { mode = 'next' } = {}) {
     renderPlaylistSessionBar();
   }
 
-  cancelPendingStationTune();
+  if (typeof cancelPendingStationTune === 'function') {
+    cancelPendingStationTune();
+  }
   const mySeq = ++appState.stationTuneSeq;
-  const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  stationTuneAbortController = controller;
+  if (appState.stationTuneAbortCtrl) {
+    try {
+      appState.stationTuneAbortCtrl.abort();
+    } catch {}
+    appState.stationTuneAbortCtrl = null;
+  }
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  appState.stationTuneAbortCtrl = ctrl;
   const prevStationId = appState.activeStationId || 'now';
   const stationLabel = `${targetStation.freq} ${targetStation.name}`;
 
@@ -1475,7 +1500,7 @@ async function runStationTune(station, { mode = 'next' } = {}) {
     const res = await fetch('/api/radio/tune-station', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: controller ? controller.signal : undefined,
+      signal: ctrl?.signal,
       body: JSON.stringify({
         stationId: targetStation.id,
         seq: mySeq,
@@ -1551,6 +1576,21 @@ async function runStationTune(station, { mode = 'next' } = {}) {
     let swap = null;
     if (tracks.length) {
       swap = replaceUpcoming(tracks);
+      if (pendingBridge && swap.cut > 0) {
+        const prevT = appState.queue[swap.cut - 1];
+        const nextT = appState.queue[swap.cut];
+        if (prevT?.id && nextT?.id) {
+          const pairKey = `${prevT.id}->${nextT.id}`;
+          if (!appState.bridges[pairKey]) {
+            appState.bridges[pairKey] = {
+              ...pendingBridge,
+              key: pairKey,
+              prevId: prevT.id,
+              nextId: nextT.id,
+            };
+          }
+        }
+      }
     }
 
     if (swap && mode === 'next' && wasLive) {
@@ -1582,14 +1622,16 @@ async function runStationTune(station, { mode = 'next' } = {}) {
       flashStrip(`已锁定「${stationLabel}」`);
     }
   } catch (err) {
-    if (err?.name === 'AbortError' || mySeq !== appState.stationTuneSeq || myEpoch !== trackActionEpoch) return;
+    if (err && err.name === 'AbortError') return;
+    if (mySeq !== appState.stationTuneSeq || myEpoch !== trackActionEpoch) return;
     fmTuner?.setError?.('没调上 · 点此重试', () => runStationTune(targetStation, { mode }));
     setStatus(`频点没调上：${err.message}`, { error: true });
   } finally {
-    if (controller && stationTuneAbortController === controller) {
-      stationTuneAbortController = null;
+    if (appState.stationTuneAbortCtrl === ctrl) {
+      appState.stationTuneAbortCtrl = null;
     }
-    if (mySeq === appState.stationTuneSeq && !stationTuneDebounceTimer) {
+    const hasPendingDebounce = typeof stationTuneDebounceTimer !== 'undefined' && Boolean(stationTuneDebounceTimer);
+    if (mySeq === appState.stationTuneSeq && !hasPendingDebounce) {
       fmTuner?.setBusy?.(false);
       renderTunerLockPill(true, getActiveStation());
       syncHardwareWidgets();
@@ -1878,9 +1920,10 @@ function renderSleepTimerChip() {
   }
 }
 
-function triggerSleepStop({ immediate = false } = {}) {
+function triggerSleepStop({ immediate = false, syncServer = true } = {}) {
   // Lock 1: engage sleepStopped immediately & invalidate all in-flight async loads/speeches
   appState.sleepStopped = true;
+  appState.lastLocalSleepStopAt = syncServer ? Date.now() : 0;
   appState.sleepTimer = {
     active: false,
     mode: null,
@@ -1893,6 +1936,7 @@ function triggerSleepStop({ immediate = false } = {}) {
   bumpTrackActionEpoch();
   stopSleepTimerInterval();
   transitionCtrl?.cancel?.();
+  activeIntroPostCleanup?.();
   appState.pendingIntroBridge = null;
   appState.pendingManualIntroKey = '';
   appState.pendingManualIntroTrackId = '';
@@ -1913,7 +1957,9 @@ function triggerSleepStop({ immediate = false } = {}) {
     stopCallerAudio();
     stopVoicePreview({ restoreMusic: false });
     setMusicFade(0);
-    syncSleepTimerToServer({ active: false, stopped: true });
+    if (syncServer) {
+      syncSleepTimerToServer({ active: false, stopped: true });
+    }
     updateLiveTicker('晚安 · 睡眠定时已温柔暂停，点击播放即可恢复电台', undefined, { preserveBase: false });
     setStatus('晚安 · 睡眠定时已暂停');
     renderStation();
@@ -1940,6 +1986,7 @@ function clearSleepStop({ syncServer = true } = {}) {
     clearTimeout(appState.sleepFadeTimerId);
     appState.sleepFadeTimerId = null;
   }
+  appState.lastLocalSleepStopAt = 0;
   if (!appState.sleepStopped && !appState.sleepTimer.triggered) return;
   appState.sleepStopped = false;
   appState.sleepTimer.triggered = false;
@@ -1992,7 +2039,7 @@ function applySleepTimerState(raw, { fromServer = false } = {}) {
       triggered: true,
     };
     if (!appState.sleepStopped) {
-      triggerSleepStop({ immediate: true });
+      triggerSleepStop({ immediate: true, syncServer: !fromServer });
     } else {
       stopSleepTimerInterval();
       renderSleepTimerChip();
@@ -2036,6 +2083,9 @@ function applySleepTimerState(raw, { fromServer = false } = {}) {
   if (!isActive) {
     stopSleepTimerInterval();
     appState.sleepTimer = { active: false, mode: null, deadlineTs: null, songsLeft: null, triggered: false };
+    if (raw.stopped === false && appState.sleepStopped) {
+      clearSleepStop({ syncServer: false });
+    }
     renderSleepTimerChip();
     return;
   }
@@ -4026,7 +4076,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowRight') {
     if (isPublicListener()) return;
     e.preventDefault();
-    if (e.shiftKey) advanceNextManual();
+    if (e.shiftKey) $('nextBtn')?.click();
     else seekByDelta(5);
     return;
   }
@@ -4034,7 +4084,8 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowLeft') {
     if (isPublicListener()) return;
     e.preventDefault();
-    seekByDelta(-5);
+    if (e.shiftKey) $('prevBtn')?.click();
+    else seekByDelta(-5);
     return;
   }
 
@@ -4381,6 +4432,9 @@ function disarmAutoplayUnlock({ restoreTicker = false } = {}) {
     } catch {}
     autoplayUnlockCleanup = null;
   }
+  if (wasArmed && !appState.sleepStopped) {
+    setMusicLevel(isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol());
+  }
   if (restoreTicker || (wasArmed && $('liveStripTicker')?.textContent?.trim() === AUTOPLAY_UNLOCK_TICKER)) {
     restoreTickerAfterUnlock();
   }
@@ -4428,6 +4482,9 @@ function armAutoplayUnlock({ music = false, dj = false } = {}) {
     clearUnlockInFlight();
     if (!appState.pendingAutoplay.music && !appState.pendingAutoplay.dj) {
       disarmAutoplayUnlock({ restoreTicker: true });
+    }
+    if (!appState.sleepStopped) {
+      setMusicLevel(isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol());
     }
     renderStation();
   };
@@ -4540,7 +4597,10 @@ function armAutoplayUnlock({ music = false, dj = false } = {}) {
             appState.pendingAutoplay.dj = false;
             duckMusicSmooth();
           })
-          .catch(() => {})
+          .catch(() => {
+            restoreMusicSmooth();
+            setMusicLevel(currentMusicLevel());
+          })
       );
     }
 
@@ -4719,7 +4779,10 @@ const STATION_PHASE_COPY = {
 };
 
 function syncPrevBtnState() {
-  const disabled = appState.currentIndex <= 0 && (musicAudio.currentTime || 0) <= 3;
+  const hasHistory = isAdminPublicShared()
+    ? Array.isArray(appState.live?.history) && appState.live.history.length > 0
+    : appState.currentIndex > 0;
+  const disabled = !hasHistory && (musicAudio.currentTime || 0) <= 3;
   if ($('prevBtn')) $('prevBtn').disabled = disabled;
 }
 
@@ -5031,8 +5094,21 @@ function stopDjSpeech({ restoreMusic = true, revealText = true } = {}) {
   syncSlimbarUI({ force: true });
 }
 
+function isFeatureStartBroadcastActive() {
+  const bc = appState.activeBroadcast;
+  if (!bc) return false;
+  const isStart = Boolean(bc.isFeatureStart || bc.segmentType === 'feature_start');
+  return isStart && (isAnyVoicePlaying() || Boolean(appState.speechSession));
+}
+
+function isStaleStationBridgeType(segmentType) {
+  const st = String(segmentType || '').trim().toLowerCase();
+  return !st || st === 'bridge' || st === 'station_bridge' || st === 'segue' || st === 'hourly';
+}
+
 function maybeConsumePendingManualIntro({ maxElapsedSec = 20 } = {}) {
   if (appState.sleepStopped || isFrontendQuietActive() || isPublicSharedMode()) return false;
+  if (isFeatureStartBroadcastActive()) return false;
   const key = appState.pendingManualIntroKey;
   if (!key || isAnyVoicePlaying()) return false;
   const curTrack = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
@@ -5043,6 +5119,11 @@ function maybeConsumePendingManualIntro({ maxElapsedSec = 20 } = {}) {
   }
   const bridge = appState.bridges[key];
   if (!bridge) return false;
+  if (curTrack.featureId && !bridge.featureId && bridge.kind !== 'feature_chapter') {
+    appState.pendingManualIntroKey = '';
+    appState.pendingManualIntroTrackId = '';
+    return false;
+  }
   if (appState.triggeredSegues.has(key) || (musicAudio.currentTime || 0) >= maxElapsedSec) {
     appState.pendingManualIntroKey = '';
     appState.pendingManualIntroTrackId = '';
@@ -5156,6 +5237,28 @@ function normalizeDjParts(rawParts, fallbackText, fallbackUrl) {
 function playDjParts(rawParts, meta = {}) {
   if (appState.sleepStopped) return;
   const segmentType = String(meta.segmentType || '').trim().toLowerCase();
+  const isFeatureNarration = Boolean(
+    meta.isFeatureStart ||
+      meta.featureId ||
+      meta.kind === 'feature_chapter' ||
+      segmentType === 'feature_start' ||
+      segmentType === 'feature_chapter' ||
+      segmentType === 'feature_outro'
+  );
+  const curTrack = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
+  const activeFeat = programClientHooks?.getActiveFeature?.();
+  const inActiveFeatureContext = Boolean(
+    isFeatureStartBroadcastActive() ||
+      (activeFeat && activeFeat.id && activeFeat.status !== 'idle' && curTrack?.featureId)
+  );
+  if (inActiveFeatureContext && !isFeatureNarration && isStaleStationBridgeType(segmentType) && !meta.isReplay) {
+    if (typeof meta.onMidpoint === 'function') {
+      try {
+        meta.onMidpoint();
+      } catch {}
+    }
+    return;
+  }
   const parts = normalizeDjParts(rawParts, meta.text || meta.say, meta.ttsUrl);
   if (!parts.length || segmentType === 'silence') {
     if (typeof meta.onMidpoint === 'function') {
@@ -5179,7 +5282,15 @@ function playDjParts(rawParts, meta = {}) {
 
   const fullText = parts.map((p) => p.text).join(' ');
   const segmentTitle = String(meta.segmentTitle || '').trim();
+  if (!meta.isReplay) {
+    appState.lastSpokenBroadcastText = normalizeBroadcastCompareText(fullText);
+    appState.lastSpokenBroadcastAt = Date.now();
+    if (meta.broadcastId) {
+      appState.lastSpokenBroadcastId = String(meta.broadcastId);
+    }
+  }
   appState.activeBroadcast = {
+    id: meta.broadcastId ? String(meta.broadcastId) : '',
     parts,
     text: fullText,
     hostId,
@@ -5187,6 +5298,8 @@ function playDjParts(rawParts, meta = {}) {
     voiceLabel: meta.voiceLabel || meta.voice || hostName,
     segmentTitle,
     segmentType,
+    isFeatureStart: Boolean(meta.isFeatureStart || segmentType === 'feature_start'),
+    featureId: meta.featureId ? String(meta.featureId) : '',
     totalDurationSec: 0,
   };
 
@@ -5356,6 +5469,8 @@ function playDjParts(rawParts, meta = {}) {
             slimbarTyper?.revealAll();
             slimbarTyper?.setCursorState('idle');
           }
+          restoreMusicSmooth();
+          setMusicLevel(currentMusicLevel());
           renderStation();
         } else {
           settleOnce(0);
@@ -5369,6 +5484,32 @@ function playDjParts(rawParts, meta = {}) {
 
 function playDjFromObj(djObj, extraMeta = {}) {
   if (!djObj) return;
+  const incomingType = String(djObj.segmentType || extraMeta.segmentType || 'bridge').trim().toLowerCase();
+  const isFeatureNarration = Boolean(
+    djObj.isFeatureStart ||
+      extraMeta.isFeatureStart ||
+      djObj.featureId ||
+      extraMeta.featureId ||
+      djObj.kind === 'feature_chapter' ||
+      extraMeta.kind === 'feature_chapter' ||
+      incomingType === 'feature_start' ||
+      incomingType === 'feature_chapter' ||
+      incomingType === 'feature_outro'
+  );
+  const curTrack = appState.currentIndex >= 0 ? appState.queue[appState.currentIndex] : null;
+  const activeFeat = programClientHooks?.getActiveFeature?.();
+  const inActiveFeatureContext = Boolean(
+    isFeatureStartBroadcastActive() ||
+      (activeFeat && activeFeat.id && activeFeat.status !== 'idle' && curTrack?.featureId)
+  );
+  if (inActiveFeatureContext && !isFeatureNarration && isStaleStationBridgeType(incomingType) && !extraMeta.isReplay) {
+    if (typeof extraMeta.onMidpoint === 'function') {
+      try {
+        extraMeta.onMidpoint();
+      } catch {}
+    }
+    return;
+  }
   const parts = normalizeDjParts(djObj.parts, djObj.say || djObj.text, djObj.ttsUrl);
   if (!parts.length || djObj.segmentType === 'silence') {
     if (typeof extraMeta.onMidpoint === 'function') {
@@ -5386,6 +5527,9 @@ function playDjFromObj(djObj, extraMeta = {}) {
     hostName: djObj.hostName || extraMeta.hostName,
     segmentTitle: djObj.segmentTitle || extraMeta.segmentTitle || '',
     segmentType: djObj.segmentType || extraMeta.segmentType || 'bridge',
+    isFeatureStart: Boolean(djObj.isFeatureStart || extraMeta.isFeatureStart || incomingType === 'feature_start'),
+    featureId: djObj.featureId || extraMeta.featureId || '',
+    kind: djObj.kind || extraMeta.kind || '',
     openOverlay: Boolean(extraMeta.openOverlay),
     onMidpoint: extraMeta.onMidpoint,
   });
@@ -5494,7 +5638,7 @@ function renderTrackBadges(track) {
   } else if (track.origin === 'hotline' && track.requester) {
     badges.push(`<span class="track-hotline-badge">热线·${escapeHtml(track.requester)}</span>`);
   }
-  if (track.source === 'discovery') {
+  if (track.isDiscovery || track.source === 'discovery') {
     badges.push('<span class="track-new-badge" aria-label="歌单外新发现">NEW</span>');
   }
   return badges.join('');
@@ -5782,7 +5926,10 @@ function requestBridges(tracksSlice = appState.queue, startIndex = Math.max(0, a
   const end = Math.min(list.length - 2, mappedStart);
   let needsPrep = false;
   for (let i = mappedStart; i <= end; i += 1) {
-    const key = `${list[i].id}->${list[i + 1].id}`;
+    const prevTrack = list[i];
+    const nextTrack = list[i + 1];
+    if (prevTrack?.featureId || nextTrack?.featureId) continue;
+    const key = `${prevTrack.id}->${nextTrack.id}`;
     if (!appState.bridges[key]) {
       needsPrep = true;
       break;
@@ -5840,6 +5987,9 @@ function triggerBridgeOnManualNext(prevTrack, nextTrack) {
   if (isFrontendQuietActive() || !prevTrack?.id || !nextTrack?.id) return;
   const key = `${prevTrack.id}->${nextTrack.id}`;
   const bridge = appState.bridges[key];
+  if (prevTrack.featureId || nextTrack.featureId) {
+    if (!bridge || (!bridge.featureId && bridge.kind !== 'feature_chapter')) return;
+  }
 
   if (bridge && !appState.triggeredSegues.has(key)) {
     const isSilence =
@@ -5864,6 +6014,8 @@ function triggerBridgeOnManualNext(prevTrack, nextTrack) {
         hostName: bridge.hostName,
         segmentTitle: bridge.segmentTitle || '',
         segmentType: bridge.segmentType || 'bridge',
+        featureId: bridge.featureId || '',
+        kind: bridge.kind || '',
         openOverlay: false,
       });
     }
@@ -5871,7 +6023,7 @@ function triggerBridgeOnManualNext(prevTrack, nextTrack) {
   }
 
   // Bridge still synthesizing in background: allow it to glide in if ready within intro window
-  if (!bridge) {
+  if (!bridge && !prevTrack.featureId && !nextTrack.featureId) {
     appState.pendingManualIntroKey = key;
     appState.pendingManualIntroTrackId = String(nextTrack.id);
   }
@@ -6004,14 +6156,25 @@ function updateTrackDisplay(track) {
 }
 
 let pendingTrackTargetIdx = -1;
+let activeIntroPostCleanup = null;
 
 function transitionToTrack(
   index,
-  { narration = null, style = 'intro', voiceFirst = false, immediate = false, onSwitched = null } = {}
+  { narration = null, style = 'intro', voiceFirst = false, immediate = false, onSwitched = null, pendingIntroBridge = null } = {}
 ) {
   if (isPublicListener()) return;
   if (index < 0 || index >= appState.queue.length) return;
-  bumpTrackActionEpoch();
+  const myEpoch = bumpTrackActionEpoch();
+  activeIntroPostCleanup?.();
+  const targetTrack = appState.queue[index];
+  const matchedPendingIntro =
+    pendingIntroBridge &&
+    targetTrack &&
+    String(pendingIntroBridge.trackId) === String(targetTrack.id) &&
+    pendingIntroBridge.epoch === myEpoch
+      ? pendingIntroBridge
+      : null;
+  appState.pendingIntroBridge = matchedPendingIntro;
   pendingTrackTargetIdx = index;
   const hasNarration = Boolean(
     narration &&
@@ -6020,11 +6183,15 @@ function transitionToTrack(
   );
 
   const performSwitch = () => {
+    if (myEpoch !== trackActionEpoch || appState.sleepStopped) {
+      if (pendingTrackTargetIdx === index) pendingTrackTargetIdx = -1;
+      return;
+    }
     if (voiceFirst && hasNarration) {
       let musicStarted = false;
       const vfPlaySeq = playSeq;
       const startBed = () => {
-        if (musicStarted || vfPlaySeq !== playSeq || appState.sleepStopped) {
+        if (musicStarted || vfPlaySeq !== playSeq || myEpoch !== trackActionEpoch || appState.sleepStopped) {
           if (pendingTrackTargetIdx === index) pendingTrackTargetIdx = -1;
           return;
         }
@@ -6034,6 +6201,8 @@ function transitionToTrack(
           startFade: 0,
           targetFade: playbackDirector?.CROSS_NEXT_START_FADE ?? 0.3,
           fadeInSec: 0.9,
+          bumpEpoch: false,
+          pendingIntroBridge: matchedPendingIntro,
         });
         if (typeof onSwitched === 'function') onSwitched();
       };
@@ -6051,6 +6220,8 @@ function transitionToTrack(
       fadeInSec: playbackDirector?.FADE_IN_SEC ?? 0.8,
       introNarration: hasNarration ? narration : null,
       introStyle: style,
+      bumpEpoch: false,
+      pendingIntroBridge: matchedPendingIntro,
     });
     if (typeof onSwitched === 'function') onSwitched();
   };
@@ -6075,13 +6246,26 @@ async function playTrackAt(
     fadeInSec = null,
     introNarration = null,
     bumpEpoch = true,
+    pendingIntroBridge = null,
   } = {}
 ) {
   if (isPublicListener()) return;
   pendingTrackTargetIdx = -1;
+  activeIntroPostCleanup?.();
+  if (bumpEpoch) bumpTrackActionEpoch();
+  const myEpoch = trackActionEpoch;
+  const targetTrack = index >= 0 && index < appState.queue.length ? appState.queue[index] : null;
+  const rawPendingIntro = pendingIntroBridge || appState.pendingIntroBridge;
+  const matchedIntro =
+    rawPendingIntro &&
+    targetTrack &&
+    String(rawPendingIntro.trackId) === String(targetTrack.id) &&
+    rawPendingIntro.epoch === myEpoch
+      ? rawPendingIntro
+      : null;
+  appState.pendingIntroBridge = null;
   if (appState.sleepStopped) return;
   if (index < 0 || index >= appState.queue.length) return;
-  if (bumpEpoch) bumpTrackActionEpoch();
   const mySeq = ++playSeq;
   if (!musicAudio.paused) musicAudio.pause();
   appState.currentIndex = index;
@@ -6107,9 +6291,9 @@ async function playTrackAt(
 
   try {
     const res = await fetch(`/api/music/url/${encodeURIComponent(track.id)}`);
-    if (mySeq !== playSeq) return;
+    if (mySeq !== playSeq || myEpoch !== trackActionEpoch) return;
     const data = await res.json();
-    if (mySeq !== playSeq) return;
+    if (mySeq !== playSeq || myEpoch !== trackActionEpoch) return;
 
     const audioUrl = data.streamUrl || data.url;
     if (!res.ok || !audioUrl || data.isTrial) {
@@ -6118,13 +6302,13 @@ async function playTrackAt(
       if (retryCount < 5) {
         if (index + 1 < appState.queue.length) {
           setTimeout(() => {
-            if (mySeq === playSeq && !appState.sleepStopped) {
+            if (mySeq === playSeq && myEpoch === trackActionEpoch && !appState.sleepStopped) {
               playTrackAt(index + 1, { retryCount: retryCount + 1, fadeIn: true });
             }
           }, 700);
         } else {
           const refilled = await maybeRefillQueue();
-          if (refilled && mySeq === playSeq && !appState.sleepStopped && index + 1 < appState.queue.length) {
+          if (refilled && mySeq === playSeq && myEpoch === trackActionEpoch && !appState.sleepStopped && index + 1 < appState.queue.length) {
             playTrackAt(index + 1, { retryCount: retryCount + 1, fadeIn: true });
           }
         }
@@ -6140,7 +6324,7 @@ async function playTrackAt(
     setMusicFade(initFade);
 
     await musicAudio.play();
-    if (mySeq !== playSeq) return;
+    if (mySeq !== playSeq || myEpoch !== trackActionEpoch) return;
 
     const voiceStillActive = isAnyVoicePlaying();
     const rawEndFade = clamp01(targetFade);
@@ -6159,17 +6343,9 @@ async function playTrackAt(
     renderStation();
 
     // Schedule intro narration (~0.6s into new track) if supplied or queued as an `intro` segue
-    const pendingIntro = appState.pendingIntroBridge;
-    const matchedIntro =
-      pendingIntro && String(pendingIntro.trackId) === String(track.id) ? pendingIntro : null;
-    if (pendingIntro) {
-      // Always clear consumed or mismatched stale pendingIntroBridge so future track transitions never skip /api/dj/transition
-      appState.pendingIntroBridge = null;
-    }
-
     if (introNarration) {
       setTimeout(() => {
-        if (mySeq !== playSeq || appState.sleepStopped) return;
+        if (mySeq !== playSeq || myEpoch !== trackActionEpoch || appState.sleepStopped) return;
         playDjFromObj(introNarration);
       }, 600);
     } else if (
@@ -6191,18 +6367,25 @@ async function playTrackAt(
       } else if (targetElapsedSec <= 0.6) {
         reportBridgeAired(b, matchedIntro.key, { silent: false });
         setTimeout(() => {
-          if (mySeq !== playSeq || appState.sleepStopped || isFrontendQuietActive() || isAnyVoicePlaying()) return;
+          if (mySeq !== playSeq || myEpoch !== trackActionEpoch || appState.sleepStopped || isFrontendQuietActive() || isAnyVoicePlaying()) return;
           playDjFromObj(b);
         }, 600);
       } else {
-        // Talk-to-the-Post: wait until playback reaches planned intro elapsed time, honoring pause/seek/playSeq cancellation
+        // Talk-to-the-Post: wait until playback reaches planned intro elapsed time, honoring pause/seek/playSeq/epoch cancellation
         function cleanupIntroPost() {
           musicAudio.removeEventListener('timeupdate', onIntroPostTimeUpdate);
           musicAudio.removeEventListener('ended', cleanupIntroPost);
           musicAudio.removeEventListener('emptied', cleanupIntroPost);
+          if (activeIntroPostCleanup === cleanupIntroPost) {
+            activeIntroPostCleanup = null;
+          }
         }
         function onIntroPostTimeUpdate() {
-          if (mySeq !== playSeq || appState.sleepStopped || musicAudio.ended) {
+          if (mySeq !== playSeq || myEpoch !== trackActionEpoch) {
+            cleanupIntroPost();
+            return;
+          }
+          if (appState.sleepStopped || musicAudio.ended) {
             cleanupIntroPost();
             return;
           }
@@ -6214,11 +6397,12 @@ async function playTrackAt(
           }
           if (elapsed >= targetElapsedSec - 0.15) {
             cleanupIntroPost();
-            if (isFrontendQuietActive() || isAnyVoicePlaying()) return;
+            if (mySeq !== playSeq || myEpoch !== trackActionEpoch || appState.sleepStopped || isFrontendQuietActive() || isAnyVoicePlaying()) return;
             reportBridgeAired(b, matchedIntro.key, { silent: false });
             playDjFromObj(b);
           }
         }
+        activeIntroPostCleanup = cleanupIntroPost;
         musicAudio.addEventListener('timeupdate', onIntroPostTimeUpdate);
         musicAudio.addEventListener('ended', cleanupIntroPost);
         musicAudio.addEventListener('emptied', cleanupIntroPost);
@@ -6370,6 +6554,9 @@ $('playPauseBtn')?.addEventListener('click', () => {
     }
     const wantPlay = appState.live?.status !== 'playing';
     if (wantPlay) {
+      if (appState.sleepStopped) {
+        clearSleepStop({ syncServer: false });
+      }
       disarmAutoplayUnlock({ restoreTicker: true });
       if (musicAudio.src && musicAudio.paused) {
         setMusicLevel(currentMusicLevel());
@@ -6652,7 +6839,13 @@ musicAudio.addEventListener('error', () => {
 });
 
 // Timeupdate: scrub UI + Dynamic 3-Mode Natural Segue (`tail` / `cross` / `intro`) + Watermark Refill
+let lastPrevThresholdPast3s = null;
 musicAudio.addEventListener('timeupdate', () => {
+  const past3s = (musicAudio.currentTime || 0) > 3;
+  if (past3s !== lastPrevThresholdPast3s) {
+    lastPrevThresholdPast3s = past3s;
+    syncPrevBtnState();
+  }
   if (!musicAudio.duration || !Number.isFinite(musicAudio.duration)) return;
   const cur = fmtTimePad(musicAudio.currentTime);
   const dur = fmtTimePad(musicAudio.duration);
@@ -6715,7 +6908,9 @@ musicAudio.addEventListener('timeupdate', () => {
     const nextTrack = appState.queue[appState.currentIndex + 1];
     const key = `${curTrack.id}->${nextTrack.id}`;
     const bridge = appState.bridges[key];
-    if (bridge && !appState.triggeredSegues.has(key)) {
+    const isBlockedFeatureBridge =
+      bridge && (curTrack?.featureId || nextTrack?.featureId) && !bridge.featureId && bridge.kind !== 'feature_chapter';
+    if (bridge && !isBlockedFeatureBridge && !appState.triggeredSegues.has(key)) {
       const nextLyr = appState.lyrics.cache.get(String(nextTrack.id));
       const lyricFirstVocalSec = nextLyr && nextLyr.lines && nextLyr.lines.length ? Number(nextLyr.lines[0].t) : 0;
       const bridgeVocalSec = toFiniteOrNull(bridge.firstVocalSec);
@@ -6746,7 +6941,7 @@ musicAudio.addEventListener('timeupdate', () => {
       if (plan.trigger.track === 'next') {
         const rawPlanAt = toFiniteOrNull(plan.trigger.atElapsedSec);
         const atElapsedSec = rawPlanAt !== null ? Math.max(0.6, rawPlanAt) : 0.6;
-        appState.pendingIntroBridge = { key, trackId: String(nextTrack.id), bridge, atElapsedSec };
+        appState.pendingIntroBridge = { key, trackId: String(nextTrack.id), bridge, atElapsedSec, epoch: trackActionEpoch };
       } else if (remaining <= plan.trigger.atRemainingSec) {
         appState.triggeredSegues.add(key);
         appState.seguePlayedForTrackId = String(curTrack.id);
@@ -6765,6 +6960,8 @@ musicAudio.addEventListener('timeupdate', () => {
             hostName: bridge.hostName,
             segmentTitle: bridge.segmentTitle || '',
             segmentType: bridge.segmentType || 'bridge',
+            featureId: bridge.featureId || '',
+            kind: bridge.kind || '',
             openOverlay: false,
           });
         }
@@ -6798,8 +6995,13 @@ async function handleTrackEnded() {
     }).catch(() => {});
   }
 
-  // Songs-mode sleep timer: decrement on track finish and trigger sleep stop at 0
-  if (appState.sleepTimer.active && !appState.sleepTimer.triggered && appState.sleepTimer.mode === 'songs') {
+  // Songs-mode sleep timer: decrement on track finish and trigger sleep stop at 0 (server SSE drives shared mode)
+  if (
+    !isAdminPublicShared() &&
+    appState.sleepTimer.active &&
+    !appState.sleepTimer.triggered &&
+    appState.sleepTimer.mode === 'songs'
+  ) {
     const curSongsLeft = toFiniteOrNull(appState.sleepTimer.songsLeft);
     const nextLeft = Math.max(0, (curSongsLeft !== null ? curSongsLeft : 1) - 1);
     appState.sleepTimer.songsLeft = nextLeft;
@@ -7441,8 +7643,9 @@ async function sendChat(text) {
     if (myChatSeq !== chatSeq) return;
     if (!res.ok) throw new Error(data.error || '请求失败');
 
-    if (data.messages) {
-      appState.messages = data.messages;
+    const unreadBefore = appState.unreadHistoryCount;
+    if (Array.isArray(data.messages)) {
+      applyServerMessages(data.messages);
     }
 
     if (data.control) {
@@ -7465,13 +7668,23 @@ async function sendChat(text) {
       if (matchedSt) handleStationPreview(matchedSt, { locked: true, dragging: false });
     }
 
+    const unreadDeltaFromServer = appState.unreadHistoryCount - unreadBefore;
+    const djNorm = normalizeBroadcastCompareText(data.dj?.say || data.dj?.text);
+    const serverMsgsContainDj = Boolean(
+      Array.isArray(data.messages) &&
+        djNorm &&
+        data.messages.slice(-4).some((m) => m && m.role === 'dj' && normalizeBroadcastCompareText(m.say || m.text) === djNorm)
+    );
+
     // Feature or themed long set started directly via hotline message
     if (data.feature && programClientHooks?.applyFeatureStartResponse) {
       applyChatClientActions(data);
       await callerPromise;
       if (myChatSeq !== chatSeq) return;
       programClientHooks.applyFeatureStartResponse(data, { replaceCurrent: true });
-      if (!appState.historyOpen) appState.unreadHistoryCount += 1;
+      if (!appState.historyOpen && unreadDeltaFromServer <= 0 && !serverMsgsContainDj) {
+        appState.unreadHistoryCount += 1;
+      }
       renderMessages();
       updateHistoryBadges();
       return;
@@ -7492,7 +7705,7 @@ async function sendChat(text) {
       programClientHooks?.showSeriesOptions?.(data.seriesOptions);
     }
 
-    if (!appState.historyOpen) {
+    if (!appState.historyOpen && unreadDeltaFromServer <= 0 && !serverMsgsContainDj && (dj?.say || dj?.text)) {
       appState.unreadHistoryCount += 1;
     }
     renderMessages();
@@ -8752,6 +8965,9 @@ function applyAccessModeUI(accessObj) {
 }
 
 async function sendAdminLiveControl(action, payload = {}) {
+  if (action === 'play' || action === 'resume' || action === 'next' || action === 'prev' || action === 'sync') {
+    appState.lastLocalSleepStopAt = 0;
+  }
   try {
     const res = await fetch('/api/live/control', {
       method: 'POST',
@@ -8967,20 +9183,70 @@ function formatIdleLiveTickerText(curTrack, status) {
   return `正在收听 ${radioName} · 切歌时当班主播将为你串场`;
 }
 
+function normalizeBroadcastCompareText(raw) {
+  return String(raw || '')
+    .replace(/[\s\u3000.,!?;:'"()[\]{}，。！？、；：“”‘’（）【】《》—…·\-~～]+/g, '')
+    .toLowerCase();
+}
+
+function rememberBroadcastId(id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return;
+  if (!(appState.seenBroadcastIds instanceof Set)) {
+    appState.seenBroadcastIds = new Set();
+  }
+  appState.seenBroadcastIds.delete(cleanId);
+  appState.seenBroadcastIds.add(cleanId);
+  while (appState.seenBroadcastIds.size > 40) {
+    const oldest = appState.seenBroadcastIds.values().next().value;
+    if (oldest === undefined) break;
+    appState.seenBroadcastIds.delete(oldest);
+  }
+}
+
+function isDuplicateBroadcastMessage(bc) {
+  if (!bc || typeof bc !== 'object') return false;
+  const bcId = String(bc.id || '').trim();
+  if (bcId && appState.seenBroadcastIds instanceof Set && appState.seenBroadcastIds.has(bcId)) {
+    return true;
+  }
+  if (isAdminPublicShared()) {
+    const normBc = normalizeBroadcastCompareText(bc.text || bc.say);
+    if (normBc) {
+      const now = Date.now();
+      const curTrackId = appState.live?.currentTrack?.id ? String(appState.live.currentTrack.id) : '';
+      const recent = Array.isArray(appState.messages) ? appState.messages.slice(-6) : [];
+      for (const msg of recent) {
+        if (!msg || msg.role !== 'dj') continue;
+        const normMsg = normalizeBroadcastCompareText(msg.say || msg.text);
+        if (!normMsg || normMsg !== normBc) continue;
+        const msgTs = Number(msg.ts) || 0;
+        const within30s = msgTs > 0 && now - msgTs <= 30000;
+        const sameTrack =
+          Boolean(curTrackId && msg.trackId && String(msg.trackId) === curTrackId) ||
+          Boolean(
+            curTrackId &&
+              Array.isArray(msg.tracks) &&
+              msg.tracks.some((t) => t && String(t.id) === curTrackId)
+          );
+        if (within30s || sameTrack) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function handleLiveBroadcast(bc) {
   if (!bc || !bc.id || bc.id === appState.lastBroadcastId) return;
+  const bcId = String(bc.id).trim();
   appState.lastBroadcastId = bc.id;
-  // Admin double-broadcast dedup: if admin's own HTTP response just started speaking the exact same text, skip SSE replay
-  if (
-    isPublicSharedMode() &&
-    appState.access.canControl &&
-    bc.text &&
-    appState.activeBroadcast?.text &&
-    String(appState.activeBroadcast.text).replace(/\s+/g, '') === String(bc.text).replace(/\s+/g, '') &&
-    isAnyVoicePlaying()
-  ) {
-    return;
-  }
+  const wasSeenId = Boolean(bcId && appState.seenBroadcastIds instanceof Set && appState.seenBroadcastIds.has(bcId));
+  const isDupMsg = isDuplicateBroadcastMessage(bc);
+  rememberBroadcastId(bcId);
+  if (wasSeenId) return;
+
   if (bc.host) setActiveHost(bc.host);
   const rawParts = Array.isArray(bc.parts)
     ? bc.parts.map((item, idx) => {
@@ -8995,28 +9261,45 @@ function handleLiveBroadcast(bc) {
     : [];
   const parts = normalizeDjParts(rawParts, bc.text, bc.audioUrls?.[0] || rawParts[0]?.ttsUrl || '');
   if (!parts.length) return;
-  appState.messages.push({
-    role: 'dj',
-    text: bc.text,
-    say: bc.text,
-    parts,
-    hostId: bc.host?.id || '',
-    hostName: bc.host?.name || '',
-    segmentTitle: bc.segmentTitle || '',
-    segmentType: bc.isHotline ? 'hotline' : 'bridge',
-    trackId: appState.live?.currentTrack?.id ? String(appState.live.currentTrack.id) : '',
-    ts: Date.now(),
-  });
-  pruneSessionMemory();
-  if (!appState.historyOpen) appState.unreadHistoryCount += 1;
-  renderMessages();
-  updateHistoryBadges();
+  if (!isDupMsg) {
+    appState.messages.push({
+      role: 'dj',
+      text: bc.text,
+      say: bc.text,
+      parts,
+      hostId: bc.host?.id || '',
+      hostName: bc.host?.name || '',
+      segmentTitle: bc.segmentTitle || '',
+      segmentType: bc.isHotline ? 'hotline' : 'bridge',
+      trackId: appState.live?.currentTrack?.id ? String(appState.live.currentTrack.id) : '',
+      ts: Date.now(),
+    });
+    pruneSessionMemory();
+    if (!appState.historyOpen) appState.unreadHistoryCount += 1;
+    renderMessages();
+    updateHistoryBadges();
+  }
+
+  const normBcText = normalizeBroadcastCompareText(bc.text || bc.say);
+  const alreadySpokenRecently = Boolean(
+    (appState.activeBroadcast?.id && String(appState.activeBroadcast.id) === bcId) ||
+      (appState.lastSpokenBroadcastId && String(appState.lastSpokenBroadcastId) === bcId) ||
+      (normBcText &&
+        ((normalizeBroadcastCompareText(appState.activeBroadcast?.text) === normBcText &&
+          (isAnyVoicePlaying() || Boolean(appState.speechSession))) ||
+          (appState.lastSpokenBroadcastText === normBcText &&
+            Date.now() - (appState.lastSpokenBroadcastAt || 0) <= 10000)))
+  );
+  if (alreadySpokenRecently) {
+    return;
+  }
 
   if (appState.listenerMuted) {
     updateLiveTicker(bc.text, bc.host?.name || appState.activeHost?.name);
     return;
   }
   playDjParts(parts, {
+    broadcastId: bcId,
     text: bc.text,
     ttsUrl: parts[0]?.ttsUrl || bc.audioUrls?.[0] || '',
     hostId: bc.host?.id || '',
@@ -9067,17 +9350,36 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
   appState.live = stampedLive;
   renderListenerCount(live.listenerCount);
 
+  if (!isPublicListener()) {
+    if (live.sleepTimer && typeof live.sleepTimer === 'object') {
+      applySleepTimerState(live.sleepTimer, { fromServer: true });
+    } else if (
+      appState.sleepStopped &&
+      (live.sleepStopped === false ||
+        (live.status === 'playing' &&
+          !appState.sleepFadeTimerId &&
+          Date.now() - (appState.lastLocalSleepStopAt || 0) > 2000))
+    ) {
+      clearSleepStop({ syncServer: false });
+    }
+  }
+
   const cur = live.currentTrack || null;
   const upcoming = Array.isArray(live.queue) ? live.queue : [];
   appState.queue = cur ? [cur, ...upcoming] : [...upcoming];
   appState.currentIndex = cur ? 0 : -1;
   renderQueue();
+  syncPrevBtnState();
 
   if (live.status === 'paused_idle') {
     clearLiveResyncTimer();
     clearNextLivePreload();
     if (!musicAudio.paused) musicAudio.pause();
     musicAudio.playbackRate = 1;
+    if (appState.autoplayUnlockArmed) {
+      disarmAutoplayUnlock({ restoreTicker: false });
+    }
+    restoreMusicSmooth();
     if (cur) updateTrackDisplay(cur);
     if (!isAnyVoicePlaying()) {
       updateLiveTicker(formatIdleLiveTickerText(cur, live.status), appState.activeHost?.name);
@@ -9091,6 +9393,10 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
     clearNextLivePreload();
     if (!musicAudio.paused) musicAudio.pause();
     musicAudio.playbackRate = 1;
+    if (appState.autoplayUnlockArmed) {
+      disarmAutoplayUnlock({ restoreTicker: false });
+    }
+    restoreMusicSmooth();
     if (cur) updateTrackDisplay(cur);
     if (!isAnyVoicePlaying()) {
       updateLiveTicker(formatIdleLiveTickerText(cur, live.status), appState.activeHost?.name);
@@ -9161,6 +9467,9 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
           .play()
           .then(() => {
             if (!didInitialSeek) seekOnce();
+            if (!appState.sleepStopped) {
+              setMusicLevel(isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol());
+            }
             renderStation();
           })
           .catch((err) => {
@@ -9199,6 +9508,9 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
               .play()
               .then(() => {
                 if (forceAudioSync) reconcileLivePlaybackDrift({ forceSeek: false });
+                if (!appState.sleepStopped) {
+                  setMusicLevel(isAnyVoicePlaying() ? getMusicDuckedVol() : getMusicTargetVol());
+                }
                 renderStation();
               })
               .catch((err) => {
@@ -9211,7 +9523,15 @@ function applyLiveSnapshot(live, { forceAudioSync = false } = {}) {
       }
       // If a DJ broadcast was queued before autoplay unlocked, resume ttsAudio now
       if (forceAudioSync && appState.speechSession && ttsAudio.src && ttsAudio.paused) {
-        ttsAudio.play().catch(() => {});
+        ttsAudio
+          .play()
+          .then(() => {
+            duckMusicSmooth();
+          })
+          .catch(() => {
+            restoreMusicSmooth();
+            setMusicLevel(currentMusicLevel());
+          });
       }
     }
     if (live.activeBroadcast && live.activeBroadcast.id && live.activeBroadcast.id !== appState.lastBroadcastId) {

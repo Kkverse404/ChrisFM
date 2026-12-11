@@ -6,6 +6,7 @@ const state = require('./state');
 const netease = require('./netease');
 const rotation = require('./rotation');
 const memory = require('./memory');
+const artistBio = require('./artist-bio');
 
 const AUDIO_CACHE_DIR = path.join(state.DATA_DIR, 'audio_cache');
 const MIN_AUDIO_BYTES = 16 * 1024;
@@ -532,27 +533,90 @@ function preloadTracks(tracks, concurrency = 2) {
 }
 
 function normStr(s) {
-  return String(s || '')
+  let str = String(s || '');
+  if (str && /[^\x00-\x7f]/.test(str)) {
+    str = artistBio.toSimplifiedZh(str);
+  }
+  return str
     .toLowerCase()
     .replace(/\s+/g, ' ')
     .trim();
 }
 
+function compactStr(s) {
+  return normStr(s).replace(/[\s\p{P}\p{S}_]+/gu, '');
+}
+
 function splitArtistTokens(artist) {
   return normStr(artist)
-    .split(/[\/,&、;]+/)
+    .split(/(?:\s+(?:feat\.?|ft\.?|featuring|with|vs\.?)\s+|[\/,&、;·•]+)/i)
     .map((x) => x.trim())
     .filter((x) => x.length >= 1);
+}
+
+function stripParenAlias(s) {
+  return normStr(s).replace(/[\(\[（【][^)\]）】]*[\)\]）】]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function isPureAscii(s) {
+  return /^[a-z0-9\s._'-]+$/i.test(s);
+}
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasSafeSubstringMatch(longer, shorter) {
+  if (!longer || !shorter) return false;
+  if (isPureAscii(shorter) && isPureAscii(longer)) {
+    const re = new RegExp(`(?<![a-z0-9])${escapeRegExp(shorter)}(?![a-z0-9])`, 'i');
+    return re.test(longer);
+  }
+  return longer.includes(shorter);
+}
+
+function expandArtistTokens(rawTokens) {
+  const out = [];
+  for (const tok of rawTokens) {
+    out.push(tok);
+    const stripped = stripParenAlias(tok);
+    if (stripped && stripped !== tok) out.push(stripped);
+  }
+  return out;
 }
 
 function artistsOverlap(a, b) {
   const na = normStr(a);
   const nb = normStr(b);
   if (!na || !nb) return false;
-  if (na.includes(nb) || nb.includes(na)) return true;
-  const tokA = splitArtistTokens(na);
-  const tokB = new Set(splitArtistTokens(nb));
-  return tokA.some((t) => tokB.has(t));
+  if (na === nb) return true;
+  const ca = compactStr(na);
+  const cb = compactStr(nb);
+  if (ca && cb && ca === cb) return true;
+
+  const tokA = expandArtistTokens(splitArtistTokens(na));
+  const tokB = expandArtistTokens(splitArtistTokens(nb));
+  const setB = new Set(tokB);
+  const compactSetB = new Set(tokB.map((t) => compactStr(t)).filter(Boolean));
+
+  for (const ta of tokA) {
+    if (setB.has(ta)) return true;
+    const cta = compactStr(ta);
+    if (cta && compactSetB.has(cta)) return true;
+  }
+
+  for (const ta of tokA) {
+    for (const tb of tokB) {
+      const minLen = Math.min(ta.length, tb.length);
+      const maxLen = Math.max(ta.length, tb.length);
+      if (minLen < 3 || maxLen === 0) continue;
+      if (minLen / maxLen < 0.55) continue;
+      const longer = ta.length >= tb.length ? ta : tb;
+      const shorter = ta.length >= tb.length ? tb : ta;
+      if (hasSafeSubstringMatch(longer, shorter)) return true;
+    }
+  }
+  return false;
 }
 
 function cleanTitleForMatch(s) {
@@ -566,40 +630,83 @@ function isReasonableSearchMatch(cand, qName) {
   const cTitle = cleanTitleForMatch(cand.name);
   const tTitle = cleanTitleForMatch(qName);
   if (!cTitle || !tTitle) return false;
-  if (cTitle.includes(tTitle) || tTitle.includes(cTitle)) return true;
+  if (cTitle === tTitle) return true;
+
+  const minLen = Math.min(cTitle.length, tTitle.length);
+  const maxLen = Math.max(cTitle.length, tTitle.length);
+  const ratio = maxLen > 0 ? minLen / maxLen : 0;
+
+  if (minLen >= 3 && ratio >= 0.45 && (cTitle.includes(tTitle) || tTitle.includes(cTitle))) {
+    return true;
+  }
+  if (minLen === 2 && ratio >= 0.65 && (cTitle.includes(tTitle) || tTitle.includes(cTitle))) {
+    const rawC = normStr(cand.name).replace(/[\(\[（【][^)\]）】]*[\)\]）】]/g, ' ').trim();
+    const rawQ = normStr(qName).replace(/[\(\[（【][^)\]）】]*[\)\]）】]/g, ' ').trim();
+    const longerRaw = rawC.length >= rawQ.length ? rawC : rawQ;
+    const shorterRaw = rawC.length >= rawQ.length ? rawQ : rawC;
+    if (hasSafeSubstringMatch(longerRaw, shorterRaw)) return true;
+  }
 
   const words = normStr(qName)
     .split(/[\s\-_\/·:：,，.。]+/)
     .filter((w) => w.length >= 2);
   if (words.length >= 2) {
     const lowerCand = normStr(cand.name);
-    const hits = words.filter((w) => lowerCand.includes(w)).length;
+    const hits = words.filter((w) =>
+      w.length === 2 && isPureAscii(w) ? hasSafeSubstringMatch(lowerCand, w) : lowerCand.includes(w)
+    ).length;
     if (hits >= Math.ceil(words.length / 2)) return true;
   }
   return false;
 }
 
-function findLocalMatch(qName, qArtist, localSongs, blockedIds) {
+function scoreLocalSongCandidate(song) {
+  let score = 0;
+  try {
+    if (getCachedFile(song.id)) score += 10000;
+  } catch {
+    // ignore
+  }
+  if (song.isLiked) score += 1000;
+  score += Math.min(500, Math.max(0, Number(song.pop) || 0));
+  return score;
+}
+
+function findLocalMatches(qName, qArtist, localSongs, blockedIds = new Set()) {
   const lowerName = normStr(qName);
+  const noSpaceName = lowerName.replace(/\s+/g, '');
   const lowerArtist = normStr(qArtist);
-  if (!lowerName) return null;
+  if (!lowerName || !Array.isArray(localSongs) || localSongs.length === 0) return [];
 
-  const exactBoth = localSongs.find(
-    (s) =>
-      !blockedIds.has(String(s.id)) &&
-      normStr(s.name) === lowerName &&
-      (!lowerArtist || artistsOverlap(s.artist, lowerArtist))
-  );
-  if (exactBoth) return exactBoth;
+  const titleMatches = (song) => {
+    const sn = normStr(song.name);
+    return sn === lowerName || (noSpaceName.length >= 2 && sn.replace(/\s+/g, '') === noSpaceName);
+  };
 
-  if (!lowerArtist) {
-    const exactName = localSongs.find(
-      (s) => !blockedIds.has(String(s.id)) && normStr(s.name) === lowerName
-    );
-    return exactName || null;
+  const blocked = blockedIds instanceof Set ? blockedIds : new Set();
+  const both = [];
+  const nameOnly = [];
+
+  for (const s of localSongs) {
+    if (!s || !s.id || blocked.has(String(s.id))) continue;
+    if (!titleMatches(s)) continue;
+    if (!lowerArtist || artistsOverlap(s.artist, lowerArtist)) {
+      both.push(s);
+    } else if (!lowerArtist) {
+      nameOnly.push(s);
+    }
   }
 
-  return null;
+  const pool = both.length > 0 ? both : !lowerArtist ? nameOnly : [];
+  if (pool.length <= 1) return pool;
+  return pool
+    .slice()
+    .sort((a, b) => scoreLocalSongCandidate(b) - scoreLocalSongCandidate(a));
+}
+
+function findLocalMatch(qName, qArtist, localSongs, blockedIds) {
+  const matches = findLocalMatches(qName, qArtist, localSongs, blockedIds);
+  return matches[0] || null;
 }
 
 async function isTrackPlayable(track) {
@@ -861,40 +968,61 @@ async function resolvePlayableTracks(rawTracks, localSongsArg, optsOrAvoidIds = 
     }
 
     if (!chosen && qName) {
-      const localMatch = findLocalMatch(qName, qArtist, localSongs, new Set());
-      if (localMatch) {
-        contextSong = contextSong || localMatch;
-        if (
-          !currentBlocked.has(String(localMatch.id)) &&
-          !memory.isTrackBlocked(localMatch, effectiveBlocklist) &&
-          (await isPlayableFn(localMatch))
-        ) {
-          chosen = localMatch;
-        }
-      }
-    }
-
-    // 2. Remote NetEase search when not matched locally (and no explicit rawId failed)
-    if (!chosen && !rawId && qName && !contextSong) {
-      try {
-        const found = await searchSongsFn(`${qName} ${qArtist}`.trim(), 5);
-        const matching = (found || []).filter((cand) => isReasonableSearchMatch(cand, qName));
-        if (qArtist) {
-          matching.sort(
-            (a, b) =>
-              Number(artistsOverlap(b.artist, qArtist)) - Number(artistsOverlap(a.artist, qArtist))
-          );
-        }
-        const topMatches = matching
-          .slice(0, 3)
+      const localMatches = findLocalMatches(qName, qArtist, localSongs, new Set());
+      if (localMatches.length > 0) {
+        contextSong = contextSong || localMatches[0];
+        const probeLocal = localMatches
           .filter(
             (cand) =>
               cand &&
               cand.id &&
               !currentBlocked.has(String(cand.id)) &&
               !memory.isTrackBlocked(cand, effectiveBlocklist)
+          )
+          .slice(0, 3);
+        chosen = await findFirstPlayable(probeLocal, isPlayableFn, PLAYABILITY_PROBE_CONCURRENCY);
+      }
+    }
+
+    // 2. Remote NetEase search when no playable local match was found (and no explicit rawId failed)
+    if (!chosen && !rawId && qName) {
+      try {
+        const probeRemoteMatches = async (foundList, strictArtistWhenNonAmbiguous = false) => {
+          const matching = (Array.isArray(foundList) ? foundList : []).filter((cand) =>
+            isReasonableSearchMatch(cand, qName)
           );
-        chosen = await findFirstPlayable(topMatches, isPlayableFn, PLAYABILITY_PROBE_CONCURRENCY);
+          if (qArtist) {
+            matching.sort(
+              (a, b) =>
+                Number(artistsOverlap(b.artist, qArtist)) - Number(artistsOverlap(a.artist, qArtist))
+            );
+          }
+          const isAmbiguousArtist =
+            !qArtist || /^(?:unknown|various|various artists|群星|未知|佚名|va)$/i.test(qArtist.trim());
+          const scoped =
+            strictArtistWhenNonAmbiguous && !isAmbiguousArtist
+              ? matching.filter((cand) => artistsOverlap(cand.artist, qArtist))
+              : matching;
+          const topMatches = scoped
+            .filter(
+              (cand) =>
+                cand &&
+                cand.id &&
+                !currentBlocked.has(String(cand.id)) &&
+                !memory.isTrackBlocked(cand, effectiveBlocklist)
+            )
+            .slice(0, 3);
+          return await findFirstPlayable(topMatches, isPlayableFn, PLAYABILITY_PROBE_CONCURRENCY);
+        };
+
+        const primaryQuery = `${qName} ${qArtist}`.trim();
+        const foundPrimary = await searchSongsFn(primaryQuery, 5);
+        chosen = await probeRemoteMatches(foundPrimary, false);
+
+        if (!chosen && qArtist) {
+          const foundBare = await searchSongsFn(qName, 8);
+          chosen = await probeRemoteMatches(foundBare, true);
+        }
       } catch {
         // Fall through to local substitution
       }
@@ -963,6 +1091,7 @@ module.exports = {
   isNonMusicSong,
   artistsOverlap,
   findLocalMatch,
+  findLocalMatches,
   isReasonableSearchMatch,
   findFirstPlayable,
   pickPlayableSubstitute,

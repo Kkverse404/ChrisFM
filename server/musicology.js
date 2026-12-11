@@ -176,14 +176,56 @@ function getStorePath(stateApi = state) {
   return path.join(dataDir, STORE_FILENAME);
 }
 
+function isValidCachedWiki(artistName, rec) {
+  if (!rec || typeof rec !== 'object') return false;
+  const wikiBio = String(rec.wikiBio || '').trim();
+  const wikiTitle = String(rec.wikiTitle || '').trim();
+  if (!wikiBio) return false;
+  if (typeof artistBio.isDisambiguationText === 'function' && artistBio.isDisambiguationText(`${wikiTitle}\n${wikiBio}`)) {
+    return false;
+  }
+  if (typeof artistBio.isValidCachedBio === 'function') {
+    return artistBio.isValidCachedBio(artistName, {
+      title: wikiTitle,
+      summary: wikiBio,
+      source: rec.wikiSource || 'zhwiki',
+    });
+  }
+  return true;
+}
+
+function sanitizeArtistRecord(artistKey, rec) {
+  if (!rec || typeof rec !== 'object') return rec;
+  if (!rec.wikiBio && !rec.wikiTitle) return rec;
+  const targetName = String(rec.artist || artistKey || '').trim();
+  if (isValidCachedWiki(targetName, rec)) return rec;
+  const filteredSources = Array.isArray(rec.sources)
+    ? rec.sources.filter((s) => s !== 'zhwiki' && s !== 'enwiki')
+    : [];
+  return {
+    ...rec,
+    wikiBio: '',
+    wikiTitle: '',
+    wikiSource: '',
+    sources: filteredSources,
+    fetchedAt: 0,
+  };
+}
+
 function readStore(stateApi = state) {
   const storePath = getStorePath(stateApi);
   const reader = typeof stateApi?.readJson === 'function' ? stateApi.readJson : state.readJson;
   const raw = reader(storePath, null);
   if (raw && typeof raw === 'object') {
+    const cleanArtists = {};
+    if (raw.artists && typeof raw.artists === 'object') {
+      for (const [k, rec] of Object.entries(raw.artists)) {
+        cleanArtists[k] = sanitizeArtistRecord(k, rec);
+      }
+    }
     return {
       version: 1,
-      artists: raw.artists && typeof raw.artists === 'object' ? { ...raw.artists } : {},
+      artists: cleanArtists,
       tracks: raw.tracks && typeof raw.tracks === 'object' ? { ...raw.tracks } : {},
     };
   }
@@ -802,9 +844,14 @@ async function getArtistMusicology(artistName, artistId = null, opts = {}) {
 
       const [wikiRes, descRes, mbRes] = await Promise.all([wikiPromise, neteaseDescPromise, mbPromise]);
 
-      const wikiBio = wikiRes?.summary ? trimConcise(wikiRes.summary, MAX_WIKI_EXCERPT_CHARS) : cached?.wikiBio || '';
-      const wikiTitle = wikiRes?.title || cached?.wikiTitle || '';
-      const wikiSource = wikiRes?.source || cached?.wikiSource || '';
+      const cachedWikiValid = isValidCachedWiki(primary, cached);
+      const wikiBio = wikiRes?.summary
+        ? trimConcise(wikiRes.summary, MAX_WIKI_EXCERPT_CHARS)
+        : cachedWikiValid
+          ? cached?.wikiBio || ''
+          : '';
+      const wikiTitle = wikiRes?.title || (cachedWikiValid ? cached?.wikiTitle || '' : '');
+      const wikiSource = wikiRes?.source || (cachedWikiValid ? cached?.wikiSource || '' : '');
       const neteaseStory = extractNeteaseArtistStory(descRes, MAX_NETEASE_STORY_CHARS) || cached?.neteaseStory || '';
 
       const mbData = mbRes?.data || null;

@@ -436,8 +436,8 @@ async function run() {
     await test('B5: public/app.js wires FM tuner debounce, AbortController cancellation & 1-seam requestBridges', () => {
       const appJs = fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');
       assert.ok(/const\s+STATION_TUNE_DEBOUNCE_MS\s*=\s*400/.test(appJs), 'app.js must define 400ms FM tuner debounce');
-      assert.ok(/stationTuneAbortController\.abort\(\)/.test(appJs), 'app.js must abort superseded tune-station fetch');
-      assert.ok(/signal:\s*controller\s*\?\s*controller\.signal\s*:\s*undefined/.test(appJs), 'tune-station fetch must pass AbortSignal');
+      assert.ok(/appState\.stationTuneAbortCtrl\.abort\(\)/.test(appJs), 'app.js must abort superseded tune-station fetch');
+      assert.ok(/signal:\s*ctrl\?\.signal/.test(appJs), 'tune-station fetch must pass AbortSignal');
       assert.ok(/const\s+end\s*=\s*Math\.min\(list\.length\s*-\s*2,\s*mappedStart\);/.test(appJs), 'requestBridges must check only 1 upcoming seam');
     });
   } finally {

@@ -32,6 +32,18 @@ const NON_MUSIC_FRANCHISE_RE =
   /(?:电子游戏|電子遊戲|独立游戏|獨立遊戲|游戏系列|遊戲系列|解谜游戏|解謎遊戲|动作游戏|角色扮演游戏|电视剧|電視劇|电影系列|漫畫系列|漫画系列|小说系列|\bvideo\s+game\b|\bgame\s+series\b|\btelevision\s+series\b|\bfilm\s+series\b)/i;
 const PERSON_MUSICIAN_LEAD_RE =
   /(?:歌手|乐队|樂隊|樂團|乐团|音乐人|音樂人|音乐家|音樂家|作曲家|词曲|唱作人|钢琴家|吉他手|制作人|組合|组合|\b(?:singer|band|musician|composer|songwriter|rapper|pianist|guitarist|duo|trio|quartet|group|producer)\b)/i;
+const DISAMBIGUATION_RE = /可以指\s*[：:]|消歧义|\bmay refer to\b|\bdisambiguation\b/i;
+const NON_MUSIC_QUALIFIER_RE =
+  /(?:演员|actor|actress|politician|footballer|athlete|director|writer|小说家|棒球|政治|电影|电视剧|游戏|漫画|动画|声优|声優|song|single|album|soundtrack|ep|lp|歌曲|单曲|专辑|原声带|迷你专辑|录音室专辑)/i;
+const MUSIC_QUALIFIER_RE =
+  /(?:歌手|乐队|乐团|音乐|band|singer|musician|rapper|composer|producer|dj|duo|trio|group|vocalist|songwriter)/i;
+const SONG_OR_ALBUM_LEAD_ZH_RE =
+  /^(?:[〈《"“「『][^。！？]{1,60}|[^。！？]{1,40})(?:是|为)[^。！？]{0,40}(?:的|之)(?:[一首张支]*)(?:歌曲|单曲|专辑|EP|原声带|迷你专辑|录音室专辑)/i;
+const SONG_OR_ALBUM_LEAD_EN_RE =
+  /^[^.!?\n]{0,80}\bis (?:a|an|the) (?:(?:\d{4}|first|second|third|fourth|fifth|debut|lead|promotional|self-titled|live|compilation|greatest[- ]hits)\s+){0,3}(?:song|single|track|album|studio album|EP|soundtrack)\b/i;
+const ALIAS_MARKER_RE =
+  /(?:艺名|本名|原名|曾用名|别名|又名|英文名|英文团名|简称|通称|中文名|known\s+professionally\s+as|better\s+known\s+as|professionally\s+(?:known\s+)?as|also\s+known\s+as|stage\s+name|real\s+name|born\s+as|mononymously\s+as)/i;
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
 
 // Lightweight Traditional -> Simplified Chinese normalization pairs covering common
 // HK/TW/Mainland artist names, band names, music terms, and Wikipedia titles/summaries.
@@ -44,7 +56,9 @@ const ZH_TRAD_SIMP_PAIRS =
   '沒没對对變变癡痴約约滅灭脫脱庫库亂乱彈弹褲裤權权蝟猬盤盘計计劃划貓猫聞闻園园稜棱鏡镜閃闪靈灵濁浊動动縱纵貫贯優优極极膠胶農农觸触執执銀银遞递丟丢廚厨戲戏壞坏鶴鹤輪轮迴回鏽锈' +
   '獨独遊游專专輯辑創创詞词搖摇滾滚謠谣說说組组製制鋼钢貝贝鍵键錄录劇剧謎谜藝艺眾众門门區区邊边遠远長长進进過过還还來来從从為为爲为於于後后裡里裏里發发現现實实體体氣气經经紀纪話话語语' +
   '認认識识記记調调樣样種种類类結结統统續续絕绝總总聯联術术裝装視视覺觉親亲觀观見见轉转輕轻輝辉選选響响願愿顯显飄飘髮发鬧闹鮮鲜鯨鲸鳴鸣雙双雜杂難难歲岁歷历畫画當当號号燈灯環环獎奖簡简' +
-  '紙纸終终網网織织繪绘繼继聖圣節节範范藥药蘋苹處处複复評评講讲譜谱譯译讀读讚赞貴贵賞赏贏赢躍跃軌轨軍军辦办辭辞遙遥邁迈鄰邻醜丑針针鈴铃銅铜鎖锁閣阁闊阔險险隱隐頻频顆颗題题養养餘余館馆馳驰駕驾騎骑鬆松鬥斗麵面黨党齋斋齒齿龜龟';
+  '紙纸終终網网織织繪绘繼继聖圣節节範范藥药蘋苹處处複复評评講讲譜谱譯译讀读讚赞貴贵賞赏贏赢躍跃軌轨軍军辦办辭辞遙遥邁迈鄰邻醜丑針针鈴铃銅铜鎖锁閣阁闊阔險险隱隐頻频顆颗題题養养餘余館馆馳驰駕驾騎骑鬆松鬥斗麵面黨党齋斋齒齿龜龟' +
+  '戀恋寫写霧雾塵尘淚泪傷伤舊旧懷怀尋寻條条隻只廳厅濕湿乾干淺浅虛虚滿满卻却雖虽別别帶带閉闭斷断憂忧歡欢擊击屬属嶼屿晝昼' +
+  '粵粤賦赋爍烁燦灿爛烂櫻樱嶺岭岡冈樓楼廟庙牆墙鄉乡寬宽覓觅悶闷懼惧驚惊堅坚強强鑰钥攜携擁拥牽牵棄弃將将煙烟燼烬燒烧鄒邹湯汤龔龚蘆芦魯鲁聶聂叢丛項项閔闵駱骆繆缪諸诸鈕钮';
 
 const ZH_TRAD_TO_SIMP = Object.create(null);
 for (let i = 0; i + 1 < ZH_TRAD_SIMP_PAIRS.length; i += 2) {
@@ -74,11 +88,53 @@ function normArtistKey(name) {
     .replace(/\s+/g, ' ');
 }
 
+function stripAccents(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function stripTrailingParens(title) {
+  return String(title || '')
+    .replace(/\s*[\(（][^)）]*[\)）]\s*$/g, '')
+    .trim();
+}
+
+function extractTitleQualifier(title) {
+  const m = String(title || '').match(/[\(（]([^)）]+)[\)）]\s*$/);
+  return m ? String(m[1] || '').trim() : '';
+}
+
+function tokenizeLatinEntity(str) {
+  return stripAccents(toSimplifiedZh(String(str || '')))
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isDisambiguationText(text) {
+  const simp = toSimplifiedZh(String(text || ''));
+  return DISAMBIGUATION_RE.test(simp);
+}
+
+function isSongOrAlbumLead(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  const simp = toSimplifiedZh(clean);
+  const firstSentence = simp.split(/[。！？!?\n]/, 1)[0] || simp.slice(0, 220);
+  return SONG_OR_ALBUM_LEAD_ZH_RE.test(firstSentence) || SONG_OR_ALBUM_LEAD_EN_RE.test(firstSentence);
+}
+
 function normCompactEntity(name) {
-  return toSimplifiedZh(String(name || ''))
+  return stripAccents(toSimplifiedZh(String(name || '')))
     .toLowerCase()
     .replace(/\s*[\(（][^)）]*[\)）]\s*$/g, '')
-    .replace(/[\s·•.,，、。!！?？:：;；\-—–_'"“”‘’《》「」『』()（）\[\]【】]+/g, '')
+    .replace(/[\s·•.,，、。!！?？:：;；\-—–_'"“”‘’〈〉《》「」『』()（）\[\]【】]+/g, '')
     .trim();
 }
 
@@ -106,46 +162,104 @@ function isEntityMatch(artistName, title, summary) {
   const cleanSummary = String(summary || '').trim();
   if (!cleanTitle || !cleanSummary) return false;
 
-  const lead = cleanSummary.slice(0, 180);
+  const titleSimp = toSimplifiedZh(cleanTitle);
+  const summarySimp = toSimplifiedZh(cleanSummary);
+  const lead = cleanSummary.slice(0, 220);
+  const leadSimp = summarySimp.slice(0, 220);
   const firstSentence = cleanSummary.split(/[。！？!?\n]/, 1)[0] || lead;
+  const firstSentenceSimp = summarySimp.split(/[。！？!?\n]/, 1)[0] || leadSimp;
 
-  // Reject video game / film / book franchise pages masquerading as musician bios
-  const franchiseProbe = toSimplifiedZh(`${cleanTitle} ${firstSentence}`);
+  // 1. Reject Wikipedia disambiguation pages ("可以指：", "may refer to", "disambiguation")
+  if (DISAMBIGUATION_RE.test(`${titleSimp}\n${summarySimp.slice(0, 400)}`)) {
+    return false;
+  }
+
+  // 2. Reject non-music / work parenthetical qualifiers on title unless music qualifier is also present
+  const qualifier = toSimplifiedZh(extractTitleQualifier(cleanTitle));
+  const hasMusicQualifier = Boolean(qualifier && MUSIC_QUALIFIER_RE.test(qualifier));
+  if (qualifier && NON_MUSIC_QUALIFIER_RE.test(qualifier) && !hasMusicQualifier) {
+    return false;
+  }
+
+  // 3. Reject video game / film / book franchise pages masquerading as musician bios
+  const franchiseProbe = `${titleSimp} ${firstSentenceSimp}`;
   if (NON_MUSIC_FRANCHISE_RE.test(franchiseProbe) && !PERSON_MUSICIAN_LEAD_RE.test(franchiseProbe)) {
     return false;
   }
 
   const artistCompact = normCompactEntity(cleanArtist);
-  const titleCompact = normCompactEntity(cleanTitle);
-  const leadCompact = normCompactEntity(lead);
+  const titleBase = stripTrailingParens(cleanTitle);
+  const titleBaseCompact = normCompactEntity(titleBase);
 
   if (artistCompact.length < 2) return false;
 
-  // 1. Direct or containment title match
-  if (titleCompact && (titleCompact === artistCompact || titleCompact.includes(artistCompact))) {
-    return true;
-  }
-  if (titleCompact.length >= 2 && artistCompact.includes(titleCompact)) {
-    return true;
-  }
-
-  // 2. Multi-word Latin artist: require all significant tokens in title or lead sentence
-  const latinTokens = cleanArtist
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 2);
-  if (latinTokens.length >= 2) {
-    const titleLower = cleanTitle.toLowerCase();
-    const leadLower = lead.toLowerCase();
-    const allInTitle = latinTokens.every((t) => titleLower.includes(t));
-    const allInLead = latinTokens.every((t) => leadLower.includes(t));
-    if (allInTitle || allInLead) return true;
+  // 4. Reject song / single / album / soundtrack articles (when title isn't the artist or lacks music qualifier)
+  if ((titleBaseCompact !== artistCompact || !hasMusicQualifier) && isSongOrAlbumLead(firstSentenceSimp)) {
     return false;
   }
 
-  // 3. Alias / translated title match strictly inside lead sentence (e.g., zh query -> en/zh redirect alias)
-  if (leadCompact.includes(artistCompact)) {
+  // 5. Exact base-title match (Trad/Simp & accent-insensitive, parentheticals stripped)
+  if (titleBaseCompact && titleBaseCompact === artistCompact) {
     return true;
+  }
+
+  // 6. Exact primary-token match (only allows optional leading "the", never partial person name like Tyler -> Steven Tyler)
+  const artistHasCjk = CJK_CHAR_RE.test(cleanArtist);
+  const titleHasCjk = CJK_CHAR_RE.test(titleBase);
+  const artistTokens = tokenizeLatinEntity(cleanArtist);
+  const titleTokens = tokenizeLatinEntity(titleBase);
+  if (!artistHasCjk && !titleHasCjk && artistTokens.length >= 1 && titleTokens.length >= 1) {
+    const stripThe = (toks) => (toks.length >= 2 && toks[0] === 'the' ? toks.slice(1) : toks);
+    const aCore = stripThe(artistTokens);
+    const tCore = stripThe(titleTokens);
+    if (
+      aCore.length === tCore.length &&
+      aCore.every((tok, idx) => tok === tCore[idx])
+    ) {
+      return true;
+    }
+  }
+
+  // 7. Lead fallback: strictly require musician/band lead + explicit alias/stage-name/real-name marker
+  //    and compare the extracted alias candidate(s) immediately following the marker (exact token sequence for Latin)
+  if (PERSON_MUSICIAN_LEAD_RE.test(firstSentenceSimp)) {
+    const markerMatches = Array.from(firstSentenceSimp.matchAll(new RegExp(ALIAS_MARKER_RE.source, 'gi')));
+    if (markerMatches.length > 0) {
+      const stripThe = (toks) => (toks.length >= 2 && toks[0] === 'the' ? toks.slice(1) : toks);
+      const aCore = stripThe(artistTokens);
+      for (const m of markerMatches) {
+        const startIdx = m.index + m[0].length;
+        const rawSlice = firstSentence.slice(startIdx, startIdx + 72);
+        const simpSlice = firstSentenceSimp.slice(startIdx, startIdx + 72);
+        if (!artistHasCjk && artistTokens.length >= 1) {
+          if (artistCompact.length >= 3) {
+            const trimmedAfter = rawSlice
+              .replace(/^[\s:："'“”‘’《》〈〉「」『』()（）]+/, '')
+              .replace(/^(?:is|was)\s+/i, '');
+            const primaryClause =
+              trimmedAfter.split(/[,;.!?()（）【】\[\]：:、]|\s+(?:is|was|are|were|who|which|that)\b/i)[0] || '';
+            const aliasCandidates = primaryClause
+              .split(/\s+or\s+|\s*\/\s*/i)
+              .map((c) => c.replace(/^[\s"'“”‘’《》〈〉「」『』]+|[\s"'“”‘’《》〈〉「」『』]+$/g, '').trim())
+              .filter(Boolean);
+            for (const cand of aliasCandidates) {
+              const candTokens = tokenizeLatinEntity(cand);
+              const cCore = stripThe(candTokens);
+              if (
+                cCore.length >= 1 &&
+                cCore.length === aCore.length &&
+                cCore.every((tok, idx) => tok === aCore[idx])
+              ) {
+                return true;
+              }
+            }
+          }
+        } else if (artistHasCjk) {
+          const leadCompact = normCompactEntity(simpSlice);
+          if (leadCompact.includes(artistCompact)) return true;
+        }
+      }
+    }
   }
 
   return false;
@@ -158,6 +272,10 @@ function isValidCachedBio(artistName, entry) {
   const summary = String(entry.summary || '').trim();
   const title = String(entry.title || '').trim();
   if (!summary || summary.length < 24) return false;
+  if (isDisambiguationText(`${title}\n${summary}`)) return false;
+  const qualifier = toSimplifiedZh(extractTitleQualifier(title));
+  const hasMusicQualifier = Boolean(qualifier && MUSIC_QUALIFIER_RE.test(qualifier));
+  if (!hasMusicQualifier && isSongOrAlbumLead(summary)) return false;
   const lang = entry.source === 'enwiki' ? 'en' : 'zh';
   if (!hasMusicContext(summary, lang)) return false;
   if (!isEntityMatch(artistName, title || artistName, summary)) return false;
@@ -264,7 +382,7 @@ async function queryWikipedia(artistName, lang, fetchFn, timeoutMs) {
     return bExact + bMusic - (aExact + aMusic);
   });
 
-  for (const hit of ordered.slice(0, 2)) {
+  for (const hit of ordered.slice(0, 3)) {
     const title = hit?.title;
     if (!title) continue;
     const extractUrl =
@@ -545,6 +663,8 @@ module.exports = {
   isSpamTrackTitle,
   isEntityMatch,
   isValidCachedBio,
+  isDisambiguationText,
+  isSongOrAlbumLead,
   extractYears,
   hasMusicContext,
   queryWikipedia,

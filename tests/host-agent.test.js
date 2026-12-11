@@ -2145,6 +2145,164 @@ async function run() {
       assert.strictEqual(latinTurn.action, 'chat', 'Word "alone" must not trigger artist "One" auto-promotion');
     });
 
+    // =========================================================================
+    // T21 (#8): Variant dedupe, bounded parallel playability probing & single-song fast budget
+    // =========================================================================
+    await test('T21 (#8): dedupeTracksByTitleArtist, bounded parallel NetEase probing & single-song fast budget', async () => {
+      assert.strictEqual(hostAgent.normalizeTrackBaseTitle('晴天 (Live at Taipei)'), '晴天');
+      assert.strictEqual(hostAgent.normalizeTrackBaseTitle('海闊天空 - Remastered 2020'), '海阔天空');
+
+      const deduped = hostAgent.dedupeTracksByTitleArtist([
+        { id: 1, name: '晴天 (Live)', artist: '周杰伦', pop: 99 },
+        { id: 2, name: '晴天', artist: '周杰伦', pop: 80 },
+        { id: 3, name: '晴天 (Cover)', artist: '周杰伦', pop: 95 },
+        { id: 4, name: '夜曲', artist: '周杰伦', pop: 90 },
+      ]);
+      assert.deepStrictEqual(
+        deduped.map((t) => t.id),
+        [2, 4],
+        'dedupeTracksByTitleArtist must collapse live/cover variants and keep original studio track'
+      );
+
+      // Bounded parallel playability probe (concurrency <= 3) + short-circuit once limit is reached
+      let inflight = 0;
+      let maxInflight = 0;
+      const probedIds = [];
+      const searchRes = await hostAgent.executeReadOnlyTool(
+        'search_netease_verified',
+        { query: 'Test Batch', limit: 2 },
+        {
+          deps: {
+            searchSongsFn: async () => [
+              { id: 501, name: 'Song One (Live)', artist: 'Artist A', pop: 99 },
+              { id: 502, name: 'Song One', artist: 'Artist A', pop: 90 },
+              { id: 503, name: 'Song Two', artist: 'Artist B', pop: 85 },
+              { id: 504, name: 'Song Three', artist: 'Artist C', pop: 80 },
+              { id: 505, name: 'Song Four', artist: 'Artist D', pop: 75 },
+              { id: 506, name: 'Song Five', artist: 'Artist E', pop: 70 },
+            ],
+            isPlayableFn: async (t) => {
+              inflight += 1;
+              if (inflight > maxInflight) maxInflight = inflight;
+              probedIds.push(t.id);
+              await new Promise((r) => setTimeout(r, 15));
+              inflight -= 1;
+              return true;
+            },
+          },
+          songs: [],
+          recentPlays: [],
+          trackTagsMap: {},
+          verifiedNeteasePool: new Map(),
+          remainingBudgetMs: 4000,
+        }
+      );
+      assert.strictEqual(searchRes.ok, true);
+      assert.strictEqual(searchRes.count, 2);
+      assert.deepStrictEqual(
+        searchRes.tracks.map((t) => t.id),
+        [502, 503],
+        'Must dedupe Song One (Live) before probing and pick Song One + Song Two'
+      );
+      assert.ok(maxInflight >= 2 && maxInflight <= 3, `Probing must run concurrently bounded at <=3 (got ${maxInflight})`);
+      assert.strictEqual(
+        probedIds.includes(506),
+        false,
+        'Must short-circuit after limit=2 playable tracks without probing tail candidates'
+      );
+
+      // Single-song fast budget: when explicit single-song request locks 1st verified playable track in round 1, exit without extra LLM round
+      let directorCalls = 0;
+      const fastDirRes = await hostAgent.runDirector({
+        message: '点一首《夜曲》',
+        mode: 'music',
+        host: { id: 'hean', name: '何安', language: 'zh' },
+        deps: {
+          transport: {
+            isDirectGatewayConfigured: () => true,
+            complete: async () => {
+              directorCalls += 1;
+              return {
+                text: '',
+                toolCalls: [
+                  {
+                    id: 'tc_single_1',
+                    name: 'search_netease_verified',
+                    arguments: { query: '夜曲', limit: 3 },
+                  },
+                ],
+              };
+            },
+          },
+          songs: [],
+          searchSongsFn: async () => [{ id: 601, name: '夜曲', artist: '周杰伦', album: '十一月的萧邦', durationMs: 226000 }],
+          isPlayableFn: async () => true,
+        },
+      });
+      assert.strictEqual(directorCalls, 1, 'Single-song request must fast-exit after 1 tool round once verified playable track is locked');
+      assert.strictEqual(fastDirRes.toolRoundsUsed, 1);
+      assert.strictEqual(fastDirRes.lockedTracks.length, 1);
+      assert.strictEqual(fastDirRes.lockedTracks[0].id, 601);
+    });
+
+    // T22 (#24): search_my_library & runDirector enforce accountSignals disliked.artistIds via getEffectiveBlocklist
+    await test('T22 (#24): hostAgent blocks disliked.trackIds and disliked.artistIds in executeReadOnlyTool and runDirector', async () => {
+      clearLlmEnv();
+      state.writeJsonAtomic(path.join(tmpDir, 'account-signals.json'), {
+        version: 1,
+        uid: 1,
+        updatedAt: Date.now(),
+        fetchedAt: Date.now(),
+        followedArtists: [{ id: 6601, name: 'Disliked Host Artist' }],
+        allTimeTop: [],
+        weekTop: [],
+        recentSongs: [],
+        stylePreference: [],
+        recentAlbums: [],
+        disliked: { trackIds: ['701'], artistIds: ['6601'] },
+      });
+      const libSongs = [
+        { id: 701, name: 'Night Breeze', artist: 'Safe Artist', artistIds: [101], durationMs: 200000 },
+        { id: 702, name: 'Night Shadow', artist: 'Alias Name', artistIds: [6601], durationMs: 200000 },
+        { id: 703, name: 'Night Echo', artist: 'Disliked Host Artist', durationMs: 200000 },
+        { id: 704, name: 'Night Glow', artist: 'Clean Artist', artistIds: [102], durationMs: 200000 },
+      ];
+      const toolOut = await hostAgent.executeReadOnlyTool(
+        'search_my_library',
+        { query: 'Night', limit: 6 },
+        { songs: libSongs, deps: { stateApi: state, isPlayableFn: async () => true } }
+      );
+      assert.strictEqual(toolOut.ok, true);
+      assert.deepStrictEqual(
+        toolOut.tracks.map((t) => String(t.id)),
+        ['704'],
+        'search_my_library must filter disliked.trackIds and disliked.artistIds'
+      );
+
+      const dirOut = await hostAgent.runDirector({
+        message: '来首 Night 的歌',
+        mode: 'music',
+        host: { id: 'hean', name: '何安', language: 'zh' },
+        deps: {
+          stateApi: state,
+          songs: libSongs,
+          isPlayableFn: async () => true,
+          transport: {
+            isDirectGatewayConfigured: () => true,
+            complete: async () => ({
+              text: JSON.stringify({ action: 'play', trackIds: [702, 704] }),
+              toolCalls: [
+                { id: 'tc_bl_1', name: 'search_my_library', arguments: { query: 'Night', limit: 5 } },
+              ],
+            }),
+          },
+        },
+      });
+      const lockedIds = dirOut.lockedTracks.map((t) => String(t.id));
+      assert.ok(!lockedIds.includes('702') && !lockedIds.includes('703'), 'runDirector must never lock disliked artist tracks');
+      assert.ok(lockedIds.includes('704'));
+    });
+
     console.log(`\nAll ${passed} Host Agent Runtime tests PASSED.`);
   } finally {
     for (const [k, v] of Object.entries(prevEnv)) {

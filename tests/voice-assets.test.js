@@ -1534,6 +1534,177 @@ async function runTests() {
       }
     });
 
+    await test('VA-13 (#1 & #2): recursive clause splitting, maxParts length guard, tiny <=500B TTS unlinking & all-or-nothing stripping', async () => {
+      voiceAssets.clearAssets('all');
+      const tracksDir = voiceAssets.getBucketDir('tracks');
+      const sig = voiceAssets.buildVoiceSig('hean', {});
+
+      // 1. Recursive splitLongClause handles multi-clause >68 CJK and >175 EN + hard-cap punctuationless strings
+      const longZhClause =
+        '这段凌晨两点的电台旁白，其实一直在写那条空旷的高架桥，还有副驾驶座上没有说完的话，以及收音机里偶尔闪过的静电声，和城市边缘慢慢亮起来的路灯微光，加上后排吉他箱里那张已经磨出毛边的旧磁带，最后都慢慢沉进安静的吉他分解和弦里。';
+      const splitZh = tts.splitLongClause(longZhClause);
+      assert.ok(splitZh.length >= 2, `Expected recursive split >= 2 parts, got ${splitZh.length}`);
+      for (const piece of splitZh) {
+        assert.ok(piece.length <= 68, `Recursive zh clause exceeded 68 chars (${piece.length}): ${piece}`);
+      }
+
+      const longRawNoPunct = '甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥'.repeat(6); // 132 CJK chars without commas
+      const splitHardCap = tts.splitLongClause(longRawNoPunct);
+      assert.ok(splitHardCap.length >= 2, 'Punctuationless >95 CJK string must split under safe cap');
+      for (const piece of splitHardCap) {
+        assert.ok(piece.length <= tts.MAX_PART_CHARS_ZH, `Piece exceeded hard cap ${tts.MAX_PART_CHARS_ZH}: ${piece.length}`);
+      }
+
+      // 2. maxParts merge length guard refuses merging pairs into oversized >120 CJK utterances
+      const sevenLongSentences = Array.from(
+        { length: 7 },
+        (_, i) => `第${i + 1}段关于老式合成器模拟滤波与磁带饱和度的细致观察把午夜房间里的空气质感缓缓推向更远处直到最后那颗和弦慢慢融进城市灯火里面。`
+      ).join('');
+      const guardedParts = tts.splitSpeechParts(sevenLongSentences, { maxParts: 5 });
+      assert.ok(
+        guardedParts.length > 5,
+        `Expected maxParts length guard to keep >5 parts instead of oversized merge, got ${guardedParts.length}`
+      );
+      for (const p of guardedParts) {
+        assert.ok(p.length <= 120, `Guarded part exceeded 120 chars (${p.length})`);
+      }
+
+      // 3. Tiny <=500B TTS cache file unlinked on read & rejected on write
+      const prevKey = process.env.DOUBAO_API_KEY;
+      const origFetch = global.fetch;
+      process.env.DOUBAO_API_KEY = 'offline-va13-key';
+      try {
+        // Seed a corrupt <=500B mp3 at the exact deterministic hash path by first writing a valid one, then overwriting with 200B
+        const validBuf = Buffer.alloc(1200, 0x41).toString('base64');
+        let fetchCount = 0;
+        global.fetch = async () => {
+          fetchCount += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ code: 0, data: validBuf }),
+          };
+        };
+        const firstSynth = await tts.synthesize('测试微小缓存清理功能。', 'hean', {
+          targetDir: tracksDir,
+          urlPrefix: '/api/tts/assets/tracks',
+          fileNamePrefix: 'va13_tiny',
+          skipDefaultCleanup: true,
+        });
+        assert.ok(firstSynth && firstSynth.file && firstSynth.bytes === 1200);
+        const absFile = path.join(tracksDir, firstSynth.file);
+        // Corrupt the cached file on disk to 200 bytes (<= 500)
+        fs.writeFileSync(absFile, Buffer.alloc(200, 0x11));
+        assert.strictEqual(fs.existsSync(absFile), true);
+
+        // Next synthesize call must unlink the <=500B corrupt file and re-fetch!
+        const reSynth = await tts.synthesize('测试微小缓存清理功能。', 'hean', {
+          targetDir: tracksDir,
+          urlPrefix: '/api/tts/assets/tracks',
+          fileNamePrefix: 'va13_tiny',
+          skipDefaultCleanup: true,
+        });
+        assert.strictEqual(fetchCount, 2, 'Corrupt <=500B file must be unlinked and re-synthesized');
+        assert.strictEqual(reSynth.cached, false);
+        assert.strictEqual(reSynth.bytes, 1200);
+
+        // If Doubao returns <=500B audio, synthesizeParts must return ttsUrl: '' / bytes: 0 and never cache it
+        const tinyBuf = Buffer.alloc(300, 0x22).toString('base64');
+        global.fetch = async () => ({
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ code: 0, data: tinyBuf }),
+        });
+        const tinyParts = await tts.synthesizeParts(
+          ['这句音频返回过小会失败。', '第二句也是过小音频。'],
+          'hean',
+          {
+            targetDir: tracksDir,
+            urlPrefix: '/api/tts/assets/tracks',
+            fileNamePrefix: 'va13_fail',
+            skipDefaultCleanup: true,
+          }
+        );
+        assert.strictEqual(tinyParts.length, 2);
+        for (const tp of tinyParts) {
+          assert.strictEqual(tp.ttsUrl, '');
+          assert.strictEqual(tp.file, '');
+          assert.strictEqual(tp.bytes, 0);
+        }
+      } finally {
+        global.fetch = origFetch;
+        if (prevKey === undefined) delete process.env.DOUBAO_API_KEY;
+        else process.env.DOUBAO_API_KEY = prevKey;
+      }
+
+      // 4. All-or-nothing audio stripping in tts.stripZeroOrPartialAudioParts & voiceAssets.validateAndNormalizeParts(requireAudio: false)
+      const okFile = 'va13_ok_p0_12345678.mp3';
+      writeMp3(tracksDir, okFile, 1600);
+      const strippedByTts = tts.stripZeroOrPartialAudioParts([
+        { text: '第一句有音频。', ttsUrl: `/api/tts/assets/tracks/${okFile}`, file: okFile, bytes: 1600 },
+        { text: '第二句音频失败。', ttsUrl: '', file: '', bytes: 0 },
+      ]);
+      assert.strictEqual(strippedByTts[0].ttsUrl, '', 'Partial audio must strip ttsUrl from all parts');
+      assert.strictEqual(strippedByTts[0].bytes, 0);
+
+      const savedPartial = voiceAssets.saveTrackLiner({
+        track: { id: 'va13_partial', name: 'Partial Song', artist: 'Band' },
+        angle: 'arrangement',
+        voiceSig: sig,
+        parts: [
+          { text: '第一句有音频。', file: okFile, ttsUrl: `/api/tts/assets/tracks/${okFile}` },
+          { text: '第二句无音频。', file: '', ttsUrl: '' },
+        ],
+        requireAudio: false,
+      });
+      assert.strictEqual(savedPartial.saved, true);
+      assert.strictEqual(savedPartial.version.hasAudio, false);
+      assert.strictEqual(savedPartial.version.parts[0].ttsUrl, '', 'saveTrackLiner(requireAudio:false) must strip partial audio');
+      assert.strictEqual(savedPartial.version.parts[0].file, '');
+      assert.strictEqual(savedPartial.version.parts[0].bytes, 0);
+      assert.ok(sig.hash);
+    });
+
+    // VA14 (#1, #2, #20): splitSpeechParts maxCombinedLen aligns with MAX_PART_CHARS_ZH/EN & synthesizeParts preserves 1:1 parts for 75-char ZH and 185-char EN
+    await test('VA14 (#1, #2, #20): splitSpeechParts -> synthesizeParts preserves 1:1 parts for 75-char ZH and 185-char EN', async () => {
+      const prevKey = process.env.DOUBAO_API_KEY;
+      const origFetch = global.fetch;
+      process.env.DOUBAO_API_KEY = 'offline-va14-key';
+      const validBuf = Buffer.alloc(1200, 0x42).toString('base64');
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ code: 0, data: validBuf }),
+      });
+      try {
+        // 75-char CJK part (2 merged clauses <=95) + 45-char 2nd part -> splitSpeechParts produces 2 parts (75c + 45c) and synthesizeParts keeps 1:1
+        const c1 = '今晚月色刚刚好，微风沿着老街缓缓吹过梧桐树梢，窗边那盏暖黄台灯显得格外温暖安静。';
+        const c2 = '黑胶唱盘上的旧旋律像水波在空气里慢慢铺开，让整间屋子都变得很温柔。';
+        const c3 = '接下来为你播放这首陪伴过很多深夜的吉他曲，希望你在这个雨夜里能够放松下来听完整张专辑。';
+        const zhParts = tts.splitSpeechParts(`${c1}${c2}${c3}`, { maxParts: 2 });
+        assert.strictEqual(zhParts.length, 2, `splitSpeechParts should merge into 2 parts, got ${zhParts.length}`);
+        assert.ok(zhParts[0].length >= 69 && zhParts[0].length <= tts.MAX_PART_CHARS_ZH, `Expected 69..95 ZH chars, got ${zhParts[0].length}`);
+        const zhRes = await tts.synthesizeParts(zhParts, 'hean', { ttsEnabled: true });
+        assert.strictEqual(zhRes.length, 2, 'synthesizeParts must keep 75-char ZH part 1:1 without re-splitting');
+        assert.ok(zhRes.every((p) => Boolean(p.ttsUrl) && p.bytes > tts.MIN_TTS_AUDIO_BYTES));
+
+        // 185-char EN part + 2nd part -> kept <=220 and synthesized 1:1
+        const e1 = 'Late night rain taps gently along the studio glass while warm analog tape hiss fills air.';
+        const e2 = 'It carries this dusty midnight brass arrangement slowly into focus for all tuning in now.';
+        const e3 = 'Let us stay inside this quiet room while distant city harbor lights shimmer softly across the dark river outside the window.';
+        const enParts = tts.splitSpeechParts(`${e1} ${e2} ${e3}`, { maxParts: 2 });
+        assert.strictEqual(enParts.length, 2, `splitSpeechParts should merge into 2 EN parts, got ${enParts.length}`);
+        assert.ok(enParts[0].length >= 176 && enParts[0].length <= tts.MAX_PART_CHARS_EN, `Expected 176..220 EN chars, got ${enParts[0].length}`);
+        const enRes = await tts.synthesizeParts(enParts, 'tim', { ttsEnabled: true });
+        assert.strictEqual(enRes.length, 2, 'synthesizeParts must keep 185-char EN part 1:1 without re-splitting');
+        assert.ok(enRes.every((p) => Boolean(p.ttsUrl) && p.bytes > tts.MIN_TTS_AUDIO_BYTES));
+      } finally {
+        global.fetch = origFetch;
+        if (prevKey === undefined) delete process.env.DOUBAO_API_KEY;
+        else process.env.DOUBAO_API_KEY = prevKey;
+      }
+    });
+
     console.log(`\nAll ${passed} Slice 1 voice-assets tests passed!`);
   } finally {
     try {

@@ -45,7 +45,7 @@
     if (typeof app.renderTrackBadges === 'function') {
       return app.renderTrackBadges(track);
     }
-    return track && track.source === 'discovery'
+    return track && (track.isDiscovery || track.source === 'discovery')
       ? '<span class="track-new-badge" aria-label="歌单外新发现">NEW</span>'
       : '';
   }
@@ -207,7 +207,7 @@
   function applyFeatureChapterReadyData(data) {
     if (!data || !data.featureId) return;
     if (!clientState.activeFeature || clientState.activeFeature.id !== data.featureId) return;
-    if (data.feature) {
+    if (data.feature && (!data.feature.id || data.feature.id === data.featureId)) {
       clientState.activeFeature = normalizeFeatureState(data.feature);
     }
     if (!isListenerReadOnly() && !app.isPublicSharedMode?.()) {
@@ -222,7 +222,7 @@
   function applyFeatureFinalData(data) {
     if (!data || !data.featureId) return;
     if (!clientState.activeFeature || clientState.activeFeature.id !== data.featureId) return;
-    if (data.feature) {
+    if (data.feature && (!data.feature.id || data.feature.id === data.featureId)) {
       clientState.activeFeature = normalizeFeatureState(data.feature);
     }
     if (!isListenerReadOnly() && !app.isPublicSharedMode?.()) {
@@ -325,7 +325,13 @@
 
     const tracks = Array.isArray(data.tracks) ? data.tracks : [];
     const returnTracks = Array.isArray(data.returnTracks) ? data.returnTracks : [];
-    const dj = data.dj || null;
+    const dj = data.dj
+      ? {
+          ...data.dj,
+          isFeatureStart: true,
+          featureId: data.feature?.id || data.dj.featureId || '',
+        }
+      : null;
     if (app.isAdminPublicShared?.()) {
       if (tracks.length || data.live) {
         app.applyAdminLiveOrResync?.(data, { forceAudioSync: replaceCurrent });
@@ -353,7 +359,7 @@
       }
     }
 
-    if (data.feature?.id) {
+    if (data.feature?.id && clientState.activeFeature?.id === data.feature.id) {
       replayBufferedFeatureEvents(data.feature.id);
     }
 
@@ -823,7 +829,7 @@
           bufferFeatureEvent(data.featureId, 'feature-chapter-ready', data);
           return;
         }
-        if (data.feature) {
+        if (data.feature && (!data.feature.id || data.feature.id === data.featureId)) {
           clientState.activeFeature = normalizeFeatureState(data.feature);
           syncSpecialButtonUI();
         }
@@ -840,7 +846,7 @@
           bufferFeatureEvent(data.featureId, 'feature-final', data);
           return;
         }
-        if (data.feature) {
+        if (data.feature && (!data.feature.id || data.feature.id === data.featureId)) {
           clientState.activeFeature = normalizeFeatureState(data.feature);
           syncSpecialButtonUI();
         }

@@ -22,6 +22,88 @@ const discovery = require('./discovery');
 const agentMemory = require('./agent-memory');
 const accountSignals = require('./account-signals');
 const musicology = require('./musicology');
+const artistBio = require('./artist-bio');
+const autoDrift = require('./auto-drift');
+
+let cachedAudioCacheMod = null;
+function getAudioCacheModSafe(radioEngineApi = null) {
+  const fromEngine = radioEngineApi && typeof radioEngineApi.getAudioCacheModule === 'function'
+    ? radioEngineApi.getAudioCacheModule()
+    : null;
+  if (fromEngine && typeof fromEngine.artistsOverlap === 'function') {
+    return fromEngine;
+  }
+  if (!cachedAudioCacheMod) {
+    try {
+      cachedAudioCacheMod = require('./audio-cache');
+    } catch {
+      cachedAudioCacheMod = null;
+    }
+  }
+  return fromEngine || cachedAudioCacheMod;
+}
+
+function compactArtistKeySafe(str) {
+  if (typeof memory.compactArtistKey === 'function') {
+    return memory.compactArtistKey(str);
+  }
+  const simp = typeof artistBio?.toSimplifiedZh === 'function'
+    ? artistBio.toSimplifiedZh(String(str || ''))
+    : String(str || '');
+  return simp.toLowerCase().replace(/[\s·.,\-_'’"&/()（）【】[\]]+/g, '').trim();
+}
+
+function normalizeBaseTitleSafe(str) {
+  const simp = typeof artistBio?.toSimplifiedZh === 'function'
+    ? artistBio.toSimplifiedZh(String(str || ''))
+    : String(str || '');
+  return simp
+    .toLowerCase()
+    .replace(/\s*[\(\[（【][^)\]）】]*(?:live|cover|remix|remaster|ver\.?|version|demo|edit|acoustic|mix|instrumental|现场|翻唱|伴奏|纯音乐)[^)\]）】]*[\)\]）】]/gi, '')
+    .replace(/\s*-\s*(?:\d{4}\s*)?(?:remaster(?:ed)?|live|demo|edit|mix|remix|instrumental|cover)\s*$/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function artistsOverlapSafe(a, b, re = null) {
+  const ac = getAudioCacheModSafe(re);
+  if (ac && typeof ac.artistsOverlap === 'function') {
+    return ac.artistsOverlap(a, b);
+  }
+  if (!cachedAudioCacheMod) {
+    try {
+      cachedAudioCacheMod = require('./audio-cache');
+    } catch {
+      cachedAudioCacheMod = null;
+    }
+  }
+  if (cachedAudioCacheMod && typeof cachedAudioCacheMod.artistsOverlap === 'function') {
+    return cachedAudioCacheMod.artistsOverlap(a, b);
+  }
+  const ca = compactArtistKeySafe(a);
+  const cb = compactArtistKeySafe(b);
+  return Boolean(ca && cb && ca === cb);
+}
+
+function isReasonableSearchMatchSafe(cand, qName, re = null) {
+  const ac = getAudioCacheModSafe(re);
+  if (ac && typeof ac.isReasonableSearchMatch === 'function') {
+    return ac.isReasonableSearchMatch(cand, qName);
+  }
+  if (!cachedAudioCacheMod) {
+    try {
+      cachedAudioCacheMod = require('./audio-cache');
+    } catch {
+      cachedAudioCacheMod = null;
+    }
+  }
+  if (cachedAudioCacheMod && typeof cachedAudioCacheMod.isReasonableSearchMatch === 'function') {
+    return cachedAudioCacheMod.isReasonableSearchMatch(cand, qName);
+  }
+  const cn = normalizeBaseTitleSafe(cand?.name || '');
+  const qn = normalizeBaseTitleSafe(qName || '');
+  return Boolean(cn && qn && cn === qn);
+}
 
 function estimateSpeechDuration(textOrParts, { brainApi = brain, host = null, minSec = 4, maxSec = undefined } = {}) {
   const isEn = host?.language ? host.language === 'en' : undefined;
@@ -107,6 +189,7 @@ function normalizeDurationSec(track) {
 }
 
 function normalizeBroadcastPartsAndUrls(rawParts, rawAudioUrls, fallbackText = '') {
+  const minBytes = Number(tts?.MIN_TTS_AUDIO_BYTES) || 500;
   const urlsIn = Array.isArray(rawAudioUrls) ? rawAudioUrls.map((u) => String(u || '').trim()) : [];
   const partsOut = [];
   const urlsOut = [];
@@ -117,7 +200,8 @@ function normalizeBroadcastPartsAndUrls(rawParts, rawAudioUrls, fallbackText = '
         const txt = String(item.text || '').trim();
         if (!txt) continue;
         partsOut.push(txt);
-        urlsOut.push(String(item.ttsUrl || urlsIn[i] || '').trim());
+        const badBytes = item.bytes !== undefined && Number(item.bytes) <= minBytes;
+        urlsOut.push(badBytes ? '' : String(item.ttsUrl || urlsIn[i] || '').trim());
       } else {
         const txt = String(item || '').trim();
         if (!txt) continue;
@@ -133,18 +217,34 @@ function normalizeBroadcastPartsAndUrls(rawParts, rawAudioUrls, fallbackText = '
       urlsOut.push(String(urlsIn[0] || '').trim());
     }
   }
-  return { parts: partsOut, audioUrls: urlsOut };
+  const hasFullAudio =
+    partsOut.length > 0 &&
+    urlsOut.length === partsOut.length &&
+    urlsOut.every((u) => Boolean(u));
+  return { parts: partsOut, audioUrls: hasFullAudio ? urlsOut : [] };
 }
 
 function normalizeLiveTrack(raw, meta = {}) {
   if (!raw || !raw.id) return null;
+  const durationSec = normalizeDurationSec(raw);
+  const rawDurationMs = toFiniteOrNull(raw.durationMs);
   return {
     id: String(raw.id),
     name: String(raw.name || '未知曲目'),
     artist: String(raw.artist || '未知艺人'),
     album: String(raw.album || ''),
+    albumId: raw.albumId ?? null,
+    artistIds: Array.isArray(raw.artistIds) ? raw.artistIds.slice() : [],
     cover: String(raw.cover || ''),
-    durationSec: normalizeDurationSec(raw),
+    durationSec,
+    durationMs:
+      rawDurationMs !== null && rawDurationMs > 0
+        ? Math.round(rawDurationMs)
+        : Math.round(durationSec * 1000),
+    isDiscovery: Boolean(raw.isDiscovery || raw.source === 'discovery'),
+    discoverySource: raw.discoverySource || (raw.source === 'discovery' ? 'discovery' : ''),
+    featureId: raw.featureId ? String(raw.featureId) : meta.featureId ? String(meta.featureId) : '',
+    chapterIndex: toFiniteOrNull(raw.chapterIndex ?? meta.chapterIndex),
     origin: meta.origin || raw.origin || 'station',
     hotlineId: meta.hotlineId ?? raw.hotlineId ?? null,
     requester: meta.requester ?? raw.requester ?? '',
@@ -163,13 +263,24 @@ function normalizeLiveTrack(raw, meta = {}) {
 
 function toPublicTrack(t) {
   if (!t) return null;
+  const rawDurationMs = toFiniteOrNull(t.durationMs);
   return {
     id: t.id,
     name: t.name,
     artist: t.artist,
     album: t.album,
+    albumId: t.albumId ?? null,
+    artistIds: Array.isArray(t.artistIds) ? t.artistIds.slice() : [],
     cover: t.cover,
     durationSec: t.durationSec,
+    durationMs:
+      rawDurationMs !== null && rawDurationMs > 0
+        ? Math.round(rawDurationMs)
+        : Math.round(normalizeDurationSec(t) * 1000),
+    isDiscovery: Boolean(t.isDiscovery),
+    discoverySource: t.discoverySource || '',
+    featureId: t.featureId || '',
+    chapterIndex: t.chapterIndex ?? null,
     origin: t.origin || 'station',
     hotlineId: t.hotlineId || null,
     requester: t.requester || '',
@@ -211,8 +322,10 @@ function findHotlineInsertIndex(queue) {
 }
 
 function detectBandOrFeatureRequest(message, localSongs = []) {
-  const text = String(message || '').trim();
-  if (!text) return null;
+  const rawText = String(message || '').trim();
+  if (!rawText) return null;
+  const text =
+    typeof artistBio?.toSimplifiedZh === 'function' ? artistBio.toSimplifiedZh(rawText) : rawText;
   if (router.FEATURE_NEGATION_RE && router.FEATURE_NEGATION_RE.test(text)) {
     return null;
   }
@@ -280,15 +393,25 @@ function detectBandOrFeatureRequest(message, localSongs = []) {
       }
     }
     const lowerText = text.toLowerCase();
+    const compactText = compactArtistKeySafe(text);
     const matchesArtistInText = (artist) => {
-      const aLow = artist.toLowerCase();
+      const aSimp =
+        typeof artistBio?.toSimplifiedZh === 'function' ? artistBio.toSimplifiedZh(artist) : artist;
+      const aLow = aSimp.toLowerCase();
+      const aCompact = compactArtistKeySafe(aSimp);
       if (/^[a-z0-9\s.'&-]+$/i.test(aLow)) {
-        if (aLow.length < 3) return false;
+        if (aCompact.length < 3) return false;
         const esc = aLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        return new RegExp(`(?<![a-z0-9])${esc}(?![a-z0-9])`, 'i').test(lowerText);
+        if (new RegExp(`(?<![a-z0-9])${esc}(?![a-z0-9])`, 'i').test(lowerText)) return true;
+        if (aCompact.length >= 4) {
+          const escCompact = aCompact.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          return new RegExp(`(?<![a-z0-9])${escCompact}(?![a-z0-9])`, 'i').test(compactText);
+        }
+        return false;
       }
-      // Require >= 3 chars for CJK raw substring match, or exact 2-char token preceded by request verb
-      if (aLow.length >= 3) return lowerText.includes(aLow);
+      // Require >= 3 chars for CJK raw or space-insensitive compact match, or exact 2-char token preceded by request verb
+      if (aLow.length >= 3 && lowerText.includes(aLow)) return true;
+      if (aCompact.length >= 3 && compactText.includes(aCompact)) return true;
       const esc = aLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       return new RegExp(`(?:想听|要听|点播|来点|放点|听听|播点|安排)\\s*${esc}(?:$|\\s|的|乐队|特辑|专场|合集)`).test(
         lowerText
@@ -313,12 +436,19 @@ function detectBandOrFeatureRequest(message, localSongs = []) {
 
 function splitBroadcastIntoOutroAndIntro(broadcastPayload) {
   if (!broadcastPayload) return { outro: null, intro: null };
-  const parts = Array.isArray(broadcastPayload.parts)
+  let parts = Array.isArray(broadcastPayload.parts)
     ? broadcastPayload.parts.map((p) => String(p || '').trim()).filter(Boolean)
     : [];
   const audioUrls = Array.isArray(broadcastPayload.audioUrls) ? broadcastPayload.audioUrls : [];
   const fullText = String(broadcastPayload.text || parts.join(' ')).trim();
   if (!fullText && parts.length === 0) return { outro: null, intro: null };
+
+  if (parts.length === 0 && fullText && typeof tts?.splitSpeechParts === 'function') {
+    const split = tts.splitSpeechParts(fullText, { maxParts: 4 });
+    if (Array.isArray(split) && split.length > 0) {
+      parts = split.map((p) => String(p || '').trim()).filter(Boolean);
+    }
+  }
 
   // Two or more sentences: part[0] airs during previous track's outro (tail cue),
   // remaining parts air cleanly at the start of the next track (intro).
@@ -326,8 +456,12 @@ function splitBroadcastIntoOutroAndIntro(broadcastPayload) {
     const outroPart = parts[0];
     const introParts = parts.slice(1);
     const introText = introParts.join(' ');
-    const outroUrls = audioUrls.length >= 1 ? [audioUrls[0]] : [];
-    const introUrls = audioUrls.length >= 2 ? audioUrls.slice(1) : [];
+    const hasAlignedAudio =
+      audioUrls.length === parts.length &&
+      audioUrls.every((u) => Boolean(String(u || '').trim()));
+    const alignedAudioUrls = hasAlignedAudio ? audioUrls.map((u) => String(u).trim()) : [];
+    const outroUrls = hasAlignedAudio ? [alignedAudioUrls[0]] : [];
+    const introUrls = hasAlignedAudio ? alignedAudioUrls.slice(1) : [];
     const host = broadcastPayload.host || null;
     return {
       outro: {
@@ -337,6 +471,8 @@ function splitBroadcastIntoOutroAndIntro(broadcastPayload) {
         parts: [outroPart],
         audioUrls: outroUrls,
         durationSec: estimateSpeechDuration(outroPart, { host, minSec: 4, maxSec: 14 }),
+        recordPacingOnAir: true,
+        skipAiredRecord: Boolean(broadcastPayload.skipAiredRecord),
       },
       intro: {
         ...broadcastPayload,
@@ -345,28 +481,39 @@ function splitBroadcastIntoOutroAndIntro(broadcastPayload) {
         parts: introParts,
         audioUrls: introUrls,
         durationSec: estimateSpeechDuration(introText, { host, minSec: 4, maxSec: 28 }),
+        recordPacingOnAir: false,
+        skipAiredRecord: true,
         fullFallback: {
           ...broadcastPayload,
           kind: 'intro',
           text: fullText,
           parts,
-          audioUrls,
+          audioUrls: alignedAudioUrls,
           durationSec: estimateSpeechDuration(fullText, { host, minSec: 5, maxSec: 35 }),
+          recordPacingOnAir: true,
+          skipAiredRecord: false,
         },
       },
     };
   }
 
   // Single short sentence: air at next track intro (and still allow a gentle tail mention if caller present)
+  const singleParts = parts.length ? parts : [fullText];
+  const hasAlignedSingle =
+    singleParts.length > 0 &&
+    audioUrls.length === singleParts.length &&
+    audioUrls.every((u) => Boolean(String(u || '').trim()));
   return {
     outro: null,
     intro: {
       ...broadcastPayload,
       kind: 'intro',
       text: fullText,
-      parts: parts.length ? parts : [fullText],
-      audioUrls,
+      parts: singleParts,
+      audioUrls: hasAlignedSingle ? audioUrls.map((u) => String(u).trim()) : [],
       durationSec: estimateSpeechDuration(fullText, { host: broadcastPayload.host || null, minSec: 4, maxSec: 24 }),
+      recordPacingOnAir: broadcastPayload.recordPacingOnAir !== false,
+      skipAiredRecord: Boolean(broadcastPayload.skipAiredRecord),
       fullFallback: null,
     },
   };
@@ -390,11 +537,17 @@ class LiveBroadcastController {
       agentMemory: deps.agentMemory || agentMemory,
       accountSignals: deps.accountSignals || accountSignals,
       musicology: deps.musicology || musicology,
+      featureService: deps.featureService || null,
+      autoDrift: deps.autoDrift || autoDrift,
+      hostAgent: deps.hostAgent || null,
+      getActivePlaylistTracks:
+        typeof deps.getActivePlaylistTracks === 'function' ? deps.getActivePlaylistTracks : null,
       now: deps.now || (() => Date.now()),
     };
     this._hasExplicitAgentMemory = Boolean(deps.agentMemory);
     this._hasExplicitAccountSignals = Boolean(deps.accountSignals);
     this._hasExplicitMusicology = Boolean(deps.musicology);
+    this._activePlaylistTracksProvider = null;
 
     this.bootId = String(deps.bootId || crypto.randomBytes(6).toString('hex'));
     this.idleGraceMs = Number.isFinite(deps.idleGraceMs) ? deps.idleGraceMs : DEFAULT_IDLE_GRACE_MS;
@@ -422,6 +575,7 @@ class LiveBroadcastController {
     this.hotlineSeq = 0;
     this.stateRevision = 0;
     this.featureStoryMemory = new Map();
+    this.recentlyEndedTrackIds = new Map();
 
     this._idleTimer = null;
     this._tickTimer = null;
@@ -433,6 +587,7 @@ class LiveBroadcastController {
     this._hotlineChain = Promise.resolve();
     this._startingPromise = null;
     this._refillingPromise = null;
+    this._refillingEpoch = -1;
     this._preparingBridgeKeys = new Set();
     this._openingInFlight = false;
     this._destroyed = false;
@@ -444,6 +599,113 @@ class LiveBroadcastController {
 
   _now() {
     return this.deps.now();
+  }
+
+  _getFeatureService() {
+    if (this.deps.featureService) return this.deps.featureService;
+    try {
+      return require('./feature-service');
+    } catch {
+      return null;
+    }
+  }
+
+  _getEffectiveBlocklist(baseBlocklist = null) {
+    const memMod = this.deps.memory;
+    const st = this.deps.state;
+    const base =
+      baseBlocklist ||
+      (typeof memMod?.getBlocklist === 'function'
+        ? memMod.getBlocklist()
+        : { version: 1, trackIds: [], artistIds: [], artists: [] });
+    const acctMod = this.deps.accountSignals;
+    const canReadAcct = Boolean(
+      acctMod && (this._hasExplicitAccountSignals || st?.DATA_DIR || typeof st?.readJson === 'function')
+    );
+    if (!canReadAcct) return base;
+    try {
+      if (typeof acctMod.getEffectiveBlocklist === 'function') {
+        return acctMod.getEffectiveBlocklist({ stateApi: st, baseBlocklist: base });
+      }
+      if (typeof acctMod.getDislikedTrackIds === 'function') {
+        const rawDisliked = acctMod.getDislikedTrackIds({ stateApi: st });
+        const dislikedArr =
+          rawDisliked instanceof Set
+            ? Array.from(rawDisliked)
+            : Array.isArray(rawDisliked)
+              ? rawDisliked
+              : [];
+        if (dislikedArr.length) {
+          return {
+            ...base,
+            trackIds: Array.from(
+              new Set([
+                ...(Array.isArray(base?.trackIds) ? base.trackIds : []),
+                ...dislikedArr.map(String),
+              ])
+            ),
+          };
+        }
+      }
+    } catch {
+      return base;
+    }
+    return base;
+  }
+
+  _notifyTrackPlayed(track) {
+    if (!track) return;
+    const fsSvc = this._getFeatureService();
+    if (fsSvc && typeof fsSvc.onTrackPlayed === 'function') {
+      try {
+        fsSvc.onTrackPlayed(track);
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  _recordRecentlyEndedTrack(track) {
+    if (!track || track.id === undefined || track.id === null) return;
+    const idStr = String(track.id).trim();
+    if (!idStr) return;
+    if (this.recentlyEndedTrackIds.has(idStr)) {
+      this.recentlyEndedTrackIds.delete(idStr);
+    }
+    this.recentlyEndedTrackIds.set(idStr, this._now());
+    while (this.recentlyEndedTrackIds.size > 8) {
+      const oldest = this.recentlyEndedTrackIds.keys().next().value;
+      this.recentlyEndedTrackIds.delete(oldest);
+    }
+  }
+
+  isTrackRecentlyAired(trackId, graceMs = 20000) {
+    const idStr = String(trackId ?? '').trim();
+    if (!idStr || !(this.recentlyEndedTrackIds instanceof Map)) return false;
+    const endedAt = this.recentlyEndedTrackIds.get(idStr);
+    if (!Number.isFinite(endedAt)) return false;
+    const age = this._now() - endedAt;
+    if (age >= 0 && age <= graceMs) return true;
+    if (age > graceMs) this.recentlyEndedTrackIds.delete(idStr);
+    return false;
+  }
+
+  setActivePlaylistTracksProvider(fn) {
+    this._activePlaylistTracksProvider = typeof fn === 'function' ? fn : null;
+  }
+
+  _emitSleepTimerUpdated() {
+    const re = this.deps.radioEngine;
+    if (!re || typeof re.emitEvent !== 'function') return;
+    const timerState =
+      typeof re.getShortTermContext === 'function'
+        ? re.getShortTermContext()?.sleepTimerState
+        : typeof re.setSleepTimerState === 'function'
+          ? re.setSleepTimerState()
+          : null;
+    if (timerState) {
+      re.emitEvent('sleep-timer-updated', timerState, { adminOnly: true });
+    }
   }
 
   _emit(type, payload) {
@@ -530,6 +792,7 @@ class LiveBroadcastController {
       durationSec: this.currentTrack ? this.currentTrack.durationSec : 0,
       queue: this.queue.slice(0, 24).map(toPublicTrack),
       queueLength: this.queue.length,
+      history: this.history.slice(0, 12).map(toPublicTrack),
       hotlineQueue: this.hotlineEntries
         .filter((h) => h.status === 'preparing' || h.status === 'queued' || h.status === 'airing')
         .slice(0, 12),
@@ -785,7 +1048,7 @@ class LiveBroadcastController {
     this._prepareNextStationBridge().catch(() => {});
   }
 
-  async _fetchStationTracks(count = 6) {
+  async _fetchStationTracks(count = 6, { allowAutoDrift = false } = {}) {
     const {
       state: st,
       stations: stationMod,
@@ -797,47 +1060,113 @@ class LiveBroadcastController {
       radioEngine: re,
       brain: brainMod,
     } = this.deps;
-    const settings = st.getSettings();
+    let settings = st.getSettings();
+    const excludeIds = new Set();
+    if (this.currentTrack?.id) excludeIds.add(String(this.currentTrack.id));
+    for (const q of this.queue) excludeIds.add(String(q.id));
+
+    const fsSvc = this._getFeatureService();
+    const activeFeature =
+      fsSvc && typeof fsSvc.getActiveSnapshot === 'function' ? fsSvc.getActiveSnapshot() : null;
+    if (activeFeature && activeFeature.kind === 'theme_set' && typeof fsSvc.refillThemeSet === 'function') {
+      try {
+        const refilled = await fsSvc.refillThemeSet({
+          queueIds: Array.from(excludeIds),
+          count,
+        });
+        const themeTracks = Array.isArray(refilled?.tracks) ? refilled.tracks : [];
+        const pickedTheme = themeTracks
+          .filter((t) => t && t.id && !excludeIds.has(String(t.id)))
+          .map((t) =>
+            normalizeLiveTrack(t, {
+              origin: 'feature',
+              featureId: t.featureId || activeFeature.id,
+              chapterIndex: t.chapterIndex ?? 1,
+            })
+          )
+          .filter(Boolean);
+        if (pickedTheme.length > 0) return pickedTheme;
+      } catch {
+        // fall through to normal station refill
+      }
+    }
+
+    const playlistProvider =
+      typeof this.deps.getActivePlaylistTracks === 'function'
+        ? this.deps.getActivePlaylistTracks
+        : this._activePlaylistTracksProvider;
+    if (typeof playlistProvider === 'function') {
+      try {
+        const plRes = await playlistProvider({
+          count,
+          excludeIds: Array.from(excludeIds),
+        });
+        const plTracks = Array.isArray(plRes) ? plRes : Array.isArray(plRes?.tracks) ? plRes.tracks : [];
+        const pickedPl = plTracks
+          .filter((t) => t && t.id && !excludeIds.has(String(t.id)))
+          .map((t) => normalizeLiveTrack(t, { origin: t.origin || 'playlist' }))
+          .filter(Boolean);
+        if (pickedPl.length > 0) return pickedPl;
+      } catch {
+        // fall through cleanly
+      }
+    }
+
     const songs = st.getSongs();
     const playlists = typeof st.getPlaylists === 'function' ? st.getPlaylists() : [];
     const plays = typeof st.getPlays === 'function' ? st.getPlays() : [];
     const playStats = typeof st.getPlayStats === 'function' ? st.getPlayStats() : {};
     const trackTags = typeof st.getTrackTags === 'function' ? st.getTrackTags() : null;
-    const baseBlocklist = memMod.getBlocklist();
-    const acctMod = this.deps.accountSignals;
-    const canReadAcct = Boolean(
-      acctMod && (this._hasExplicitAccountSignals || st?.DATA_DIR || typeof st?.readJson === 'function')
+    let blocklist = this._getEffectiveBlocklist();
+    if (!songs.length) return [];
+
+    const playlistActive = Boolean(
+      typeof re?.isPlaylistActive === 'function' && re.isPlaylistActive()
     );
-    let blocklist = baseBlocklist;
-    if (canReadAcct) {
+    const adMod = this.deps.autoDrift;
+    if (allowAutoDrift && adMod?.defaultTracker && typeof adMod.defaultTracker.step === 'function') {
       try {
-        if (typeof acctMod.getEffectiveBlocklist === 'function') {
-          blocklist = acctMod.getEffectiveBlocklist({ stateApi: st, baseBlocklist });
-        } else if (typeof acctMod.getDislikedTrackIds === 'function') {
-          const rawDisliked = acctMod.getDislikedTrackIds({ stateApi: st });
-          const dislikedArr =
-            rawDisliked instanceof Set
-              ? Array.from(rawDisliked)
-              : Array.isArray(rawDisliked)
-                ? rawDisliked
-                : [];
-          if (dislikedArr.length) {
-            blocklist = {
-              ...baseBlocklist,
-              trackIds: Array.from(
-                new Set([
-                  ...(Array.isArray(baseBlocklist?.trackIds) ? baseBlocklist.trackIds : []),
-                  ...dislikedArr.map(String),
-                ])
-              ),
-            };
+        const driftRes = adMod.defaultTracker.step({
+          stationId: settings.activeStationId || 'now',
+          enabled: settings.autoDriftEnabled !== false,
+          featureActive: Boolean(
+            (fsSvc && typeof fsSvc.isFeatureActive === 'function' && fsSvc.isFeatureActive()) ||
+              playlistActive
+          ),
+          lastManualTuneAt: typeof re?.getLastManualTuneAt === 'function' ? re.getLastManualTuneAt() : 0,
+        });
+        if (driftRes?.drifted && driftRes.stationId && typeof st.updateSettings === 'function') {
+          settings = st.updateSettings({ activeStationId: driftRes.stationId }) || {
+            ...settings,
+            activeStationId: driftRes.stationId,
+          };
+          const savedStationsForDrift = typeof st.getStations === 'function' ? st.getStations() : null;
+          const stationsForDrift =
+            savedStationsForDrift &&
+            Array.isArray(savedStationsForDrift.stations) &&
+            savedStationsForDrift.stations.length === 7
+              ? savedStationsForDrift
+              : typeof stationMod.getEffectiveStations === 'function'
+                ? stationMod.getEffectiveStations({ stateApi: st, songs, playlists })
+                : null;
+          const driftedStation = stationMod.findStationById(stationsForDrift, driftRes.stationId);
+          if (typeof re?.emitEvent === 'function') {
+            re.emitEvent(
+              'station-drifted',
+              {
+                fromStationId: driftRes.fromStationId,
+                stationId: driftRes.stationId,
+                stepDelta: driftRes.stepDelta,
+                station: driftedStation,
+              },
+              { adminOnly: true }
+            );
           }
         }
       } catch {
-        blocklist = baseBlocklist;
+        // non-fatal auto-drift
       }
     }
-    if (!songs.length) return [];
 
     const activeStationId = stationMod.isValidStationId(settings.activeStationId) ? settings.activeStationId : 'now';
     const savedStations = typeof st.getStations === 'function' ? st.getStations() : null;
@@ -848,15 +1177,16 @@ class LiveBroadcastController {
           ? stationMod.getEffectiveStations({ stateApi: st, songs, playlists })
           : null;
     const station = stationMod.findStationById(stationsData, activeStationId);
-    const excludeIds = new Set();
-    if (this.currentTrack?.id) excludeIds.add(String(this.currentTrack.id));
-    for (const q of this.queue) excludeIds.add(String(q.id));
 
     const likedSongs =
       typeof stationMod.getLikedSongs === 'function'
         ? stationMod.getLikedSongs(songs, playlists, typeof st.getUser === 'function' ? st.getUser() : null)
         : [];
     const likedIds = likedSongs.map((item) => item.id);
+    const acctMod = this.deps.accountSignals;
+    const canReadAcct = Boolean(
+      acctMod && (this._hasExplicitAccountSignals || st?.DATA_DIR || typeof st?.readJson === 'function')
+    );
     let accountAffinityMap = null;
     if (
       canReadAcct &&
@@ -1018,6 +1348,7 @@ class LiveBroadcastController {
       this.currentTrackOutroFired = false;
       this.outroFiredForTrackId = null;
       re.setNowPlaying(first);
+      this._notifyTrackPlayed(first);
       if (this.listeners.size > 0) {
         this.status = 'playing';
         this.trackStartedAtMs = this._now();
@@ -1069,9 +1400,19 @@ class LiveBroadcastController {
   }
 
   async _ensureQueueBuffer() {
-    if (this.queue.length >= MIN_QUEUE_BUFFER || this._refillingPromise) return;
-    this._refillingPromise = (async () => {
-      const more = await this._fetchStationTracks(5);
+    if (
+      this.queue.length >= MIN_QUEUE_BUFFER ||
+      (this._refillingPromise && this._refillingEpoch === this._controlEpoch)
+    ) {
+      return;
+    }
+    const startEpoch = this._controlEpoch;
+    const startQueue = this.queue;
+    this._refillingEpoch = startEpoch;
+    let ref;
+    ref = (async () => {
+      const more = await this._fetchStationTracks(5, { allowAutoDrift: true });
+      if (this._controlEpoch !== startEpoch || this.queue !== startQueue) return;
       const existing = new Set([this.currentTrack?.id, ...this.queue.map((t) => t.id)].filter(Boolean).map(String));
       for (const t of more) {
         if (!existing.has(String(t.id))) {
@@ -1084,9 +1425,13 @@ class LiveBroadcastController {
     })()
       .catch(() => {})
       .finally(() => {
-        this._refillingPromise = null;
+        if (this._refillingPromise === ref) {
+          this._refillingPromise = null;
+          this._refillingEpoch = -1;
+        }
       });
-    return this._refillingPromise;
+    this._refillingPromise = ref;
+    return ref;
   }
 
   _emitBroadcastSegment(segment, trackId = null) {
@@ -1131,6 +1476,7 @@ class LiveBroadcastController {
         });
       }
       if (
+        segment.skipMetadataRecord !== true &&
         typeof re.recordWeatherMention === 'function' &&
         (segment.mentionedWeather ||
           (typeof re.detectWeatherMentionInText === 'function' && re.detectWeatherMentionInText(payload.text)))
@@ -1138,7 +1484,7 @@ class LiveBroadcastController {
         const curWeather = typeof re.getCachedWeather === 'function' ? re.getCachedWeather() : null;
         re.recordWeatherMention(curWeather || payload.text);
       }
-      if (typeof re.recordTopic === 'function') {
+      if (segment.skipMetadataRecord !== true && typeof re.recordTopic === 'function') {
         const topic = String(payload.segmentTitle || payload.text.slice(0, 60)).trim();
         if (topic) re.recordTopic(topic);
       }
@@ -1151,7 +1497,7 @@ class LiveBroadcastController {
           : typeof this.deps.agentMemory?.recordAiredBroadcast === 'function'
             ? this.deps.agentMemory.recordAiredBroadcast
             : null;
-      if (recordAiredFn) {
+      if (segment.skipAiredRecord !== true && recordAiredFn) {
         try {
           recordAiredFn({
             text: payload.text,
@@ -1191,6 +1537,237 @@ class LiveBroadcastController {
       }
     }
     return payload;
+  }
+
+  _attachFeatureBridgeToTrack(targetTrack, rawBridge) {
+    if (!targetTrack || !rawBridge) return false;
+    const text = String(rawBridge.say || rawBridge.text || '').trim();
+    const rawParts = Array.isArray(rawBridge.parts) ? rawBridge.parts : [];
+    const isSilent = rawBridge.segmentType === 'silence' || (!text && rawParts.length === 0);
+    if (isSilent) {
+      targetTrack.pendingSilence = true;
+      targetTrack.pendingOutro = null;
+      targetTrack.pendingIntro = null;
+      return true;
+    }
+    const { parts, audioUrls } = normalizeBroadcastPartsAndUrls(rawParts, rawBridge.audioUrls, text);
+    if (!parts.length && !text) return false;
+    const hostObj =
+      rawBridge.host ||
+      (rawBridge.hostId && typeof this.deps.hosts?.getHost === 'function'
+        ? this.deps.hosts.toPublicHost(this.deps.hosts.getHost(rawBridge.hostId))
+        : null);
+    const basePayload = {
+      host: hostObj,
+      segmentType: rawBridge.segmentType || 'bridge',
+      segmentTitle: rawBridge.segmentTitle || '',
+      text: text || parts.join(' '),
+      parts,
+      audioUrls,
+      featureLabel: targetTrack.featureLabel || '',
+    };
+    const { outro, intro } = splitBroadcastIntoOutroAndIntro(basePayload);
+    targetTrack.pendingOutro = outro;
+    targetTrack.pendingIntro = intro;
+    targetTrack.pendingSilence = false;
+    return true;
+  }
+
+  handleFeatureChapterReady(data) {
+    if (!data || !this.listeners.size) return false;
+    const fsSvc = this._getFeatureService();
+    const activeSnap =
+      fsSvc && typeof fsSvc.getActiveSnapshot === 'function' ? fsSvc.getActiveSnapshot() : null;
+    if (activeSnap && data.featureId && String(activeSnap.id) !== String(data.featureId)) {
+      return false;
+    }
+
+    const existingIds = new Set(
+      [this.currentTrack?.id, ...this.queue.map((t) => t?.id)].filter(Boolean).map(String)
+    );
+    const memMod = this.deps.memory;
+    const blocklist = this._getEffectiveBlocklist();
+    const newTracks = [];
+    for (const rawTrack of Array.isArray(data.tracks) ? data.tracks : []) {
+      if (!rawTrack || rawTrack.id === undefined || rawTrack.id === null) continue;
+      const idStr = String(rawTrack.id);
+      if (existingIds.has(idStr)) continue;
+      if (blocklist && typeof memMod?.isTrackBlocked === 'function' && memMod.isTrackBlocked(rawTrack, blocklist)) {
+        continue;
+      }
+      const norm = normalizeLiveTrack(rawTrack, {
+        origin: 'feature',
+        featureId: data.featureId || rawTrack.featureId || '',
+        chapterIndex: rawTrack.chapterIndex ?? data.chapterIndex,
+      });
+      if (norm) {
+        existingIds.add(idStr);
+        newTracks.push(norm);
+      }
+    }
+
+    let mutated = false;
+    if (newTracks.length > 0) {
+      let insertAt = -1;
+      for (let i = 0; i < this.queue.length; i++) {
+        if (data.featureId && String(this.queue[i]?.featureId || '') === String(data.featureId)) {
+          insertAt = i + 1;
+        }
+      }
+      if (insertAt === -1) insertAt = this.queue.length;
+      this.queue.splice(insertAt, 0, ...newTracks);
+      mutated = true;
+    }
+
+    if (data.bridge) {
+      const rawNextId = data.bridge.nextId ?? data.nextId;
+      const nextIdStr = rawNextId !== undefined && rawNextId !== null ? String(rawNextId) : '';
+      let target = null;
+      if (nextIdStr) {
+        target = this.queue.find(
+          (t) =>
+            t &&
+            String(t.id) === nextIdStr &&
+            (!data.featureId || String(t.featureId || '') === String(data.featureId))
+        );
+      }
+      if (!target && data.featureId && data.chapterIndex !== undefined) {
+        target = this.queue.find(
+          (t) =>
+            t &&
+            String(t.featureId || '') === String(data.featureId) &&
+            Number(t.chapterIndex) === Number(data.chapterIndex)
+        );
+      }
+      if (target && this._attachFeatureBridgeToTrack(target, data.bridge)) {
+        mutated = true;
+      }
+    }
+
+    if (mutated) {
+      this._preloadAhead();
+      this._broadcastState();
+    }
+    return mutated;
+  }
+
+  handleFeatureFinal(data) {
+    if (!data || !this.listeners.size) return false;
+    const existingIds = new Set(
+      [this.currentTrack?.id, ...this.queue.map((t) => t?.id)].filter(Boolean).map(String)
+    );
+    const memMod = this.deps.memory;
+    const blocklist = this._getEffectiveBlocklist();
+    const returnTracks = [];
+    for (const rawTrack of Array.isArray(data.returnTracks) ? data.returnTracks : []) {
+      if (!rawTrack || rawTrack.id === undefined || rawTrack.id === null) continue;
+      const idStr = String(rawTrack.id);
+      if (existingIds.has(idStr)) continue;
+      if (blocklist && typeof memMod?.isTrackBlocked === 'function' && memMod.isTrackBlocked(rawTrack, blocklist)) {
+        continue;
+      }
+      const norm = normalizeLiveTrack(rawTrack, { origin: 'station' });
+      if (norm) {
+        existingIds.add(idStr);
+        returnTracks.push(norm);
+      }
+    }
+
+    const closingBridge = data.outroBridge || data.bridge || null;
+    let mutated = false;
+    if (returnTracks.length > 0) {
+      if (closingBridge) {
+        this._attachFeatureBridgeToTrack(returnTracks[0], closingBridge);
+      }
+      this.queue.push(...returnTracks);
+      mutated = true;
+    } else if (closingBridge && closingBridge.nextId) {
+      const target = this.queue.find((t) => t && String(t.id) === String(closingBridge.nextId));
+      if (target && this._attachFeatureBridgeToTrack(target, closingBridge)) {
+        mutated = true;
+      }
+    }
+
+    if (mutated) {
+      this._preloadAhead();
+      this._broadcastState();
+    }
+    return mutated;
+  }
+
+  airHourlyCheck(payload) {
+    if (!payload || !this.listeners.size || this.status !== 'playing') return null;
+
+    const rawParts =
+      Array.isArray(payload.parts) && payload.parts.length
+        ? payload.parts
+        : Array.isArray(payload.dj?.parts)
+          ? payload.dj.parts
+          : [];
+    const fallbackSay = String(payload.say || payload.dj?.say || '').trim();
+    const { parts, audioUrls } = normalizeBroadcastPartsAndUrls(rawParts, payload.audioUrls || [], fallbackSay);
+    const cleanText = String(fallbackSay || parts.join(' ')).trim();
+    if (!cleanText && !parts.length) return null;
+
+    let featureActive = false;
+    try {
+      const featureSvc = this.deps.featureService || require('./feature-service');
+      if (featureSvc && typeof featureSvc.isFeatureActive === 'function') {
+        featureActive = Boolean(featureSvc.isFeatureActive());
+      }
+    } catch {
+      featureActive = false;
+    }
+    const playlistActive = Boolean(
+      typeof this.deps.radioEngine?.isPlaylistActive === 'function' &&
+        this.deps.radioEngine.isPlaylistActive()
+    );
+
+    if (!featureActive && !playlistActive && Array.isArray(payload.tracks) && payload.tracks.length > 0) {
+      const memMod = this.deps.memory;
+      const blocklist = this._getEffectiveBlocklist();
+      const existingIds = new Set(
+        [this.currentTrack?.id, ...this.queue.map((t) => t?.id)].filter(Boolean).map(String)
+      );
+      const toInsert = [];
+      for (const rawTrack of payload.tracks) {
+        const norm = normalizeLiveTrack(rawTrack, { origin: 'station' });
+        if (!norm || existingIds.has(String(norm.id))) continue;
+        if (blocklist && typeof memMod?.isTrackBlocked === 'function' && memMod.isTrackBlocked(norm, blocklist)) {
+          continue;
+        }
+        existingIds.add(String(norm.id));
+        toInsert.push(norm);
+      }
+      if (toInsert.length > 0) {
+        const prevQueue = this.queue.slice();
+        const insertAt = findHotlineInsertIndex(this.queue);
+        this.queue.splice(insertAt, 0, ...toInsert);
+        this.clearStalePendingBridges(prevQueue, this.currentTrack);
+        this._preloadAhead();
+      }
+    }
+
+    const emitted = this._emitBroadcastSegment(
+      {
+        kind: 'hourly',
+        segmentType: payload.segmentType || 'station_id',
+        segmentTitle: payload.segmentTitle || '整点气象播报',
+        text: cleanText,
+        parts,
+        audioUrls,
+        host: payload.host || null,
+        recordPacingOnAir: false,
+        skipAiredRecord: true,
+        skipAppendMessage: true,
+        skipMetadataRecord: true,
+      },
+      this.currentTrack?.id || null
+    );
+    if (emitted) {
+      this._broadcastState();
+    }
+    return emitted;
   }
 
   async _prepareOpeningBroadcast(firstTrack, prewarmed = null) {
@@ -1315,6 +1892,8 @@ class LiveBroadcastController {
     const prevTrack = this.currentTrack;
     const nextTrack = this.queue[0];
     if (!prevTrack?.id || !nextTrack?.id) return;
+    // Feature-owned tracks manage their own chapter/closing narrations (#14)
+    if (prevTrack.featureId || nextTrack.featureId) return;
     // Never overwrite already-prepared broadcasts or already-planned silence
     if (nextTrack.pendingOutro || nextTrack.pendingIntro || nextTrack.pendingSilence) return;
 
@@ -1499,6 +2078,10 @@ class LiveBroadcastController {
         this.status = 'paused_admin';
         this.activeBroadcast = null;
         this._stopTickLoop();
+        if (typeof this.deps.radioEngine?.setSleepTimerState === 'function') {
+          this.deps.radioEngine.setSleepTimerState({ active: false, stopped: true, preserveStopped: true });
+        }
+        this._emitSleepTimerUpdated();
         this._broadcastState();
         return;
       }
@@ -1577,7 +2160,10 @@ class LiveBroadcastController {
   async _advanceToNextTrackInternal({ reason = 'ended' } = {}) {
     const epoch = this._controlEpoch;
     const prevTrack = this.currentTrack;
+    const prevElapsedSec =
+      prevTrack && this.status === 'playing' ? Math.max(0, Math.round(this.getCurrentPositionSec(this._now()))) : null;
     if (prevTrack) {
+      this._recordRecentlyEndedTrack(prevTrack);
       this.history.unshift(prevTrack);
       if (this.history.length > MAX_HISTORY_TRACKS) this.history.length = MAX_HISTORY_TRACKS;
       try {
@@ -1585,6 +2171,9 @@ class LiveBroadcastController {
       } catch {
         // non-fatal
       }
+    }
+    if (reason !== 'ended') {
+      this.activeBroadcast = null;
     }
 
     // Decrement sleep timer song counter & reset skipStreak when a track finishes naturally
@@ -1596,8 +2185,16 @@ class LiveBroadcastController {
           // non-fatal
         }
       }
+      const preSleep =
+        typeof this.deps.radioEngine?.getShortTermContext === 'function'
+          ? this.deps.radioEngine.getShortTermContext()?.sleepTimerState
+          : null;
+      const wasActiveSongsTimer = Boolean(
+        preSleep && preSleep.active && preSleep.mode === 'songs' && !preSleep.stopped
+      );
+      let postSleep = null;
       if (typeof this.deps.radioEngine?.decrementSleepSongs === 'function') {
-        this.deps.radioEngine.decrementSleepSongs();
+        postSleep = this.deps.radioEngine.decrementSleepSongs();
       }
       if (typeof this.deps.radioEngine?.isSleepStopped === 'function' && this.deps.radioEngine.isSleepStopped(this._now())) {
         this.pausedOffsetSec = prevTrack ? prevTrack.durationSec : 0;
@@ -1606,16 +2203,22 @@ class LiveBroadcastController {
         this.status = 'paused_admin';
         this.activeBroadcast = null;
         this._stopTickLoop();
+        this._emitSleepTimerUpdated();
         this._broadcastState();
         return this.getSnapshot();
+      }
+      if (wasActiveSongsTimer || (postSleep && postSleep.active && postSleep.mode === 'songs' && !postSleep.stopped)) {
+        this._emitSleepTimerUpdated();
       }
     }
 
     const audioCache = this.deps.radioEngine?.getAudioCacheModule?.();
     const isPlayableFn =
       audioCache && typeof audioCache.isTrackPlayable === 'function' ? audioCache.isTrackPlayable : null;
-    const blocklist = typeof this.deps.memory?.getBlocklist === 'function' ? this.deps.memory.getBlocklist() : null;
+    const blocklist = this._getEffectiveBlocklist();
 
+    const prevQueueBeforeShift = this.queue.slice();
+    let skippedCandidate = false;
     let next = null;
     let attempts = 0;
     const maxAttempts = 6;
@@ -1631,6 +2234,7 @@ class LiveBroadcastController {
       if (!cand) break;
       if (blocklist && typeof this.deps.memory?.isTrackBlocked === 'function' && this.deps.memory.isTrackBlocked(cand, blocklist)) {
         if (cand.hotlineId) this._updateHotlineStatus(cand.hotlineId, 'aired');
+        skippedCandidate = true;
         continue;
       }
       if (isPlayableFn) {
@@ -1645,6 +2249,7 @@ class LiveBroadcastController {
         }
         if (!ok) {
           if (cand.hotlineId) this._updateHotlineStatus(cand.hotlineId, 'aired');
+          skippedCandidate = true;
           continue;
         }
       }
@@ -1668,6 +2273,10 @@ class LiveBroadcastController {
       return this.getSnapshot();
     }
 
+    if (skippedCandidate) {
+      this.clearStalePendingBridges(prevQueueBeforeShift, prevTrack);
+    }
+
     const outroMatchedNext = Boolean(
       this.currentTrackOutroFired &&
         this.outroFiredForTrackId &&
@@ -1678,13 +2287,60 @@ class LiveBroadcastController {
     this.currentTrackOutroFired = false;
     this.outroFiredForTrackId = null;
     this.deps.radioEngine.setNowPlaying(next);
-    try {
-      const featSvc = this.deps.featureService || require('./feature-service');
-      if (featSvc && typeof featSvc.onTrackPlayed === 'function') {
-        featSvc.onTrackPlayed(next);
+    this._notifyTrackPlayed(next);
+
+    if (reason === 'admin_next') {
+      if (typeof this.deps.radioEngine?.isSleepStopped === 'function' && this.deps.radioEngine.isSleepStopped(this._now())) {
+        if (typeof this.deps.radioEngine?.setSleepTimerState === 'function') {
+          this.deps.radioEngine.setSleepTimerState({ active: false, stopped: false });
+        }
+        this._emitSleepTimerUpdated();
       }
-    } catch {
-      // non-fatal feature chapter advance
+      if (prevTrack && prevElapsedSec !== null && prevElapsedSec < 25) {
+        try {
+          const hostAgentMod = this.deps.hostAgent || require('./host-agent');
+          const reorderable = this.queue.filter((item) => !isProtectedQueueItem(item));
+          if (hostAgentMod && typeof hostAgentMod.evaluateReactiveSkip === 'function' && reorderable.length > 1) {
+            const liveSettings =
+              typeof this.deps.state?.getSettings === 'function' ? this.deps.state.getSettings() : {};
+            const trackTags =
+              typeof this.deps.state?.getTrackTags === 'function' ? this.deps.state.getTrackTags() : {};
+            const isQuiet = Boolean(
+              typeof this.deps.radioEngine?.isQuietActive === 'function' &&
+                this.deps.radioEngine.isQuietActive(liveSettings)
+            );
+            const rebalance = hostAgentMod.evaluateReactiveSkip({
+              skipEntry: {
+                trackId: prevTrack.id,
+                name: prevTrack.name,
+                artist: prevTrack.artist,
+                elapsedSec: prevElapsedSec,
+                ts: this._now(),
+              },
+              currentQueue: reorderable,
+              trackTagsMap: trackTags,
+              isQuiet,
+              recordSignal: true,
+              resetAfterRebalance: true,
+            });
+            if (
+              rebalance &&
+              rebalance.shouldRebalance &&
+              Array.isArray(rebalance.reorderedQueue) &&
+              rebalance.reorderedQueue.length === reorderable.length
+            ) {
+              let cursor = 0;
+              const prevBeforeRebalance = this.queue.slice();
+              this.queue = prevBeforeRebalance.map((item) =>
+                isProtectedQueueItem(item) ? item : rebalance.reorderedQueue[cursor++]
+              );
+              this.clearStalePendingBridges(prevBeforeRebalance, this.currentTrack);
+            }
+          }
+        } catch {
+          // non-fatal skip rebalance
+        }
+      }
     }
 
     if (this.listeners.size > 0 && this.status !== 'paused_admin') {
@@ -1748,7 +2404,7 @@ class LiveBroadcastController {
 
   removeBlockedTracks(blocklist, { skipCurrent = true } = {}) {
     const memMod = this.deps.memory;
-    const bl = blocklist || (typeof memMod?.getBlocklist === 'function' ? memMod.getBlocklist() : null);
+    const bl = blocklist || this._getEffectiveBlocklist();
     if (!bl || typeof memMod?.isTrackBlocked !== 'function') {
       return { removedCount: 0, currentBlocked: false };
     }
@@ -1795,8 +2451,13 @@ class LiveBroadcastController {
     switch (action) {
       case 'play':
       case 'resume': {
-        if (typeof this.deps.radioEngine?.setSleepTimerState === 'function') {
+        if (
+          typeof this.deps.radioEngine?.isSleepStopped === 'function' &&
+          this.deps.radioEngine.isSleepStopped(this._now()) &&
+          typeof this.deps.radioEngine?.setSleepTimerState === 'function'
+        ) {
           this.deps.radioEngine.setSleepTimerState({ active: false, stopped: false });
+          this._emitSleepTimerUpdated();
         }
         if (!this.currentTrack) {
           await this.ensureInitialPlayback();
@@ -1842,13 +2503,27 @@ class LiveBroadcastController {
           // Restart current track from 0
           this.pausedOffsetSec = 0;
           if (this.status === 'playing') this.trackStartedAtMs = this._now();
+          this.activeBroadcast = null;
           this._broadcastState();
           return this.getSnapshot();
         }
         const prevQueue = this.queue.slice();
         const prevCurrent = this.currentTrack;
-        if (this.currentTrack) {
-          this.queue.unshift(this.currentTrack);
+        if (prevCurrent) {
+          this._recordRecentlyEndedTrack(prevCurrent);
+          if (String(prevCurrent.id) !== String(prev?.id || '')) {
+            try {
+              this.deps.state.recordPlay(prevCurrent);
+            } catch {
+              // non-fatal
+            }
+          }
+          this.queue.unshift({
+            ...prevCurrent,
+            pendingOutro: null,
+            pendingIntro: null,
+            pendingSilence: false,
+          });
         }
         this.currentTrack = prev;
         this.clearStalePendingBridges(prevQueue, prevCurrent);
@@ -1857,8 +2532,11 @@ class LiveBroadcastController {
         this.outroFiredForTrackId = null;
         this.activeBroadcast = null;
         this.deps.radioEngine.setNowPlaying(prev);
+        this._notifyTrackPlayed(prev);
         if (this.status === 'playing') this.trackStartedAtMs = this._now();
+        this._preloadAhead();
         this._broadcastState();
+        this._ensureQueueBuffer().catch(() => {});
         return this.getSnapshot();
       }
       case 'jump': {
@@ -1867,12 +2545,21 @@ class LiveBroadcastController {
         if (idx === null || !Number.isInteger(idx) || idx < 0 || idx >= this.queue.length) {
           return this.getSnapshot();
         }
+        const wasPaused = this.status === 'paused_admin';
         const prevQueue = this.queue.slice();
         const prevCurrent = this.currentTrack;
         const [picked] = this.queue.splice(idx, 1);
-        if (this.currentTrack) {
-          this.history.unshift(this.currentTrack);
+        if (prevCurrent) {
+          this._recordRecentlyEndedTrack(prevCurrent);
+          this.history.unshift(prevCurrent);
           if (this.history.length > MAX_HISTORY_TRACKS) this.history.length = MAX_HISTORY_TRACKS;
+          if (String(prevCurrent.id) !== String(picked?.id || '')) {
+            try {
+              this.deps.state.recordPlay(prevCurrent);
+            } catch {
+              // non-fatal
+            }
+          }
         }
         this.currentTrack = picked;
         this.clearStalePendingBridges(prevQueue, prevCurrent);
@@ -1880,24 +2567,40 @@ class LiveBroadcastController {
         this.currentTrackOutroFired = false;
         this.outroFiredForTrackId = null;
         this.deps.radioEngine.setNowPlaying(picked);
-        if (this.status !== 'paused_admin' && this.listeners.size > 0) {
-          this.status = 'playing';
+        this._notifyTrackPlayed(picked);
+        if (wasPaused) {
+          this.status = 'paused_admin';
           this.trackStartedAtMs = this._now();
-          this._ensureTickLoop();
-        }
-        if (picked.hotlineId) {
-          this._updateHotlineStatus(picked.hotlineId, 'aired');
-        }
-        if (picked.pendingIntro || picked.pendingOutro) {
-          const seg = picked.pendingIntro?.fullFallback || picked.pendingIntro || { ...picked.pendingOutro, kind: 'intro' };
+          this.activeBroadcast = null;
+          if (picked.hotlineId) {
+            this._updateHotlineStatus(picked.hotlineId, 'aired');
+          }
           picked.pendingIntro = null;
           picked.pendingOutro = null;
-          this._emitBroadcastSegment(seg, picked.id);
         } else {
-          this.activeBroadcast = null;
+          if (this.listeners.size > 0) {
+            this.status = 'playing';
+            this.trackStartedAtMs = this._now();
+            this._ensureTickLoop();
+          }
+          if (picked.hotlineId) {
+            this._updateHotlineStatus(picked.hotlineId, 'aired');
+          }
+          if (picked.pendingIntro || picked.pendingOutro) {
+            const seg = picked.pendingIntro?.fullFallback || picked.pendingIntro || { ...picked.pendingOutro, kind: 'intro' };
+            picked.pendingIntro = null;
+            picked.pendingOutro = null;
+            this._emitBroadcastSegment(seg, picked.id);
+          } else {
+            this.activeBroadcast = null;
+          }
         }
         this._preloadAhead();
         this._broadcastState();
+        this._ensureQueueBuffer().catch(() => {});
+        if (!wasPaused) {
+          this._prepareNextStationBridge().catch(() => {});
+        }
         return this.getSnapshot();
       }
       case 'seek': {
@@ -1923,13 +2626,24 @@ class LiveBroadcastController {
    * Sync admin-initiated start/tune/playlist/feature into the authoritative shared queue.
    * Preserves already-queued listener hotlines unless `replaceAll` is explicitly true.
    */
-  syncFromAdminAction({ tracks = [], broadcast = null, replaceCurrent = true, preserveHotlines = true } = {}) {
+  syncFromAdminAction({
+    tracks = [],
+    broadcast = null,
+    replaceCurrent = true,
+    preserveHotlines = true,
+    preserveUpcoming = false,
+    forcePlay = false,
+    resume = false,
+  } = {}) {
     const normalized = (Array.isArray(tracks) ? tracks : [])
       .map((t) => normalizeLiveTrack(t, { origin: t?.origin || 'station' }))
       .filter(Boolean);
     if (!normalized.length) return this.getSnapshot();
 
     this._controlEpoch += 1;
+    if (normalized.some((t) => Boolean(t.featureId))) {
+      this.purgeStationBridges();
+    }
     const prevQueue = this.queue.slice();
     const prevCurrent = this.currentTrack;
     const preservedHotlines = [];
@@ -1945,23 +2659,52 @@ class LiveBroadcastController {
     const seen = new Set(preservedHotlines.map((t) => String(t.id)));
 
     if (replaceCurrent) {
-      if (this.currentTrack) {
-        this.history.unshift(this.currentTrack);
-        if (this.history.length > MAX_HISTORY_TRACKS) this.history.length = MAX_HISTORY_TRACKS;
-      }
       const first = normalized.shift();
+      if (prevCurrent) {
+        this._recordRecentlyEndedTrack(prevCurrent);
+        this.history.unshift(prevCurrent);
+        if (this.history.length > MAX_HISTORY_TRACKS) this.history.length = MAX_HISTORY_TRACKS;
+        if (String(prevCurrent.id) !== String(first?.id || '')) {
+          try {
+            this.deps.state.recordPlay(prevCurrent);
+          } catch {
+            // non-fatal
+          }
+        }
+      }
       this.currentTrack = first;
       this.pausedOffsetSec = 0;
       this.currentTrackOutroFired = false;
       this.outroFiredForTrackId = null;
+      this.activeBroadcast = null;
       this.deps.radioEngine.setNowPlaying(first);
+      this._notifyTrackPlayed(first);
       seen.add(String(first.id));
     } else if (this.currentTrack?.id) {
       seen.add(String(this.currentTrack.id));
     }
 
-    const tail = normalized.filter((t) => !seen.has(String(t.id)));
-    this.queue = [...preservedHotlines, ...tail];
+    const tail = [];
+    for (const t of normalized) {
+      const idStr = String(t.id);
+      if (seen.has(idStr)) continue;
+      seen.add(idStr);
+      tail.push(t);
+    }
+
+    const upcomingKept = [];
+    if (preserveUpcoming) {
+      for (const item of prevQueue) {
+        if (!item) continue;
+        if (preserveHotlines && isProtectedQueueItem(item)) continue;
+        const idStr = String(item.id || '');
+        if (!idStr || seen.has(idStr)) continue;
+        seen.add(idStr);
+        upcomingKept.push(item);
+      }
+    }
+
+    this.queue = [...preservedHotlines, ...tail, ...upcomingKept];
     this.clearStalePendingBridges(prevQueue, prevCurrent);
 
     if (droppedHotlineIds.size > 0) {
@@ -1970,6 +2713,21 @@ class LiveBroadcastController {
         if (!remainingHotlineIds.has(hid)) {
           this._updateHotlineStatus(hid, 'aired');
         }
+      }
+    }
+
+    const shouldForcePlay = Boolean(forcePlay || resume);
+    if (shouldForcePlay) {
+      if (
+        typeof this.deps.radioEngine?.isSleepStopped === 'function' &&
+        this.deps.radioEngine.isSleepStopped(this._now()) &&
+        typeof this.deps.radioEngine?.setSleepTimerState === 'function'
+      ) {
+        this.deps.radioEngine.setSleepTimerState({ active: false, stopped: false });
+        this._emitSleepTimerUpdated();
+      }
+      if (this.status === 'paused_admin') {
+        this.status = this.listeners.size > 0 ? 'playing' : 'paused_idle';
       }
     }
 
@@ -1982,13 +2740,32 @@ class LiveBroadcastController {
       this._ensureTickLoop();
     }
 
-    if (broadcast && broadcast.text) {
+    const isPausedAdmin = this.status === 'paused_admin';
+    const bcText = broadcast ? String(broadcast.text || broadcast.say || '').trim() : '';
+    const normalizedBroadcast =
+      broadcast && bcText
+        ? {
+            ...broadcast,
+            text: bcText,
+            host:
+              broadcast.host ||
+              (broadcast.hostId && typeof this.deps.hosts?.getHost === 'function'
+                ? this.deps.hosts.toPublicHost(this.deps.hosts.getHost(broadcast.hostId))
+                : null),
+          }
+        : null;
+
+    if (normalizedBroadcast) {
       if (replaceCurrent) {
-        this._emitBroadcastSegment(broadcast, this.currentTrack?.id || null);
+        if (!isPausedAdmin) {
+          this._emitBroadcastSegment(normalizedBroadcast, this.currentTrack?.id || null);
+        } else {
+          this.activeBroadcast = null;
+        }
       } else if (tail.length > 0) {
         const nextTarget = this.queue.find((t) => String(t.id) === String(tail[0].id));
         if (nextTarget && !nextTarget.pendingIntro) {
-          nextTarget.pendingIntro = { ...broadcast, kind: 'intro' };
+          nextTarget.pendingIntro = { ...normalizedBroadcast, kind: 'intro' };
         }
       }
     } else if (replaceCurrent) {
@@ -1997,7 +2774,12 @@ class LiveBroadcastController {
 
     this._preloadAhead();
     this._broadcastState();
-    this._prepareNextStationBridge().catch(() => {});
+    if (this.queue.length <= 2) {
+      this._ensureQueueBuffer().catch(() => {});
+    }
+    if (!isPausedAdmin) {
+      this._prepareNextStationBridge().catch(() => {});
+    }
     return this.getSnapshot();
   }
 
@@ -2063,16 +2845,22 @@ class LiveBroadcastController {
 
   async _findBandFeatureTracks(bandQuery) {
     const { state: st, memory: memMod, netease: neMod, radioEngine: re } = this.deps;
-    const blocklist = memMod.getBlocklist();
+    const blocklist = this._getEffectiveBlocklist();
     const songs = st.getSongs();
-    const qLower = String(bandQuery || '').trim().toLowerCase();
-    if (!qLower) return [];
+    const qSimp =
+      typeof artistBio?.toSimplifiedZh === 'function'
+        ? artistBio.toSimplifiedZh(String(bandQuery || '').trim())
+        : String(bandQuery || '').trim();
+    if (!qSimp) return [];
 
-    // 1. Search local library first
+    // 1. Search local library first using Trad/Simp + space-insensitive artistsOverlap
     const localMatches = songs.filter((s) => {
       if (memMod.isTrackBlocked(s, blocklist)) return false;
-      const artist = String(s.artist || '').toLowerCase();
-      return artist.includes(qLower) || memory.splitTrackArtists(s.artist || '').some((a) => a.toLowerCase() === qLower);
+      if (artistsOverlapSafe(s.artist, qSimp, re)) return true;
+      const qCompact = compactArtistKeySafe(qSimp);
+      return memory
+        .splitTrackArtists(s.artist || '')
+        .some((a) => compactArtistKeySafe(a) === qCompact);
     });
 
     const pool = [...localMatches];
@@ -2083,8 +2871,7 @@ class LiveBroadcastController {
         const seen = new Set(pool.map((s) => String(s.id)));
         for (const r of Array.isArray(remote) ? remote : []) {
           if (!r || !r.id || seen.has(String(r.id)) || memMod.isTrackBlocked(r, blocklist)) continue;
-          const artist = String(r.artist || '').toLowerCase();
-          if (artist.includes(qLower) || qLower.includes(artist)) {
+          if (artistsOverlapSafe(r.artist, qSimp, re)) {
             pool.push(r);
             seen.add(String(r.id));
           }
@@ -2094,7 +2881,7 @@ class LiveBroadcastController {
       }
     }
 
-    // Dedupe by normalized track name & filter playability
+    // Dedupe by normalized base track name & filter playability
     const audioCache = re.getAudioCacheModule();
     const isPlayableFn =
       audioCache && typeof audioCache.isTrackPlayable === 'function' ? audioCache.isTrackPlayable : async () => true;
@@ -2102,7 +2889,7 @@ class LiveBroadcastController {
     const seenNames = new Set();
     for (const track of pool) {
       if (picked.length >= BAND_FEATURE_MAX_TRACKS) break;
-      const normName = String(track.name || '').trim().toLowerCase();
+      const normName = normalizeBaseTitleSafe(track.name || '') || String(track.name || '').trim().toLowerCase();
       if (seenNames.has(normName)) continue;
       let playable = true;
       try {
@@ -2119,24 +2906,78 @@ class LiveBroadcastController {
 
   async _findRequestTracks(message) {
     const { state: st, memory: memMod, netease: neMod, radioEngine: re } = this.deps;
-    const blocklist = memMod.getBlocklist();
+    const blocklist = this._getEffectiveBlocklist();
     const songs = st.getSongs();
-    const clean = String(message || '').trim();
+    const rawClean = String(message || '').trim();
+    const clean =
+      typeof artistBio?.toSimplifiedZh === 'function' ? artistBio.toSimplifiedZh(rawClean) : rawClean;
     const lower = clean.toLowerCase();
 
-    // Try matching quoted or direct song/artist name from local library
     const quoted = clean.match(/[《「]([^》」]{1,40})[》」]/);
-    const needle = (quoted ? quoted[1] : clean.replace(/^(?:想听|点一?首|放一?首|播一?首|来一?首|点播|我想听)\s*/i, '')).trim().toLowerCase();
+    const artistTitleMatch = clean.match(
+      /^(?:我想听|想听|点一?首|放一?首|播一?首|来一?首|点歌|点播)?\s*([^的《》「」，。！？,.!?]{2,24})的\s*[《「]?([^，。！？,.!?《》「」]{1,36})[》」]?$/i
+    );
+    const titleDashArtistMatch = clean.match(
+      /^(?:我想听|想听|点一?首|放一?首|播一?首|来一?首|点歌|点播)?\s*[《「]?([^《》「」\-—]{2,36})[》」]?\s*[-—]\s*([^，。！？,.!?]{2,24})$/i
+    );
+
+    let qName = '';
+    let qArtist = '';
+    if (quoted) {
+      qName = quoted[1].trim();
+      if (artistTitleMatch && artistTitleMatch[2].trim() === qName) {
+        qArtist = artistTitleMatch[1].trim();
+      }
+    } else if (artistTitleMatch) {
+      qArtist = artistTitleMatch[1].trim();
+      qName = artistTitleMatch[2].trim();
+    } else if (titleDashArtistMatch) {
+      qName = titleDashArtistMatch[1].trim();
+      qArtist = titleDashArtistMatch[2].trim();
+    }
+
+    const needle = (
+      qName ||
+      clean.replace(/^(?:想听|点一?首|放一?首|播一?首|来一?首|点播|我想听)\s*/i, '')
+    )
+      .trim()
+      .toLowerCase();
 
     const matches = [];
+    const seenLocalIds = new Set();
+    const addLocal = (s) => {
+      if (!s || !s.id || seenLocalIds.has(String(s.id))) return;
+      if (memMod.isTrackBlocked(s, blocklist)) return;
+      seenLocalIds.add(String(s.id));
+      matches.push(s);
+    };
+
+    const acMod = getAudioCacheModSafe(re);
+    if (qName && acMod && typeof acMod.findLocalMatch === 'function') {
+      const directHit = acMod.findLocalMatch(qName, qArtist, songs, new Set());
+      if (directHit) addLocal(directHit);
+    }
+
     if (needle.length >= 2) {
+      const needleCompact = compactArtistKeySafe(needle);
       for (const s of songs) {
+        if (matches.length >= 4) break;
         if (memMod.isTrackBlocked(s, blocklist)) continue;
-        const nameL = String(s.name || '').toLowerCase();
-        const artistL = String(s.artist || '').toLowerCase();
-        if (nameL.includes(needle) || artistL.includes(needle) || (nameL.length >= 2 && lower.includes(nameL))) {
-          matches.push(s);
-          if (matches.length >= 2) break;
+        const nameSimp =
+          typeof artistBio?.toSimplifiedZh === 'function'
+            ? artistBio.toSimplifiedZh(s.name || '')
+            : String(s.name || '');
+        const nameBase = normalizeBaseTitleSafe(nameSimp);
+        const nameCompact = compactArtistKeySafe(nameSimp);
+        const titleMatched =
+          nameBase === needle ||
+          (needleCompact.length >= 2 && nameCompact === needleCompact) ||
+          isReasonableSearchMatchSafe(s, needle, re) ||
+          (nameBase.length >= 3 && lower.includes(nameBase));
+        const artistOk = !qArtist || artistsOverlapSafe(s.artist, qArtist, re);
+        const bareArtistMatched = !qName && !qArtist && needle.length >= 3 && artistsOverlapSafe(s.artist, needle, re);
+        if ((titleMatched && artistOk) || bareArtistMatched) {
+          addLocal(s);
         }
       }
     }
@@ -2147,8 +2988,8 @@ class LiveBroadcastController {
     const looksLikeMoodPhrase = /(?:温柔|安静|舒缓|轻松|轻快|开心|伤感|难过|悲伤|治愈|助眠|深夜|下雨|雨天|适合|好听|一点|什么歌|随便|氛围|心情|累|放松)/.test(
       needle
     );
-    const explicitQuery = quoted
-      ? quoted[1].trim()
+    const explicitQuery = qName
+      ? `${qName} ${qArtist}`.trim()
       : explicitSongMatch && !looksLikeMoodPhrase
         ? explicitSongMatch[1].trim()
         : '';
@@ -2169,22 +3010,64 @@ class LiveBroadcastController {
       if (playable.length >= 1) break;
     }
 
-    if (playable.length === 0 && explicitQuery.length >= 2 && typeof neMod.searchSongs === 'function') {
-      try {
-        const remote = await neMod.searchSongs(explicitQuery.slice(0, 40), 6);
-        for (const r of Array.isArray(remote) ? remote.slice(0, 5) : []) {
-          if (!r || !r.id || memMod.isTrackBlocked(r, blocklist)) continue;
+    // #23 & #5: Even when local matches exist (yet none playable), still search NetEase;
+    // if "${qName} ${qArtist}" yields 0 playable reasonable hits, fall back to bare title search(qName)
+    if (playable.length === 0 && (explicitQuery.length >= 2 || qName.length >= 2) && typeof neMod.searchSongs === 'function') {
+      const searchTitleRef = qName || explicitQuery;
+      const trySearch = async (queryStr) => {
+        if (!queryStr || queryStr.length < 2) return null;
+        const remote = await neMod.searchSongs(queryStr.slice(0, 48), 8);
+        const candidates = (Array.isArray(remote) ? remote : []).filter(
+          (r) =>
+            r &&
+            r.id &&
+            !memMod.isTrackBlocked(r, blocklist) &&
+            isReasonableSearchMatchSafe(r, searchTitleRef, re)
+        );
+        if (qArtist) {
+          candidates.sort(
+            (a, b) =>
+              Number(artistsOverlapSafe(b.artist, qArtist, re)) -
+              Number(artistsOverlapSafe(a.artist, qArtist, re))
+          );
+        }
+        for (const r of candidates.slice(0, 6)) {
           let ok = true;
           try {
             ok = await isPlayableFn(r);
           } catch {
             ok = true;
           }
-          if (ok) {
-            playable.push(r);
-            break;
+          if (ok) return r;
+        }
+        return null;
+      };
+
+      try {
+        let hit = await trySearch(explicitQuery || qName);
+        if (!hit && qName && qArtist) {
+          hit = await trySearch(qName);
+        } else if (!hit && !qArtist && explicitQuery.includes(' ')) {
+          const firstToken = explicitQuery.split(/\s+/)[0].trim();
+          if (firstToken.length >= 2) {
+            const altRemote = await neMod.searchSongs(firstToken, 8);
+            for (const r of Array.isArray(altRemote) ? altRemote.slice(0, 6) : []) {
+              if (!r || !r.id || memMod.isTrackBlocked(r, blocklist)) continue;
+              if (!isReasonableSearchMatchSafe(r, firstToken, re)) continue;
+              let ok = true;
+              try {
+                ok = await isPlayableFn(r);
+              } catch {
+                ok = true;
+              }
+              if (ok) {
+                hit = r;
+                break;
+              }
+            }
           }
         }
+        if (hit) playable.push(hit);
       } catch {
         // ignore search failure
       }
@@ -2193,8 +3076,34 @@ class LiveBroadcastController {
   }
 
   async _synthesizePartsSafe(parts, host, settings, { track = null, segmentType = 'bridge', delivery = null } = {}) {
-    if (!this.deps.tts.hasApiKey() || !settings.ttsEnabled || !parts.length) return [];
+    if (!this.deps.tts.hasApiKey() || !settings.ttsEnabled || !Array.isArray(parts) || !parts.length) return [];
+    const minBytes = Number(this.deps.tts?.MIN_TTS_AUDIO_BYTES ?? tts.MIN_TTS_AUDIO_BYTES) || 500;
     try {
+      const maxZh = Number(this.deps.tts?.MAX_PART_CHARS_ZH ?? tts.MAX_PART_CHARS_ZH) || 95;
+      const maxEn = Number(this.deps.tts?.MAX_PART_CHARS_EN ?? tts.MAX_PART_CHARS_EN) || 220;
+      const splitFn = typeof this.deps.tts?.splitSpeechParts === 'function' ? this.deps.tts.splitSpeechParts : null;
+      if (splitFn) {
+        const preSplit = [];
+        for (const p of parts) {
+          const s = String(p || '').trim();
+          if (!s) continue;
+          const cap = /[\u4e00-\u9fff]/.test(s) ? maxZh : maxEn;
+          if (s.length > cap) {
+            const sub = splitFn(s, { maxParts: 4, maxPartChars: cap });
+            if (Array.isArray(sub) && sub.length) {
+              preSplit.push(...sub.map((x) => String(x || '').trim()).filter(Boolean));
+            } else {
+              preSplit.push(s);
+            }
+          } else {
+            preSplit.push(s);
+          }
+        }
+        if (preSplit.length && (preSplit.length !== parts.length || preSplit.some((v, idx) => v !== parts[idx]))) {
+          parts.splice(0, parts.length, ...preSplit);
+        }
+      }
+
       const hostId = host?.id || settings.pinnedHost || settings.persona || 'hean';
       const re = this.deps.radioEngine;
       const resolvedDelivery =
@@ -2208,13 +3117,34 @@ class LiveBroadcastController {
         ...(resolvedDelivery ? { delivery: resolvedDelivery } : {}),
       };
       const res = await this.deps.tts.synthesizeParts(parts, hostId, synthOpts);
+      let urls = [];
+      let syncedTexts = null;
       if (Array.isArray(res)) {
-        return res.map((item) => (typeof item === 'string' ? item : String(item?.ttsUrl || '').trim()));
+        urls = res.map((item) => {
+          if (typeof item === 'string') return String(item).trim();
+          if (!item || (item.bytes !== undefined && Number(item.bytes) <= minBytes)) return '';
+          return String(item.ttsUrl || '').trim();
+        });
+        if (
+          res.length >= parts.length &&
+          res.every((item) => item && typeof item === 'object' && String(item.text || '').trim())
+        ) {
+          syncedTexts = res.map((item) => String(item.text).trim());
+        }
+      } else if (Array.isArray(res?.audioUrls)) {
+        urls = res.audioUrls.map((u) => String(u || '').trim());
       }
-      if (Array.isArray(res?.audioUrls)) {
-        return res.audioUrls.map((u) => String(u || '').trim());
+      if (!urls.length || urls.some((u) => !u)) {
+        return [];
       }
-      return [];
+      if (syncedTexts && syncedTexts.length === urls.length) {
+        if (syncedTexts.length !== parts.length || syncedTexts.some((v, idx) => v !== parts[idx])) {
+          parts.splice(0, parts.length, ...syncedTexts);
+        }
+      } else if (urls.length !== parts.length) {
+        return [];
+      }
+      return urls;
     } catch (err) {
       console.warn(`[ChrisFM Broadcast] 播报语音合成失败: ${err?.message || err}`);
       return [];
@@ -2370,7 +3300,7 @@ class LiveBroadcastController {
       typeof this.deps.memory?.containsPromptInjection === 'function' &&
       (this.deps.memory.containsPromptInjection(entry.message) ||
         this.deps.memory.containsPromptInjection(entry.username));
-    const blocklist = this.deps.memory.getBlocklist();
+    const blocklist = this._getEffectiveBlocklist();
     let hotlineCandidateSet = null;
     if (!reqTracks.length && songs.length && typeof this.deps.candidates?.buildCandidateSet === 'function') {
       try {
@@ -2554,6 +3484,18 @@ class LiveBroadcastController {
     this._clearIdleTimer();
     this._stopTickLoop();
     this.listeners.clear();
+    this.queue = [];
+    this.history = [];
+    this.currentTrack = null;
+    this.activeBroadcast = null;
+    this._refillingPromise = null;
+    this._refillingEpoch = -1;
+    this.pausedOffsetSec = 0;
+    this.currentTrackOutroFired = false;
+    this.outroFiredForTrackId = null;
+    if (this.recentlyEndedTrackIds instanceof Map) {
+      this.recentlyEndedTrackIds.clear();
+    }
   }
 }
 
@@ -2567,6 +3509,8 @@ module.exports = {
   splitBroadcastIntoOutroAndIntro,
   isProtectedQueueItem,
   normalizeDurationSec,
+  normalizeLiveTrack,
+  toPublicTrack,
   HOTLINE_START_MARKER,
   HOTLINE_END_MARKER,
   MAX_PENDING_HOTLINES,

@@ -612,13 +612,20 @@ function normalizeParts(rawParts, fallbackSay, segmentType = 'bridge', isEn = fa
   }
   if (!cleaned.length && fallbackSay) {
     cleaned = splitSpeechParts(cleanSpokenText(fallbackSay), { maxParts });
-  } else if (cleaned.length === 1 && segmentType === 'cold_open') {
+  } else if (cleaned.length === 1 && (segmentType === 'cold_open' || cleaned[0].length > (isEn ? 175 : 68))) {
     cleaned = splitSpeechParts(cleaned[0], { maxParts });
   } else if (cleaned.length > maxParts) {
     cleaned = splitSpeechParts(joinSpeechParts(cleaned, isEn), { maxParts });
   }
 
   return cleaned;
+}
+
+function resolveFullSay(rawSay, parts, isEn = false) {
+  const joined = joinSpeechParts(parts, isEn);
+  if (!rawSay) return joined;
+  if (joined && joined.length > rawSay.length + 2) return joined;
+  return rawSay;
 }
 
 function getTimeContext(now = new Date()) {
@@ -1677,7 +1684,7 @@ ${lengthRule}
   const segmentType = normalizeSegmentType(parsed.segmentType, 'cold_open');
   const rawSay = cleanSpokenText(parsed.say || parsed.reply || '');
   const parts = normalizeParts(parsed.parts, rawSay, segmentType, isEn);
-  const say = rawSay || joinSpeechParts(parts, isEn);
+  const say = resolveFullSay(rawSay, parts, isEn);
   const segmentTitle =
     String(parsed.segmentTitle || parsed.title || '').trim() ||
     defaultSegmentTitle(time, isEn, 'cold_open');
@@ -2159,7 +2166,7 @@ ${actionsRule}
   const segmentType = normalizeSegmentType(parsed.segmentType, defaultType);
   const rawSay = cleanSpokenText(parsed.say || parsed.reply || '');
   const parts = normalizeParts(parsed.parts, rawSay, segmentType, isEn);
-  const say = rawSay || joinSpeechParts(parts, isEn);
+  const say = resolveFullSay(rawSay, parts, isEn);
   const segmentTitle =
     String(parsed.segmentTitle || parsed.title || '').trim() ||
     defaultSegmentTitle(time, isEn, segmentType);
@@ -2427,7 +2434,7 @@ ${lengthRule}
   let rawType = normalizeSegmentType(parsed.segmentType, 'bridge');
   let rawSay = rawType === 'silence' ? '' : cleanSpokenText(parsed.say || '');
   let parts = normalizeParts(parsed.parts, rawSay, rawType, isEn);
-  let say = rawType === 'silence' ? '' : rawSay || joinSpeechParts(parts, isEn);
+  let say = rawType === 'silence' ? '' : resolveFullSay(rawSay, parts, isEn);
   const segueStyle = normalizeSegueStyle(parsed.segueStyle, defaultSegue);
 
   if (pacingInfo.mustSpeak && (rawType === 'silence' || !parts.length || !say)) {
@@ -2621,7 +2628,7 @@ ${lengthRule}
   let rawType = normalizeSegmentType(parsed.segmentType, 'bridge');
   let rawSay = rawType === 'silence' ? '' : cleanSpokenText(parsed.say || '');
   let parts = normalizeParts(parsed.parts, rawSay, rawType, isEn);
-  let say = rawType === 'silence' ? '' : rawSay || joinSpeechParts(parts, isEn);
+  let say = rawType === 'silence' ? '' : resolveFullSay(rawSay, parts, isEn);
   const segueStyle = normalizeSegueStyle(parsed.segueStyle, 'cross');
 
   if (pacingInfo.mustSpeak && (rawType === 'silence' || !parts.length || !say)) {
@@ -2787,7 +2794,7 @@ ${lengthRule}
   const effectiveType = segmentType === 'silence' ? 'quick_touch' : segmentType;
   const rawSay = cleanSpokenText(parsed.say || parsed.reply || '');
   const parts = normalizeParts(parsed.parts, rawSay, effectiveType, isEn);
-  const say = rawSay || joinSpeechParts(parts, isEn) || buildFallbackSpokenBridge({ prevTrack: nowPlaying, nextTrack: parsed.tracks?.[0], isEn });
+  const say = resolveFullSay(rawSay, parts, isEn) || buildFallbackSpokenBridge({ prevTrack: nowPlaying, nextTrack: parsed.tracks?.[0], isEn });
   const segmentTitle =
     String(parsed.segmentTitle || parsed.title || '').trim() ||
     (isEn ? `${mood.quadrant.toUpperCase()} Shift` : targetTitle);
@@ -2986,7 +2993,7 @@ ${lengthRule}
   const segmentType = allowedHourly.has(candidateType) ? candidateType : 'station_id';
   const rawSay = segmentType === 'silence' ? '' : cleanSpokenText(parsed.say || '');
   const parts = normalizeParts(parsed.parts, rawSay, segmentType, isEn);
-  const say = segmentType === 'silence' ? '' : rawSay || joinSpeechParts(parts, isEn);
+  const say = segmentType === 'silence' ? '' : resolveFullSay(rawSay, parts, isEn);
 
   if (segmentType === 'silence' || !parts.length || !say) {
     return {

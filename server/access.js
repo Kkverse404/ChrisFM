@@ -466,11 +466,17 @@ function resolveClientContext(req) {
     }
 
     const adminGateOk = isAdminGateAuthorized(req);
+    const rawGate = req?.headers?.['x-chrisfm-admin-gate'];
+    const hasExplicitGateHeader = Array.isArray(rawGate)
+      ? rawGate.some((v) => String(v || '').trim() !== '')
+      : String(rawGate || '').trim() !== '';
+    const adminGateExplicitDeny =
+      isAdminGateConfigured() && hasExplicitGateHeader && !adminGateOk;
     // In public proxied mode, loopback addresses (127.0.0.0/8, ::1) parsed from proxy headers
     // must NEVER be granted admin privileges via IP trust.
     const ipIsAdmin =
       !isLoopbackIp(proxyClientIp) && isTrustedAdminIp(proxyClientIp, { allowLoopback: false });
-    const isAdmin = adminGateOk || ipIsAdmin;
+    const isAdmin = adminGateOk || (!adminGateExplicitDeny && ipIsAdmin);
     return {
       role: isAdmin ? 'admin' : 'listener',
       canControl: isAdmin,
