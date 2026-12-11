@@ -1,5 +1,5 @@
 /**
- * [INPUT]: server/state.js, server/hosts.js, server/brain.js, server/tts.js, server/router.js, server/netease.js, server/memory.js, server/radio-engine.js, server/stations.js, server/candidates.js, server/selection.js, server/discovery.js, server/agent-memory.js, server/account-signals.js, server/musicology.js
+ * [INPUT]: server/state.js, server/hosts.js, server/brain.js, server/tts.js, server/router.js, server/netease.js, server/memory.js, server/radio-engine.js, server/stations.js, server/candidates.js, server/selection.js, server/discovery.js, server/agent-memory.js, server/account-signals.js, server/musicology.js, server/feature-service.js
  * [OUTPUT]: Authoritative shared live broadcast controller (listener presence auto-pause, non-preempting FIFO hotline & band-feature queue, outro+intro timed announcements, stale-bridge invalidation, admin-only transport sync)
  * [POS]: Core server-driven shared FM station runtime for public H5 deployment (fm.kverse.cc)
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
@@ -149,6 +149,8 @@ function normalizeLiveTrack(raw, meta = {}) {
     hotlineId: meta.hotlineId ?? raw.hotlineId ?? null,
     requester: meta.requester ?? raw.requester ?? '',
     featureGroupId: meta.featureGroupId ?? raw.featureGroupId ?? null,
+    featureId: meta.featureId ?? raw.featureId ?? null,
+    chapterIndex: toFiniteOrNull(meta.chapterIndex ?? raw.chapterIndex),
     featureLabel: meta.featureLabel ?? raw.featureLabel ?? '',
     featureBand: meta.featureBand ?? raw.featureBand ?? '',
     featureIndex: toFiniteOrNull(meta.featureIndex ?? raw.featureIndex),
@@ -1676,6 +1678,14 @@ class LiveBroadcastController {
     this.currentTrackOutroFired = false;
     this.outroFiredForTrackId = null;
     this.deps.radioEngine.setNowPlaying(next);
+    try {
+      const featSvc = this.deps.featureService || require('./feature-service');
+      if (featSvc && typeof featSvc.onTrackPlayed === 'function') {
+        featSvc.onTrackPlayed(next);
+      }
+    } catch {
+      // non-fatal feature chapter advance
+    }
 
     if (this.listeners.size > 0 && this.status !== 'paused_admin') {
       this.status = 'playing';

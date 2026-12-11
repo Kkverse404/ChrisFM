@@ -1,7 +1,15 @@
+/**
+ * [INPUT]: 依赖 server/state.js (DATA_DIR/TTS_DIR/toFiniteOrNull/writeJsonAtomic/readJson) 与 server/hosts.js
+ * [OUTPUT]: 提供豆包 Seed-TTS 2.0 语音合成（synthesize/synthesizeParts/synthesizeCaller）、中止信号透传、实收字数台账（getUsageStats/flushUsageLedger）与缓存清理
+ * [POS]: 全站唯一语音合成出口与计费观测点，服务 radio-engine / feature-service / broadcast / index / plan-service
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
+
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { TTS_DIR, toFiniteOrNull } = require('./state');
+const state = require('./state');
+const { TTS_DIR, toFiniteOrNull } = state;
 const hosts = require('./hosts');
 
 const REPO_ENV_PATH = path.join(__dirname, '..', '.env');
@@ -13,9 +21,13 @@ const MAX_TTS_BYTES = 60 * 1024 * 1024;
 const TTS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_TMP_MS = 5 * 60 * 1000;
 const ENV_CACHE_TTL_MS = 30 * 1000;
-const DEFAULT_SINGLE_TIMEOUT_MS = 12000;
-const DEFAULT_PARTS_BUDGET_MS = 25000;
-const DEFAULT_CALLER_TIMEOUT_MS = 10000;
+const DEFAULT_SINGLE_TIMEOUT_MS = 18000;
+const DEFAULT_PARTS_BUDGET_MS = 36000;
+const DEFAULT_CALLER_TIMEOUT_MS = 15000;
+const USAGE_FLUSH_DEBOUNCE_MS = 2000;
+const MAX_USAGE_DAYS = 30;
+const MAX_USAGE_HOURS = 72;
+const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 const FOREIGN_SCRIPT_RE =
   /[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff\uff65-\uff9f\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\u0400-\u04ff\u0370-\u03ff\u0600-\u06ff\u0e00-\u0e7f\u00c0-\u024f]/;
@@ -47,6 +59,239 @@ const CALLER_VOICES = {
 
 const inFlight = new Map();
 const envFileKeyCache = new Map();
+
+// --- Persistent Doubao TTS Usage Ledger (data/tts-usage.json) ---
+let usageLedgerState = null;
+let usageLedgerPath = '';
+let usageLedgerDirty = false;
+let usageFlushTimer = null;
+
+function getUsageLedgerFilePath() {
+  const baseDir = process.env.CHRISFM_DATA_DIR
+    ? path.resolve(process.env.CHRISFM_DATA_DIR)
+    : state.DATA_DIR;
+  return path.join(baseDir, 'tts-usage.json');
+}
+
+function createEmptyUsageTotals() {
+  return {
+    apiCalls: 0,
+    billedChars: 0,
+    estimatedChars: 0,
+    cacheHits: 0,
+    abortedSkips: 0,
+    retryCalls: 0,
+    failedCalls: 0,
+  };
+}
+
+function createEmptyUsageLedger() {
+  return {
+    version: 1,
+    updatedAt: Date.now(),
+    totals: createEmptyUsageTotals(),
+    byBucket: {},
+    byDay: {},
+    byHour: {},
+  };
+}
+
+function normalizeUsageLedger(raw) {
+  if (!raw || typeof raw !== 'object') return createEmptyUsageLedger();
+  return {
+    version: 1,
+    updatedAt: Number(raw.updatedAt) || Date.now(),
+    totals: {
+      ...createEmptyUsageTotals(),
+      ...(raw.totals && typeof raw.totals === 'object' ? raw.totals : {}),
+    },
+    byBucket: raw.byBucket && typeof raw.byBucket === 'object' && !Array.isArray(raw.byBucket) ? raw.byBucket : {},
+    byDay: raw.byDay && typeof raw.byDay === 'object' && !Array.isArray(raw.byDay) ? raw.byDay : {},
+    byHour: raw.byHour && typeof raw.byHour === 'object' && !Array.isArray(raw.byHour) ? raw.byHour : {},
+  };
+}
+
+function ensureUsageLedgerLoaded() {
+  const targetPath = getUsageLedgerFilePath();
+  if (usageLedgerState && usageLedgerPath === targetPath) {
+    return usageLedgerState;
+  }
+  usageLedgerPath = targetPath;
+  usageLedgerDirty = false;
+  if (usageFlushTimer) {
+    clearTimeout(usageFlushTimer);
+    usageFlushTimer = null;
+  }
+  try {
+    const raw = typeof state.readJson === 'function' ? state.readJson(targetPath, null) : null;
+    usageLedgerState = normalizeUsageLedger(raw);
+  } catch {
+    usageLedgerState = createEmptyUsageLedger();
+  }
+  return usageLedgerState;
+}
+
+function pruneUsageWindows(ledger) {
+  const dayKeys = Object.keys(ledger.byDay).sort();
+  while (dayKeys.length > MAX_USAGE_DAYS) {
+    delete ledger.byDay[dayKeys.shift()];
+  }
+  const hourKeys = Object.keys(ledger.byHour).sort();
+  while (hourKeys.length > MAX_USAGE_HOURS) {
+    delete ledger.byHour[hourKeys.shift()];
+  }
+}
+
+function flushUsageLedger() {
+  if (usageFlushTimer) {
+    clearTimeout(usageFlushTimer);
+    usageFlushTimer = null;
+  }
+  if (!usageLedgerDirty || !usageLedgerState || !usageLedgerPath) return false;
+  try {
+    pruneUsageWindows(usageLedgerState);
+    usageLedgerState.updatedAt = Date.now();
+    if (typeof state.writeJsonAtomic === 'function') {
+      state.writeJsonAtomic(usageLedgerPath, usageLedgerState);
+    } else {
+      fs.mkdirSync(path.dirname(usageLedgerPath), { recursive: true });
+      fs.writeFileSync(usageLedgerPath, JSON.stringify(usageLedgerState, null, 2), 'utf8');
+    }
+    usageLedgerDirty = false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function scheduleUsageFlush() {
+  usageLedgerDirty = true;
+  if (usageFlushTimer) return;
+  usageFlushTimer = setTimeout(() => {
+    usageFlushTimer = null;
+    flushUsageLedger();
+  }, USAGE_FLUSH_DEBOUNCE_MS);
+  if (typeof usageFlushTimer.unref === 'function') usageFlushTimer.unref();
+}
+
+function resolveUsageBucket({ targetDir = '', urlPrefix = '', personaId = '' } = {}) {
+  if (String(personaId || '').startsWith('caller_')) return 'caller';
+  const combined = `${String(urlPrefix || '')} ${String(targetDir || '')}`.replace(/\\/g, '/').toLowerCase();
+  if (combined.includes('/tracks') || combined.endsWith('tracks')) return 'tracks';
+  if (combined.includes('/features') || combined.endsWith('features')) return 'features';
+  if (combined.includes('/stingers') || combined.endsWith('stingers')) return 'stingers';
+  return 'tts';
+}
+
+function getCstDayAndHour(nowMs = Date.now()) {
+  const iso = new Date(nowMs + CST_OFFSET_MS).toISOString();
+  return { day: iso.slice(0, 10), hour: iso.slice(0, 13) };
+}
+
+function ensureBucketEntry(map, key) {
+  if (!map[key] || typeof map[key] !== 'object') {
+    map[key] = createEmptyUsageTotals();
+  } else {
+    const defaults = createEmptyUsageTotals();
+    for (const k of Object.keys(defaults)) {
+      if (!Number.isFinite(Number(map[key][k]))) {
+        map[key][k] = defaults[k];
+      }
+    }
+  }
+  return map[key];
+}
+
+function recordUsageEvent(kind, { bucket = 'tts', billedChars = 0, estimated = false, nowMs = Date.now() } = {}) {
+  const ledger = ensureUsageLedgerLoaded();
+  const { day, hour } = getCstDayAndHour(nowMs);
+  const dayRec = ensureBucketEntry(ledger.byDay, day);
+  if (!dayRec.byBucket || typeof dayRec.byBucket !== 'object') dayRec.byBucket = {};
+  const dayBucket = ensureBucketEntry(dayRec.byBucket, bucket);
+  const hourRec = ensureBucketEntry(ledger.byHour, hour);
+  const bucketRec = ensureBucketEntry(ledger.byBucket, bucket);
+  const targets = [ledger.totals, dayRec, dayBucket, hourRec, bucketRec];
+
+  if (kind === 'api_success') {
+    const chars = Math.max(0, Math.round(Number(billedChars) || 0));
+    for (const t of targets) {
+      t.apiCalls += 1;
+      t.billedChars += chars;
+      if (estimated) t.estimatedChars += chars;
+    }
+  } else if (kind === 'cache_hit') {
+    for (const t of targets) t.cacheHits += 1;
+  } else if (kind === 'aborted_skip') {
+    for (const t of targets) t.abortedSkips += 1;
+  } else if (kind === 'retry') {
+    for (const t of targets) t.retryCalls += 1;
+  } else if (kind === 'api_fail') {
+    for (const t of targets) t.failedCalls += 1;
+  }
+
+  scheduleUsageFlush();
+}
+
+function getUsageStats(nowMs = Date.now()) {
+  const ledger = ensureUsageLedgerLoaded();
+  const { day, hour } = getCstDayAndHour(nowMs);
+  const recentHours = Object.entries(ledger.byHour)
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .slice(0, 24)
+    .map(([hr, stats]) => ({ hour: hr, ...stats }));
+  const recentDays = Object.entries(ledger.byDay)
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .slice(0, 14)
+    .map(([d, stats]) => ({ day: d, ...stats }));
+
+  return {
+    updatedAt: ledger.updatedAt,
+    todayKey: day,
+    currentHourKey: hour,
+    today: ledger.byDay[day] ? { ...ledger.byDay[day] } : { ...createEmptyUsageTotals(), byBucket: {} },
+    currentHour: ledger.byHour[hour] ? { ...ledger.byHour[hour] } : createEmptyUsageTotals(),
+    totals: { ...ledger.totals },
+    byBucket: ledger.byBucket,
+    recentHours,
+    recentDays,
+  };
+}
+
+function resetUsageCacheForTest() {
+  if (usageFlushTimer) {
+    clearTimeout(usageFlushTimer);
+    usageFlushTimer = null;
+  }
+  usageLedgerState = null;
+  usageLedgerPath = '';
+  usageLedgerDirty = false;
+}
+
+function isAbortLikeError(err) {
+  if (!err) return false;
+  if (err.name === 'AbortError' || err.code === 'ABORT_ERR' || err.isAborted === true) return true;
+  return false;
+}
+
+function createAbortError(message = '语音合成已取消') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  err.isAborted = true;
+  return err;
+}
+
+function isCallerAborted({ signal = null, shouldAbort = null } = {}) {
+  if (signal && signal.aborted) return true;
+  if (typeof shouldAbort === 'function') {
+    try {
+      if (shouldAbort()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 function getPreset(personaId = 'hean') {
   return hosts.getHost(personaId);
@@ -432,12 +677,36 @@ function splitSpeechParts(text, { maxParts = 5 } = {}) {
   return merged.filter(Boolean);
 }
 
-async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, additions, resourceId, timeoutMs = 15000 }) {
+async function requestDoubaoAudio({
+  apiKey,
+  cleanText,
+  speaker,
+  speechRate,
+  additions,
+  resourceId,
+  timeoutMs = DEFAULT_SINGLE_TIMEOUT_MS,
+  signal = null,
+}) {
+  if (signal && signal.aborted) {
+    throw createAbortError();
+  }
   const controller = new AbortController();
+  let timedOut = false;
+  let abortedByCaller = false;
+  const onCallerAbort = () => {
+    abortedByCaller = true;
+    controller.abort();
+  };
+  if (signal) {
+    signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
   const parsedTimeout = toFiniteOrNull(timeoutMs);
   const timer = setTimeout(
-    () => controller.abort(),
-    Math.max(3000, parsedTimeout !== null && parsedTimeout > 0 ? parsedTimeout : 15000)
+    () => {
+      timedOut = true;
+      controller.abort();
+    },
+    Math.max(3000, parsedTimeout !== null && parsedTimeout > 0 ? parsedTimeout : DEFAULT_SINGLE_TIMEOUT_MS)
   );
   let raw = '';
   try {
@@ -447,6 +716,7 @@ async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, addi
         'Content-Type': 'application/json',
         'X-Api-Key': apiKey,
         'X-Api-Resource-Id': resourceId,
+        'X-Control-Require-Usage-Tokens-Return': '*',
       },
       body: JSON.stringify({
         user: { uid: 'chrisfm-dj' },
@@ -470,12 +740,26 @@ async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, addi
     }
 
     raw = await res.text();
+  } catch (err) {
+    if (abortedByCaller || (signal && signal.aborted)) {
+      throw createAbortError();
+    }
+    if (timedOut) {
+      const timeoutErr = new Error('豆包语音合成超时');
+      timeoutErr.code = 'TTS_TIMEOUT';
+      throw timeoutErr;
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener('abort', onCallerAbort);
+    }
   }
   const jsonFrames = extractJsonObjects(raw);
   const chunks = [];
   let lastError = null;
+  let reportedWords = null;
 
   for (const frame of jsonFrames) {
     try {
@@ -487,6 +771,10 @@ async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, addi
       if (obj.data) {
         chunks.push(Buffer.from(obj.data, 'base64'));
       }
+      const words = toFiniteOrNull(obj?.usage?.text_words);
+      if (words !== null && words >= 0) {
+        reportedWords = words;
+      }
     } catch {
       // ignore malformed frames
     }
@@ -496,7 +784,11 @@ async function requestDoubaoAudio({ apiKey, cleanText, speaker, speechRate, addi
     throw new Error(lastError || '豆包语音未返回有效音频流');
   }
 
-  return Buffer.concat(chunks);
+  return {
+    audioBuffer: Buffer.concat(chunks),
+    usageWords: reportedWords !== null ? reportedWords : cleanText.length,
+    estimated: reportedWords === null,
+  };
 }
 
 function sanitizeFileNamePrefix(prefix) {
@@ -523,9 +815,12 @@ async function synthesizeCore({
   urlPrefix,
   fileNamePrefix,
   skipDefaultCleanup,
+  signal = null,
+  shouldAbort = null,
 }) {
   if (!cleanText) return null;
 
+  const usageBucket = resolveUsageBucket({ targetDir, urlPrefix, personaId });
   const cleanPrevContext = String(prevContextText || '').trim().slice(-240);
   const mergedContextText = buildMergedContextText(stylePrompt, cleanPrevContext, language);
   const useLangDetector = needsLanguageDetector(cleanText, language);
@@ -560,6 +855,7 @@ async function synthesizeCore({
         } catch {
           // ignore mtime touch errors
         }
+        recordUsageEvent('cache_hit', { bucket: usageBucket });
         return {
           url: `${effectiveUrlPrefix}/${fileName}`,
           file: fileName,
@@ -568,6 +864,7 @@ async function synthesizeCore({
           persona: personaId,
           speaker,
           cached: true,
+          usageWords: 0,
         };
       }
     } catch {
@@ -578,6 +875,11 @@ async function synthesizeCore({
   const apiKey = getDoubaoApiKey();
   if (!apiKey) return null;
 
+  if (isCallerAborted({ signal, shouldAbort })) {
+    recordUsageEvent('aborted_skip', { bucket: usageBucket });
+    return null;
+  }
+
   if (inFlight.has(inFlightKey)) {
     return inFlight.get(inFlightKey);
   }
@@ -585,7 +887,7 @@ async function synthesizeCore({
   const parsedTimeout = toFiniteOrNull(timeoutMs);
   const effectiveTimeoutMs = Math.max(
     3000,
-    Math.min(30000, parsedTimeout !== null && parsedTimeout > 0 ? parsedTimeout : DEFAULT_SINGLE_TIMEOUT_MS)
+    Math.min(35000, parsedTimeout !== null && parsedTimeout > 0 ? parsedTimeout : DEFAULT_SINGLE_TIMEOUT_MS)
   );
 
   const work = (async () => {
@@ -599,9 +901,9 @@ async function synthesizeCore({
     const primaryResource =
       resourceId || (speaker.startsWith('S_') ? 'seed-icl-2.0' : 'seed-tts-2.0');
 
-    let audioBuffer;
+    let responsePayload;
     try {
-      audioBuffer = await requestDoubaoAudio({
+      responsePayload = await requestDoubaoAudio({
         apiKey,
         cleanText,
         speaker,
@@ -609,26 +911,53 @@ async function synthesizeCore({
         additions,
         resourceId: primaryResource,
         timeoutMs: effectiveTimeoutMs,
+        signal,
       });
     } catch (err) {
-      if (speaker.startsWith('S_') && primaryResource !== 'seed-tts-2.0') {
-        audioBuffer = await requestDoubaoAudio({
-          apiKey,
-          cleanText,
-          speaker,
-          speechRate,
-          additions,
-          resourceId: 'seed-tts-2.0',
-          timeoutMs: effectiveTimeoutMs,
-        });
+      if (isAbortLikeError(err) || isCallerAborted({ signal, shouldAbort })) {
+        recordUsageEvent('aborted_skip', { bucket: usageBucket });
+        return null;
+      }
+      if (speaker.startsWith('S_') && primaryResource !== 'seed-tts-2.0' && err?.code !== 'TTS_TIMEOUT') {
+        try {
+          responsePayload = await requestDoubaoAudio({
+            apiKey,
+            cleanText,
+            speaker,
+            speechRate,
+            additions,
+            resourceId: 'seed-tts-2.0',
+            timeoutMs: effectiveTimeoutMs,
+            signal,
+          });
+        } catch (fallbackErr) {
+          if (isAbortLikeError(fallbackErr) || isCallerAborted({ signal, shouldAbort })) {
+            recordUsageEvent('aborted_skip', { bucket: usageBucket });
+            return null;
+          }
+          recordUsageEvent('api_fail', { bucket: usageBucket });
+          throw fallbackErr;
+        }
       } else {
+        recordUsageEvent('api_fail', { bucket: usageBucket });
         throw err;
       }
     }
 
+    const audioBuffer = responsePayload?.audioBuffer;
+    const usageWords = toFiniteOrNull(responsePayload?.usageWords) ?? cleanText.length;
+    const estimated = Boolean(responsePayload?.estimated);
+
     if (!Buffer.isBuffer(audioBuffer) || audioBuffer.length <= MIN_TTS_AUDIO_BYTES) {
+      recordUsageEvent('api_fail', { bucket: usageBucket });
       throw new Error(`豆包语音返回音频过小 (${audioBuffer?.length || 0} bytes)`);
     }
+
+    recordUsageEvent('api_success', {
+      bucket: usageBucket,
+      billedChars: usageWords,
+      estimated,
+    });
 
     fs.mkdirSync(effectiveDir, { recursive: true });
     const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
@@ -681,14 +1010,20 @@ async function synthesizeCore({
       persona: personaId,
       speaker,
       cached: false,
+      usageWords,
     };
   })();
 
-  inFlight.set(inFlightKey, work);
+  const shareInFlight = !signal && !shouldAbort;
+  if (shareInFlight) {
+    inFlight.set(inFlightKey, work);
+  }
   try {
     return await work;
   } finally {
-    inFlight.delete(inFlightKey);
+    if (shareInFlight) {
+      inFlight.delete(inFlightKey);
+    }
   }
 }
 
@@ -736,6 +1071,8 @@ async function synthesize(text, personaId = 'hean', options = {}) {
     urlPrefix: options.urlPrefix,
     fileNamePrefix: options.fileNamePrefix,
     skipDefaultCleanup: options.skipDefaultCleanup,
+    signal: options.signal || null,
+    shouldAbort: options.shouldAbort || null,
   });
 }
 
@@ -773,7 +1110,7 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
   const parsedPerPart = toFiniteOrNull(opts.timeoutMs);
   const perPartTimeoutMs = Math.max(
     3000,
-    Math.min(20000, parsedPerPart !== null && parsedPerPart > 0 ? parsedPerPart : DEFAULT_SINGLE_TIMEOUT_MS)
+    Math.min(35000, parsedPerPart !== null && parsedPerPart > 0 ? parsedPerPart : DEFAULT_SINGLE_TIMEOUT_MS)
   );
   const parsedBudget = toFiniteOrNull(opts.totalBudgetMs ?? opts.budgetMs);
   const totalBudgetMs = Math.max(
@@ -781,6 +1118,8 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
     parsedBudget !== null && parsedBudget > 0 ? parsedBudget : DEFAULT_PARTS_BUDGET_MS
   );
   const deadline = Date.now() + totalBudgetMs;
+  const abortCtx = { signal: opts.signal || null, shouldAbort: opts.shouldAbort || null };
+  const usageBucket = resolveUsageBucket({ targetDir: opts.targetDir, urlPrefix: opts.urlPrefix, personaId: host.id });
 
   const deliveryProfile =
     opts.delivery && typeof opts.delivery === 'object'
@@ -813,6 +1152,10 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
       const partPrevContext = useContextualParts && idx > 0 ? partTexts[idx - 1] : idx === 0 ? initialPrevContext : '';
       let synth = null;
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (isCallerAborted(abortCtx)) {
+          recordUsageEvent('aborted_skip', { bucket: usageBucket });
+          break;
+        }
         const remaining = deadline - Date.now();
         if (remaining < 2500) {
           console.warn(`[ChrisFM TTS] 分段合成超总预算，跳过剩余片段 (${host.id})`);
@@ -827,11 +1170,19 @@ async function synthesizeParts(partsOrText, hostId = 'hean', opts = {}) {
             prevContextText: partPrevContext,
             fileNamePrefix: partPrefix,
             timeoutMs: Math.min(perPartTimeoutMs, remaining),
+            signal: abortCtx.signal,
+            shouldAbort: abortCtx.shouldAbort,
           });
           break;
         } catch (err) {
+          if (isAbortLikeError(err) || isCallerAborted(abortCtx)) {
+            synth = null;
+            break;
+          }
           const leftAfterErr = deadline - Date.now();
-          if (attempt === 0 && leftAfterErr >= 4000) {
+          // Do not blindly retry timeouts where upstream may already have billed and completed
+          if (attempt === 0 && err?.code !== 'TTS_TIMEOUT' && leftAfterErr >= 4000) {
+            recordUsageEvent('retry', { bucket: usageBucket });
             await new Promise((r) => setTimeout(r, 400));
           } else {
             console.warn(`[ChrisFM TTS] 分段合成失败 (${host.id}): ${err?.message || err}`);
@@ -878,6 +1229,8 @@ async function synthesizeCaller(text, djLanguage = 'zh', options = {}) {
     personaId: profile.id,
     resourceId: options.resourceId,
     timeoutMs: options.timeoutMs || DEFAULT_CALLER_TIMEOUT_MS,
+    signal: options.signal || null,
+    shouldAbort: options.shouldAbort || null,
   });
 
   if (!res) return null;
@@ -909,5 +1262,8 @@ module.exports = {
   synthesize,
   synthesizeParts,
   synthesizeCaller,
+  getUsageStats,
+  flushUsageLedger,
+  resetUsageCacheForTest,
   hasApiKey: () => Boolean(getDoubaoApiKey()),
 };

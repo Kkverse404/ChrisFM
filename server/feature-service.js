@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 server/netease.js、server/artist-bio.js、server/audio-cache.js、server/brain.js、server/tts.js、server/radio-engine.js、server/selection.js、server/voice-assets.js、server/sequencer.js、server/musicology.js、server/account-signals.js
- * [OUTPUT]: 提供 buildAlbumChapters / buildArtistChapters / buildTimeMachineChapters / buildLineageChapters / planShowBible / scheduleThemeWaypoints / sampleThemeRelevantLibrary / factGuard / sanitizeWithFactGuard / generateChapterNarration / startFeature / exitFeature / endActive / getActiveSnapshot / getThemeAnchor / isFeatureActive / getActiveProtectedAssetFiles / refillThemeSet / nudgeThemeSet / onTrackPlayed / prepareRemainingChaptersInBackground
+ * [OUTPUT]: 提供 buildAlbumChapters / buildArtistChapters / buildTimeMachineChapters / buildLineageChapters / planShowBible / scheduleThemeWaypoints / sampleThemeRelevantLibrary / factGuard / sanitizeWithFactGuard / generateChapterNarration / startFeature / exitFeature / endActive / getActiveSnapshot / getThemeAnchor / isFeatureActive / getActiveProtectedAssetFiles / refillThemeSet / nudgeThemeSet / onTrackPlayed / scheduleNextFeatureChapter / prepareRemainingChaptersInBackground
  * [POS]: 统一承载六类深度专场（artist 艺人时间线 / album 专辑精听 / album_vinyl 增强整专精听 / theme_set 主题场景长专场 / time_machine 红心时光机 / lineage 音乐血脉对照）的状态机、两阶段 Show Bible、事实校验、防穿帮持久化缓存复用与后台章节预备
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -439,11 +439,41 @@ function endActive(reason = 'exited') {
   return { ended: true, featureId: prev.id, kind: prev.kind, title: prev.title, reason };
 }
 
+function resolveTrackChapterIndex(session, track) {
+  if (!session || !track) return null;
+  if (track.featureId && track.featureId !== session.id) return null;
+  const explicitIdx = state.toFiniteOrNull(track.chapterIndex);
+  if (explicitIdx !== null && track.featureId === session.id) {
+    return Math.max(0, Math.floor(explicitIdx));
+  }
+  if (
+    (track.featureId === session.id || (!track.featureId && session.status !== 'closing')) &&
+    track.id !== undefined &&
+    track.id !== null &&
+    Array.isArray(session.chapters)
+  ) {
+    const tid = String(track.id);
+    for (let i = 0; i < session.chapters.length; i++) {
+      const tracks = session.chapters[i]?.tracks || [];
+      if (tracks.some((t) => t && String(t.id) === tid)) {
+        return i;
+      }
+    }
+  }
+  return null;
+}
+
 function onTrackPlayed(track) {
   if (!activeSession || activeSession.aborted) return;
-  const chapterIdx = state.toFiniteOrNull(track?.chapterIndex);
-  if (track && track.featureId === activeSession.id && chapterIdx !== null) {
-    activeSession.currentChapterIndex = Math.max(0, Math.floor(chapterIdx));
+  const chapterIdx = resolveTrackChapterIndex(activeSession, track);
+  const belongsToActive = Boolean(
+    track && (track.featureId === activeSession.id || chapterIdx !== null)
+  );
+  if (belongsToActive && chapterIdx !== null) {
+    activeSession.currentChapterIndex = Math.max(0, chapterIdx);
+    if (activeSession._bgEnabled) {
+      scheduleNextFeatureChapter(activeSession, activeSession.currentChapterIndex);
+    }
   }
   if (activeSession.kind === 'theme_set' && activeSession.themeAnchor && track?.id) {
     if (!activeSession.themeAnchor.playedIds.includes(String(track.id))) {
@@ -451,7 +481,7 @@ function onTrackPlayed(track) {
     }
     return;
   }
-  if (activeSession.status === 'closing' && track && track.featureId !== activeSession.id) {
+  if (activeSession.status === 'closing' && track && !belongsToActive) {
     endActive('completed');
   }
 }
@@ -1316,12 +1346,124 @@ function getReturnToDailyTracks({ songs, planService, stateApi = state, blocklis
     .map((t) => selection.normalizeOutputTrack(t));
 }
 
-async function prepareRemainingChaptersInBackground(session, { callModel = brain.callAgy, planService = null } = {}) {
-  const checkAlive = () => Boolean(activeSession && activeSession.id === session.id && !session.aborted);
-  const isIdleOrStopped = () =>
+function canContinueBackgroundSession(session) {
+  const alive = Boolean(activeSession && activeSession.id === session.id && !session.aborted);
+  if (!alive) return false;
+  const idleOrStopped =
     (typeof radioEngine.isPublicModeIdle === 'function' && radioEngine.isPublicModeIdle()) ||
     (typeof radioEngine.isSleepStopped === 'function' && radioEngine.isSleepStopped());
-  const canContinue = () => checkAlive() && !isIdleOrStopped();
+  return !idleOrStopped;
+}
+
+async function prepareChapterAtIndex(session, chapterIndex, { callModel = brain.callAgy } = {}) {
+  const canContinue = () => canContinueBackgroundSession(session);
+  const chapters = session.chapters || [];
+  if (chapterIndex < 1 || chapterIndex >= chapters.length) return false;
+  if (!canContinue()) {
+    abortAssetCacheRun(session);
+    return false;
+  }
+
+  const run = session.assetCacheRun || null;
+  const isEvergreenFeature = Boolean(
+    run && (session.kind === 'album' || session.kind === 'album_vinyl' || session.kind === 'artist')
+  );
+  const prevChapter = chapters[chapterIndex - 1];
+  const currChapter = chapters[chapterIndex];
+  const prevLast = prevChapter?.tracks?.[prevChapter.tracks.length - 1];
+  const currFirst = currChapter?.tracks?.[0];
+  if (!prevLast?.id || !currFirst?.id) {
+    abortAssetCacheRun(session);
+    return true;
+  }
+
+  try {
+    const useAssetWrite = Boolean(isEvergreenFeature && run && !run.failed);
+    const narration = await generateChapterNarration({
+      session,
+      chapterIndex,
+      evergreen: isEvergreenFeature,
+      assetFilePrefix: useAssetWrite
+        ? voiceAssets.buildFeatureFilePrefix(run.voiceSig, run.featureKey, chapterIndex)
+        : '',
+      assetBucketDir: useAssetWrite ? run.bucketDir : '',
+      assetUrlPrefix: useAssetWrite ? run.urlPrefix : '',
+      shouldContinue: canContinue,
+      callModel,
+    });
+    if (!narration || narration.aborted || !canContinue()) {
+      abortAssetCacheRun(session, narration?.createdFiles);
+      return false;
+    }
+    currChapter.parts = Array.isArray(narration.parts) ? narration.parts : [];
+
+    if (isEvergreenFeature && run && !run.failed) {
+      if (Array.isArray(narration.createdFiles) && narration.createdFiles.length) {
+        run.createdFiles.push(...narration.createdFiles);
+      }
+      if (narration.evergreenValid && narration.audioComplete) {
+        run.chapters[chapterIndex] = {
+          index: chapterIndex,
+          title: currChapter.title,
+          segmentType: narration.segmentType,
+          segmentTitle: narration.segmentTitle,
+          say: narration.say,
+          parts: narration.parts.map((p) => ({ ...p })),
+          tracks: currChapter.tracks,
+        };
+      } else {
+        abortAssetCacheRun(session);
+      }
+    }
+
+    const key = `${prevLast.id}->${currFirst.id}`;
+    const bridge = {
+      key,
+      prevId: prevLast.id,
+      nextId: currFirst.id,
+      hostId: session.host.id,
+      hostName: session.host.name,
+      segmentType: narration.segmentType,
+      segmentTitle: narration.segmentTitle,
+      parts: narration.parts,
+      say: narration.say,
+      ttsUrl: narration.parts[0]?.ttsUrl || '',
+      voice: narration.parts[0]?.voice || session.host.label,
+      segueStyle: 'intro',
+      kind: 'feature_chapter',
+      featureId: session.id,
+      createdAt: Date.now(),
+    };
+    radioEngine.storeBridge(key, bridge);
+    currChapter.status = 'ready';
+
+    if (audioCache && typeof audioCache.preloadTracks === 'function') {
+      audioCache.preloadTracks(currChapter.tracks, 2);
+    }
+
+    radioEngine.emitEvent('feature-chapter-ready', {
+      featureId: session.id,
+      chapterIndex,
+      chapterTitle: currChapter.title,
+      feature: buildPublicSnapshot(session),
+      bridge,
+      tracks: currChapter.tracks,
+    });
+    return true;
+  } catch {
+    abortAssetCacheRun(session);
+    if (!canContinue()) return false;
+    currChapter.status = 'ready';
+    return true;
+  }
+}
+
+async function prepareClosingChapter(session, { callModel = brain.callAgy, planService = null } = {}) {
+  const canContinue = () => canContinueBackgroundSession(session);
+  if (!canContinue()) {
+    abortAssetCacheRun(session);
+    return false;
+  }
 
   const chapters = session.chapters || [];
   const run = session.assetCacheRun || null;
@@ -1331,105 +1473,6 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
   const stateApi = session.stateApi || state;
   const blocklist = session.blocklist || resolveEffectiveBlocklist({ stateApi });
 
-  for (let i = 1; i < chapters.length; i++) {
-    if (!canContinue()) {
-      abortAssetCacheRun(session);
-      return;
-    }
-    const prevChapter = chapters[i - 1];
-    const currChapter = chapters[i];
-    const prevLast = prevChapter.tracks[prevChapter.tracks.length - 1];
-    const currFirst = currChapter.tracks[0];
-    if (!prevLast?.id || !currFirst?.id) {
-      abortAssetCacheRun(session);
-      continue;
-    }
-
-    try {
-      const useAssetWrite = Boolean(isEvergreenFeature && run && !run.failed);
-      const narration = await generateChapterNarration({
-        session,
-        chapterIndex: i,
-        evergreen: isEvergreenFeature,
-        assetFilePrefix: useAssetWrite
-          ? voiceAssets.buildFeatureFilePrefix(run.voiceSig, run.featureKey, i)
-          : '',
-        assetBucketDir: useAssetWrite ? run.bucketDir : '',
-        assetUrlPrefix: useAssetWrite ? run.urlPrefix : '',
-        shouldContinue: canContinue,
-        callModel,
-      });
-      if (!narration || narration.aborted || !canContinue()) {
-        abortAssetCacheRun(session, narration?.createdFiles);
-        return;
-      }
-      currChapter.parts = Array.isArray(narration.parts) ? narration.parts : [];
-
-      if (isEvergreenFeature && run && !run.failed) {
-        if (Array.isArray(narration.createdFiles) && narration.createdFiles.length) {
-          run.createdFiles.push(...narration.createdFiles);
-        }
-        if (narration.evergreenValid && narration.audioComplete) {
-          run.chapters[i] = {
-            index: i,
-            title: currChapter.title,
-            segmentType: narration.segmentType,
-            segmentTitle: narration.segmentTitle,
-            say: narration.say,
-            parts: narration.parts.map((p) => ({ ...p })),
-            tracks: currChapter.tracks,
-          };
-        } else {
-          abortAssetCacheRun(session);
-        }
-      }
-
-      const key = `${prevLast.id}->${currFirst.id}`;
-      const bridge = {
-        key,
-        prevId: prevLast.id,
-        nextId: currFirst.id,
-        hostId: session.host.id,
-        hostName: session.host.name,
-        segmentType: narration.segmentType,
-        segmentTitle: narration.segmentTitle,
-        parts: narration.parts,
-        say: narration.say,
-        ttsUrl: narration.parts[0]?.ttsUrl || '',
-        voice: narration.parts[0]?.voice || session.host.label,
-        segueStyle: 'intro',
-        kind: 'feature_chapter',
-        featureId: session.id,
-        createdAt: Date.now(),
-      };
-      radioEngine.storeBridge(key, bridge);
-      currChapter.status = 'ready';
-
-      if (audioCache && typeof audioCache.preloadTracks === 'function') {
-        audioCache.preloadTracks(currChapter.tracks, 2);
-      }
-
-      radioEngine.emitEvent('feature-chapter-ready', {
-        featureId: session.id,
-        chapterIndex: i,
-        chapterTitle: currChapter.title,
-        feature: buildPublicSnapshot(session),
-        bridge,
-        tracks: currChapter.tracks,
-      });
-    } catch {
-      abortAssetCacheRun(session);
-      if (!canContinue()) return;
-      currChapter.status = 'ready';
-    }
-  }
-
-  if (!canContinue()) {
-    abortAssetCacheRun(session);
-    return;
-  }
-
-  // Final closing chapter + return to daily tracks
   const lastChapter = chapters[chapters.length - 1];
   const lastTrack = lastChapter?.tracks?.[lastChapter.tracks.length - 1];
   const allFeatureIds = chapters.flatMap((c) => (c.tracks || []).map((t) => t.id));
@@ -1461,7 +1504,7 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
       });
       if (!closing || closing.aborted || !canContinue()) {
         abortAssetCacheRun(session, closing?.createdFiles);
-        return;
+        return false;
       }
       session.closingParts = Array.isArray(closing.parts) ? closing.parts : [];
 
@@ -1516,7 +1559,7 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
       }
     } catch {
       abortAssetCacheRun(session);
-      if (!canContinue()) return;
+      if (!canContinue()) return false;
       session.status = 'closing';
     }
   } else {
@@ -1556,6 +1599,66 @@ async function prepareRemainingChaptersInBackground(session, { callModel = brain
     } else {
       abortAssetCacheRun(session);
     }
+  }
+  return true;
+}
+
+function scheduleNextFeatureChapter(session, fromChapterIndex = 0) {
+  if (!session || !session._bgEnabled) return Promise.resolve();
+  const chapters = session.chapters || [];
+  if (!chapters.length) return Promise.resolve();
+  if (!session._bgPreparedChapters) session._bgPreparedChapters = new Set([0]);
+  if (!session._bgChain) session._bgChain = Promise.resolve();
+
+  const curIdx = Math.max(0, Math.min(chapters.length - 1, Math.floor(Number(fromChapterIndex) || 0)));
+  const targetChapterIdx = Math.min(chapters.length - 1, curIdx + 1);
+  const needClosing = chapters.length <= 1 || curIdx >= chapters.length - 1;
+  const deps = session._bgDeps || {};
+
+  const chaptersToQueue = [];
+  for (let i = 1; i <= targetChapterIdx; i++) {
+    if (!session._bgPreparedChapters.has(i)) {
+      session._bgPreparedChapters.add(i);
+      chaptersToQueue.push(i);
+    }
+  }
+  const queueClosing = needClosing && !session._bgClosingPrepared;
+  if (queueClosing) {
+    session._bgClosingPrepared = true;
+  }
+  if (!chaptersToQueue.length && !queueClosing) {
+    return session._bgChain;
+  }
+
+  session._bgChain = session._bgChain
+    .then(async () => {
+      for (const chIdx of chaptersToQueue) {
+        const ok = await prepareChapterAtIndex(session, chIdx, deps);
+        if (!ok) return;
+      }
+      if (queueClosing) {
+        await prepareClosingChapter(session, deps);
+      }
+    })
+    .catch(() => {
+      abortAssetCacheRun(session);
+    });
+  return session._bgChain;
+}
+
+async function prepareRemainingChaptersInBackground(session, { callModel = brain.callAgy, planService = null } = {}) {
+  if (!session) return;
+  const chapters = session.chapters || [];
+  if (!session._bgPreparedChapters) session._bgPreparedChapters = new Set([0]);
+  for (let i = 1; i < chapters.length; i++) {
+    if (session._bgPreparedChapters.has(i)) continue;
+    session._bgPreparedChapters.add(i);
+    const ok = await prepareChapterAtIndex(session, i, { callModel });
+    if (!ok) return;
+  }
+  if (!session._bgClosingPrepared) {
+    session._bgClosingPrepared = true;
+    await prepareClosingChapter(session, { callModel, planService });
   }
 }
 
@@ -2407,10 +2510,15 @@ async function runPersistentFeatureSession({
     audioCache.preloadTracks(allTracks.slice(0, 3), 2);
   }
 
+  session._bgEnabled = Boolean(runBackground);
+  session._bgDeps = { callModel, planService };
+  session._bgPreparedChapters = new Set([0]);
+  session._bgClosingPrepared = false;
+  session._bgChain = Promise.resolve();
+  session.currentChapterIndex = 0;
+
   if (runBackground) {
-    prepareRemainingChaptersInBackground(session, { callModel, planService }).catch(() => {
-      abortAssetCacheRun(session);
-    });
+    scheduleNextFeatureChapter(session, 0);
   }
 
   const djMsg = {
@@ -2857,8 +2965,15 @@ async function runDynamicChapteredFeatureSession({
     audioCache.preloadTracks(allTracks.slice(0, 3), 2);
   }
 
+  session._bgEnabled = Boolean(runBackground && session.chapters.length >= 1);
+  session._bgDeps = { callModel, planService };
+  session._bgPreparedChapters = new Set([0]);
+  session._bgClosingPrepared = false;
+  session._bgChain = Promise.resolve();
+  session.currentChapterIndex = 0;
+
   if (runBackground && session.chapters.length >= 1) {
-    prepareRemainingChaptersInBackground(session, { callModel, planService }).catch(() => {});
+    scheduleNextFeatureChapter(session, 0);
   }
 
   const djMsg = {
@@ -3395,5 +3510,6 @@ module.exports = {
   refillThemeSet,
   nudgeThemeSet,
   onTrackPlayed,
+  scheduleNextFeatureChapter,
   prepareRemainingChaptersInBackground,
 };

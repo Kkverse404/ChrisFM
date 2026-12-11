@@ -3157,7 +3157,17 @@ async function generateBridgeBatch({
   return results;
 }
 
-function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, weather = null, station = null } = {}) {
+const DEFAULT_BRIDGE_LOOKAHEAD = 1;
+const MAX_BRIDGE_READY_SCAN = 3;
+
+function prepareBridgesForQueue({
+  tracks = [],
+  startIndex = 0,
+  settings = null,
+  weather = null,
+  station = null,
+  lookahead = DEFAULT_BRIDGE_LOOKAHEAD,
+} = {}) {
   const s = settings || state.getSettings();
   const ready = {};
   const pendingPairs = [];
@@ -3172,14 +3182,23 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
   }
 
   const start = Math.max(0, Number(startIndex) || 0);
-  const end = Math.min(tracks.length - 2, start + 2); // Prepare up to 3 upcoming seams
+  const parsedLookahead = Number(lookahead);
+  const effectiveLookahead = Math.max(
+    1,
+    Math.min(
+      MAX_BRIDGE_READY_SCAN,
+      Number.isFinite(parsedLookahead) && parsedLookahead > 0 ? Math.floor(parsedLookahead) : DEFAULT_BRIDGE_LOOKAHEAD
+    )
+  );
+  const synthEnd = Math.min(tracks.length - 2, start + effectiveLookahead - 1); // Active TTS/LLM synthesis: default 1 upcoming seam
+  const scanEnd = Math.min(tracks.length - 2, start + MAX_BRIDGE_READY_SCAN - 1); // Memory-only ready lookup
   let simPacing = getPacingState();
   const initialBatchPacing = { ...simPacing };
   const isLess = getEffectiveTalkFrequency(s) === 'less';
   const microSeams = planMicroSetClock(tracks);
   const seamRoleByOffset = new Map(microSeams.map((sm) => [sm.index, sm.role]));
 
-  for (let i = start; i <= end; i++) {
+  for (let i = start; i <= scanEnd; i++) {
     const prevTrack = tracks[i];
     const nextTrack = tracks[i + 1];
     if (!prevTrack?.id || !nextTrack?.id) continue;
@@ -3192,12 +3211,19 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
     }
     const microSetRole = seamRoleByOffset.get(i) || null;
     const key = bridgeKey(prevTrack.id, nextTrack.id);
+    const withinSynthWindow = i <= synthEnd;
     if (bridgeCache.has(key)) {
       const cached = bridgeCache.get(key);
       const cachedSilent =
         cached.segmentType === 'silence' ||
         (!(cached.parts && cached.parts.length) && !String(cached.say || '').trim());
-      if (cachedSilent && !isLess && microSetRole === 'set_boundary' && simPacing.consecutiveSilentTracks >= 1) {
+      if (
+        withinSynthWindow &&
+        cachedSilent &&
+        !isLess &&
+        microSetRole === 'set_boundary' &&
+        simPacing.consecutiveSilentTracks >= 1
+      ) {
         bridgeCache.delete(key);
         if (s.autoDj !== false) {
           pendingPairs.push({
@@ -3219,7 +3245,7 @@ function prepareBridgesForQueue({ tracks = [], startIndex = 0, settings = null, 
           ? { ...simPacing, consecutiveSilentTracks: simPacing.consecutiveSilentTracks + 1, consecutiveSpokenTracks: 0 }
           : { ...simPacing, consecutiveSilentTracks: 0, consecutiveSpokenTracks: simPacing.consecutiveSpokenTracks + 1 };
       }
-    } else if (s.autoDj !== false) {
+    } else if (withinSynthWindow && s.autoDj !== false) {
       const elevateSetBoundary =
         !isLess && microSetRole === 'set_boundary' && simPacing.consecutiveSilentTracks >= 1;
       pendingPairs.push({
@@ -3561,6 +3587,7 @@ module.exports = {
   consumePrewarmed,
   getPrewarmStatus,
   invalidatePrewarm,
+  DEFAULT_BRIDGE_LOOKAHEAD,
   prepareBridgesForQueue,
   generateBridgeBatch,
   generateAndStoreSingleBridge,

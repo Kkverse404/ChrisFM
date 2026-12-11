@@ -1303,20 +1303,55 @@ $('autoDriftBtn')?.addEventListener('click', () => {
   scheduleSettingsPersist({ autoDriftEnabled: next });
 });
 
+const STATION_TUNE_DEBOUNCE_MS = 400;
+let stationTuneDebounceTimer = null;
+let stationTuneAbortController = null;
+
+function cancelPendingStationTune() {
+  let cancelled = false;
+  if (stationTuneDebounceTimer) {
+    clearTimeout(stationTuneDebounceTimer);
+    stationTuneDebounceTimer = null;
+    cancelled = true;
+  }
+  if (stationTuneAbortController) {
+    try {
+      stationTuneAbortController.abort();
+    } catch {
+      // ignore abort errors
+    }
+    stationTuneAbortController = null;
+    cancelled = true;
+  }
+  return cancelled;
+}
+
 function handleStationCommit(station, info = {}) {
   if (isPublicListener()) {
     setStatus('观众模式仅可收听与发热线，主控可调频');
     return;
   }
   if (!station || !station.id) return;
+  const hadPendingTune = cancelPendingStationTune();
   handleStationPreview(station, { locked: true, dragging: false });
   const hasTakeover = Boolean(
     appState.activePlaylistSession?.active || programClientHooks?.getActiveFeature?.()
   );
   if (!hasTakeover && !info.changed && station.id === appState.activeStationId && appState.started) {
+    if (hadPendingTune) {
+      fmTuner?.setBusy?.(false);
+      fmTuner?.setError?.(null);
+      renderTunerLockPill(true, getActiveStation());
+    }
     return;
   }
-  runStationTune(station, { mode: 'next' });
+  fmTuner?.setBusy?.(true);
+  fmTuner?.setError?.(null);
+  renderTunerLockPill(false, station, 'TUNING');
+  stationTuneDebounceTimer = setTimeout(() => {
+    stationTuneDebounceTimer = null;
+    runStationTune(station, { mode: 'next' });
+  }, STATION_TUNE_DEBOUNCE_MS);
 }
 
 function applyServerMessages(messages) {
@@ -1378,6 +1413,8 @@ function undoStationTune(swap, prevStationId, pendingBridgeKey = '') {
     return;
   }
   bumpTrackActionEpoch();
+  cancelPendingStationTune();
+  fmTuner?.setBusy?.(false);
   appState.stationTuneSeq += 1;
   if (pendingBridgeKey) {
     delete appState.bridges[pendingBridgeKey];
@@ -1422,7 +1459,10 @@ async function runStationTune(station, { mode = 'next' } = {}) {
     renderPlaylistSessionBar();
   }
 
+  cancelPendingStationTune();
   const mySeq = ++appState.stationTuneSeq;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  stationTuneAbortController = controller;
   const prevStationId = appState.activeStationId || 'now';
   const stationLabel = `${targetStation.freq} ${targetStation.name}`;
 
@@ -1435,6 +1475,7 @@ async function runStationTune(station, { mode = 'next' } = {}) {
     const res = await fetch('/api/radio/tune-station', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: controller ? controller.signal : undefined,
       body: JSON.stringify({
         stationId: targetStation.id,
         seq: mySeq,
@@ -1541,11 +1582,14 @@ async function runStationTune(station, { mode = 'next' } = {}) {
       flashStrip(`已锁定「${stationLabel}」`);
     }
   } catch (err) {
-    if (mySeq !== appState.stationTuneSeq || myEpoch !== trackActionEpoch) return;
+    if (err?.name === 'AbortError' || mySeq !== appState.stationTuneSeq || myEpoch !== trackActionEpoch) return;
     fmTuner?.setError?.('没调上 · 点此重试', () => runStationTune(targetStation, { mode }));
     setStatus(`频点没调上：${err.message}`, { error: true });
   } finally {
-    if (mySeq === appState.stationTuneSeq) {
+    if (controller && stationTuneAbortController === controller) {
+      stationTuneAbortController = null;
+    }
+    if (mySeq === appState.stationTuneSeq && !stationTuneDebounceTimer) {
       fmTuner?.setBusy?.(false);
       renderTunerLockPill(true, getActiveStation());
       syncHardwareWidgets();
@@ -5735,7 +5779,7 @@ function requestBridges(tracksSlice = appState.queue, startIndex = Math.max(0, a
   }
   if (list.length < 2 || mappedStart >= list.length - 1) return;
 
-  const end = Math.min(list.length - 2, mappedStart + 2);
+  const end = Math.min(list.length - 2, mappedStart);
   let needsPrep = false;
   for (let i = mappedStart; i <= end; i += 1) {
     const key = `${list[i].id}->${list[i + 1].id}`;

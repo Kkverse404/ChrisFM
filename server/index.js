@@ -113,7 +113,34 @@ function detectCoverImageMime(buf) {
 }
 
 let tuneStationSeq = 0;
+let activeTuneAbortController = null;
 let activePlaylistSession = null;
+
+function createRequestAbortGuard(req, res) {
+  let aborted = false;
+  const controller = new AbortController();
+  const markAborted = () => {
+    if (aborted) return;
+    aborted = true;
+    controller.abort();
+  };
+  const onReqAborted = () => markAborted();
+  const onResClose = () => {
+    if (!res.writableEnded) markAborted();
+  };
+  if (req && typeof req.on === 'function') req.on('aborted', onReqAborted);
+  if (res && typeof res.on === 'function') res.on('close', onResClose);
+  return {
+    signal: controller.signal,
+    isAborted: () => aborted || Boolean(res && res.destroyed && !res.writableEnded),
+    cleanup: () => {
+      if (req && typeof req.off === 'function') req.off('aborted', onReqAborted);
+      else if (req && typeof req.removeListener === 'function') req.removeListener('aborted', onReqAborted);
+      if (res && typeof res.off === 'function') res.off('close', onResClose);
+      else if (res && typeof res.removeListener === 'function') res.removeListener('close', onResClose);
+    },
+  };
+}
 let pendingEnrichmentOnWake = false;
 const sseCountsByIp = new Map();
 let sseTotalCount = 0;
@@ -2391,8 +2418,21 @@ app.get('/api/voice-assets/stats', access.requireAdmin, (_req, res) => {
     res.json({
       ok: true,
       ...voiceAssets.getAssetStats(),
+      ttsUsage: tts.getUsageStats(),
       syncConfigured: syncStatus.configured,
       lastSync: syncStatus.lastSync,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/tts/usage', access.requireAdmin, (_req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      usage: tts.getUsageStats(),
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -3627,6 +3667,7 @@ app.post('/api/music/played', (req, res) => {
 
 // --- One-Click Open the Station (Cold Open with Pre-Warm Fast Path) ---
 app.post('/api/radio/start', async (req, res) => {
+  const abortGuard = createRequestAbortGuard(req, res);
   try {
     const featureEnded = featureService.endActive('preempted');
     clearPlaylistSession('radio_start');
@@ -3717,12 +3758,15 @@ app.post('/api/radio/start', async (req, res) => {
           reply: greeting,
           tracks,
         };
-        parts = greeting
+        parts = greeting && !abortGuard.isAborted()
           ? await tts.synthesizeParts(ai.parts, host.id, {
               ttsEnabled: settings.ttsEnabled,
               customSpeaker: settings.customSpeaker,
+              signal: abortGuard.signal,
+              shouldAbort: abortGuard.isAborted,
             })
           : [];
+        if (abortGuard.isAborted()) return;
         triggerEnrichmentAndDistillation({ allowIdle: true });
         radioEngine.schedulePrewarm(8000);
       } else {
@@ -3767,6 +3811,8 @@ app.post('/api/radio/start', async (req, res) => {
         tracks = sel.tracks;
         discoveryMeta = sel.discovery;
 
+        if (abortGuard.isAborted()) return;
+
         const composed = await radioEngine.composeOpeningBroadcast({
           track: tracks[0] || null,
           weather,
@@ -3775,6 +3821,7 @@ app.post('/api/radio/start', async (req, res) => {
           time,
           priority: 'interactive',
         });
+        if (abortGuard.isAborted()) return;
         host = composed.host || radioEngine.selectNextHost(settings, time.slotId);
         radioEngine.setLastHostId(host.id);
         ai = {
@@ -3873,7 +3920,11 @@ app.post('/api/radio/start', async (req, res) => {
       ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (!res.headersSent && !abortGuard.isAborted()) {
+      res.status(500).json({ error: err.message });
+    }
+  } finally {
+    abortGuard.cleanup();
   }
 });
 
@@ -3994,6 +4045,9 @@ app.post('/api/radio/bridge-aired', (req, res) => {
 
 // --- 1D 7-Station Mechanical FM Tuner Retune (Replaces Retired 2D Mood Pad) ---
 app.post('/api/radio/tune-station', async (req, res) => {
+  const abortGuard = createRequestAbortGuard(req, res);
+  let myTuneController = null;
+  let onReqGuardAbort = null;
   try {
     const rawStationId = String(req.body?.stationId || '').trim();
     if (!stations.isValidStationId(rawStationId)) {
@@ -4007,6 +4061,31 @@ app.post('/api/radio/tune-station', async (req, res) => {
 
     tuneStationSeq += 1;
     const mySeq = tuneStationSeq;
+    if (activeTuneAbortController) {
+      try {
+        activeTuneAbortController.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }
+    myTuneController = new AbortController();
+    activeTuneAbortController = myTuneController;
+    onReqGuardAbort = () => myTuneController.abort();
+    abortGuard.signal.addEventListener('abort', onReqGuardAbort, { once: true });
+    const isStaleOrAborted = () => mySeq !== tuneStationSeq || abortGuard.isAborted();
+    const replyStaleIfNeeded = () => {
+      if (!isStaleOrAborted()) return false;
+      if (!res.headersSent && !abortGuard.isAborted()) {
+        res.json({
+          stale: true,
+          ignored: true,
+          seq: mySeq,
+          ...(clientSeq !== null ? { clientSeq } : {}),
+          activeStationId: state.getSettings().activeStationId || 'now',
+        });
+      }
+      return true;
+    };
     const mode = req.body?.mode === 'now' ? 'now' : 'next';
     const queueIds = Array.isArray(req.body?.queueIds) ? req.body.queueIds : [];
     const nowPlaying = req.body?.nowPlaying || radioEngine.getNowPlaying();
@@ -4021,6 +4100,7 @@ app.post('/api/radio/tune-station', async (req, res) => {
     const time = brain.getTimeContext();
     const host = radioEngine.selectNextHost(settings, time.slotId);
     const weather = await radioEngine.fetchWeatherSafe(settings, { timeoutMs: 3500 });
+    if (replyStaleIfNeeded()) return;
 
     const {
       songs,
@@ -4038,6 +4118,7 @@ app.post('/api/radio/tune-station', async (req, res) => {
       settings,
       weather,
     });
+    if (replyStaleIfNeeded()) return;
 
     const ai = await brain.retuneByMood({
       host,
@@ -4055,6 +4136,7 @@ app.post('/api/radio/tune-station', async (req, res) => {
       discoveryPool,
       shortTermContext: radioEngine.getShortTermContext(weather, settings),
     });
+    if (replyStaleIfNeeded()) return;
 
     const sel = await resolveTracksUnified({
       rawTracks: ai.tracks || [],
@@ -4069,6 +4151,7 @@ app.post('/api/radio/tune-station', async (req, res) => {
       blocklist,
       targetCount: 4,
     });
+    if (replyStaleIfNeeded()) return;
     const tracks = sel.tracks;
 
     const parts =
@@ -4077,18 +4160,12 @@ app.post('/api/radio/tune-station', async (req, res) => {
         : await tts.synthesizeParts(ai.parts && ai.parts.length ? ai.parts : ai.say, host.id, {
             ttsEnabled: settings.ttsEnabled,
             customSpeaker: settings.customSpeaker,
+            signal: myTuneController.signal,
+            shouldAbort: isStaleOrAborted,
           });
 
     // Sequence guard: discard stale async completion without overwriting newer station state
-    if (mySeq !== tuneStationSeq) {
-      return res.json({
-        stale: true,
-        ignored: true,
-        seq: mySeq,
-        ...(clientSeq !== null ? { clientSeq } : {}),
-        activeStationId: state.getSettings().activeStationId || 'now',
-      });
-    }
+    if (replyStaleIfNeeded()) return;
 
     if (settings.persona !== host.id) {
       state.updateSettings({ persona: host.id });
@@ -4225,7 +4302,17 @@ app.post('/api/radio/tune-station', async (req, res) => {
       ...(access.isPublicModeEnabled() ? { live: getLiveSnapshotSafe(false) } : {}),
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (!res.headersSent && !abortGuard.isAborted()) {
+      res.status(500).json({ error: err.message });
+    }
+  } finally {
+    if (onReqGuardAbort) {
+      abortGuard.signal.removeEventListener('abort', onReqGuardAbort);
+    }
+    if (myTuneController && activeTuneAbortController === myTuneController) {
+      activeTuneAbortController = null;
+    }
+    abortGuard.cleanup();
   }
 });
 
@@ -4422,6 +4509,7 @@ app.use(createFeatureRouter({ planService }));
 
 // --- AI DJ Auto Transition Between Tracks ---
 app.post('/api/dj/transition', async (req, res) => {
+  const abortGuard = createRequestAbortGuard(req, res);
   try {
     const prevTrack = req.body?.prevTrack || null;
     const nextTrack = req.body?.nextTrack || null;
@@ -4755,13 +4843,18 @@ app.post('/api/dj/transition', async (req, res) => {
       });
     }
 
+    if (abortGuard.isAborted()) return;
+
     const parts =
       ai.segmentType === 'silence' || !String(ai.say || '').trim()
         ? []
         : await tts.synthesizeParts(ai.parts && ai.parts.length ? ai.parts : ai.say, host.id, {
             ttsEnabled: settings.ttsEnabled,
             customSpeaker: settings.customSpeaker,
+            signal: abortGuard.signal,
+            shouldAbort: abortGuard.isAborted,
           });
+    if (abortGuard.isAborted()) return;
 
     if (settings.persona !== host.id) {
       state.updateSettings({ persona: host.id });
@@ -4808,7 +4901,11 @@ app.post('/api/dj/transition', async (req, res) => {
       messages,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (!res.headersSent && !abortGuard.isAborted()) {
+      res.status(500).json({ error: err.message });
+    }
+  } finally {
+    abortGuard.cleanup();
   }
 });
 
@@ -4836,6 +4933,7 @@ function getActionKeyForDedup(act) {
 
 // --- AI DJ Chat & Zero-Latency Local Router + Phase 3 Composite Action Loop ---
 app.post('/api/chat', async (req, res) => {
+  const abortGuard = createRequestAbortGuard(req, res);
   try {
     const message = String(req.body?.message || '').trim();
     const nowPlaying = req.body?.nowPlaying || radioEngine.getNowPlaying() || null;
@@ -4949,13 +5047,17 @@ app.post('/api/chat', async (req, res) => {
         targetCount: 4,
       });
       const tracks = sel.tracks;
+      if (abortGuard.isAborted()) return;
       const parts =
         ai.segmentType === 'silence' || !String(ai.say || '').trim()
           ? []
           : await tts.synthesizeParts(ai.parts && ai.parts.length ? ai.parts : ai.say, host.id, {
               ttsEnabled: settings.ttsEnabled,
               customSpeaker: settings.customSpeaker,
+              signal: abortGuard.signal,
+              shouldAbort: abortGuard.isAborted,
             });
+      if (abortGuard.isAborted()) return;
       const djMsg = {
         role: 'dj',
         kind: 'retune',
@@ -5027,10 +5129,14 @@ app.post('/api/chat', async (req, res) => {
       const settings = state.getSettings();
       const host = radioEngine.getActiveHost(settings);
       const say = '好，这一段专场先收尾，我们顺着余韵回到日常电台频段。';
+      if (abortGuard.isAborted()) return;
       const parts = await tts.synthesizeParts(say, host.id, {
         ttsEnabled: settings.ttsEnabled,
         customSpeaker: settings.customSpeaker,
+        signal: abortGuard.signal,
+        shouldAbort: abortGuard.isAborted,
       });
+      if (abortGuard.isAborted()) return;
       const djMsg = {
         role: 'dj',
         kind: 'feature_exit',
@@ -5244,10 +5350,14 @@ app.post('/api/chat', async (req, res) => {
       if (nudged && nudged.tracks.length) {
         const effectiveNudgeBlocklist = getBlocklistSafe(detExec.blocklist);
         const safeTracks = memory.filterBlockedTracks(nudged.tracks, effectiveNudgeBlocklist);
+        if (abortGuard.isAborted()) return;
         const parts = await tts.synthesizeParts(nudged.partsText || nudged.say, host.id, {
           ttsEnabled: settings.ttsEnabled,
           customSpeaker: settings.customSpeaker,
+          signal: abortGuard.signal,
+          shouldAbort: abortGuard.isAborted,
         });
+        if (abortGuard.isAborted()) return;
         const djMsg = {
           role: 'dj',
           kind: 'theme_nudge',
@@ -5549,15 +5659,20 @@ app.post('/api/chat', async (req, res) => {
         ? speechHostBeforeFallback
         : host;
 
+    if (abortGuard.isAborted()) return;
+
     const parts = await tts.synthesizeParts(spokenInputForTts, ttsHost.id, {
       ttsEnabled: settings.ttsEnabled,
       customSpeaker: settings.customSpeaker,
+      signal: abortGuard.signal,
+      shouldAbort: abortGuard.isAborted,
       delivery: radioEngine.buildDeliveryMeta({
         track: tracks[0] || nowPlaying,
         segmentType: ai.segmentType || (routed.mode === 'speech-only' ? 'quick_touch' : 'bridge'),
         slotId: time.slotId,
       }),
     });
+    if (abortGuard.isAborted()) return;
 
     const activeLang = hosts.normalizeLanguage(settings.djLanguage);
     if (settings.persona !== host.id && host.language === activeLang) {
@@ -5638,7 +5753,11 @@ app.post('/api/chat', async (req, res) => {
       ...(featureEnded.ended ? { featureEnded } : {}),
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (!res.headersSent && !abortGuard.isAborted()) {
+      res.status(500).json({ error: err.message });
+    }
+  } finally {
+    abortGuard.cleanup();
   }
 });
 
@@ -5651,6 +5770,7 @@ app.post('/api/chat/clear', (req, res) => {
 
 // --- TTS Audition Preview, Caller Hotline & Direct Speak ---
 app.post('/api/tts/preview', async (req, res) => {
+  const abortGuard = createRequestAbortGuard(req, res);
   try {
     const settings = state.getSettings();
     const targetId = req.body?.hostId || req.body?.persona || settings.pinnedHost || settings.persona;
@@ -5658,7 +5778,12 @@ app.post('/api/tts/preview', async (req, res) => {
       typeof req.body?.customSpeaker === 'string' ? req.body.customSpeaker.trim() : '';
     const host = hosts.getHost(targetId);
 
-    const result = await tts.synthesize(host.sampleText, host.id, { customSpeaker });
+    const result = await tts.synthesize(host.sampleText, host.id, {
+      customSpeaker,
+      signal: abortGuard.signal,
+      shouldAbort: abortGuard.isAborted,
+    });
+    if (abortGuard.isAborted()) return;
     if (!result) return res.status(400).json({ error: '语音合成未配置或 API Key 缺失' });
 
     res.json({
@@ -5671,17 +5796,26 @@ app.post('/api/tts/preview', async (req, res) => {
       cached: Boolean(result.cached),
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (!res.headersSent && !abortGuard.isAborted()) {
+      res.status(500).json({ error: err.message });
+    }
+  } finally {
+    abortGuard.cleanup();
   }
 });
 
 app.post('/api/tts/caller', async (req, res) => {
+  const abortGuard = createRequestAbortGuard(req, res);
   try {
     const text = String(req.body?.text || '').trim();
     if (!text) return res.status(400).json({ error: '文本为空' });
     const settings = state.getSettings();
     const lang = req.body?.djLanguage || settings.djLanguage || 'zh';
-    const result = await tts.synthesizeCaller(text, lang);
+    const result = await tts.synthesizeCaller(text, lang, {
+      signal: abortGuard.signal,
+      shouldAbort: abortGuard.isAborted,
+    });
+    if (abortGuard.isAborted()) return;
     if (!result) return res.status(400).json({ error: '语音合成未配置或 API Key 缺失' });
     res.json({
       url: result.url,
@@ -5692,11 +5826,16 @@ app.post('/api/tts/caller', async (req, res) => {
       cached: Boolean(result.cached),
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (!res.headersSent && !abortGuard.isAborted()) {
+      res.status(500).json({ error: err.message });
+    }
+  } finally {
+    abortGuard.cleanup();
   }
 });
 
 app.post('/api/tts/speak', async (req, res) => {
+  const abortGuard = createRequestAbortGuard(req, res);
   try {
     const text = String(req.body?.text || '').trim();
     const settings = state.getSettings();
@@ -5705,11 +5844,20 @@ app.post('/api/tts/speak', async (req, res) => {
       req.body?.customSpeaker !== undefined
         ? String(req.body.customSpeaker || '').trim()
         : settings.customSpeaker;
-    const result = await tts.synthesize(text, targetId, { customSpeaker });
+    const result = await tts.synthesize(text, targetId, {
+      customSpeaker,
+      signal: abortGuard.signal,
+      shouldAbort: abortGuard.isAborted,
+    });
+    if (abortGuard.isAborted()) return;
     if (!result) return res.status(400).json({ error: '语音合成未配置或文本为空' });
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (!res.headersSent && !abortGuard.isAborted()) {
+      res.status(500).json({ error: err.message });
+    }
+  } finally {
+    abortGuard.cleanup();
   }
 });
 
@@ -5804,6 +5952,11 @@ function startServer(port = PORT, host = HOST) {
       voiceAssets.flushIndex();
     } catch {
       // non-fatal voice assets index flush
+    }
+    try {
+      tts.flushUsageLedger();
+    } catch {
+      // non-fatal TTS usage ledger flush
     }
     const enrichMod = getEnrichModule();
     if (enrichMod && typeof enrichMod.stopBackgroundEnrichment === 'function') {

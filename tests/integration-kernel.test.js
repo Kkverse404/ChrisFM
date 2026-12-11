@@ -1750,17 +1750,21 @@ async function run() {
         assert.ok(featStartRes.json.feature?.id);
         assert.ok(agentMemory.getNotebook().airedLines.length >= 1, '/api/feature/start must call agentMemory.recordAiredBroadcast');
 
+        // #45: Playing Chapter 0 keeps feature active; advancing to final chapter via /api/music/played triggers lazy closing
+        const played1 = await httpJson(port, 'POST', '/api/music/played', featStartRes.json.tracks[0]);
+        assert.strictEqual(played1.status, 200);
+        assert.ok(played1.json.feature, 'Feature remains active while playing Chapter 0 track');
+        assert.strictEqual(played1.json.featureEnded, undefined);
+
+        const playedCh1 = await httpJson(port, 'POST', '/api/music/played', featStartRes.json.tracks[1]);
+        assert.strictEqual(playedCh1.status, 200);
+        assert.ok(playedCh1.json.feature, 'Feature remains active while playing Chapter 1 track');
+
         for (let i = 0; i < 60; i++) {
           if (featureService.getActiveSnapshot()?.status === 'closing') break;
           await new Promise((r) => setTimeout(r, 25));
         }
         assert.strictEqual(featureService.getActiveSnapshot()?.status, 'closing', 'Feature should reach closing status');
-
-        // #45: Playing feature track keeps feature active; playing return-to-daily track ends feature and returns featureEnded
-        const played1 = await httpJson(port, 'POST', '/api/music/played', featStartRes.json.tracks[0]);
-        assert.strictEqual(played1.status, 200);
-        assert.ok(played1.json.feature, 'Feature remains active while playing feature track');
-        assert.strictEqual(played1.json.featureEnded, undefined);
 
         const played2 = await httpJson(port, 'POST', '/api/music/played', {
           id: '23001',

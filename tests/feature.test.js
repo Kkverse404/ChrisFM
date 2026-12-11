@@ -1101,6 +1101,11 @@ async function run() {
 
         const hostObj = hosts.getHost('hean');
         const voiceSig = voiceAssets.buildVoiceSig(hostObj, state.getSettings());
+        const ch1ReadyRun1 = await waitUntil(() => Boolean(radioEngine.getBridge(61001, 61002)), 1500);
+        assert.strictEqual(ch1ReadyRun1, true, 'Chapter 1 must prepare automatically in background');
+        assert.strictEqual(modelCalls, 2, 'Before entering Chapter 1, closing must NOT be synthesized eagerly');
+        const ch1TrackRun1 = run1.tracks.find((t) => t.chapterIndex === 1);
+        featureService.onTrackPlayed(ch1TrackRun1);
         const savedOk = await waitUntil(
           () => Boolean(voiceAssets.getFeatureAsset('album:9101', voiceSig, { requireAudio: true })),
           1500
@@ -1206,6 +1211,10 @@ async function run() {
           }
         );
         assert.strictEqual(artistRun1.cachedFeature, false);
+        const artistCh1Done = await waitUntil(() => artistModelCalls >= 2, 1500);
+        assert.strictEqual(artistCh1Done, true, 'Artist Chapter 1 must prepare in background');
+        const artistCh1Track = artistRun1.tracks.find((t) => t.chapterIndex === 1);
+        if (artistCh1Track) featureService.onTrackPlayed(artistCh1Track);
         const artistSaved = await waitUntil(
           () => Boolean(voiceAssets.getFeatureAsset('artist:9201', voiceSig, { requireAudio: true })),
           1500
@@ -1412,6 +1421,9 @@ async function run() {
 
       assert.strictEqual(run1.cachedFeature, false);
       const firstHostId = run1.host.id;
+      const run1Ch1Ready = await waitUntil(() => callsRun1 >= 2, 1500);
+      assert.strictEqual(run1Ch1Ready, true);
+      featureService.onTrackPlayed(run1.tracks.find((t) => t.chapterIndex === 1));
       const saved = await waitUntil(() => voiceAssets.getAssetStats().featureCount === 1, 1500);
       assert.strictEqual(saved, true, 'First album run must persist');
 
@@ -1512,6 +1524,9 @@ async function run() {
 
         assert.strictEqual(regen.cachedFeature, false, 'Changed factFingerprint after blocklist must invalidate cache');
         assert.deepStrictEqual(regen.tracks.map((t) => t.id), [63001, 63003], 'Blocked track must be excluded');
+        const regenCh1Done = await waitUntil(() => regenCalls >= 2, 1500);
+        assert.strictEqual(regenCh1Done, true);
+        featureService.onTrackPlayed(regen.tracks.find((t) => t.chapterIndex === 1));
         const doneRegen = await waitUntil(() => regenCalls === 3, 1500);
         assert.strictEqual(doneRegen, true, 'Regeneration must run all chapters and closing');
         featureService.endActive('cleanup');
@@ -1640,7 +1655,7 @@ async function run() {
           ],
         };
         let failCh2Calls = 0;
-        await featureService.startFeature(
+        const ch2Start = await featureService.startFeature(
           { kind: 'album', id: 9402, query: 'Timber Echo' },
           {
             stateApi: state,
@@ -1675,6 +1690,14 @@ async function run() {
           }
         );
 
+        const ch1Ready = await waitUntil(() => failCh2Calls >= 2, 1500);
+        assert.strictEqual(ch1Ready, true);
+        const ch1Track = ch2Start.tracks.find((t) => t.chapterIndex === 1);
+        const ch2Track = ch2Start.tracks.find((t) => t.chapterIndex === 2);
+        if (ch1Track) featureService.onTrackPlayed(ch1Track);
+        const ch2Failed = await waitUntil(() => failCh2Calls >= 3, 1500);
+        assert.strictEqual(ch2Failed, true);
+        if (ch2Track) featureService.onTrackPlayed(ch2Track);
         const ch2Settled = await waitUntil(() => failCh2Calls >= 4, 1500);
         assert.strictEqual(ch2Settled, true);
         await new Promise((r) => setTimeout(r, 40));
@@ -1808,6 +1831,10 @@ async function run() {
           }
         );
         assert.strictEqual(vinylStart.feature?.kind, 'album_vinyl');
+        const vinylCh1Done = await waitUntil(() => vinylCalls >= 2, 1500);
+        assert.strictEqual(vinylCh1Done, true);
+        const vinylCh1Track = vinylStart.tracks.find((t) => t.chapterIndex === 1);
+        if (vinylCh1Track) featureService.onTrackPlayed(vinylCh1Track);
         const vinylSaved = await waitUntil(
           () => Boolean(voiceAssets.getFeatureAsset('album_vinyl:9404', voiceSig, { requireAudio: true })),
           1500
@@ -1943,7 +1970,15 @@ async function run() {
 
         assert.ok(promptsSeen[0].includes('【资料稀缺提醒】'), 'Empty musicology skeleton must NOT suppress 【资料稀缺提醒】');
 
-        // #20: wait for background chapter-ready & feature-final and verify both carry feature snapshot
+        // #20: wait for background chapter-ready, then advance to last chapter & verify feature-final carries feature snapshot
+        const ch1EvtOk = await waitUntil(
+          () => emittedEvents.some((e) => e.type === 'feature-chapter-ready'),
+          1500
+        );
+        assert.strictEqual(ch1EvtOk, true, 'Expected feature-chapter-ready event');
+        const lastChIdx = Math.max(0, (startRes.feature?.totalChapters || 1) - 1);
+        const lastChTrack = startRes.tracks.find((t) => t.chapterIndex === lastChIdx);
+        if (lastChTrack) featureService.onTrackPlayed(lastChTrack);
         const doneAll = await waitUntil(
           () => emittedEvents.some((e) => e.type === 'feature-final'),
           1500
