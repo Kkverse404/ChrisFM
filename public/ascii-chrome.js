@@ -559,10 +559,21 @@
         if (w <= 0) return;
         const lc = kind === 'top' ? b.sTl : b.sBl;
         const rc = kind === 'top' ? b.sTr : b.sBr;
-        const cornersW = this.measureTextWidth(el, lc + rc);
         const glyphW = Math.max(4, this.measureGlyphMetrics(el, b.sH).charW);
-        const n = Math.max(4, Math.floor(Math.max(0, w - cornersW - 2) / glyphW));
-        el.textContent = lc + b.sH.repeat(n) + rc;
+        const n = Math.max(8, Math.ceil(Math.max(0, w - 16) / glyphW) + 4);
+        el.textContent = '';
+        const lSpan = document.createElement('span');
+        lSpan.className = 'cover-frame-corner';
+        lSpan.textContent = lc;
+        const fSpan = document.createElement('span');
+        fSpan.className = 'cover-frame-fill';
+        fSpan.textContent = b.sH.repeat(n);
+        const rSpan = document.createElement('span');
+        rSpan.className = 'cover-frame-corner';
+        rSpan.textContent = rc;
+        el.appendChild(lSpan);
+        el.appendChild(fSpan);
+        el.appendChild(rSpan);
       });
 
       // 3) Inline vertical separators (e.g. hotline dock │)

@@ -862,6 +862,7 @@ body.queue-open .clock-window {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  width: 100%;
   font-size: 11px;
   line-height: 1.1;
   color: var(--frame);
@@ -870,7 +871,21 @@ body.queue-open .clock-window {
   transition: color 0.18s ease;
 }
 
+.cover-frame-corner {
+  flex: 0 0 auto;
+  width: 10px;
+  text-align: center;
+}
+
+.cover-frame-fill {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: pre;
+}
+
 .cover-frame-mid {
+  position: relative;
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr) 10px;
   align-items: center;
@@ -880,17 +895,27 @@ body.queue-open .clock-window {
 }
 
 .cover-frame-side {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 10px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   align-items: center;
-  align-self: stretch;
-  max-height: 100%;
   overflow: hidden;
   font-size: 11px;
   line-height: 1.15;
   color: var(--frame);
   transition: color 0.18s ease;
+}
+
+.cover-frame-side[data-subrail="left"] {
+  left: 0;
+}
+
+.cover-frame-side[data-subrail="right"] {
+  right: 0;
 }
 
 .cover-ascii-box:hover .cover-frame-top,
@@ -900,6 +925,7 @@ body.queue-open .clock-window {
 }
 
 .cover-matrix-canvas {
+  grid-column: 2;
   width: 100%;
   max-width: 100%;
   min-width: 0;
