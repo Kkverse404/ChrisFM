@@ -557,9 +557,12 @@ async function run() {
     assert.ok(/KLEIN_MOBILE_FRAME_INTERVAL_MS/.test(weatherJs), 'weather-fx.js must throttle mobile Klein frame cadence');
     assert.ok(/isNativeMediaPlaybackOnly/.test(widgetsJs), 'hardware-widgets.js must skip 20fps mobile cover jitter');
 
-    // 390px cover/lyrics overlap fix
+    // 390px cover/lyrics overlap & square aspect lock fixes
+    const asciiChromeJs = fs.readFileSync(path.join(ROOT, 'public', 'ascii-chrome.js'), 'utf8');
     assert.ok(/\.cover-matrix-canvas\s*\{[^}]*max-width\s*:\s*100%/i.test(styleCss), 'style.css must constrain .cover-matrix-canvas max-width: 100%');
+    assert.ok(/\.cover-frame-mid\s*\{[^}]*align-items\s*:\s*center/i.test(styleCss), 'style.css must center .cover-frame-mid so rails never stretch cover vertically');
     assert.ok(/\.cover-ascii-box,\s*\.cover-matrix-frame\s*\{[^}]*min-width\s*:\s*0/i.test(styleCss), 'style.css must set min-width: 0 on cover frame');
+    assert.ok(/cover-matrix-canvas/.test(asciiChromeJs) && /offsetWidth/.test(asciiChromeJs), 'ascii-chrome.js must size cover subrails from square offsetWidth');
 
     // Mixed stream transport & iOS lock-screen safety
     assert.ok(/function\s+isLiveMixedStreamActive\s*\(/.test(appJs), 'app.js must wire isLiveMixedStreamActive()');

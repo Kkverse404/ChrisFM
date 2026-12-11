@@ -507,8 +507,13 @@
         const parent = rail.parentElement;
         if (!parent) return;
         const canvasSibling = parent.querySelector('canvas');
-        const h = (canvasSibling && canvasSibling.offsetHeight) || parent.clientHeight || 0;
+        const isSquareCover = Boolean(canvasSibling && canvasSibling.classList?.contains('cover-matrix-canvas'));
+        const h =
+          isSquareCover && canvasSibling.offsetWidth > 0
+            ? canvasSibling.offsetWidth
+            : (canvasSibling && canvasSibling.offsetHeight) || parent.clientHeight || 0;
         if (h <= 0) return;
+        rail.style.maxHeight = `${Math.round(h)}px`;
         const metrics = this.measureGlyphMetrics(rail, b.sV);
         const stepH = Math.max(10, metrics.lineHeight);
         const rows = Math.max(3, Math.floor((h - 1) / stepH));

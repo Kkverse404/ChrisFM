@@ -955,7 +955,7 @@ class LiveBroadcastController {
       });
     }
     return {
-      count: list.length,
+      count: Math.max(list.length, this._getStreamClientCount()),
       listeners: list.slice(0, 20),
     };
   }

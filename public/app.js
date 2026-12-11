@@ -1764,8 +1764,7 @@ function isCallerPlaying() {
 
 function isLiveMixedStreamActive() {
   return Boolean(
-    isPublicSharedMode() &&
-      appState.live &&
+    appState.live &&
       appState.live.streamMode === 'mixed' &&
       appState.live.streamUrl &&
       !appState.mixedStreamFallback
@@ -9183,7 +9182,10 @@ function renderListenerCount(count) {
     pill.classList.add('hidden');
     return;
   }
-  const n = Math.max(0, Number(count) || 0);
+  let n = Math.max(0, Number(count) || 0);
+  if (n === 0 && appState.live?.status === 'playing' && !appState.listenerMuted && isMusicPlaying()) {
+    n = 1;
+  }
   pill.textContent = n > 0 ? `${n} 在听` : '待机暂停';
   pill.classList.remove('hidden');
 }
