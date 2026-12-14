@@ -3163,6 +3163,71 @@ async function runTests() {
     }
   });
 
+  await test('B31: Listener join, rename, leave and shutdown persist JSONL session log with IP, nickname and durationSec', async () => {
+    let fakeNow = 1_700_000_000_000;
+    const logPath = path.join(suiteTmpDataDir, 'listener-sessions-b31.jsonl');
+    const ctrl = new LiveBroadcastController({
+      now: () => fakeNow,
+      listenerLogPath: logPath,
+      bootId: 'boot-b31',
+      state: { getSettings: () => ({}), DATA_DIR: suiteTmpDataDir },
+      radioEngine: {
+        isSleepStopped: () => false,
+        isPublicPausedAdmin: () => false,
+        getPublicSnapshot: () => ({ stations: [], currentStationId: 's1' }),
+      },
+    });
+    try {
+      const cid = ctrl.registerListener({
+        clientId: 'c_b31',
+        role: 'listener',
+        nickname: '百香果',
+        ip: '61.171.215.167',
+        connToken: 'tok-1',
+      });
+      fakeNow += 15_000;
+      const renamed = ctrl.updateListenerNickname(cid, '百香果2号', {
+        ip: '61.171.215.167',
+        connToken: 'tok-1',
+        requireMatch: true,
+      });
+      assert.strictEqual(renamed, true);
+      fakeNow += 45_000;
+      ctrl.unregisterListener(cid, 'tok-1');
+      await ctrl._listenerLogChain;
+
+      // Second listener still online when destroy() runs -> should write shutdown leave synchronously
+      ctrl.registerListener({
+        clientId: 'c_b31_2',
+        role: 'admin',
+        nickname: 'Chris',
+        ip: '179.255.126.9',
+        connToken: 'tok-2',
+      });
+      await ctrl._listenerLogChain;
+      fakeNow += 30_000;
+      ctrl.destroy();
+
+      const lines = fs.readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert.strictEqual(lines.length, 5);
+      assert.strictEqual(lines[0].event, 'join');
+      assert.strictEqual(lines[0].nickname, '百香果');
+      assert.strictEqual(lines[0].ip, '61.171.215.167');
+      assert.strictEqual(lines[1].event, 'rename');
+      assert.strictEqual(lines[1].prevNickname, '百香果');
+      assert.strictEqual(lines[1].nickname, '百香果2号');
+      assert.strictEqual(lines[2].event, 'leave');
+      assert.strictEqual(lines[2].durationSec, 60);
+      assert.strictEqual(lines[2].nickname, '百香果2号');
+      assert.strictEqual(lines[3].event, 'join');
+      assert.strictEqual(lines[4].event, 'leave');
+      assert.strictEqual(lines[4].reason, 'shutdown');
+      assert.strictEqual(lines[4].durationSec, 30);
+    } finally {
+      ctrl.destroy();
+    }
+  });
+
   console.log(`\nAll ${passed} public-broadcast tests passed!`);
 }
 

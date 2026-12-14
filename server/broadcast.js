@@ -553,6 +553,12 @@ class LiveBroadcastController {
     this._hasExplicitMusicology = Boolean(deps.musicology);
     this._activePlaylistTracksProvider = null;
 
+    const resolvedDataDir = deps.state?.DATA_DIR || (!deps.state ? state?.DATA_DIR : '');
+    this._listenerLogPath = deps.listenerLogPath !== undefined
+      ? String(deps.listenerLogPath || '').trim()
+      : (resolvedDataDir ? path.join(resolvedDataDir, 'listener-sessions.jsonl') : '');
+    this._listenerLogChain = Promise.resolve();
+
     this.bootId = String(deps.bootId || crypto.randomBytes(6).toString('hex'));
     this.idleGraceMs = Number.isFinite(deps.idleGraceMs) ? deps.idleGraceMs : DEFAULT_IDLE_GRACE_MS;
     this.outroLeadSec = Number.isFinite(deps.outroLeadSec) ? deps.outroLeadSec : DEFAULT_OUTRO_LEAD_SEC;
@@ -1158,7 +1164,7 @@ class LiveBroadcastController {
       }
     }
     const prevCount = this.listeners.size;
-    this.listeners.set(effectiveId, {
+    const listenerEntry = {
       id: effectiveId,
       role: normalizedRole,
       nickname: nickname || (normalizedRole === 'admin' ? '电台主理人' : '听众'),
@@ -1166,6 +1172,13 @@ class LiveBroadcastController {
       connToken: normalizedToken,
       connectedAt: this._now(),
       lastSeen: this._now(),
+    };
+    this.listeners.set(effectiveId, listenerEntry);
+    this._appendListenerSessionLog('join', {
+      clientId: effectiveId,
+      role: normalizedRole,
+      nickname: listenerEntry.nickname,
+      ip: listenerEntry.ip,
     });
     this._clearIdleTimer();
     this._emit('listeners-updated', this.getListenersSummary({ maskIds: true }));
@@ -1205,8 +1218,18 @@ class LiveBroadcastController {
         if (!ipOk) return false;
       }
     }
+    const prevNickname = entry.nickname;
     entry.nickname = nickname || entry.nickname;
     entry.lastSeen = this._now();
+    if (nickname && entry.nickname !== prevNickname) {
+      this._appendListenerSessionLog('rename', {
+        clientId,
+        role: entry.role,
+        prevNickname,
+        nickname: entry.nickname,
+        ip: entry.ip,
+      });
+    }
     this._emit('listeners-updated', this.getListenersSummary({ maskIds: true }));
     return true;
   }
@@ -1219,6 +1242,14 @@ class LiveBroadcastController {
       return;
     }
     this.listeners.delete(clientId);
+    this._appendListenerSessionLog('leave', {
+      clientId,
+      role: existing.role,
+      nickname: existing.nickname,
+      ip: existing.ip,
+      connectedAtMs: existing.connectedAt,
+      durationSec: Math.max(0, Math.round((this._now() - Number(existing.connectedAt || this._now())) / 1000)),
+    });
     this._emit('listeners-updated', this.getListenersSummary({ maskIds: true }));
 
     if (!this._hasActiveAudience() && this.status === 'playing') {
@@ -3754,12 +3785,51 @@ class LiveBroadcastController {
     return entry;
   }
 
+  _appendListenerSessionLog(event, fields = {}, { sync = false } = {}) {
+    if (!this._listenerLogPath) return;
+    const nowMs = this._now();
+    const line = `${JSON.stringify({
+      ts: new Date(nowMs).toISOString(),
+      tsMs: nowMs,
+      bootId: this.bootId,
+      event,
+      ...fields,
+    })}\n`;
+    if (sync) {
+      try {
+        fs.mkdirSync(path.dirname(this._listenerLogPath), { recursive: true });
+        fs.appendFileSync(this._listenerLogPath, line, 'utf8');
+      } catch {}
+      return;
+    }
+    this._listenerLogChain = this._listenerLogChain
+      .then(async () => {
+        await fs.promises.mkdir(path.dirname(this._listenerLogPath), { recursive: true });
+        await fs.promises.appendFile(this._listenerLogPath, line, 'utf8');
+      })
+      .catch(() => {});
+  }
+
   destroy() {
     this._destroyed = true;
     this._controlEpoch += 1;
     this._mixerSyncSeq += 1;
     this._clearIdleTimer();
     this._stopTickLoop();
+    if (this._listenerLogPath && this.listeners.size > 0) {
+      const nowMs = this._now();
+      for (const [clientId, existing] of this.listeners.entries()) {
+        this._appendListenerSessionLog('leave', {
+          clientId,
+          role: existing.role,
+          nickname: existing.nickname,
+          ip: existing.ip,
+          connectedAtMs: existing.connectedAt,
+          durationSec: Math.max(0, Math.round((nowMs - Number(existing.connectedAt || nowMs)) / 1000)),
+          reason: 'shutdown',
+        }, { sync: true });
+      }
+    }
     if (this.mixer) {
       if (this._mixerListenersAttached && typeof this.mixer.removeListener === 'function') {
         this.mixer.removeListener('clients-changed', this._onMixerClientsChanged);
